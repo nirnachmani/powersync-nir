@@ -910,6 +910,20 @@ def test_joint_price_forecast_through_real_coordinator_and_solver(monkeypatch, t
     assert coordinator._adopted_shared_opportunity['request'] is request
 
 
+def test_disabled_price_level_cannot_create_projection(monkeypatch):
+    from test_ev_price_level_ownership import ev_planner
+    from unittest.mock import AsyncMock
+    build = _extract_coordinator_method('_build_price_level_projection')
+    projection_class = importlib.import_module('power_sync.optimization.price_level_projection').PriceLevelProjection
+    monkeypatch.setitem(build.__globals__, 'PriceLevelProjection', projection_class)
+    executor = SimpleNamespace(_get_settings=lambda: {'enabled': False}, collect_projection_snapshots=AsyncMock())
+    monkeypatch.setattr(ev_planner, 'get_price_level_executor', lambda: executor)
+    projection = asyncio.run(build(SimpleNamespace(), 4))
+    executor.collect_projection_snapshots.assert_not_awaited()
+    assert not projection.joint_price_plans
+    assert not any(projection.expected_w)
+
+
 def test_joint_projection_drops_stale_shared_snapshot_without_dropping_other_ev(monkeypatch):
     from test_ev_price_level_ownership import ev_planner
     from test_shared_loadpoint_action_guard import _Hass, _Entry
