@@ -230,3 +230,11 @@ def test_cron_prompt_requires_approved_ai_hunk_review_and_email_table(tmp_path):
     assert "approved GitHub release" in invocation
     assert "Publication is not Home Assistant deployment" in invocation
     assert "private GitHub release is not HACS-installable" not in invocation
+
+
+def test_cron_prompt_requires_ledger_readback_before_ending(tmp_path):
+    repo, profile, state, env = _fixture(tmp_path)
+    completed = _run(tmp_path, "--apply", *_valid_args(repo, profile, state), env=env)
+    assert completed.returncode == 0, completed.stderr
+    invocation = Path(env["HERMES_LOG"]).read_text(encoding="utf-8")
+    assert "Before any final response, reread ledger next against the pinned SHA" in invocation

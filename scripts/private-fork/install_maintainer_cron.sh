@@ -103,6 +103,8 @@ Run the PowerSync private-fork upstream maintenance cycle in $repo. Use the inst
 Use the enforced schema-versioned ledger at $ledger_state; do not run maintainer_cycle.py against it. The ledger is never a freeform last_reviewed_upstream checkpoint. Process upstream commits strictly oldest to newest using maintainer_ledger.py next --state $ledger_state --target refs/remotes/upstream/main and maintainer_ledger.py record with exact outcomes and reachable private SHAs; finish with maintainer_ledger.py summary. On a new server preserve $profile_home/state/upstream.json as read-only and initialize the ledger only with the supported migrate --legacy-state command and matching baseline.
 
 Write reports only to $report_json and $report_markdown. The email body must include the complete per-update Markdown table and explain a blocker in plain language. Send through the configured Resend tool using the approved email defaults; record delivery failure if not sent. After the pinned target is exhausted and required gates pass, publish the approved GitHub release as specified by the skill. Publication is not Home Assistant deployment. Never deploy, restart Home Assistant, alter its .storage, operate a charger, or import optimiser licensing code.
+
+Before any final response, reread ledger next against the pinned SHA and follow the installed skill's Before ending an execution section. Record each finished outcome immediately and continue the next actionable step, including final gates and publication after the ledger is exhausted. A scheduler success or partial candidate is not completion. Save the structured outcome or evidenced blocker; leave retry admission to the operator or authorized supervisor. Do not send an interim email.
 EOF
 )
 

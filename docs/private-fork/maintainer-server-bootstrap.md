@@ -1,5 +1,13 @@
 # Maintainer-server bootstrap
 
+Scheduler execution status is not a maintenance outcome. After a run exits,
+check `maintainer_ledger.py next` at the same pinned SHA and the current
+structured report described in the installed skill. Keep the existing
+candidate and resume pending review or finalization with a single verified
+successor when authorized. Do not enable a paused recurring job as a side
+effect of catch-up. Surface evidenced blockers and repeated exits without
+ledger progress rather than retrying indefinitely.
+
 This guide prepares a dedicated Hermes profile on the separate always-on
 maintainer server. It is a manual procedure; this repository does not create a
 profile, configure credentials, schedule a job, contact a remote, or deploy
