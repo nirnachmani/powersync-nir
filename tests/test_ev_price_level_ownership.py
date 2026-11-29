@@ -9881,6 +9881,22 @@ def test_epex_price_forecast_uses_real_optimizer_slots_not_generic_tou(monkeypat
     assert all(item.period == "epex" for item in forecast)
 
 
+def test_epex_disabled_optimizer_does_not_supply_forecast(monkeypatch):
+    now = datetime(2026, 9, 16, 21, 11, tzinfo=timezone.utc)
+    monkeypatch.setattr(ev_planner, "_ha_local_now_naive", lambda: now.replace(tzinfo=None))
+    hass = _FakeHass()
+    coordinator = SimpleNamespace(enabled=False, data={"schedule": {
+        "timestamps": ["2026-09-16T21:00:00+00:00", "2026-09-16T21:30:00+00:00"],
+        "import_price": [0.1, 0.2]}})
+    hass.data["power_sync"]["entry-1"]["optimization_coordinator"] = coordinator
+    entry = _FakeConfigEntry()
+    entry.options = {"electricity_provider": "epex"}
+    forecaster = ev_planner.PriceForecaster(hass, entry)
+    assert asyncio.run(forecaster.get_price_forecast(2)) == []
+    coordinator.enabled = True
+    assert len(asyncio.run(forecaster.get_price_forecast(2))) == 2
+
+
 def test_epex_without_real_optimizer_coverage_does_not_use_generic_tou():
     hass = _FakeHass()
     entry = _FakeConfigEntry()

@@ -44329,8 +44329,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
             # Evaluate auto-schedule executor (handles Smart Schedule mode with per-vehicle settings)
             executor = get_auto_schedule_executor()
-            if executor and live_status:
-                await executor.evaluate(live_status, current_price)
+            if executor:
+                await executor.evaluate(live_status, current_price, stop_only=not bool(live_status))
 
             # Evaluate coordinated charging modes (Price-Level + Scheduled combined with OR logic)
             coordinator = get_ev_charging_coordinator()

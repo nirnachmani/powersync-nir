@@ -2234,7 +2234,8 @@ class PriceForecaster:
             self.config_entry.entry_id, {}
         )
         coordinator = entry_data.get("optimization_coordinator")
-        if getattr(coordinator, "last_update_success", None) is False:
+        if (getattr(coordinator, "enabled", None) is False
+                or getattr(coordinator, "last_update_success", None) is False):
             return None
         data = getattr(coordinator, "data", None)
         if not isinstance(data, dict) or data.get("optimization_status") == "stale":
@@ -6602,7 +6603,7 @@ class AutoScheduleExecutor:
 
         return False
 
-    async def evaluate(self, live_status: dict, current_price_cents: Optional[float] = None) -> None:
+    async def evaluate(self, live_status: dict, current_price_cents: Optional[float] = None, *, stop_only: bool = False) -> None:
         """
         Evaluate all vehicles and start/stop charging as needed.
 
@@ -6673,6 +6674,9 @@ class AutoScheduleExecutor:
                         )
                 continue
 
+            # With no site telemetry, only disabled-mode cleanup may run.
+            if stop_only:
+                continue
             try:
                 await self._evaluate_vehicle(vehicle_id, settings, live_status, current_price_cents)
             except Exception as e:

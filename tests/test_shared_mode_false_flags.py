@@ -200,6 +200,21 @@ def test_scheduled_does_not_stop_unselected_owner(monkeypatch, selection):
     executor._stop_charging.assert_not_awaited()
 
 
+def test_smart_stop_only_stops_disabled_but_never_evaluates_enabled(monkeypatch):
+    hass = _FakeHass()
+    entry = _FakeConfigEntry()
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, ev_planner.ChargingPlanner(hass, entry))
+    executor._settings['disabled'] = ev_planner.AutoScheduleSettings(enabled=False, vehicle_id='disabled')
+    executor._settings['enabled'] = ev_planner.AutoScheduleSettings(enabled=True, vehicle_id='enabled')
+    executor.get_state('disabled').is_charging = True
+    executor._stop_charging = AsyncMock(return_value=True)
+    executor._evaluate_vehicle = AsyncMock()
+    executor._save_cached_soc_if_needed = AsyncMock()
+    asyncio.run(executor.evaluate({}, stop_only=True))
+    executor._stop_charging.assert_awaited_once()
+    executor._evaluate_vehicle.assert_not_awaited()
+
+
 def test_disabled_smart_schedule_false_flag_stops_matching_owner(monkeypatch):
     hass = _FakeHass(states={'sensor.connected_vehicle': 'tank'})
     entry = _FakeConfigEntry()

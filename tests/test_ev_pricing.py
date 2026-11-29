@@ -155,6 +155,19 @@ def test_optimizer_retail_price_uses_timestamp_aligned_local_slot(monkeypatch):
     assert ev_pricing.get_current_retail_price(hass, "entry-1") == 24.32
 
 
+def test_disabled_optimizer_schedule_cannot_supply_stale_prices(monkeypatch):
+    monkeypatch.setattr(ev_pricing.dt_util, "now", lambda: datetime(2026, 8, 5, 12, 7, tzinfo=timezone.utc))
+    schedule = {"timestamps": ["2026-08-05T12:00:00+00:00", "2026-08-05T12:30:00+00:00"],
+                "import_price": [0.1, 0.2], "export_price": [0.3, 0.4]}
+    coordinator = SimpleNamespace(enabled=False, last_update_success=True, data={"schedule": schedule})
+    hass = SimpleNamespace(data={"power_sync": {"entry-1": {"optimization_coordinator": coordinator}}})
+    assert ev_pricing.get_current_retail_price(hass, "entry-1") is None
+    assert get_current_export_price(hass, "entry-1") is None
+    coordinator.enabled = True
+    assert ev_pricing.get_current_retail_price(hass, "entry-1") == 10
+    assert get_current_export_price(hass, "entry-1") == 30
+
+
 def test_optimizer_retail_price_accepts_a_real_price_prefix(monkeypatch):
     """A short display-price tail must not hide the current real EPEX slot."""
     monkeypatch.setattr(

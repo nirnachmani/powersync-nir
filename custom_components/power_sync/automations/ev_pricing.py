@@ -81,7 +81,8 @@ def _get_current_optimizer_schedule_price(
     """
     entry_data = hass.data.get(DOMAIN, {}).get(entry_id, {})
     coordinator = entry_data.get("optimization_coordinator")
-    if getattr(coordinator, "last_update_success", None) is False:
+    if (getattr(coordinator, "enabled", None) is False
+            or getattr(coordinator, "last_update_success", None) is False):
         return None
     data = getattr(coordinator, "data", None)
     if isinstance(data, dict) and data.get("optimization_status") == "stale":
