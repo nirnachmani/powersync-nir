@@ -159,6 +159,20 @@ def _shutdown_diff_is_allowlisted(actual: str, path: Path) -> bool:
     return hashlib.sha256(diff.encode("utf-8")).hexdigest() == _SHUTDOWN_DELTAS[path]
 
 
+# Only the reviewed disabled-Price-Level projection guard follows shutdown.
+_PRICE_PROJECTION_BASE = "f9f30cf0"
+
+
+def _price_projection_delta_is_allowlisted(actual: str) -> bool:
+    previous = _git_show(_PRICE_PROJECTION_BASE, COORDINATOR)
+    old = '        settings = executor._get_settings()\n        display_prices = list('
+    new = ('        settings = executor._get_settings()\n'
+           '        if not settings.get("enabled", False):\n'
+           '            return PriceLevelProjection.empty(n_intervals)\n'
+           '        display_prices = list(')
+    return previous.count(old) == 1 and actual == previous.replace(old, new, 1)
+
+
 def _expected_battery_optimizer_source() -> str:
     """Return the immutable baseline plus this reviewed solar-only hunk."""
     baseline = _git_show(BASELINE_COMMIT, BATTERY_OPTIMIZER)
@@ -1008,7 +1022,8 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
             assert _reviewed_cycle_diff_is_allowlisted(_git_show(_REVIEWED_MAINTENANCE_BASE, COORDINATOR), COORDINATOR)
             assert _reviewed_maintenance_diff_is_allowlisted(_git_show(_UNIFIED_EV_BASE, COORDINATOR), COORDINATOR)
             assert _unified_ev_diff_is_allowlisted(_git_show(_SHUTDOWN_BASE, COORDINATOR), COORDINATOR)
-            assert _shutdown_diff_is_allowlisted(actual, COORDINATOR)
+            assert _shutdown_diff_is_allowlisted(_git_show(_PRICE_PROJECTION_BASE, COORDINATOR), COORDINATOR)
+            assert _price_projection_delta_is_allowlisted(actual)
         elif relative_path == BATTERY_OPTIMIZER:
             # Preserve proof that e3c17217 itself contains only the earlier,
             # reviewed solar-refill and reachable-deadline changes before
@@ -1153,9 +1168,16 @@ def test_unified_ev_allowlist_rejects_unreviewed_changes():
 
 def test_shutdown_allowlist_rejects_unreviewed_changes():
     for path in _SHUTDOWN_DELTAS:
-        source = (ROOT / path).read_text(encoding="utf-8")
+        source = (_git_show(_PRICE_PROJECTION_BASE, path) if path == COORDINATOR
+                  else (ROOT / path).read_text(encoding="utf-8"))
         assert _shutdown_diff_is_allowlisted(source, path)
         assert not _shutdown_diff_is_allowlisted(source + "\n# unreviewed change\n", path)
+
+
+def test_price_projection_allowlist_rejects_unreviewed_changes():
+    source = (ROOT / COORDINATOR).read_text(encoding="utf-8")
+    assert _price_projection_delta_is_allowlisted(source)
+    assert not _price_projection_delta_is_allowlisted(source + "\n# unreviewed change\n")
 
 
 def test_amber_optimizer_allowlist_rejects_an_unreviewed_coordinator_change():
