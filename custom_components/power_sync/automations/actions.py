@@ -1702,6 +1702,14 @@ async def _get_dynamic_ev_battery_level(
         return None
 
 
+async def _ev_session_soc(hass, config_entry, vehicle_id: str, params: dict) -> int | None:
+    """Use the identified EV's SoC, never the home battery's site telemetry."""
+    if _dynamic_ev_soc_vehicle_vin(vehicle_id, params) in (None, DEFAULT_VEHICLE_ID):
+        return None
+    level = await _get_dynamic_ev_battery_level(hass, config_entry, vehicle_id, params)
+    return int(level) if level is not None and math.isfinite(level) and 0 <= level <= 100 else None
+
+
 async def _dynamic_ev_full_soc_reason(
     hass: HomeAssistant,
     config_entry: ConfigEntry,
@@ -12064,9 +12072,8 @@ async def _update_smart_schedule_battery_target_group(
                             hass, config_entry, params
                         )
                     else:
-                        live_soc = live_status.get("battery_soc")
                         end_soc_kwargs = {
-                            "end_soc": int(live_soc) if live_soc else None,
+                            "end_soc": await _ev_session_soc(hass, config_entry, vehicle_id, params),
                         }
                     await session_manager.end_session(
                         vehicle_id=vehicle_id,
@@ -13804,7 +13811,7 @@ async def _dynamic_ev_update_surplus_impl(
                             )
                         else:
                             end_soc_kwargs = {
-                                "end_soc": int(battery_soc) if battery_soc else None,
+                                "end_soc": await _ev_session_soc(hass, config_entry, vehicle_id, params),
                             }
                         await session_manager.end_session(
                             vehicle_id=vehicle_id,
@@ -15902,9 +15909,8 @@ async def _dynamic_ev_update(
                         hass, config_entry, params
                     )
                 else:
-                    live_soc = live_status.get("battery_soc")
                     end_soc_kwargs = {
-                        "end_soc": int(live_soc) if live_soc else None,
+                        "end_soc": await _ev_session_soc(hass, config_entry, vehicle_id, params),
                     }
                 await session_manager.end_session(
                     vehicle_id=vehicle_id,
@@ -17787,8 +17793,7 @@ async def _action_start_ev_charging_dynamic_locked(
             elif params.get("shared_loadpoint_binding"):
                 initial_soc = None
             else:
-                live_status = await _get_tesla_live_status(hass, config_entry)
-                initial_soc = live_status.get("battery_soc") if live_status else None
+                initial_soc = await _ev_session_soc(hass, config_entry, vehicle_id, params)
 
             session = await session_manager.start_session(
                 vehicle_id=logical_vehicle_id,
@@ -18938,13 +18943,7 @@ async def _action_stop_ev_charging_dynamic_locked(
                             "end_soc_source": sample.get("start_soc_source"),
                         }
                     else:
-                        end_soc = None
-                        try:
-                            live_status = hass.data.get(DOMAIN, {}).get(entry_id, {}).get("live_status", {})
-                            if live_status.get("battery_soc") is not None:
-                                end_soc = int(live_status["battery_soc"])
-                        except Exception:
-                            pass
+                        end_soc = await _ev_session_soc(hass, config_entry, vid, state_params)
 
                     await session_manager.end_session(
                         vehicle_id=vid,

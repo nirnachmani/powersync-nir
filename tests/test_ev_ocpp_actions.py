@@ -8181,6 +8181,14 @@ def test_deadline_first_command_respects_site_headroom(monkeypatch, charger_type
         assert reservations == [0.0]
 
 
+@pytest.mark.parametrize("value, expected", [(0, 0), (48.9, 48), (None, None), (float("nan"), None), (101, None)])
+def test_ev_session_soc_uses_vehicle_reading(monkeypatch, value, expected):
+    lookup = AsyncMock(return_value=value)
+    monkeypatch.setattr(actions, "_get_dynamic_ev_battery_level", lookup)
+    assert asyncio.run(actions._ev_session_soc(_Hass([]), _Entry(), "generic_ev", {})) == expected
+    lookup.assert_awaited_once()
+
+
 @pytest.mark.parametrize("charger_type", ["generic", "sigenergy"])
 def test_dynamic_running_ev_floors_fractional_site_ceiling(monkeypatch, charger_type):
     """A supported EVSE must not round a live site budget up to another amp."""
