@@ -1,7 +1,7 @@
 ---
 name: powersync-private-updates
 description: "Use when maintaining the PowerSync Nir fork against upstream."
-version: 1.2.0
+version: 1.2.1
 ---
 
 # PowerSync Nir upstream maintainer
@@ -38,6 +38,13 @@ Do not reassess upstream product choices on inherited features, invent upgrade m
 4. A failed gate blocks publication, not investigation. Diagnose and correct the port or review and narrowly update the relevant test expectations; continue without asking about ordinary implementation details. Never bypass, weaken, delete or misreport a failing test. For source-continuity checks, review the intended source delta and protected invariants, extend only its exact approved lineage and retain mutation-rejection tests. Never blindly refresh a fingerprint.
 5. Continue until `next` reports no remaining commits through the pinned target. Use bounded tool output and group reviewed bookkeeping in ledger order to keep long runs tractable; there is no batch quota or interim completion. If interrupted, preserve the candidate, ledger checkpoint, exact target, next commit and evidence. Resume that same target rather than chasing a moving ref. If a run returns with work remaining, verify its actual end reason and ledger before blaming a runtime limit or claiming a follow-on started.
 6. When applicable changes were integrated, the pinned target is exhausted, and required gates pass, set a unique fork version/tag of the form `v<latest-fully-processed-upstream-tag>-nir.<serial>`, commit release metadata, fast-forward and push `feature/shared-logical-evs` and `main`, create a GitHub release, and verify remote branch, tag, release and manifest. Do not publish a rejected/admin-only cycle, incomplete work, or a failed gate. A separately authorised checkpoint release uses the same gates and readback; don't advance the ledger for publication or count it as backlog completion. Publication is not Home Assistant deployment.
+
+## Before ending an execution
+
+- Make decisions durable as you go: finish the oldest pending commit first, record its verified outcome immediately, and read the next ledger item. For a large mixed commit, preserve a short in-progress handoff in the local report with resolved and unresolved behaviors and the next concrete action. Do not repeat passing broad gates on an unfinished slice or turn that slice into a general audit.
+- Before any final response, reread `maintainer_ledger.py next` against the pinned SHA. If it returns pending work, take the next actionable step instead of writing a wrap-up. If the ledger is exhausted but final gates, authorized publication, or reporting remain, continue those steps. Neither a saved candidate nor scheduler `ok` is completion. On resumption reuse the existing candidate and still-valid evidence; do not rebuild or reclassify recorded commits.
+- For a genuine material decision or verified unrecoverable external failure, write a current `reports/latest.json` with `status: "blocked"`, `blocker_kind: "user_decision"` or `"external_failure"`, and plain-language `interruption_reason` with evidence. An enforced runtime limit or unexplained stop is resumable `"incomplete"`, not `"blocked"`. In both cases record the exact `target`, `checkpoint`, `remaining`, `candidate_head` and next action. Do not schedule a successor yourself; the operator or authorized supervisor checks the ledger and admits one writer at a time.
+- For a completed cycle, set `status: "complete"`, exact `target`, `checkpoint`, `remaining: 0`, and `candidate_head` (full SHA). Record `completion: "published"` with `release_tag`, `published: true`, and `final_gates: "passed"`, or `completion: "no_release_required"` with `published: false` only for a verified no-substantive-change cycle. Save the final report after the authorized email attempt; no interim email and no blind resend if provider acceptance was already recorded.
 
 ## Report
 
