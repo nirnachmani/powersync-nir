@@ -15692,6 +15692,14 @@ async def _dynamic_ev_update(
         new_amps = 0
     else:
         new_amps = int(round(max(min_amps, min(max_amps, raw_new_amps))))
+        if params.get("charger_type") in ("generic", "sigenergy"):
+            # Rounding must not grant an extra amp beyond live site headroom.
+            site_ceiling_amps = max(0, math.floor(
+                current_amps + grid_headroom_kw * 1000 / (voltage * phases) + 1e-9
+            ))
+            new_amps = min(new_amps, site_ceiling_amps)
+            if 0 < new_amps < min_amps:
+                new_amps = 0
     optimizer_ceiling_amps = _optimizer_ev_ceiling_amps(
         planned_ev_charge_kw,
         voltage=voltage,

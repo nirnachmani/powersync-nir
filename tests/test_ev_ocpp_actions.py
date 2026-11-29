@@ -8181,6 +8181,41 @@ def test_deadline_first_command_respects_site_headroom(monkeypatch, charger_type
         assert reservations == [0.0]
 
 
+@pytest.mark.parametrize("charger_type", ["generic", "sigenergy"])
+def test_dynamic_running_ev_floors_fractional_site_ceiling(monkeypatch, charger_type):
+    """A supported EVSE must not round a live site budget up to another amp."""
+    vehicle_id = "generic_ev" if charger_type == "generic" else "sigenergy_charger"
+    hass, entry = _Hass([]), _Entry()
+    commands = []
+
+    async def set_amps(hass, entry, vehicle_id, amps, params):
+        commands.append(amps)
+        return True
+
+    monkeypatch.setattr(actions, "_dynamic_ev_state", {})
+    monkeypatch.setattr(actions, "_set_vehicle_amps", set_amps)
+    monkeypatch.setattr(actions, "_get_initial_smart_schedule_live_status", AsyncMock(return_value={
+        "grid_power": 11500, "battery_power": 0, "solar_power": 0, "battery_soc": 50,
+    }))
+    monkeypatch.setattr(actions, "_get_tesla_live_status", AsyncMock(return_value={
+        "grid_power": 11916, "battery_power": 0, "solar_power": 0,
+        "load_power": 9996, "ev_power": 1920, "battery_soc": 50,
+    }))
+    async def exercise():
+        assert await actions._action_start_ev_charging_dynamic(hass, entry, {
+            "vehicle_id": vehicle_id, "charger_type": charger_type,
+            "charger_amps_entity": "number.ev_amps", "sigenergy_charger_type": "evac",
+            "dynamic_mode": "battery_target", "owner_mode": "smart_schedule",
+            "max_grid_import_kw": 13.5, "target_battery_charge_kw": 0,
+            "reserve_battery_charge": False, "min_charge_amps": 6,
+            "max_charge_amps": 32, "start_amps": 32, "voltage": 240, "phases": 1,
+        })
+        await actions._dynamic_ev_update(hass, entry, "entry-1", vehicle_id)
+
+    asyncio.run(exercise())
+    assert commands == [8, 14]
+
+
 @pytest.mark.parametrize(
     "charger_type, initial_solar_w, grid_w, switch_only, source, urgent, expected",
     [
