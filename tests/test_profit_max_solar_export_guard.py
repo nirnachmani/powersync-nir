@@ -131,6 +131,8 @@ def coordinator_methods():
 
 def _fake_coordinator(export_limit_kw: float = 15.0):
     coordinator = SimpleNamespace()
+    coordinator._enabled = True
+    coordinator._lifecycle_generation = 0
     coordinator.profit_max_mode = True
     coordinator.charge_by_time_enabled = False
     coordinator._config = SimpleNamespace(

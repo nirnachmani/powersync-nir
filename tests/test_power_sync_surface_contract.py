@@ -141,6 +141,24 @@ def _unified_ev_diff_is_allowlisted(actual: str, path: Path) -> bool:
     return hashlib.sha256(diff.encode("utf-8")).hexdigest() == _UNIFIED_EV_DELTAS[path]
 
 
+# The independently reviewed shutdown adaptation retains the unified-EV
+# checkpoint and adds only the exact coordinator/executor lifecycle delta.
+_SHUTDOWN_BASE = "9cb99cdf20fa037db73f18f5c601ef05005f732e"
+_SHUTDOWN_DELTAS = {
+    COORDINATOR: "fd33a4c16467f1559bcfc9226e207661e17abb40bea9955bdcbc8eb48025484c",
+    OPTIMIZATION / "executor.py": "7492c95153a6375494f2b680ccb460c5cb67b88c35a514d8c16d0ce5983483bb",
+}
+
+
+def _shutdown_diff_is_allowlisted(actual: str, path: Path) -> bool:
+    previous = _git_show(_SHUTDOWN_BASE, path)
+    diff = "\n".join(difflib.unified_diff(
+        previous.splitlines(), actual.splitlines(), fromfile="pre_shutdown_" + path.name,
+        tofile="shutdown_" + path.name, lineterm="",
+    ))
+    return hashlib.sha256(diff.encode("utf-8")).hexdigest() == _SHUTDOWN_DELTAS[path]
+
+
 def _expected_battery_optimizer_source() -> str:
     """Return the immutable baseline plus this reviewed solar-only hunk."""
     baseline = _git_show(BASELINE_COMMIT, BATTERY_OPTIMIZER)
@@ -989,7 +1007,8 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
             assert _solar_hold_diff_is_allowlisted(_git_show(_REVIEWED_CYCLE_BASE, COORDINATOR), COORDINATOR)
             assert _reviewed_cycle_diff_is_allowlisted(_git_show(_REVIEWED_MAINTENANCE_BASE, COORDINATOR), COORDINATOR)
             assert _reviewed_maintenance_diff_is_allowlisted(_git_show(_UNIFIED_EV_BASE, COORDINATOR), COORDINATOR)
-            assert _unified_ev_diff_is_allowlisted(actual, COORDINATOR)
+            assert _unified_ev_diff_is_allowlisted(_git_show(_SHUTDOWN_BASE, COORDINATOR), COORDINATOR)
+            assert _shutdown_diff_is_allowlisted(actual, COORDINATOR)
         elif relative_path == BATTERY_OPTIMIZER:
             # Preserve proof that e3c17217 itself contains only the earlier,
             # reviewed solar-refill and reachable-deadline changes before
@@ -1059,6 +1078,9 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
                 LOAD_ESTIMATOR, _git_show(_SOLCAST_EXECUTOR_SOURCE, LOAD_ESTIMATOR)
             )
             assert _solcast_executor_diff_is_allowlisted(actual)
+        elif relative_path == OPTIMIZATION / "executor.py":
+            assert _git_show(_SHUTDOWN_BASE, relative_path) == expected
+            assert _shutdown_diff_is_allowlisted(actual, relative_path)
         else:
             assert actual == expected
 
@@ -1123,9 +1145,17 @@ def test_stepped_soc_allowlist_rejects_unreviewed_change():
 
 def test_unified_ev_allowlist_rejects_unreviewed_changes():
     for path in _UNIFIED_EV_DELTAS:
-        source = (ROOT / path).read_text(encoding="utf-8")
+        source = (_git_show(_SHUTDOWN_BASE, path) if path == COORDINATOR
+                  else (ROOT / path).read_text(encoding="utf-8"))
         assert _unified_ev_diff_is_allowlisted(source, path)
         assert not _unified_ev_diff_is_allowlisted(source + "\n# unreviewed change\n", path)
+
+
+def test_shutdown_allowlist_rejects_unreviewed_changes():
+    for path in _SHUTDOWN_DELTAS:
+        source = (ROOT / path).read_text(encoding="utf-8")
+        assert _shutdown_diff_is_allowlisted(source, path)
+        assert not _shutdown_diff_is_allowlisted(source + "\n# unreviewed change\n", path)
 
 
 def test_amber_optimizer_allowlist_rejects_an_unreviewed_coordinator_change():
