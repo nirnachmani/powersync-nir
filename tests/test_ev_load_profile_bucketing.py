@@ -279,6 +279,24 @@ def test_load_profile_preserves_kw_sensor_units():
     assert estimator._load_history["weekday"][8] == pytest.approx(1.514)
 
 
+@pytest.mark.parametrize("home_state,expected", [("1.2", 1.2), ("unavailable", 4.0)])
+def test_load_profile_prefers_entry_home_load_then_usable_fallback(home_state, expected):
+    instant = datetime(2026, 7, 8, 8, 0, tzinfo=timezone.utc)
+    renamed = "sensor.renamed_home"
+    hass = _FakeHass(LOAD_ENTITY, [_FakeState(LOAD_ENTITY, "4000", instant)])
+    hass.states = _FakeStates([LOAD_ENTITY, renamed])
+    hass._fake_recorder._history[renamed] = [
+        _FakeState(renamed, home_state, instant, {"unit_of_measurement": "kW"})
+    ]
+    calls = []
+    hass.entity_registry = SimpleNamespace(async_get_entity_id=lambda *args: calls.append(args) or renamed)
+    estimator = ev_planner.LoadProfileEstimator(hass, SimpleNamespace(entry_id="entry"))
+    with pinned_sys_modules({"homeassistant.helpers.entity_registry": _ha_er}):
+        _run(estimator.update_from_history())
+    assert calls == [("sensor", "power_sync", "entry_home_load")]
+    assert estimator._load_history["weekday"][18] == pytest.approx(expected)
+
+
 # --- HD-16: dual EV-load overlays must not stack ---------------------------
 #
 # `OptimizationCoordinator._run_optimization` overlays EV charging demand

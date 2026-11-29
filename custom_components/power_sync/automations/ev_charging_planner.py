@@ -1663,13 +1663,14 @@ class LoadProfileEstimator:
         1.5, 1.4, 1.0, 0.8, 0.6, 0.5,  # 18:00-23:59 (earlier evening decline)
     ]
 
-    def __init__(self, hass):
+    def __init__(self, hass, config_entry=None):
         """Initialize the estimator.
 
         Args:
             hass: Home Assistant instance
         """
         self.hass = hass
+        self.config_entry = config_entry
         self._load_history: Dict[str, List[float]] = {}
         self._last_history_update: Optional[datetime] = None
 
@@ -1705,14 +1706,24 @@ class LoadProfileEstimator:
                 if (datetime.now() - self._last_history_update).total_seconds() < 3600:
                     return  # Updated within last hour
 
-            # Find load power sensor
-            load_entity = None
-            for entity_id in self.hass.states.async_entity_ids("sensor"):
-                if "load_power" in entity_id.lower() or "home_power" in entity_id.lower():
-                    load_entity = entity_id
-                    break
+            sensor_ids = self.hass.states.async_entity_ids("sensor")
+            home_id = "sensor.power_sync_home_load"
+            if self.config_entry is not None:
+                from homeassistant.helpers import entity_registry as er
 
-            if not load_entity:
+                registry = er.async_get(self.hass)
+                lookup = getattr(registry, "async_get_entity_id", None)
+                if callable(lookup):
+                    home_id = lookup("sensor", DOMAIN, f"{self.config_entry.entry_id}_home_load")
+            candidates = [home_id] if home_id in sensor_ids else []
+            fallback = next(
+                (entity_id for entity_id in sensor_ids
+                 if "load_power" in entity_id.lower() or "home_power" in entity_id.lower()),
+                None,
+            )
+            if fallback and fallback not in candidates:
+                candidates.append(fallback)
+            if not candidates:
                 _LOGGER.debug("No load power entity found for profile estimation")
                 return
 
@@ -1733,10 +1744,15 @@ class LoadProfileEstimator:
                 self.hass,
                 start_time,
                 end_time,
-                [load_entity],
+                candidates,
             )
 
-            if not history or load_entity not in history:
+            load_entity = next(
+                (entity_id for entity_id in candidates
+                 if any(_state_power_w(row) is not None for row in (history or {}).get(entity_id, ()))),
+                None,
+            )
+            if load_entity is None:
                 return
 
             # Group by hour and day type
@@ -2049,7 +2065,7 @@ class SurplusForecaster:
         self.hass = hass
         self.config_entry = config_entry
         self.solar_forecaster = SolarForecaster(hass, config_entry)
-        self.load_estimator = LoadProfileEstimator(hass)
+        self.load_estimator = LoadProfileEstimator(hass, config_entry)
 
     async def forecast_surplus(
         self,
