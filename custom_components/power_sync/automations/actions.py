@@ -1706,6 +1706,12 @@ async def _ev_session_soc(hass, config_entry, vehicle_id: str, params: dict) -> 
     """Use the identified EV's SoC, never the home battery's site telemetry."""
     if _dynamic_ev_soc_vehicle_vin(vehicle_id, params) in (None, DEFAULT_VEHICLE_ID):
         return None
+    # The planner's legacy lookup prefers Generic SoC globally; it cannot
+    # identify a non-Generic car when a Generic charger is also configured.
+    from ..const import CONF_GENERIC_CHARGER_ENABLED
+    options = {**config_entry.data, **config_entry.options}
+    if options.get(CONF_GENERIC_CHARGER_ENABLED) and params.get("charger_type") != "generic":
+        return None
     level = await _get_dynamic_ev_battery_level(hass, config_entry, vehicle_id, params)
     return int(level) if level is not None and math.isfinite(level) and 0 <= level <= 100 else None
 

@@ -8189,6 +8189,17 @@ def test_ev_session_soc_uses_vehicle_reading(monkeypatch, value, expected):
     lookup.assert_awaited_once()
 
 
+def test_ev_session_soc_does_not_borrow_generic_soc_for_another_charger(monkeypatch):
+    lookup = AsyncMock(return_value=60)
+    monkeypatch.setattr(actions, "_get_dynamic_ev_battery_level", lookup)
+    entry = _Entry()
+    entry.options["generic_charger_enabled"] = True
+    assert asyncio.run(actions._ev_session_soc(
+        _Hass([]), entry, "sigenergy_charger", {"charger_type": "sigenergy"}
+    )) is None
+    lookup.assert_not_awaited()
+
+
 @pytest.mark.parametrize("charger_type", ["generic", "sigenergy"])
 def test_dynamic_running_ev_floors_fractional_site_ceiling(monkeypatch, charger_type):
     """A supported EVSE must not round a live site budget up to another amp."""
