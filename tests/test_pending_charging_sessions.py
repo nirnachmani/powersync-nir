@@ -54,6 +54,21 @@ def test_selection_change_while_promotion_waits_on_lock_is_rechecked(tmp_path):
     asyncio.run(run())
 
 
+def test_stale_end_cannot_close_replacement_session(tmp_path):
+    _, manager = _manager(tmp_path)
+
+    async def run():
+        old = await manager.start_session(PROFILE_A_ID, "boost", loadpoint_id="generic_ev")
+        replacement = await manager.start_session(PROFILE_B_ID, "boost", loadpoint_id="generic_ev")
+        assert await manager.end_session("generic_ev", "stale", expected_session_id=old.id) is None
+        assert manager.active_sessions["generic_ev"] is replacement
+        assert not replacement.completed
+        assert await manager.end_session("generic_ev", "stopped", expected_session_id=replacement.id) is replacement
+        manager._history_retry_handle.cancel()
+
+    asyncio.run(run())
+
+
 def test_unknown_end_retains_uncertain_pending_record(tmp_path):
     _, manager = _manager(tmp_path)
 

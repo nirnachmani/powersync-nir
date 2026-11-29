@@ -752,6 +752,7 @@ class ChargingSessionManager:
         end_soc_source: Optional[str] = None,
         *,
         fresh_idle: bool = False,
+        expected_session_id: Optional[str] = None,
     ) -> Optional[ChargingSession]:
         """End a charging session and persist to storage.
 
@@ -764,6 +765,11 @@ class ChargingSessionManager:
             Completed session or None if no active session
         """
         async with self._session_lock:
+            current = self.active_sessions.get(vehicle_id)
+            if expected_session_id is not None and (
+                current is None or current.id != expected_session_id
+            ):
+                return None
             return await self._end_session_unlocked(
                 vehicle_id, reason, end_soc, end_soc_entity, end_soc_time, end_soc_source,
                 fresh_idle=fresh_idle,

@@ -12071,6 +12071,7 @@ async def _update_smart_schedule_battery_target_group(
                     await session_manager.end_session(
                         vehicle_id=vehicle_id,
                         reason="battery_target_stop",
+                        expected_session_id=state.get("session_id"),
                         **end_soc_kwargs,
                     )
                 elif current_amps > 0:
@@ -13808,6 +13809,7 @@ async def _dynamic_ev_update_surplus_impl(
                         await session_manager.end_session(
                             vehicle_id=vehicle_id,
                             reason=reason,
+                            expected_session_id=state.get("session_id"),
                             **end_soc_kwargs,
                         )
                         _LOGGER.debug(f"Solar surplus EV: Ended session for {vehicle_id} ({reason})")
@@ -15892,7 +15894,7 @@ async def _dynamic_ev_update(
                     import_price_cents=import_price,
                     export_price_cents=export_price,
                 )
-            elif current_amps > 0 and new_amps == 0:
+            elif current_amps > 0 and new_amps == 0 and state.get("current_amps") == 0:
                 # Session end - charging stopped
                 end_soc_kwargs: dict[str, Any]
                 if params.get("shared_loadpoint_binding"):
@@ -15907,6 +15909,7 @@ async def _dynamic_ev_update(
                 await session_manager.end_session(
                     vehicle_id=vehicle_id,
                     reason="battery_target_stop",
+                    expected_session_id=state.get("session_id"),
                     **end_soc_kwargs,
                 )
                 _LOGGER.debug(f"Dynamic EV: Ended session for {vehicle_id}")
@@ -18947,6 +18950,7 @@ async def _action_stop_ev_charging_dynamic_locked(
                         vehicle_id=vid,
                         reason="manual" if params.get("manual_stop") else "stopped",
                         end_soc=end_soc,
+                        expected_session_id=state["session_id"],
                         **session_kwargs,
                     )
                     _LOGGER.debug(f"Dynamic EV: Ended charging session for {vid}")
