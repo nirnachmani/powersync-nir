@@ -9928,6 +9928,20 @@ def test_epex_without_real_optimizer_coverage_does_not_use_generic_tou():
     assert forecast == []
 
 
+@pytest.mark.parametrize("provider", ["amber", "flow_power"])
+def test_smart_schedule_current_price_matches_periodic_evaluation(provider):
+    hass = _FakeHass()
+    entry = _FakeConfigEntry()
+    entry.options = {"electricity_provider": provider}
+    executor = object.__new__(ev_planner.AutoScheduleExecutor)
+    executor.hass = hass
+    executor.config_entry = entry
+    data = hass.data["power_sync"]["entry-1"]
+    assert asyncio.run(executor._get_current_price()) is None
+    data["amber_prices"] = {"import_cents": 42.5}
+    assert asyncio.run(executor._get_current_price()) == ev_pricing.get_automation_import_price(data) == 42.5
+
+
 def test_epex_current_price_uses_the_active_optimizer_slot(monkeypatch):
     now = datetime(2026, 9, 16, 21, 11, tzinfo=timezone.utc)
     monkeypatch.setattr(ev_pricing.dt_util, "now", lambda: now)

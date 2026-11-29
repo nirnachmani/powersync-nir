@@ -8113,14 +8113,10 @@ class AutoScheduleExecutor:
             )
 
             if electricity_provider in ("amber", "flow_power"):
-                # Amber/Flow Power: Read from coordinator data (live API prices)
-                amber_coordinator = entry_data.get("amber_coordinator")
-                if amber_coordinator and amber_coordinator.data:
-                    current_prices = amber_coordinator.data.get("current", [])
-                    for price in current_prices:
-                        if price.get("channelType") == "general":
-                            # perKwh is in cents for Amber
-                            return price.get("perKwh", 30.0)
+                # Match periodic evaluation and shared-handover rechecks;
+                # never manufacture a cheap price when the live source is absent.
+                from .ev_pricing import get_automation_import_price
+                return get_automation_import_price(entry_data)
 
             elif electricity_provider == "epex":
                 from .ev_pricing import get_current_retail_price
@@ -8188,7 +8184,7 @@ class AutoScheduleExecutor:
 
         except Exception as e:
             _LOGGER.debug(f"Failed to get current price: {e}")
-            if locals().get("electricity_provider") == "epex":
+            if locals().get("electricity_provider") in ("epex", "amber", "flow_power"):
                 return None
             return 25.0  # Default shoulder rate
 
