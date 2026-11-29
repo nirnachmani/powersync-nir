@@ -190,6 +190,27 @@ def test_smart_schedule_effective_policy_is_recorded(monkeypatch, tmp_path):
     assert decision['battery_soc'] == 100 and decision['reason'] == 'price_unavailable'
 
 
+@pytest.mark.parametrize('missing,expected', [('solar_power', 'Solar power unavailable'), ('load_power', 'Home Load unavailable')])
+def test_missing_site_input_cannot_authorize_smart_start(monkeypatch, missing, expected):
+    now = datetime(2026, 9, 17, 12, tzinfo=timezone.utc)
+    monkeypatch.setattr(ev_planner.dt_util, 'now', lambda: now)
+    monkeypatch.setattr(ev_planner, 'get_ev_location', AsyncMock(return_value='home'))
+    monkeypatch.setattr(ev_planner, 'is_ev_plugged_in', AsyncMock(return_value=True))
+    hass, entry = _FakeHass(), _FakeConfigEntry()
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, ev_planner.ChargingPlanner(hass, entry))
+    executor._get_vehicle_soc = AsyncMock(return_value=54)
+    executor._start_charging = AsyncMock()
+    settings = ev_planner.AutoScheduleSettings(enabled=True, vehicle_id=VIN, target_soc=80)
+    state = executor.get_state(VIN)
+    state.current_plan = SimpleNamespace(windows=[], target_time=None)
+    state.last_plan_update = now.replace(tzinfo=None)
+    live = {'battery_soc': 100, 'solar_power': 0, 'load_power': 1000, 'grid_power': 0}
+    del live[missing]
+    asyncio.run(executor._evaluate_vehicle(VIN, settings, live, 10))
+    executor._start_charging.assert_not_awaited()
+    assert state.last_decision_reason == expected
+
+
 @pytest.mark.parametrize("stop_succeeds", [False, True])
 def test_missing_import_price_owned_stop_status_and_retry(
     monkeypatch, stop_succeeds,

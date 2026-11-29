@@ -7105,6 +7105,18 @@ class AutoScheduleExecutor:
                 )
                 return
 
+        # Stop/target cleanup above remains available, but missing site inputs
+        # must not become a synthetic zero that authorizes a positive start.
+        solar_power = live_status.get("solar_power")
+        load_power = live_status.get("load_power")
+        if solar_power is None or load_power is None:
+            state.last_decision = "waiting"
+            state.last_decision_reason = "Home Load unavailable" if load_power is None else "Solar power unavailable"
+            self._sync_active_charging_preserve_intent(
+                vehicle_id, effective_preserve_home_battery, state, state.last_decision_reason,
+            )
+            return
+
         # Tesla integrations can retain the previous EVSE pilot limit while a
         # moved vehicle is idle.  The refresh coordinator first waits/polls,
         # then wakes the exact VIN, and only as a final fallback performs one
@@ -7147,19 +7159,8 @@ class AutoScheduleExecutor:
 
         # Get current conditions
         battery_soc = live_status.get("battery_soc", 0)
-        solar_power_kw = live_status.get("solar_power", 0) / 1000
+        solar_power_kw = solar_power / 1000
         grid_power_kw = live_status.get("grid_power", 0) / 1000
-        load_power = live_status.get("load_power")
-        if load_power is None:
-            state.last_decision = "waiting"
-            state.last_decision_reason = "Home Load unavailable"
-            self._sync_active_charging_preserve_intent(
-                vehicle_id,
-                effective_preserve_home_battery,
-                state,
-                state.last_decision_reason,
-            )
-            return
         load_power_kw = load_power / 1000
 
         # Calculate current surplus
