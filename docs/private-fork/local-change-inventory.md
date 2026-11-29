@@ -383,6 +383,40 @@ canonical identity and ownership checks; they are not API payload bypasses.
   evidence, ownership, last command, and selected decision without inventing
   ownership or converting unknown state into a control action.
 
+## Unified EV and site energy planning
+
+Review the affected behavior against the fork's adopted plan, not against the
+upstream planner's decomposition. A change in a shared optimizer or EV file
+may still fix a real fork issue (for example, export shaping dropping EV power
+or site-budget enforcement before a Generic switch-on). Check the actual fork
+caller and port only the missing outcome; don't copy a second planning path.
+
+- **Planning:** `optimization/coordinator.py`, `battery_optimizer.py`, and
+  `ev_load_plan.py` produce one adopted site allocation, even when the solver
+  runs multiple stages. Smart charging uses the real departure and usable
+  time in each slot, not the last offered slot. `merge_deadline_opportunity`
+  keeps required Smart demand and independently eligible Solar Surplus or
+  Price-Level opportunity distinct while accounting for each physical unit of
+  energy once. Plan with forecast solar and reassess against live conditions;
+  grid supplementation needs independent Price-Level eligibility and must
+  fit site limits. The Time Critical price exception does not waive limits.
+- **Policy and execution:** Keep Price-Level **Charge now** as the default,
+  with battery-plan priority subject to Smart demand and site limits. Preserve
+  saved choices and keep **Optimize timing** opt-in. A rejected, stale, or
+  future-only proposal does not authorise dispatch. Follow the adopted
+  decision through `automations/ev_charging_planner.py` and `actions.py`; live
+  price/power limits and the physical ownership and stop-settlement guards
+  above still apply. Forecast, dispatch, readback and delivered energy are
+  separate evidence. Preserve standalone operation.
+- **Targeted checks:** Use `tests/test_optimizer_ev_cooptimization.py` and
+  `tests/test_ev_load_profile_bucketing.py` for planning and energy accounting;
+  `tests/test_run_optimization_atomicity.py` for adoption; and
+  `tests/test_shared_executor_stop_settlement.py` or the shared-loadpoint action
+  tests for command changes. Exercise Generic and EVAC separately when the
+  change affects both. Keep existing optimizer continuity and mutation gates:
+  review the source delta and behavior before extending the exact protected
+  lineage, never as a shortcut to make a failed gate pass.
+
 ## Directly coupled files
 
 - `custom_components/power_sync/automations/shared_loadpoint.py`
