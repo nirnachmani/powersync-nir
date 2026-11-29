@@ -144,13 +144,30 @@ class AsyncDecisionWriter:
         if self._closing or self._task is None:
             self.dropped += 1
             return False
-        if stream not in {'ev', 'optimizer'} or event.get('event') not in {'solar_headroom', 'shared_opportunity_adoption', 'shared_opportunity_decision', 'smart_schedule_plan', 'pause', 'solve', 'first', 'lost', 'shared_pause_requested', 'battery_target_decision', 'solar_export_slot', 'solar_export_budget', 'solar_battery_floor', 'solar_rate_decision', 'dynamic_stop_requested', 'dynamic_stop_result', 'stop_observation', 'price_level_decision', 'smart_schedule_decision', 'ownership_claimed', 'ownership_released', 'ev_command', 'ownership_blocked', 'shared_policy_decision', 'shared_observation', 'optimizer_action', 'optimizer_action_result', 'command_handler_requested', 'command_handler_result', 'price_level_result', 'smart_schedule_policy', 'solar_production_state', 'sigenergy_curtailment_decision', 'sigenergy_curtailment_result', 'scheduled_policy', 'scheduled_price', 'solar_export_summary', 'smart_schedule_window', 'ownership_stop_blocked'}:
+        if stream not in {'ev', 'optimizer'} or event.get('event') not in {'solar_headroom', 'shared_opportunity_adoption', 'shared_opportunity_decision', 'shared_opportunity_execution', 'shared_stop_dispatched', 'shared_start_dispatched', 'shared_start_observation', 'smart_schedule_plan', 'pause', 'solve', 'first', 'lost', 'shared_pause_requested', 'battery_target_decision', 'solar_export_slot', 'solar_export_budget', 'solar_battery_floor', 'solar_rate_decision', 'dynamic_stop_requested', 'dynamic_stop_result', 'stop_observation', 'price_level_decision', 'smart_schedule_decision', 'ownership_claimed', 'ownership_released', 'ev_command', 'ownership_blocked', 'shared_policy_decision', 'shared_observation', 'optimizer_action', 'optimizer_action_result', 'command_handler_requested', 'command_handler_result', 'price_level_result', 'smart_schedule_policy', 'solar_production_state', 'sigenergy_curtailment_decision', 'sigenergy_curtailment_result', 'scheduled_policy', 'scheduled_price', 'solar_export_summary', 'smart_schedule_window', 'ownership_stop_blocked'}:
             self.dropped += 1
             self._warn_health()
             return False
         # Minimal prototype allowlist: production event schemas must expand this
         # explicitly before any control path connects to the writer.
         snapshot = {'event': event['event']}
+        if event['event'] == 'shared_start_observation':
+            # A start has no metered session total or measured source split.
+            snapshot.update(delivered_kwh=None, actual_source='unknown')
+        if event['event'] == 'shared_opportunity_adoption':
+            economic_outcome = event.get('economic_outcome')
+            if type(economic_outcome) is str and economic_outcome in ('solar', 'price', 'verified_zero', 'unverified'):
+                snapshot['economic_outcome'] = economic_outcome
+            for key in ('planned_ev_grid_kw', 'planned_ev_solar_kw', 'planned_ev_battery_kw'):
+                if key not in event:
+                    continue
+                value = event[key]
+                if value is None or type(value) in (int, float):
+                    if type(value) is float and not math.isfinite(value):
+                        snapshot[key] = None
+                        snapshot.setdefault('invalid_numeric_fields', []).append(key)
+                    else:
+                        snapshot[key] = value
         if event['event'] == 'smart_schedule_plan':
             for key, fields in (
                 ('forecast_candidates', ('hour', 'import_cents', 'export_cents', 'solar_kw', 'load_kw', 'surplus_kw')),
@@ -213,9 +230,10 @@ class AsyncDecisionWriter:
         for key in ('solar_eligible', 'price_eligible', 'solar_full'):
             if type(event.get(key)) is bool:
                 snapshot[key] = event[key]
-        trace_id = event.get('trace_id')
-        if isinstance(trace_id, str) and re.fullmatch(r'[0-9a-f]{32}', trace_id):
-            snapshot['trace_id'] = trace_id
+        for key in ('trace_id', 'trigger_plan_trace_id', 'trigger_opportunity_generation'):
+            value = event.get(key)
+            if isinstance(value, str) and re.fullmatch(r'[0-9a-f]{32}', value):
+                snapshot[key] = value
         for key in ('amps', 'requested_amps', 'grid_limit_kw', 'grid_power_kw',
                     'battery_target_kw', 'battery_effective_target_kw', 'battery_power_kw',
                     'battery_soc', 'solar_power_kw', 'home_load_kw', 'ev_power_kw',
@@ -241,7 +259,7 @@ class AsyncDecisionWriter:
                     snapshot.setdefault('invalid_numeric_fields', []).append(key)
                 else:
                     snapshot[key] = value
-        for key in ('window_start', 'window_end', 'target_time'):
+        for key in ('window_start', 'window_end', 'target_time', 'stop_dispatched_at'):
             value = event.get(key)
             if value is None and key in event:
                 snapshot[key] = None

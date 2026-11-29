@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import ast
 import importlib
+import logging
 import math
 import sys
 import textwrap
@@ -324,13 +325,16 @@ class _FakeOverlayCoordinator:
         self._internal_forecast = internal_forecast
         self._ev_integration_enabled = ev_integration_enabled
         self._config = SimpleNamespace(interval_minutes=5)
-        self.hass = SimpleNamespace(config=SimpleNamespace(time_zone="Australia/Brisbane"))
+        self.hass = SimpleNamespace(config=SimpleNamespace(time_zone="Australia/Brisbane"), data={})
+        self.config_entry = SimpleNamespace(entry_id='test-entry')
         self._last_planned_ev_load_forecast_w = None
         self._last_effective_ev_load_forecast_w = None
         self._last_smart_schedule_ev_load_w = None
         self._last_price_level_expected_ev_load_w = None
         self._last_price_level_projection = None
         self._last_ev_optimizer_policy = None
+        self._last_display_import_prices = []
+        self._last_priced_import_mask = None
         self._planned_ev_load_entity_id = "sensor.external" if external_forecast else None
         self._warned_dual_ev_overlay = False
         self._ev_charge_plan = None
@@ -343,13 +347,13 @@ class _FakeOverlayCoordinator:
     def _price_timestamps(self, n: int) -> list:
         return [None] * n
 
-    def _build_ev_charge_plan(self, schedule_timestamps):
+    def _build_ev_charge_plan(self, schedule_timestamps, **forecast_inputs):
         # These cases cover the overlay's own internal/external merge, so LP
         # co-optimization is off; when it is on the overlay is superseded and
         # there is nothing here to merge.
-        self._last_ev_optimizer_policy = {
+        forecast_inputs['policy_diagnostics_out'].update({
             identifier: {} for identifier in self._policy_loadpoints
-        }
+        })
         return self._ev_charge_plan
 
     def _merge_shared_opportunity(self, plans, schedule_timestamps):
@@ -387,6 +391,7 @@ class _FakeOverlayCoordinator:
         smart_components,
         price_components,
         suppressed_loadpoints=None,
+        price_marginal_by_loadpoint_out=None,
     ):
         suppressed = set(suppressed_loadpoints or ())
         by_loadpoint = {}
@@ -427,9 +432,11 @@ class _FakeOverlayCoordinator:
 
 def _run_overlay(coordinator: _FakeOverlayCoordinator, load: list[float]) -> list[float]:
     source = _ev_overlay_block_source()
-    wrapped = "async def _run(load):\n" + textwrap.indent(source, "    ") + "\n    return load\n"
+    wrapped = ("async def _run(load):\n    solar = []\n    native_home_load_w = list(load)\n"
+               + textwrap.indent(source, "    ") + "\n    return load\n")
     namespace = {
         "self": coordinator,
+        "DOMAIN": "power_sync",
         "_LOGGER": SimpleNamespace(
             warning=lambda *a, **k: None,
             debug=lambda *a, **k: None,
@@ -499,21 +506,75 @@ def _extract_coordinator_method(name: str):
         if isinstance(class_node, ast.ClassDef)
         and class_node.name == "OptimizationCoordinator"
         for node in class_node.body
-        if isinstance(node, ast.FunctionDef) and node.name == name
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name
     )
     namespace = {
         "__name__": "power_sync.optimization._ev_plan_test",
         "__package__": "power_sync.optimization",
+        "DOMAIN": "power_sync",
         "datetime": datetime,
         "timedelta": timedelta,
         "dt_util": _ha_dt,
         "math": math,
         "Any": Any,
-        "_LOGGER": SimpleNamespace(debug=lambda *args, **kwargs: None),
+        "_LOGGER": logging.getLogger(__name__),
     }
-    ast.fix_missing_locations(method)
-    exec(compile(ast.Module(body=[method], type_ignores=[]), str(COORDINATOR_PATH), "exec"), namespace)
+    future = ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)
+    program = ast.fix_missing_locations(ast.Module(body=[future, method], type_ignores=[]))
+    exec(compile(program, str(COORDINATOR_PATH), "exec"), namespace)
     return namespace[name]
+
+
+def test_price_window_inclusion_matches_fixed_overlay_per_loadpoint():
+    from unittest.mock import AsyncMock
+    load_plan = importlib.import_module('power_sync.optimization.ev_load_plan')
+    price_projection = importlib.import_module('power_sync.optimization.price_level_projection')
+
+    now = datetime(2026, 8, 21, tzinfo=timezone.utc)
+    slots = [now + timedelta(minutes=5 * i) for i in range(4)]
+    loadpoints = ('joint', 'ordinary', 'partially_overlaid')
+    windows = tuple(
+        price_projection.PriceLevelProjectionWindow(
+            vehicle_id=identifier, loadpoint_id=identifier, display_name=identifier,
+            start=slots[1], end=slots[3], trigger='recovery', classification='expected',
+            power_cap_w=2000., expected_energy_wh=2000. / 6, included_in_optimizer=True,
+            confidence='high', price_threshold_cents=15.,
+        ) for identifier in loadpoints
+    )
+    plan = load_plan.EVChargePlan(vehicle_id='joint', max_power_kw=(0., 2., 2., 0.),
+                                  energy_needed_kwh=0., optional_capacity_kwh=5.)
+    projection = price_projection.PriceLevelProjection(
+        expected_w=(0., 6000., 6000., 0.), conditional_cap_w=(0.,) * 4,
+        expected_by_loadpoint={key: (0., 2000., 2000., 0.) for key in loadpoints},
+        windows=windows, joint_price_plans=(plan,),
+    )
+    coordinator: Any = _FakeOverlayCoordinator(
+        external_forecast=None, internal_forecast=None, ev_integration_enabled=True,
+    )
+    coordinator._build_price_level_projection = AsyncMock(return_value=projection)
+    coordinator._price_timestamps = lambda _: slots
+    coordinator._get_ev_planned_load_components = lambda _: {
+        'partially_overlaid': [0., 0., 2500., 0.],
+    }
+    coordinator._admit_joint_price_plans = _extract_coordinator_method(
+        '_admit_joint_price_plans',
+    ).__get__(coordinator)
+    coordinator._merge_internal_ev_load_components = _extract_coordinator_method(
+        '_merge_internal_ev_load_components',
+    ).__get__(coordinator)
+    payloads = []
+    serialize = _extract_coordinator_method('_price_level_projection_payload')
+    def capture_payload(**kwargs):
+        payloads.append(serialize(coordinator, **kwargs))
+        return payloads[-1]
+    coordinator._price_level_projection_payload = capture_payload
+
+    assert _run_overlay(coordinator, [1000.] * 4) == [1000., 5000., 5500., 1000.]
+    payload, = payloads
+    assert payload['components']['price_level_expected_w'] == [0., 4000., 2000., 0.]
+    assert {w['vehicle_id']: w['included_in_optimizer'] for w in payload['windows']} == {
+        'joint': False, 'ordinary': True, 'partially_overlaid': False,
+    }
 
 
 def test_inactive_smart_window_is_removed_only_from_current_slot_without_opportunity(monkeypatch):
@@ -522,7 +583,7 @@ def test_inactive_smart_window_is_removed_only_from_current_slot_without_opportu
     merge = _extract_coordinator_method('_merge_shared_opportunity')
     now = datetime(2026, 8, 21, 0, 5, tzinfo=timezone.utc)
     hass, entry = _Hass(), _Entry()
-    monkeypatch.setattr(actions, '_shared_smart_intent', lambda *args: False)
+    monkeypatch.setattr(actions, '_shared_smart_intent', lambda *args, **kwargs: False)
     coordinator = SimpleNamespace(hass=hass, config_entry=entry)
     smart = EVChargePlan(vehicle_id='shared_ev_profile_a', max_power_kw=(6.05, 6.05),
                          energy_needed_kwh=5.0, allow_grid=(False, False))
@@ -538,10 +599,115 @@ def test_smart_current_slot_respects_selected_live_intent(monkeypatch, intent, e
     from power_sync.optimization.ev_load_plan import EVChargePlan
     merge = _extract_coordinator_method('_merge_shared_opportunity')
     hass, entry = _Hass(), _Entry()
-    monkeypatch.setattr(actions, '_shared_smart_intent', lambda *args: intent)
+    monkeypatch.setattr(actions, '_shared_smart_intent', lambda *args, **kwargs: intent)
     now = datetime(2026, 8, 21, 0, 5, tzinfo=timezone.utc)
     plan = EVChargePlan(vehicle_id='shared_ev_profile_a', max_power_kw=(6.05, 6.05), energy_needed_kwh=5)
     assert merge(SimpleNamespace(hass=hass, config_entry=entry), [plan], [now, now])[0].max_power_kw == (expected, 6.05)
+
+
+@pytest.mark.parametrize('smart_intent', [None, True])
+def test_rolled_optimizer_window_does_not_preempt_a_live_request_without_smart_intent(monkeypatch, smart_intent):
+    from test_shared_loadpoint_action_guard import _Hass, _Entry, actions
+    from power_sync.optimization.ev_load_plan import EVChargePlan
+
+    now = datetime(2026, 8, 21, 0, 5, tzinfo=timezone.utc)
+    monkeypatch.setattr(_ha_dt, 'now', lambda: now)
+    monkeypatch.setattr(actions, '_shared_smart_intent', lambda *args, **kwargs: smart_intent)
+    hass, entry = _Hass(), _Entry()
+    hass.states.get('sensor.connected_vehicle').last_changed = now
+    profile = 'shared_ev_profile_a'
+    hass.data['power_sync'][entry.entry_id]['_shared_opportunity_request'] = {
+        'profile': profile, 'selection_changed': now, 'generation': 1,
+        'mode': 'price_level_opportunity', 'decided_at': now,
+        'power_kw': 4., 'min_power_kw': 1.4, 'allow_grid': True, 'allow_battery': False,
+    }
+    intent = EVChargePlan(vehicle_id=profile, max_power_kw=(6., 6.), energy_needed_kwh=.5,
+                          smart_optimizer_only_slots=(True, True))
+    [plan] = _extract_coordinator_method('_merge_shared_opportunity')(
+        SimpleNamespace(hass=hass, config_entry=entry), [intent], [now, now + timedelta(minutes=5)],
+    )
+    assert plan.max_power_kw[0] == (6. if smart_intent else 0.)
+    assert plan.opportunity_power_kw == (0. if smart_intent else 4.)
+
+
+@pytest.mark.parametrize('scenario', ['wait', 'price', 'blocked'])
+def test_adopted_smart_wait_does_not_become_optimizer_policy_denial(monkeypatch, scenario):
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+    from test_shared_loadpoint_action_guard import _Hass, _Entry, actions
+    from power_sync.optimization.battery_optimizer import BatteryOptimizer
+    from power_sync.optimization.ev_load_plan import EVChargePlan
+
+    merge = _extract_coordinator_method('_merge_shared_opportunity')
+    now = datetime(2026, 8, 21, 0, 5, tzinfo=timezone.utc)
+    monkeypatch.setattr(ev_planner.dt_util, 'now', lambda: now)
+    monkeypatch.setattr(ev_planner, 'get_ev_location', AsyncMock(return_value='home'))
+    monkeypatch.setattr(ev_planner, 'is_ev_plugged_in', AsyncMock(return_value=True))
+    hass, entry = _Hass(profile_a_soc='40'), _Entry()
+    profile = 'shared_ev_profile_a'
+    selector = hass.states.get('sensor.connected_vehicle')
+    selector.last_changed = now
+    entry_data = hass.data['power_sync'][entry.entry_id]
+    interval = timedelta(minutes=5)
+    later = now + interval
+    current = ev_planner.PlannedChargingWindow(now.isoformat(), later.isoformat(),
+        'grid_offpeak', 6., .5, 8., 'optimizer')
+    future = ev_planner.PlannedChargingWindow(later.isoformat(), (later + interval).isoformat(),
+        'grid_offpeak', 6., .5, 8., 'optimizer')
+    draft = ev_planner.ChargingPlan(profile, 40, 55, (later + interval).isoformat(), .5,
+                                    windows=[current, future])
+    adopted = replace(draft, windows=[current, future] if scenario == 'blocked' else [future])
+    coordinator = SimpleNamespace(hass=hass, config_entry=entry, _enabled=True,
+        _current_schedule=SimpleNamespace(last_updated=now),
+        _adopted_smart_handover={profile: {'input_plan': draft, 'plan': adopted,
+                                         'schedule_updated': now}})
+    entry_data['optimization_coordinator'] = coordinator
+    planner = ev_planner.ChargingPlanner(hass, entry)
+    monkeypatch.setattr(planner, '_get_solar_surplus_config', AsyncMock(return_value={}))
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, planner)
+    monkeypatch.setattr(executor, '_get_vehicle_soc', AsyncMock(return_value=40))
+    monkeypatch.setattr(executor, '_resolve_effective_charger_capability', AsyncMock(return_value=None))
+    start = AsyncMock(return_value=False)
+    monkeypatch.setattr(executor, '_start_charging', start)
+    settings = ev_planner.AutoScheduleSettings(enabled=True, vehicle_id=profile,
+        target_soc=55, max_grid_price_cents=10.)
+    state = executor.get_state(profile)
+    state.current_plan = draft
+    state.last_plan_update = ev_planner._ha_local_now_naive()
+    try:
+        asyncio.run(executor._evaluate_vehicle(profile, settings,
+            {'battery_soc': 80, 'solar_power': 0, 'load_power': 1000, 'grid_power': 1000},
+            12. if scenario == 'blocked' else 8.))
+        start.assert_not_awaited()
+        assert actions._shared_smart_intent(hass, entry, 'generic_ev',
+                   {'active_logical_vehicle_id': profile}) is False
+        if scenario == 'price':
+            entry_data['_shared_opportunity_request'] = {
+                'profile': profile, 'selection_changed': now, 'generation': 1,
+                'mode': 'price_level_opportunity', 'decided_at': now,
+                'power_kw': 4., 'min_power_kw': 1.4, 'allow_grid': True, 'allow_battery': False,
+            }
+        plan = EVChargePlan(vehicle_id=profile, max_power_kw=(6., 6.), energy_needed_kwh=.5,
+                            charge_efficiency=1., allow_solar=(False, False), allow_battery=(False, False),
+                            window_source=('grid_offpeak', 'grid_offpeak'))
+        [intent] = merge(coordinator, [plan], [now, later])
+        assert intent.max_power_kw == (6. if scenario == 'wait' else 0., 6.)
+        assert intent.opportunity_power_kw == (4. if scenario == 'price' else 0.)
+        optimizer = BatteryOptimizer(capacity_wh=40_000, max_charge_w=0, max_discharge_w=0,
+                                     interval_minutes=5, horizon_hours=1)
+        result = optimizer.optimize(import_prices=[.08, .10], export_prices=[0., 0.],
+            solar_forecast=[0., 0.], load_forecast=[0., 0.], current_soc=1., allow_grid_charge=False,
+            schedule_timestamps=[now, later], ev_plan=[intent])
+        assert result.feasible and not result.degraded and result.solver_used == 'highs'
+        if scenario == 'wait':
+            assert result.ev_charge_by_vehicle_w[profile][:2] == pytest.approx([6000., 0.], abs=1)
+        elif scenario == 'blocked':
+            assert result.ev_charge_by_vehicle_w[profile][:2] == pytest.approx([0., 6000.], abs=1)
+        else:
+            assert result.lp_stats['ev_opportunity_solve_used'] is True
+            assert result.ev_charge_by_vehicle_w[profile][0] == pytest.approx(4000., abs=1)
+    finally:
+        actions._smart_schedule_effective_authorizations.pop(entry.entry_id, None)
 
 
 def test_smart_intent_transitions_request_reoptimization_once():
@@ -633,9 +799,730 @@ def test_real_solver_opportunity_is_adopted_with_same_request(monkeypatch):
     assert actions._shared_opportunity_handover_adopted(hass, entry, 'generic_ev', params)
 
 
-@pytest.mark.parametrize('price_change_phase', ['none', 'number', 'confirm'])
+@pytest.mark.parametrize('valid', [True, False])
+def test_joint_charge_now_adopts_only_verified_solve(monkeypatch, valid):
+    from test_shared_loadpoint_action_guard import _Hass, _Entry
+    optimizer_module = importlib.import_module('power_sync.optimization.battery_optimizer')
+    adopt = _extract_coordinator_method('_adopt_solved_ev_series')
+    hass, entry = _Hass(), _Entry()
+    vehicle_id = 'shared_ev_profile_a'
+    request = {'profile': vehicle_id, 'mode': 'price_level_opportunity', 'generation': 'current'}
+    plan = optimizer_module.EVChargePlan(
+        vehicle_id=vehicle_id, max_power_kw=(0.0,) * 8, energy_needed_kwh=0.0,
+        optional_capacity_kwh=4.0, opportunity_power_kw=4.0, charge_now=True,
+        allow_battery=(False,) * 8,
+    )
+    optimizer = optimizer_module.BatteryOptimizer(interval_minutes=60, horizon_hours=8)
+    result = optimizer.optimize(import_prices=[.08] * 8, export_prices=[.05] * 8,
+        solar_forecast=[0.0] * 8, load_forecast=[.5] * 8, current_soc=1.,
+        allow_grid_charge=False, ev_plan=[plan])
+    assert result.ev_charge_by_vehicle_w[vehicle_id][0] > 0
+    assert result.lp_stats['ev_charge_now_joint']['adoptable']
+    assert not result.lp_stats['ev_opportunity_solve_used']
+    if not valid:
+        result.lp_stats['ev_charge_now_joint']['adoptable'] = False
+    coordinator = SimpleNamespace(hass=hass, config_entry=entry, _pending_ev_charge_plan=[plan],
+        _pending_shared_opportunity=request, _last_planned_ev_load_forecast_w=None,
+        _last_effective_ev_load_forecast_w=None)
+    adopt(coordinator, result)
+    if valid:
+        assert coordinator._adopted_shared_opportunity['request'] is request
+    else:
+        assert coordinator._adopted_shared_opportunity is None
+
+
+@pytest.mark.parametrize(('timing', 'value', 'current_w', 'next_w', 'priced'), [
+    ('charge_now', None, 4000, 0, True), ('optimize_timing', None, 0, 4000, True),
+    ('optimize_timing', {'fixed_cents': 1}, 0, 0, True),
+    pytest.param('optimize_timing', None, 4000, 0, False, id='filled-amber-gap'),
+])
+def test_joint_price_forecast_through_real_coordinator_and_solver(monkeypatch, timing, value, current_w, next_w, priced):
+    from test_ev_price_level_ownership import ev_planner
+    from test_shared_loadpoint_action_guard import _Hass, _Entry
+    from unittest.mock import AsyncMock
+
+    battery_optimizer = importlib.import_module('power_sync.optimization.battery_optimizer')
+    price_level_projection = importlib.import_module('power_sync.optimization.price_level_projection')
+    build = _extract_coordinator_method('_build_price_level_projection')
+    monkeypatch.setitem(build.__globals__, 'build_price_level_projection', price_level_projection.build_price_level_projection)
+    merge = _extract_coordinator_method('_merge_shared_opportunity')
+    adopt = _extract_coordinator_method('_adopt_solved_ev_series')
+    now = datetime(2026, 8, 21, 0, 5, tzinfo=timezone.utc)
+    monkeypatch.setattr(_ha_dt, 'now', lambda: now)
+    timestamps = [now + timedelta(hours=i) for i in range(8)]
+    hass, entry = _Hass(), _Entry()
+    entry.options = {**entry.options, 'price_level_timing': timing}
+    selector = hass.states.get('sensor.connected_vehicle')
+    selector.last_changed = now - timedelta(minutes=1)
+    vehicle_id = 'shared_ev_profile_a'
+    snapshot = price_level_projection.PriceLevelVehicleSnapshot(
+        vehicle_id, 'generic_ev', 'Car A', 94, 'home', True, 100, 4000, True, 60,
+        options=(('min_power_w', 1400), ('opportunistic_value', value)),
+    )
+    executor = SimpleNamespace(_get_settings=lambda: {'enabled': True, 'opportunity_price_cents': 30},
+        collect_projection_snapshots=AsyncMock(return_value=[snapshot]),
+        is_grid_charging_blocked_at=lambda _: False)
+    monkeypatch.setattr(ev_planner, 'get_price_level_executor', lambda: executor)
+    prices = [.25, .02] + [.6] * 6
+    priced_slots = [True, priced] + [True] * 6
+    coordinator = SimpleNamespace(hass=hass, config_entry=entry,
+        _last_display_import_prices=prices, _price_timestamps=lambda _: timestamps,
+        _last_priced_import_mask=priced_slots,
+        _config=SimpleNamespace(interval_minutes=60), _last_planned_ev_load_forecast_w=None,
+        _last_effective_ev_load_forecast_w=None)
+    projection = asyncio.run(build(coordinator, 8))
+    plan, = projection.joint_price_plans
+    assert projection.joint_selector == (vehicle_id, 'sensor.connected_vehicle', selector.last_changed)
+    request = {'profile': vehicle_id, 'mode': 'price_level_opportunity', 'generation': object(),
+               'price_level_timing': timing,
+               'selection_changed': selector.last_changed, 'decided_at': now,
+               'allow_grid': True, 'allow_battery': True, 'power_kw': 4., 'min_power_kw': 1.4}
+    hass.data['power_sync'][entry.entry_id]['_shared_opportunity_request'] = request
+    plans = merge(coordinator, [plan], timestamps)
+    coordinator._pending_ev_charge_plan = plans
+    optimizer = battery_optimizer.BatteryOptimizer(interval_minutes=60, horizon_hours=8)
+    result = optimizer.optimize(import_prices=prices, export_prices=[0.0] * 8,
+        solar_forecast=[0.0] * 8, load_forecast=[0.0] * 8, current_soc=1.,
+        allow_grid_charge=False, allow_battery_export=False, ev_plan=plans,
+        schedule_timestamps=timestamps, price_valid_slots=priced_slots)
+    assert result.feasible and not result.degraded
+    assert result.ev_charge_by_vehicle_w[vehicle_id][:2] == pytest.approx([current_w, next_w], abs=1)
+    assert plan.max_power_kw == (0., 4. if priced else 0.) + (0.,) * 6
+    adopt(coordinator, result)
+    assert coordinator._adopted_shared_opportunity['request'] is request
+
+
+def test_joint_projection_drops_stale_shared_snapshot_without_dropping_other_ev(monkeypatch):
+    from test_ev_price_level_ownership import ev_planner
+    from test_shared_loadpoint_action_guard import _Hass, _Entry
+
+    module = importlib.import_module('power_sync.optimization.price_level_projection')
+    build = _extract_coordinator_method('_build_price_level_projection')
+    monkeypatch.setitem(build.__globals__, 'build_price_level_projection', module.build_price_level_projection)
+    now = datetime(2026, 8, 21, tzinfo=timezone.utc)
+    hass, entry = _Hass(), _Entry()
+    selector = hass.states.get('sensor.connected_vehicle')
+    selector.last_changed = now - timedelta(minutes=1)
+
+    async def snapshots():
+        await asyncio.sleep(0)
+        selector.state = 'unavailable'
+        selector.last_changed = now
+        return [
+            module.PriceLevelVehicleSnapshot(vehicle, physical, 'Car', 20, 'home', True,
+                90, 4000, True, 60, options=(('min_power_w', 1400),))
+            for vehicle, physical in [('shared_ev_profile_a', 'generic_ev'), ('independent', 'independent')]
+        ]
+
+    executor = SimpleNamespace(_get_settings=lambda: {'enabled': True},
+        collect_projection_snapshots=snapshots, is_grid_charging_blocked_at=lambda _: False)
+    monkeypatch.setattr(ev_planner, 'get_price_level_executor', lambda: executor)
+    coordinator = SimpleNamespace(hass=hass, config_entry=entry,
+        _last_display_import_prices=[.02] * 8,
+        _price_timestamps=lambda n: [now + timedelta(hours=i) for i in range(n)],
+        _config=SimpleNamespace(interval_minutes=60))
+    projection = asyncio.run(build(coordinator, 8))
+    assert not projection.joint_price_plans and not projection.joint_solar_plans
+    assert set(projection.expected_by_loadpoint) == {'independent'}
+    assert projection.expected_w[0] == pytest.approx(4000)
+    assert all(window.vehicle_id == 'independent' for window in projection.windows)
+
+
+def test_joint_projection_keeps_pre_discovery_settings_for_publication_check(monkeypatch):
+    from test_ev_price_level_ownership import ev_planner
+    from test_shared_loadpoint_action_guard import _Hass, _Entry
+
+    module = importlib.import_module('power_sync.optimization.price_level_projection')
+    build = _extract_coordinator_method('_build_price_level_projection')
+    monkeypatch.setitem(build.__globals__, 'build_price_level_projection', module.build_price_level_projection)
+    now = datetime(2026, 8, 21, tzinfo=timezone.utc)
+    hass, entry = _Hass(), _Entry()
+    hass.states.get('sensor.connected_vehicle').last_changed = now - timedelta(minutes=1)
+    live = hass.data['power_sync'][entry.entry_id]
+    raw_settings = {'enabled': True}
+    live['automation_store'] = SimpleNamespace(_data={'price_level_charging': raw_settings})
+    before = module.shared_forecast_settings_snapshot(entry, live)
+
+    async def snapshots():
+        await asyncio.sleep(0)
+        raw_settings['enabled'] = False
+        return [module.PriceLevelVehicleSnapshot('shared_ev_profile_a', 'generic_ev', 'Car',
+                 20, 'home', True, 90, 4000, True, 60, options=(('min_power_w', 1400),))]
+
+    executor = SimpleNamespace(_get_settings=lambda: dict(raw_settings),
+        collect_projection_snapshots=snapshots, is_grid_charging_blocked_at=lambda _: False)
+    monkeypatch.setattr(ev_planner, 'get_price_level_executor', lambda: executor)
+    coordinator = SimpleNamespace(hass=hass, config_entry=entry,
+        _last_display_import_prices=[.02] * 8,
+        _price_timestamps=lambda n: [now + timedelta(hours=i) for i in range(n)],
+        _config=SimpleNamespace(interval_minutes=60))
+
+    projection = asyncio.run(build(coordinator, 8))
+
+    assert projection.joint_price_plans
+    assert projection.shared_forecast_settings == before
+    assert projection.shared_forecast_settings != module.shared_forecast_settings_snapshot(entry, live)
+
+
+@pytest.mark.parametrize(('battery_soc', 'solar_enabled', 'parallel', 'expected_solar_w'), [
+    (.65, True, False, 3500), (.30, True, False, 0), (.65, False, False, 0),
+    (.30, True, True, 2000),
+])
+def test_future_solar_can_charge_when_price_recovery_ceases_to_be_eligible(
+    monkeypatch, battery_soc, solar_enabled, parallel, expected_solar_w,
+):
+    from test_ev_price_level_ownership import ev_planner
+    from test_shared_loadpoint_action_guard import _Hass, _Entry
+    from unittest.mock import AsyncMock
+
+    module = importlib.import_module('power_sync.optimization.battery_optimizer')
+    projection_module = importlib.import_module('power_sync.optimization.price_level_projection')
+    build = _extract_coordinator_method('_build_price_level_projection')
+    monkeypatch.setitem(build.__globals__, 'build_price_level_projection', projection_module.build_price_level_projection)
+    now = datetime(2026, 8, 21, tzinfo=timezone.utc)
+    timestamps = [now + timedelta(hours=i) for i in range(4)]
+    hass, entry = _Hass(), _Entry()
+    hass.states.get('sensor.connected_vehicle').last_changed = now - timedelta(minutes=1)
+    data = hass.data['power_sync'][entry.entry_id]
+    data['automation_store'] = SimpleNamespace(_data={
+        'solar_surplus_config': {'enabled': solar_enabled, 'household_buffer_kw': .5,
+                                 'home_battery_minimum': 50, 'allow_parallel_charging': parallel,
+                                 'max_battery_charge_rate_kw': 1.5},
+    })
+    vehicle = 'shared_ev_profile_a'
+    snapshot = projection_module.PriceLevelVehicleSnapshot(
+        vehicle, 'generic_ev', 'Car A', 39, 'home', True, 100, 4000, True, battery_soc * 100,
+        options=(('min_power_w', 1400),),
+    )
+    monkeypatch.setattr(ev_planner, 'get_price_level_executor', lambda: SimpleNamespace(
+        _get_settings=lambda: {'enabled': True, 'recovery_soc': 40, 'recovery_price_cents': 15,
+                               'opportunity_price_cents': 5, 'home_battery_minimum': 20},
+        collect_projection_snapshots=AsyncMock(return_value=[snapshot]),
+        is_grid_charging_blocked_at=lambda _: False,
+    ))
+    # Smart's 4¢ hour takes the car across 40% SoC. The next tariff (12¢)
+    # can only serve recovery, so PV must use Solar's policy.
+    prices = [.60, .04, .12, .60]
+    coordinator = SimpleNamespace(hass=hass, config_entry=entry, _last_display_import_prices=prices,
+        _price_timestamps=lambda _: timestamps, _config=SimpleNamespace(interval_minutes=60))
+    projection = asyncio.run(build(coordinator, 4))
+    candidates = (*projection.joint_price_plans, *projection.joint_solar_plans)
+    coordinator._canonical_ev_loadpoint_ids = lambda ids: {key: 'generic_ev' for key in ids}
+    smart = module.EVChargePlan(vehicle_id=vehicle, max_power_kw=(0., 4., 0., 0.),
+        energy_needed_kwh=4., deadline_requirements=((1, 4.),), min_power_kw=1.4,
+        charge_efficiency=1., allow_battery=(False,) * 4)
+    plans = _extract_coordinator_method('_admit_joint_price_plans')(coordinator, [smart], candidates)
+    assert len(plans) == 1
+    optimizer = module.BatteryOptimizer(interval_minutes=60, horizon_hours=4,
+        max_charge_w=0, max_discharge_w=0, backup_reserve=.05)
+    result = optimizer.optimize(import_prices=prices, export_prices=[0.] * 4,
+        solar_forecast=[0., 0., 4., 0.], load_forecast=[0.] * 4, current_soc=battery_soc,
+        allow_grid_charge=False, allow_battery_export=False, ev_plan=plans, schedule_timestamps=timestamps)
+    assert result.feasible and not result.degraded
+    assert result.ev_charge_by_vehicle_w[vehicle] == pytest.approx([0., 4000., expected_solar_w, 0.], abs=1)
+    assert result.grid_import_w[2] == pytest.approx(0., abs=1)
+
+
+@pytest.mark.parametrize(('price', 'pv_kw', 'soc', 'parallel', 'expected_kw', 'grid_kw'), [
+    (.12, 3.0, .65, False, 2.0, 0.0),   # viable Solar above the ordinary cutoff
+    (.12, 2.0, .65, False, 4.0, 2.5),   # Solar below minimum: independent recovery
+    (.12, 0.0, .65, False, 4.0, 4.0),   # no PV: keep independently eligible Price
+    (.12, 3.0, .30, False, 4.0, 1.5),   # home-battery SoC blocks Solar but not Price
+    (.12, 3.0, .30, True, 4.0, 1.5),    # parallel reserve leaves less than minimum
+    (.12, 4.5, .30, True, 2.0, 0.0),    # parallel reserve leaves enough for Solar
+    (.05, 3.0, .65, False, 4.0, 1.5),   # ordinary cutoff: supplement partial PV
+    (.05, 5.0, .65, False, 4.0, 0.0),   # ordinary cutoff: Solar sustains the maximum
+    (.16, 3.0, .65, False, 2.0, 0.0),   # neither Price-Level cutoff qualifies
+])
+@pytest.mark.parametrize('with_departure', [False, True])
+def test_future_surplus_priority_respects_independent_price_eligibility(
+    monkeypatch, price, pv_kw, soc, parallel, expected_kw, grid_kw, with_departure,
+):
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+
+    from test_ev_price_level_ownership import ev_planner
+    from test_shared_loadpoint_action_guard import _Hass, _Entry
+
+    module = importlib.import_module('power_sync.optimization.battery_optimizer')
+    projection_module = importlib.import_module('power_sync.optimization.price_level_projection')
+    build = _extract_coordinator_method('_build_price_level_projection')
+    monkeypatch.setitem(build.__globals__, 'build_price_level_projection', projection_module.build_price_level_projection)
+    now = datetime(2026, 8, 21, tzinfo=timezone.utc)
+    timestamps = [now + timedelta(minutes=5 * i) for i in range(12)]
+    hass, entry = _Hass(), _Entry()
+    hass.states.get('sensor.connected_vehicle').last_changed = now - timedelta(minutes=1)
+    hass.data['power_sync'][entry.entry_id]['automation_store'] = SimpleNamespace(_data={
+        'solar_surplus_config': {'enabled': True, 'household_buffer_kw': .5,
+                                 'home_battery_minimum': 50, 'allow_parallel_charging': parallel,
+                                 'max_battery_charge_rate_kw': 1.5},
+    })
+    vehicle = 'shared_ev_profile_a'
+    snapshot = projection_module.PriceLevelVehicleSnapshot(
+        vehicle, 'generic_ev', 'Car A', 39, 'home', True, 100, 4000, True, soc * 100,
+        options=(('min_power_w', 1400),),
+    )
+    monkeypatch.setattr(ev_planner, 'get_price_level_executor', lambda: SimpleNamespace(
+        _get_settings=lambda: {'enabled': True, 'recovery_soc': 40, 'recovery_price_cents': 15,
+                               'opportunity_price_cents': 5, 'home_battery_minimum': 20},
+        collect_projection_snapshots=AsyncMock(return_value=[snapshot]),
+        is_grid_charging_blocked_at=lambda _: False,
+    ))
+    prices = [.60, price, *([.60] * 9), .02 if with_departure else .60]
+    coordinator = SimpleNamespace(hass=hass, config_entry=entry, _last_display_import_prices=prices,
+        _price_timestamps=lambda _: timestamps, _config=SimpleNamespace(interval_minutes=5))
+    projection = asyncio.run(build(coordinator, len(timestamps)))
+    plan, = (*projection.joint_price_plans, *projection.joint_solar_plans)
+    if with_departure:
+        # Give Smart a separate late window. Remove future Price/Solar from
+        # that interval so its delivery must come from the actual Smart lane.
+        plan = replace(plan, max_power_kw=(*plan.max_power_kw[:-1], 0.0))
+        smart = module.EVChargePlan(vehicle_id=vehicle, max_power_kw=(0.,) * 11 + (4.,),
+            energy_needed_kwh=.30, deadline_requirements=((11, .30),), min_power_kw=1.4,
+            charge_efficiency=1., allow_battery=(False,) * 12)
+        coordinator._canonical_ev_loadpoint_ids = lambda ids: {key: 'generic_ev' for key in ids}
+        plan, = _extract_coordinator_method('_admit_joint_price_plans')(coordinator, [smart], [plan])
+    result = module.BatteryOptimizer(interval_minutes=5, horizon_hours=1, capacity_wh=40_000,
+        max_charge_w=6000 if with_departure else 0, max_discharge_w=6000 if with_departure else 0,
+        backup_reserve=.05).optimize(
+            import_prices=prices, export_prices=[0.] * 12,
+            solar_forecast=[0., pv_kw, *([0.] * 10)], load_forecast=[.5] * 12,
+            current_soc=soc, allow_grid_charge=False, allow_battery_export=False,
+            prevent_simultaneous_grid_flow=True, ev_plan=plan, schedule_timestamps=timestamps)
+    assert result.feasible and not result.degraded
+    assert result.ev_charge_by_vehicle_w[vehicle][:2] == pytest.approx([0., expected_kw * 1000], abs=1)
+    sources = result.ev_source_by_vehicle_w[vehicle]
+    assert sum(sources[source][1] for source in ('solar', 'grid', 'battery')) == pytest.approx(
+        expected_kw * 1000, abs=1,
+    )
+    if not with_departure or grid_kw == 0.0:
+        assert sources['grid'][1] == pytest.approx(grid_kw * 1000, abs=1)
+        assert sources['solar'][1] == pytest.approx((expected_kw - grid_kw) * 1000, abs=1)
+    if with_departure:
+        # With the normal five-minute duration, the selected independent AC
+        # kWh counts just once against the .30 kWh AC departure requirement.
+        assert sum(result.ev_charge_by_vehicle_w[vehicle]) / 12_000 >= .30 - 1e-6
+        if expected_kw == 2.0:
+            assert result.ev_charge_by_vehicle_w[vehicle][-1] == pytest.approx(1600, abs=1)
+        if price == .12 and expected_kw == 2.0:
+            # PV left after house and EV returns to the home battery rather
+            # than supplementing the EV with stored energy or grid power.
+            assert sources['battery'][1] == pytest.approx(0., abs=1)
+            assert result.schedule.charge_w[1] == pytest.approx((pv_kw - .5 - expected_kw) * 1000, abs=1)
+            assert result.schedule.discharge_w[1] == pytest.approx(0., abs=1)
+
+
+@pytest.mark.parametrize(('price', 'soc', 'expected_w', 'grid_w'), [
+    (.04, .65, 2000, 0),   # Ordinary Price eligible by tariff, blocked by its floor.
+    (.12, .65, 2000, 0),   # Recovery-only tariff; same independent Solar outcome.
+    (.04, .90, 4000, 1500),  # Price floor satisfied, so partial PV can be supplemented.
+    (.04, .30, 0, 0),      # Below both floors: do not invent a Solar exception.
+])
+def test_priority_solar_does_not_inherit_price_battery_floor(
+    monkeypatch, price, soc, expected_w, grid_w,
+):
+    from test_ev_price_level_ownership import ev_planner
+    from test_shared_loadpoint_action_guard import _Hass, _Entry
+    from unittest.mock import AsyncMock
+
+    module = importlib.import_module('power_sync.optimization.battery_optimizer')
+    projection_module = importlib.import_module('power_sync.optimization.price_level_projection')
+    build = _extract_coordinator_method('_build_price_level_projection')
+    monkeypatch.setitem(build.__globals__, 'build_price_level_projection', projection_module.build_price_level_projection)
+    now = datetime(2026, 8, 21, tzinfo=timezone.utc)
+    timestamps = [now + timedelta(minutes=5 * i) for i in range(12)]
+    hass, entry = _Hass(), _Entry()
+    hass.states.get('sensor.connected_vehicle').last_changed = now - timedelta(minutes=1)
+    hass.data['power_sync'][entry.entry_id]['automation_store'] = SimpleNamespace(_data={
+        'solar_surplus_config': {'enabled': True, 'household_buffer_kw': .5,
+                                 'home_battery_minimum': 50, 'allow_parallel_charging': False},
+    })
+    vehicle = 'shared_ev_profile_a'
+    snapshot = projection_module.PriceLevelVehicleSnapshot(
+        vehicle, 'generic_ev', 'Car A', 39, 'home', True, 100, 4000, True, soc * 100,
+        options=(('min_power_w', 1400),),
+    )
+    monkeypatch.setattr(ev_planner, 'get_price_level_executor', lambda: SimpleNamespace(
+        _get_settings=lambda: {'enabled': True, 'recovery_soc': 40, 'recovery_price_cents': 15,
+                               'opportunity_price_cents': 5, 'home_battery_minimum': 80},
+        collect_projection_snapshots=AsyncMock(return_value=[snapshot]),
+        is_grid_charging_blocked_at=lambda _: False,
+    ))
+    prices = [.60, price, *([.60] * 10)]
+    coordinator = SimpleNamespace(hass=hass, config_entry=entry, _last_display_import_prices=prices,
+        _price_timestamps=lambda _: timestamps, _config=SimpleNamespace(interval_minutes=5))
+    plan, = asyncio.run(build(coordinator, len(timestamps))).joint_price_plans
+    result = module.BatteryOptimizer(interval_minutes=5, horizon_hours=1,
+        max_charge_w=0, max_discharge_w=0, backup_reserve=.05).optimize(
+            import_prices=prices, export_prices=[0.] * 12,
+            solar_forecast=[0., 3., *([0.] * 10)], load_forecast=[.5] * 12, current_soc=soc,
+            allow_grid_charge=False, allow_battery_export=False,
+            prevent_simultaneous_grid_flow=True, ev_plan=plan, schedule_timestamps=timestamps)
+
+    assert result.feasible and not result.degraded
+    assert result.ev_charge_by_vehicle_w[vehicle][:2] == pytest.approx([0., expected_w], abs=1)
+    sources = result.ev_source_by_vehicle_w[vehicle]
+    assert sources['grid'][1] == pytest.approx(grid_w, abs=1)
+    assert sources['solar'][1] == pytest.approx(expected_w - grid_w, abs=1)
+
+
+@pytest.mark.parametrize('import_price', [.04, .12])
+@pytest.mark.parametrize(('export_price', 'expected_w'), [(.05, 3500), (.40, 0)])
+def test_economic_solar_keeps_its_own_forecast_policy_in_price_slots(
+    monkeypatch, import_price, export_price, expected_w,
+):
+    from test_ev_price_level_ownership import ev_planner
+    from test_shared_loadpoint_action_guard import _Hass, _Entry
+    from unittest.mock import AsyncMock
+
+    module = importlib.import_module('power_sync.optimization.battery_optimizer')
+    projection_module = importlib.import_module('power_sync.optimization.price_level_projection')
+    build = _extract_coordinator_method('_build_price_level_projection')
+    monkeypatch.setitem(build.__globals__, 'build_price_level_projection', projection_module.build_price_level_projection)
+    now = datetime(2026, 8, 21, tzinfo=timezone.utc)
+    timestamps = [now + timedelta(hours=i) for i in range(4)]
+    hass, entry = _Hass(), _Entry()
+    entry.options = {**entry.options, 'solar_opportunistic_policy': 'economic',
+                     'price_level_timing': 'optimize_timing'}
+    hass.states.get('sensor.connected_vehicle').last_changed = now - timedelta(minutes=1)
+    hass.data['power_sync'][entry.entry_id]['automation_store'] = SimpleNamespace(_data={
+        'solar_surplus_config': {'enabled': True, 'household_buffer_kw': .5,
+                                 'home_battery_minimum': 50, 'allow_parallel_charging': False},
+    })
+    vehicle = 'shared_ev_profile_a'
+    snapshot = projection_module.PriceLevelVehicleSnapshot(
+        vehicle, 'generic_ev', 'Car A', 39, 'home', True, 100, 4000, True, 65,
+        options=(('min_power_w', 1400),),
+    )
+    monkeypatch.setattr(ev_planner, 'get_price_level_executor', lambda: SimpleNamespace(
+        _get_settings=lambda: {'enabled': True, 'recovery_soc': 40, 'recovery_price_cents': 15,
+                               'opportunity_price_cents': 5, 'home_battery_minimum': 80},
+        collect_projection_snapshots=AsyncMock(return_value=[snapshot]),
+        is_grid_charging_blocked_at=lambda _: False,
+    ))
+    prices = [.60, import_price, .60, .60]
+    coordinator = SimpleNamespace(hass=hass, config_entry=entry, _last_display_import_prices=prices,
+        _price_timestamps=lambda _: timestamps, _config=SimpleNamespace(interval_minutes=60))
+    projection = asyncio.run(build(coordinator, 4))
+    plan, = projection.joint_price_plans
+    assert plan.max_power_kw == (0., 4., 4., 4.)
+    result = module.BatteryOptimizer(interval_minutes=60, horizon_hours=4,
+        max_charge_w=0, max_discharge_w=0, backup_reserve=.05).optimize(
+            import_prices=prices, export_prices=[0., export_price, 0., 0.],
+            solar_forecast=[0., 4., 0., 0.], load_forecast=[0.] * 4, current_soc=.65,
+            allow_grid_charge=False, allow_battery_export=False,
+            prevent_simultaneous_grid_flow=True, ev_plan=plan, schedule_timestamps=timestamps)
+    assert result.feasible and not result.degraded
+    assert result.ev_charge_by_vehicle_w[vehicle] == pytest.approx([0., expected_w, 0., 0.], abs=1)
+    assert result.ev_source_by_vehicle_w[vehicle]['solar'][1] == pytest.approx(expected_w, abs=1)
+    assert result.grid_import_w[1] == pytest.approx(0., abs=1)
+
+
+@pytest.mark.parametrize('owner', [None, 'smart_schedule', 'manual_stop'])
+@pytest.mark.parametrize('mode', ['price', 'solar'])
+@pytest.mark.parametrize(('soc', 'headroom_ac', 'later_w'), [(94, 4., 2000), (95, 3. / .9, 0)])
+def test_shared_smart_departure_and_future_opportunity_share_one_headroom(monkeypatch, mode, soc, headroom_ac, later_w, owner):
+    from test_ev_price_level_ownership import ev_planner
+    from test_shared_loadpoint_action_guard import _Hass, _Entry
+    from unittest.mock import AsyncMock
+
+    optimizer_module = importlib.import_module('power_sync.optimization.battery_optimizer')
+    projection_module = importlib.import_module('power_sync.optimization.price_level_projection')
+    build = _extract_coordinator_method('_build_price_level_projection')
+    admit = _extract_coordinator_method('_admit_joint_price_plans')
+    merge = _extract_coordinator_method('_merge_shared_opportunity')
+    monkeypatch.setitem(build.__globals__, 'build_price_level_projection', projection_module.build_price_level_projection)
+    now = datetime(2026, 8, 21, tzinfo=timezone.utc)
+    monkeypatch.setattr(_ha_dt, 'now', lambda: now)
+    timestamps = [now + timedelta(hours=i) for i in range(4)]
+    hass, entry = _Hass(), _Entry()
+    hass.states.get('sensor.connected_vehicle').last_changed = now - timedelta(minutes=1)
+    vehicle = 'shared_ev_profile_a'
+    hass.data['power_sync'][entry.entry_id]['automation_store'] = SimpleNamespace(_data={
+        'solar_surplus_config': {'enabled': mode == 'solar', 'household_buffer_kw': 0},
+    })
+    snapshot = projection_module.PriceLevelVehicleSnapshot(
+        vehicle, 'generic_ev', 'Car A', soc, 'home', True, 100, 4000, True, 60, blocked_by=owner,
+        options=(('min_power_w', 1400), ('solar_charging_enabled', True)),
+    )
+    executor = SimpleNamespace(
+        _get_settings=lambda: {'enabled': mode == 'price', 'opportunity_price_cents': 10},
+        collect_projection_snapshots=AsyncMock(return_value=[snapshot]),
+        is_grid_charging_blocked_at=lambda _: False,
+    )
+    monkeypatch.setattr(ev_planner, 'get_price_level_executor', lambda: executor)
+    prices = [.15, .60, .02, .60]
+    coordinator = SimpleNamespace(hass=hass, config_entry=entry,
+        _last_display_import_prices=prices, _price_timestamps=lambda _: timestamps,
+        _config=SimpleNamespace(interval_minutes=60))
+    coordinator._canonical_ev_loadpoint_ids = lambda ids: {
+        key: 'generic_ev' if key in (vehicle, 'generic_ev') else key for key in ids
+    }
+    projection = asyncio.run(build(coordinator, 4))
+    candidates = (*projection.joint_price_plans, *projection.joint_solar_plans)
+    if owner == 'manual_stop':
+        # Clearing an automatic forecast reservation must not clear a manual stop.
+        assert not candidates
+        return
+    assert len(candidates) == 1 and candidates[0].max_power_kw[2] == 4.
+    # 2 AC kWh required before departure; the later slot must fit the
+    # remaining physical headroom at or above the same charger's minimum.
+    smart = optimizer_module.EVChargePlan(
+        vehicle_id=vehicle, max_power_kw=(4., 0., 0., 0.), energy_needed_kwh=2.,
+        deadline_requirements=((1, 2.),), min_power_kw=1.4,
+        charge_efficiency=1., physical_energy_cap_kwh=headroom_ac,
+        allow_battery=(False,) * 4,
+    )
+    plans = merge(coordinator, admit(coordinator, [smart], candidates), timestamps)
+    assert len(plans) == 1
+    optimizer = optimizer_module.BatteryOptimizer(interval_minutes=60, horizon_hours=4)
+    result = optimizer.optimize(import_prices=prices, export_prices=[0.] * 4,
+        solar_forecast=[0., 0., 4., 0.] if mode == 'solar' else [0.] * 4,
+        load_forecast=[0.] * 4, current_soc=1., allow_grid_charge=False,
+        allow_battery_export=False, ev_plan=plans, schedule_timestamps=timestamps)
+    assert result.feasible and not result.degraded
+    assert result.ev_charge_by_vehicle_w[vehicle] == pytest.approx([2000, 0, later_w, 0], abs=1)
+    if mode == 'solar':
+        assert result.grid_import_w[2] == pytest.approx(0, abs=1)
+
+
+@pytest.mark.parametrize(('mode', 'value', 'target_kwh', 'opportunity_w'), [
+    ('price', 10, 6., 0), ('price', 35, 6., 4000), ('solar', 10, 6., 4000),
+    ('price', 35, 2., 4000), ('solar_without_pv', 35, 6., 0),
+    ('unproven_price', 35, 6., 0),
+])
+@pytest.mark.parametrize('opportunity_slot', [0, 1])
+def test_predeparture_opportunity_is_selected_without_smart_deadline_pressure(
+    monkeypatch, mode, value, target_kwh, opportunity_w, opportunity_slot,
+):
+    from unittest.mock import AsyncMock
+    from test_ev_price_level_ownership import ev_planner
+    from test_shared_loadpoint_action_guard import _Hass, _Entry
+
+    battery = importlib.import_module('power_sync.optimization.battery_optimizer')
+    if mode == 'unproven_price':
+        solve = battery._solve_lp_highs
+
+        def without_verified_selection(*args, **kwargs):
+            if kwargs.get('solve_role') == 'ev_independent_opportunity':
+                return SimpleNamespace(success=False)
+            return solve(*args, **kwargs)
+
+        monkeypatch.setattr(battery, '_solve_lp_highs', without_verified_selection)
+    price_enabled = mode in {'price', 'unproven_price'}
+    projection_module = importlib.import_module('power_sync.optimization.price_level_projection')
+    build = _extract_coordinator_method('_build_price_level_projection')
+    admit = _extract_coordinator_method('_admit_joint_price_plans')
+    merge = _extract_coordinator_method('_merge_shared_opportunity')
+    adopt = _extract_coordinator_method('_adopt_solved_ev_series')
+    monkeypatch.setitem(build.__globals__, 'build_price_level_projection', projection_module.build_price_level_projection)
+    now = datetime(2026, 8, 21, tzinfo=timezone.utc)
+    monkeypatch.setattr(_ha_dt, 'now', lambda: now)
+    timestamps = [now + timedelta(hours=i) for i in range(4)]
+    hass, entry = _Hass(), _Entry()
+    entry.options = {**entry.options, 'price_level_timing': 'optimize_timing',
+                     'solar_opportunistic_policy': 'economic'}
+    selector = hass.states.get('sensor.connected_vehicle')
+    selector.last_changed = now - timedelta(minutes=1)
+    vehicle = 'shared_ev_profile_a'
+    data = hass.data['power_sync'][entry.entry_id]
+    data['automation_store'] = SimpleNamespace(_data={
+        'solar_surplus_config': {'enabled': not price_enabled, 'household_buffer_kw': 0,
+                                 'home_battery_minimum': 50},
+    })
+    snapshot = projection_module.PriceLevelVehicleSnapshot(
+        vehicle, 'generic_ev', 'Car A', 39, 'home', True, 100, 4000, True, 60,
+        options=(('min_power_w', 1400), ('opportunistic_value', {'fixed_cents': value})),
+    )
+    executor = SimpleNamespace(
+        _get_settings=lambda: {'enabled': price_enabled, 'recovery_soc': 40,
+                               'recovery_price_cents': 15, 'opportunity_price_cents': 5},
+        collect_projection_snapshots=AsyncMock(return_value=[snapshot]),
+        is_grid_charging_blocked_at=lambda _: False,
+    )
+    monkeypatch.setattr(ev_planner, 'get_price_level_executor', lambda: executor)
+    prices = [.60, .60, .04, .60]
+    prices[opportunity_slot] = .12  # Above Smart's cap, below recovery, above ordinary cutoff.
+    solar = [0.] * 4
+    if mode == 'solar':
+        solar[opportunity_slot] = 4.
+    coordinator = SimpleNamespace(hass=hass, config_entry=entry,
+        _last_display_import_prices=prices, _price_timestamps=lambda _: timestamps,
+        _config=SimpleNamespace(interval_minutes=60), _last_planned_ev_load_forecast_w=None,
+        _last_effective_ev_load_forecast_w=None)
+    coordinator._canonical_ev_loadpoint_ids = lambda ids: {key: 'generic_ev' for key in ids}
+    projection = asyncio.run(build(coordinator, 4))
+    candidates = (*projection.joint_price_plans, *projection.joint_solar_plans)
+    assert len(candidates) == 1 and candidates[0].max_power_kw[0] == 0.
+    request = None
+    if opportunity_slot == 0:
+        request = {'profile': vehicle, 'mode': 'price_level_recovery' if price_enabled else 'solar_surplus',
+                   'generation': object(), 'selection_changed': selector.last_changed, 'decided_at': now,
+                   'price_level_timing': 'optimize_timing', 'solar_opportunistic_policy': 'economic',
+                   'allow_grid': price_enabled, 'allow_battery': False, 'power_kw': 4., 'min_power_kw': 1.4,
+                   'min_start_soc': .50 if not price_enabled else .20}
+        data['_shared_opportunity_request'] = request
+    # Smart's grid price cap is 10¢/kWh; only the 4¢ slot can serve its target.
+    smart = battery.EVChargePlan(vehicle_id=vehicle, max_power_kw=(0., 0., 4., 0.),
+        energy_needed_kwh=target_kwh, deadline_requirements=((2, target_kwh),), min_power_kw=1.4,
+        charge_efficiency=1., allow_battery=(False,) * 4)
+    plans = merge(coordinator, admit(coordinator, [smart], candidates), timestamps)
+    assert len(plans) == 1
+    coordinator._pending_ev_charge_plan = plans
+    optimizer = battery.BatteryOptimizer(interval_minutes=60, horizon_hours=4,
+        max_charge_w=0, max_discharge_w=0, backup_reserve=.05)
+    result = optimizer.optimize(import_prices=prices, export_prices=[0.] * 4,
+        solar_forecast=solar, load_forecast=[0.] * 4, current_soc=.60,
+        allow_grid_charge=False, allow_battery_export=False, ev_plan=plans,
+        schedule_timestamps=timestamps)
+    assert result.feasible and not result.degraded
+    smart_w = min(4000., max(0., target_kwh * 1000 - opportunity_w))
+    if mode == 'price' and value == 35:
+        # The 4¢ slot is independently eligible for Price after recovery.
+        # Its extra energy is not cut off at the Smart target and is not a
+        # Smart window, even though it contributes to the departure minimum.
+        assert not result.ev_smart_overlap_slots[vehicle][2]
+        smart_w = 4000.
+    expected_w = [0., 0., smart_w, 0.]
+    expected_w[opportunity_slot] = opportunity_w
+    assert result.ev_charge_by_vehicle_w[vehicle] == pytest.approx(expected_w, abs=1)
+    if not price_enabled:
+        assert result.grid_import_w[opportunity_slot] == pytest.approx(0, abs=1)
+    assert result.lp_stats['ev_smart_shortfalls_kwh'] == pytest.approx([
+        max(0., target_kwh - (opportunity_w + smart_w) / 1000),
+    ])
+    assert result.lp_stats['ev_independent_opportunity'] == (
+        'unproven' if mode == 'unproven_price' else 'verified'
+    )
+    adopt(coordinator, result)
+    if request is not None and mode != 'unproven_price':
+        assert coordinator._adopted_shared_opportunity['request'] is request
+    else:
+        assert coordinator._adopted_shared_opportunity is None
+
+
+@pytest.mark.parametrize(('mode', 'target_kwh', 'later_smart_w'), [
+    ('price', 2., 0.), ('solar', 2., 0.), ('price_recovery', 6., 2000.),
+])
+def test_live_priority_credits_current_delivery_before_planning_smart_departure(
+    monkeypatch, mode, target_kwh, later_smart_w,
+):
+    from test_shared_loadpoint_action_guard import _Hass, _Entry
+
+    battery = importlib.import_module('power_sync.optimization.battery_optimizer')
+    plans_module = importlib.import_module('power_sync.optimization.ev_load_plan')
+
+    now = datetime(2026, 8, 21, tzinfo=timezone.utc)
+    monkeypatch.setattr(_ha_dt, 'now', lambda: now)
+    timestamps = [now + timedelta(hours=i) for i in range(4)]
+    hass, entry = _Hass(), _Entry()
+    selector = hass.states.get('sensor.connected_vehicle')
+    selector.last_changed = now - timedelta(minutes=1)
+    vehicle = 'shared_ev_profile_a'
+    price = mode != 'solar'
+    recovery = mode == 'price_recovery'
+    data = hass.data['power_sync'][entry.entry_id]
+    data['automation_store'] = SimpleNamespace(_data={'solar_surplus_config': {
+        'enabled': not price, 'household_buffer_kw': 0,
+    }})
+    request = {'profile': vehicle, 'mode': 'price_level_recovery' if price else 'solar_surplus',
+               'generation': object(), 'selection_changed': selector.last_changed, 'decided_at': now,
+               'power_kw': 4., 'min_power_kw': 1.4, 'allow_grid': price, 'allow_battery': False}
+    data['_shared_opportunity_request'] = request
+    subject = SimpleNamespace(hass=hass, config_entry=entry, _config=SimpleNamespace(interval_minutes=60),
+        _last_planned_ev_load_forecast_w=None, _last_effective_ev_load_forecast_w=None)
+    smart = battery.EVChargePlan(vehicle_id=vehicle, max_power_kw=(0., 0., 4., 0.),
+        energy_needed_kwh=target_kwh, deadline_requirements=((2, target_kwh),), min_power_kw=1.4,
+        charge_efficiency=1., allow_grid=(False,) * 4, allow_battery=(False,) * 4)
+    opportunity = battery.EVChargePlan(vehicle_id=vehicle,
+        max_power_kw=(0., 4., 0., 0.) if recovery else (0., 0., 0., 4.),
+        price_soc_gate=(0, -1, 0, 0) if recovery else (), recovery_threshold_kwh=2. if recovery else 0.,
+        energy_needed_kwh=0., optional_capacity_kwh=8., optional_value_per_ac_kwh=.35 if recovery else .01,
+        charge_efficiency=1., allow_grid=(price,) * 4, allow_battery=(False,) * 4)
+    merge = _extract_coordinator_method('_merge_shared_opportunity')
+    adopt = _extract_coordinator_method('_adopt_solved_ev_series')
+    plans = merge(subject, [plans_module.merge_deadline_opportunity(smart, opportunity)], timestamps)
+    subject._pending_ev_charge_plan = plans
+    result = battery.BatteryOptimizer(interval_minutes=60, horizon_hours=4, max_charge_w=0,
+        max_discharge_w=0).optimize(import_prices=[.12, .12 if recovery else .4, .4, .4],
+        export_prices=[.3, 0., .01, 0.], solar_forecast=[0. if price else 4., 0., 4., 0.],
+        load_forecast=[0.] * 4, current_soc=.60, allow_grid_charge=False,
+        allow_battery_export=False, ev_plan=plans, schedule_timestamps=timestamps)
+
+    assert result.feasible and not result.degraded
+    assert result.ev_charge_by_vehicle_w[vehicle] == pytest.approx([4000., 0., later_smart_w, 0.], abs=1)
+    assert result.ev_source_by_vehicle_w[vehicle]['grid' if price else 'solar'][0] == pytest.approx(4000.)
+    assert result.lp_stats['ev_smart_shortfalls_kwh'] == pytest.approx([0.])
+    assert result.lp_stats['ev_charge_now_joint']['adoptable'] is True
+    adopt(subject, result)
+    assert subject._adopted_shared_opportunity['request'] is request
+
+
+@pytest.mark.parametrize(('policy', 'expected'), [('economic', [0, 4, 0]), ('surplus', [4, 0, 0])])
+def test_solar_only_uses_full_soc_headroom_and_never_buys_cheap_grid(monkeypatch, policy, expected):
+    from test_ev_price_level_ownership import ev_planner
+    from test_shared_loadpoint_action_guard import _Hass, _Entry
+    from unittest.mock import AsyncMock
+
+    optimizer_module = importlib.import_module('power_sync.optimization.battery_optimizer')
+    projection_module = importlib.import_module('power_sync.optimization.price_level_projection')
+    build = _extract_coordinator_method('_build_price_level_projection')
+    monkeypatch.setitem(build.__globals__, 'build_price_level_projection', projection_module.build_price_level_projection)
+    merge = _extract_coordinator_method('_merge_shared_opportunity')
+    adopt = _extract_coordinator_method('_adopt_solved_ev_series')
+    now = datetime(2026, 8, 21, 0, 5, tzinfo=timezone.utc)
+    monkeypatch.setattr(_ha_dt, 'now', lambda: now)
+    timestamps = [now + timedelta(hours=i) for i in range(8)]
+    hass, entry = _Hass(), _Entry()
+    entry.options = {**entry.options, 'solar_opportunistic_policy': policy}
+    selector = hass.states.get('sensor.connected_vehicle')
+    selector.last_changed = now - timedelta(minutes=1)
+    vehicle = 'shared_ev_profile_a'
+    data = hass.data['power_sync'][entry.entry_id]
+    data['automation_store'] = SimpleNamespace(_data={'solar_surplus_config': {
+        'enabled': True, 'home_battery_minimum': 20, 'household_buffer_kw': 0,
+    }})
+    snapshot = projection_module.PriceLevelVehicleSnapshot(
+        vehicle, 'generic_ev', 'Car A', 94, 'home', True, 100, 4000, True, 60,
+        options=(('min_power_w', 1400), ('solar_charging_enabled', True)),
+    )
+    executor = SimpleNamespace(_get_settings=lambda: {'enabled': False},
+        collect_projection_snapshots=AsyncMock(return_value=[snapshot]),
+        is_grid_charging_blocked_at=lambda _: False)
+    monkeypatch.setattr(ev_planner, 'get_price_level_executor', lambda: executor)
+    prices = [.4, .4, .01] + [.4] * 5
+    coordinator = SimpleNamespace(hass=hass, config_entry=entry,
+        _last_display_import_prices=prices, _price_timestamps=lambda _: timestamps,
+        _config=SimpleNamespace(interval_minutes=60), _last_planned_ev_load_forecast_w=None,
+        _last_effective_ev_load_forecast_w=None)
+    projection = asyncio.run(build(coordinator, 8))
+    assert not projection.joint_price_plans
+    plan, = projection.joint_solar_plans
+    assert plan.max_power_kw[0] == 0  # Forecast alone cannot start the charger.
+    assert plan.optional_capacity_kwh == pytest.approx(3.6)
+    request = {'profile': vehicle, 'mode': 'solar_surplus', 'generation': object(),
+               'selection_changed': selector.last_changed, 'decided_at': now,
+               'allow_grid': False, 'allow_battery': False, 'power_kw': 4., 'min_power_kw': 1.4}
+    data['_shared_opportunity_request'] = request
+    plans = merge(coordinator, [plan], timestamps)
+    coordinator._pending_ev_charge_plan = plans
+    optimizer = optimizer_module.BatteryOptimizer(interval_minutes=60, horizon_hours=8)
+    result = optimizer.optimize(import_prices=prices, export_prices=[.5, .05] + [0.] * 6,
+        solar_forecast=[4., 4.] + [0.] * 6, load_forecast=[0.] * 8, current_soc=1.,
+        allow_grid_charge=False, allow_battery_export=False, ev_plan=plans,
+        schedule_timestamps=timestamps)
+    assert result.feasible and not result.degraded
+    assert result.ev_charge_by_vehicle_w[vehicle][:3] == pytest.approx([1000 * x for x in expected], abs=1)
+    adopt(coordinator, result)
+    assert coordinator._adopted_shared_opportunity['request'] is request
+
+
+@pytest.mark.parametrize('price_change_phase', [
+    'none', 'number', 'confirm', 'slot_rollover', 'five_min_rollover', 'dst_fold_rollover',
+])
 def test_real_price_policy_to_solver_adoption_and_controller(monkeypatch, price_change_phase):
     from unittest.mock import AsyncMock, Mock
+    from zoneinfo import ZoneInfo
     from test_ev_price_level_ownership import ev_planner
     from test_shared_loadpoint_action_guard import _Hass, _Entry, actions, _generic_params
     from test_shared_stop_storage import Store
@@ -643,6 +1530,15 @@ def test_real_price_policy_to_solver_adoption_and_controller(monkeypatch, price_
     merge = _extract_coordinator_method('_merge_shared_opportunity')
     adopt = _extract_coordinator_method('_adopt_solved_ev_series')
     now = datetime(2026, 8, 21, 0, 5, tzinfo=timezone.utc)
+    folded = price_change_phase == 'dst_fold_rollover'
+    rollover = price_change_phase in ('slot_rollover', 'five_min_rollover') or folded
+    interval_minutes = 5 if price_change_phase == 'five_min_rollover' or folded else 60
+    step = timedelta(minutes=interval_minutes)
+    slots = 12 if interval_minutes == 5 else 8
+    if folded:
+        now = datetime(2026, 4, 5, 2, 59, 50, tzinfo=ZoneInfo('Australia/Adelaide'))
+    elif rollover:
+        now = now.replace(minute=0) + step - timedelta(seconds=10)
     monkeypatch.setattr(_ha_dt, 'now', lambda: now)
     hass, entry = _Hass(), _Entry()
     hass.states.get('switch.shared_ev').state = 'off'
@@ -655,7 +1551,7 @@ def test_real_price_policy_to_solver_adoption_and_controller(monkeypatch, price_
     data['amber_prices'] = {'import_cents': 8}
     coordinator = SimpleNamespace(hass=hass, config_entry=entry, _enabled=True,
         _schedule_settings_reoptimization=Mock(), _last_planned_ev_load_forecast_w=None,
-        _last_effective_ev_load_forecast_w=None, _config=SimpleNamespace(interval_minutes=60))
+        _last_effective_ev_load_forecast_w=None, _config=SimpleNamespace(interval_minutes=interval_minutes))
     data['optimization_coordinator'] = coordinator
     executor = ev_planner.PriceLevelChargingExecutor(hass, entry)
     executor._get_home_battery_soc = AsyncMock(return_value=60)
@@ -681,27 +1577,71 @@ def test_real_price_policy_to_solver_adoption_and_controller(monkeypatch, price_
     asyncio.run(executor.evaluate_all_vehicles(8))
     hass.services.async_call.assert_not_awaited()
     request = data['_shared_opportunity_request']
-    timestamps = [now + timedelta(hours=i) for i in range(8)]
+    start = now.replace(minute=(now.minute // interval_minutes) * interval_minutes, second=0) if rollover else now
+    timestamps = [(start.astimezone(timezone.utc) + step * i).astimezone(start.tzinfo)
+                  for i in range(slots)]
     from power_sync.optimization.ev_load_plan import EVChargePlan
     actions.record_smart_schedule_effective_authorization(
         entry, 'shared_ev_profile_a', allowed=False, source='solar_surplus', hass=hass)
-    smart = EVChargePlan(vehicle_id='shared_ev_profile_a', max_power_kw=(6.05,) * 8,
-                         energy_needed_kwh=5, allow_grid=(False,) * 8)
+    smart = EVChargePlan(vehicle_id='shared_ev_profile_a', max_power_kw=(6.05,) * slots,
+                         energy_needed_kwh=5 if interval_minutes == 60 else .5,
+                         deadline_requirements=() if interval_minutes == 60 else ((1, .5),),
+                         allow_grid=(False,) * slots)
     plans = merge(coordinator, [smart], timestamps)
     assert plans[0].max_power_kw[0] == 0.0
     assert plans[0].max_power_kw[1] == 6.05
     assert plans[0].opportunity_power_kw > 0
-    coordinator._pending_ev_charge_plan = plans
     optimizer = optimizer_module.BatteryOptimizer(capacity_wh=40000, max_charge_w=14700,
         max_discharge_w=10000, max_grid_import_w=5000, backup_reserve=.05,
-        interval_minutes=60, horizon_hours=8)
-    result = optimizer.optimize(import_prices=[.08]*8, export_prices=[.05]*8,
-        solar_forecast=[0.]*8, load_forecast=[.5]*8, current_soc=1.,
-        schedule_timestamps=timestamps, allow_grid_charge=False, ev_plan=plans)
-    adopt(coordinator, result)
+        interval_minutes=interval_minutes, horizon_hours=slots * interval_minutes // 60)
+    get_action = _extract_coordinator_method('_get_current_action')
+    coordinator._get_current_action = lambda: get_action(coordinator)
+
+    def solve_and_adopt(plan, slot_times):
+        coordinator._pending_ev_charge_plan = plan
+        result = optimizer.optimize(import_prices=[.08]*slots, export_prices=[.05]*slots,
+            solar_forecast=[0.]*slots, load_forecast=[.5]*slots, current_soc=1.,
+            schedule_timestamps=slot_times, allow_grid_charge=False, ev_plan=plan)
+        coordinator._current_schedule = result.schedule
+        adopt(coordinator, result)
+        return result
+
+    result = solve_and_adopt(plans, timestamps)
     assert coordinator._adopted_shared_opportunity['request'] is request
-    coordinator._current_schedule = result.schedule
-    coordinator._get_current_action = lambda: result.schedule.actions[0]
+    if rollover:
+        params = {
+            **_generic_params(), 'active_logical_vehicle_id': 'shared_ev_profile_a',
+            'owner_mode': request['mode'], '_opportunity_generation': request['generation'],
+            'voltage': 230, 'phases': 1, 'min_charge_amps': 6, 'max_charge_amps': 16,
+        }
+        assert coordinator._get_current_action() is result.schedule.actions[0]
+        assert actions._shared_opportunity_handover_adopted(hass, entry, 'generic_ev', params)
+        assert result.ev_charge_by_vehicle_w['shared_ev_profile_a'][1] >= 1380
+        now = timestamps[1]
+        if folded:
+            assert now.hour == 2 and now.minute == 0 and now.fold == 1
+        assert coordinator._get_current_action() is result.schedule.actions[1]
+        assert actions._optimizer_planned_ev_charge_kw(hass, entry, 'generic_ev', params) == pytest.approx(
+            result.ev_charge_by_vehicle_w['shared_ev_profile_a'][1] / 1000.0,
+        )
+        assert not actions._shared_opportunity_handover_adopted(hass, entry, 'generic_ev', params)
+        rolled_timestamps = [*timestamps[1:], timestamps[-1] + step]
+        assert merge(coordinator, [smart], rolled_timestamps)[0].opportunity_power_kw == 0
+        assert coordinator._pending_shared_opportunity is None
+        asyncio.run(executor.evaluate_all_vehicles(8))
+        new_request = data['_shared_opportunity_request']
+        assert new_request['generation'] != request['generation']
+        new_plans = merge(coordinator, [smart], rolled_timestamps)
+        assert new_plans[0].opportunity_power_kw > 0
+        assert coordinator._pending_shared_opportunity is new_request
+        hass.services.async_call.assert_not_awaited()
+        solve_and_adopt(new_plans, rolled_timestamps)
+        asyncio.run(executor.evaluate_all_vehicles(8))
+        assert actions._dynamic_ev_state[entry.entry_id]['generic_ev']['active']
+        assert any(call.args[:2] == ('switch', 'turn_on')
+                   for call in hass.services.async_call.await_args_list)
+        actions._dynamic_ev_state.clear()
+        return
     asyncio.run(executor.evaluate_all_vehicles(8))
     if price_change_phase != 'none':
         runtime = actions._dynamic_ev_state[entry.entry_id]['generic_ev']
@@ -731,11 +1671,14 @@ def test_adopted_opportunity_rejects_stale_or_wrong_profile(monkeypatch):
         _data={'price_level_charging': {'enabled': True}})
     hass.data['power_sync'][entry.entry_id]['amber_prices'] = {'import_cents': 8.0}
     updated = datetime(2026, 8, 21, 0, 5, tzinfo=timezone.utc)
-    coordinator = SimpleNamespace(_enabled=True, _current_schedule=SimpleNamespace(last_updated=updated),
+    schedule = SimpleNamespace(last_updated=updated, actions=[
+        SimpleNamespace(timestamp=updated + timedelta(minutes=5 * index)) for index in range(2)
+    ])
+    coordinator = SimpleNamespace(_enabled=True, _current_schedule=schedule,
         _adopted_shared_opportunity={'request': request, 'schedule_updated': updated})
     hass.data['power_sync'][entry.entry_id]['optimization_coordinator'] = coordinator
     hass.data['power_sync'][entry.entry_id]['_shared_opportunity_request'] = request
-    monkeypatch.setattr(actions, '_optimizer_planned_ev_charge_kw', lambda *a, **kw: 4.0)
+    monkeypatch.setattr(actions, '_optimizer_ev_slot', lambda *a: (coordinator, request['profile'], 0, 4.0))
     params = {'active_logical_vehicle_id': 'shared_ev_profile_a',
               'owner_mode': 'price_level_opportunity', '_opportunity_generation': generation,
               'min_charge_amps': 6, 'max_charge_amps': 32, 'voltage': 230, 'phases': 1}
@@ -774,7 +1717,7 @@ def test_opportunity_adoption_is_bound_to_selected_solve_and_success():
     updated = datetime(2026, 8, 21, 0, 5, tzinfo=timezone.utc)
     request = {'profile': 'profile-a', 'mode': 'price_level_opportunity', 'generation': object()}
     result = SimpleNamespace(schedule=SimpleNamespace(last_updated=updated, actions=[]),
-                             ev_charge_by_vehicle_w={'profile-a': [4000.]},
+                             feasible=True, degraded=False, ev_charge_by_vehicle_w={'profile-a': [4000.]},
                              ev_source_by_vehicle_w={}, lp_stats={'ev_opportunity_solve_used': True})
     coordinator = SimpleNamespace(_pending_shared_opportunity=request,
         _pending_ev_charge_plan=[SimpleNamespace(vehicle_id='profile-a', opportunity_power_kw=4)],
@@ -807,6 +1750,50 @@ def test_smart_handover_policy_is_frozen_only_with_adopted_ev_series():
     assert coordinator._adopted_smart_handover["profile-a"]["plan"] is plan
     assert coordinator._adopted_smart_handover["profile-a"]["source"] == "grid_offpeak"
     assert coordinator._adopted_smart_handover["profile-a"]["schedule_updated"] == updated
+
+
+@pytest.mark.parametrize("feasible,degraded,expected_hour", [(True, False, 1), (False, False, None), (True, True, None)])
+def test_smart_schedule_publishes_final_solved_windows_not_legacy_or_optional(
+    feasible, degraded, expected_hour
+):
+    from power_sync.optimization.ev_load_plan import EVChargePlan
+
+    adopt = _extract_coordinator_method("_adopt_solved_ev_series")
+    now = datetime(2026, 8, 21, 0, tzinfo=timezone.utc)
+    stamps = [now + timedelta(hours=i) for i in range(3)]
+    draft = ev_planner.ChargingPlan("car", 50, 55, stamps[2].isoformat(), 2.0, windows=[
+        ev_planner.PlannedChargingWindow(now.isoformat(), stamps[1].isoformat(),
+                                         "grid_offpeak", 2.0, 2.0, 20.0, "legacy"),
+    ])
+    intent = EVChargePlan("car", (4.0, 4.0, 4.0), 2.0, charge_efficiency=1.0,
+                          opportunistic_slots=(False, False, True),
+                          window_source=("grid_offpeak", "grid_offpeak", "solar_surplus"))
+    schedule = SimpleNamespace(last_updated=now, actions=[
+        SimpleNamespace(timestamp=stamp, ev_charge_w=watts, import_price=rate, export_price=0.0)
+        for stamp, watts, rate in zip(stamps, (0, 2000, 4000), (0.20, 0.12, 0.25))
+    ])
+    result = SimpleNamespace(schedule=schedule, feasible=feasible, degraded=degraded,
+        ev_charge_by_vehicle_w={"car": [0, 2000, 4000]},
+        ev_source_by_vehicle_w={"car": {"grid": [0, 1000, 0], "solar": [0, 1000, 4000], "battery": [0, 0, 0]}})
+    coordinator = SimpleNamespace(_current_schedule=schedule, _config=SimpleNamespace(interval_minutes=60),
+        _last_display_import_prices=[0.20, 0.12, 0.25],
+        _pending_ev_charge_plan=[intent], _pending_smart_plan_refs={"car": draft},
+        _last_ev_optimizer_policy={"car": {"current": {"max_power_kw": 4.0, "window_source": "grid_offpeak"}}},
+        _last_planned_ev_load_forecast_w=None, _last_effective_ev_load_forecast_w=None)
+    adopt(coordinator, result)
+    record = coordinator._adopted_smart_handover.get("car", {})
+    assert draft.windows[0].start_time == now.isoformat()
+    if expected_hour is None:
+        assert not record
+        return
+    plan = record["plan"]
+    assert record["input_plan"] is draft
+    assert len(plan.windows) == 1
+    assert plan.windows[0].start_time == stamps[expected_hour].isoformat()
+    assert plan.windows[0].source == "grid_offpeak"
+    assert plan.estimated_solar_kwh == pytest.approx(1.0)
+    assert plan.estimated_grid_kwh == pytest.approx(1.0)
+    assert plan.estimated_cost_cents == pytest.approx(12.0)
 
 
 def test_solved_ev_series_keeps_exact_vehicle_zeroes_and_schedule_identity():
@@ -845,6 +1832,185 @@ def test_solved_ev_series_keeps_exact_vehicle_zeroes_and_schedule_identity():
     assert coordinator._last_ev_charge_schedule_updated is updated
     assert coordinator._last_planned_ev_load_forecast_w == [1380.0, 230.0]
     assert coordinator._last_effective_ev_load_forecast_w == [1380.0, 230.0]
+
+
+@pytest.mark.parametrize("preserve,grid_cap_w,later_solar,disable_idle,grid_w", [
+    (False, 4000, False, False, 0),
+    (False, 4000, False, True, 0),
+    (False, 1000, False, True, 1000),
+    (True, 4000, False, False, 4000),
+    (True, 4000, False, True, 4000),
+    (True, 1000, True, True, 0),
+    (True, 1000, False, True, 0),
+])
+def test_shared_smart_native_battery_supply_is_planned_only_when_permitted(
+    monkeypatch, preserve, grid_cap_w, later_solar, disable_idle, grid_w,
+):
+    from test_shared_loadpoint_action_guard import _Entry, _Hass
+
+    battery = importlib.import_module('power_sync.optimization.battery_optimizer')
+    now = datetime(2026, 8, 21, tzinfo=timezone.utc)
+    monkeypatch.setattr(_ha_dt, "now", lambda: now)
+    monkeypatch.setattr(_ha_dt, "parse_datetime", datetime.fromisoformat, raising=False)
+    monkeypatch.setattr(_ha_dt, "UTC", timezone.utc, raising=False)
+    stamps = [now + timedelta(minutes=5*i) for i in range(4)]
+    hass, entry = _Hass(profile_a_soc="50"), _Entry()
+    hass.states.get('sensor.connected_vehicle').last_changed = now
+    profile = 'shared_ev_profile_a'
+    demand = 4. / 12
+    planner = ev_planner.ChargingPlanner(hass, entry)
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, planner)
+    executor._settings[profile] = ev_planner.AutoScheduleSettings(
+        enabled=True, vehicle_id=profile, max_grid_price_cents=25.,
+        consume_battery_level=0, min_battery_to_start=0,
+        preserve_home_battery=preserve, limit_grid_import=False,
+    )
+    departure = stamps[3] if later_solar else stamps[2]
+    draft = ev_planner.ChargingPlan(profile, 50, 55, departure.isoformat(), demand, windows=[
+        ev_planner.PlannedChargingWindow(stamps[1].isoformat(), stamps[2].isoformat(),
+                                         "grid_offpeak", 4., demand, 5., "legacy"),
+    ])
+    if later_solar:
+        draft.windows.append(ev_planner.PlannedChargingWindow(
+            stamps[2].isoformat(), stamps[3].isoformat(), "solar_surplus", 4., demand, 0., "legacy",
+        ))
+    draft.charger_power_kw = 4.
+    executor.get_state(profile).current_plan = draft
+    monkeypatch.setattr(ev_planner, "get_auto_schedule_executor", lambda: executor)
+    coordinator = SimpleNamespace(hass=hass, config_entry=entry, _ev_integration_enabled=True,
+          _enabled=True, _config=SimpleNamespace(interval_minutes=5),
+          _last_display_import_prices=[.05] * 4, _last_planned_ev_load_forecast_w=None,
+          _last_effective_ev_load_forecast_w=None)
+    [intent] = _extract_coordinator_method("_build_ev_charge_plan")(
+        coordinator, stamps, retail_import_prices=coordinator._last_display_import_prices,
+    )
+    assert intent.allow_battery[1] is not preserve
+    optimizer = battery.BatteryOptimizer(capacity_wh=10_000, max_discharge_w=10_000,
+        max_grid_import_w=grid_cap_w, interval_minutes=5, horizon_hours=1)
+    buy, zeros = [.05] * 4, [0.] * 4
+    solar = [0., 0., 4. if later_solar else 0., 0.]
+    result = optimizer.optimize(import_prices=buy, export_prices=zeros,
+        solar_forecast=solar, load_forecast=zeros, current_soc=.95,
+        allow_grid_charge=False, allow_battery_export=False, ev_plan=[intent],
+        schedule_timestamps=stamps, disable_idle=disable_idle)
+    assert result.feasible and not result.degraded and result.solver_used == 'highs'
+    final = optimizer.reconcile_result_with_schedule(result, result.schedule,
+        import_prices=buy, export_prices=zeros, solar=solar, load=zeros, initial_soc=.95)
+    final.schedule.last_updated = now
+    coordinator._current_schedule = final.schedule
+    coordinator._pending_ev_charge_plan = [intent]
+    _extract_coordinator_method("_adopt_solved_ev_series")(coordinator, final)
+    adopted = coordinator._adopted_smart_handover[profile]['plan']
+    acted = final.schedule.actions[1]
+    sources = coordinator._last_ev_source_by_vehicle_w[profile]
+    if preserve and grid_cap_w < 4000:
+        assert acted.ev_charge_w == pytest.approx(0)
+        assert not any(sources['battery'])
+        assert adopted.can_meet_target is later_solar
+        if later_solar:
+            assert [window.start_time for window in adopted.windows] == [stamps[2].isoformat()]
+            assert sources['solar'][2] == pytest.approx(4000)
+        else:
+            assert not adopted.windows
+            assert 'Target not covered' in adopted.warning
+        return
+    assert adopted.can_meet_target
+    assert [window.start_time for window in adopted.windows] == [stamps[1].isoformat()]
+    assert adopted.estimated_grid_kwh == pytest.approx(grid_w / 1000 / 12)
+    assert acted.ev_charge_w == pytest.approx(4000)
+    assert acted.action == ('no_discharge' if preserve else 'self_consumption')
+    assert acted.battery_discharge_w == pytest.approx(4000 - grid_w)
+    assert final.grid_import_w[1] == pytest.approx(grid_w)
+    assert sources['grid'][1] == pytest.approx(final.grid_import_w[1])
+    assert sources['battery'][1] == pytest.approx(acted.battery_discharge_w)
+
+
+@pytest.mark.parametrize('opportunity_value', [None, .05, .35])
+def test_real_smart_solve_drives_the_display_and_live_window(monkeypatch, opportunity_value):
+    from unittest.mock import AsyncMock
+    from test_shared_loadpoint_action_guard import _Entry, _Hass
+
+    from power_sync.optimization.battery_optimizer import BatteryOptimizer
+
+    now = datetime(2026, 8, 21, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(_ha_dt, "now", lambda: now)
+    monkeypatch.setattr(_ha_dt, "parse_datetime", datetime.fromisoformat, raising=False)
+    monkeypatch.setattr(_ha_dt, "UTC", timezone.utc, raising=False)
+    stamps = [now + timedelta(hours=i) for i in range(4)]
+    hass, entry = _Hass(profile_a_soc="50"), _Entry()
+    hass.states.get('sensor.connected_vehicle').last_changed = now
+    profile = 'shared_ev_profile_a'
+    draft = ev_planner.ChargingPlan(profile, 50, 55, stamps[3].isoformat(), 2.0, windows=[
+        ev_planner.PlannedChargingWindow(stamps[0].isoformat(), stamps[1].isoformat(),
+                                         "grid_offpeak", 2.0, 2.0, 25.0, "legacy"),
+    ])
+    draft.charger_power_kw = 2.0
+    planner = ev_planner.ChargingPlanner(hass, entry)
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, planner)
+    settings = ev_planner.AutoScheduleSettings(enabled=True, vehicle_id=profile, max_grid_price_cents=25.)
+    executor._settings[profile] = settings
+    state = executor.get_state(profile)
+    state.current_plan = draft
+    monkeypatch.setattr(ev_planner, "get_auto_schedule_executor", lambda: executor)
+    coordinator = SimpleNamespace(hass=hass, config_entry=entry, _ev_integration_enabled=True,
+         _enabled=True, _config=SimpleNamespace(interval_minutes=60),
+         _last_display_import_prices=[.25, .12, .25, .25],
+         _last_planned_ev_load_forecast_w=None, _last_effective_ev_load_forecast_w=None)
+    [intent] = _extract_coordinator_method("_build_ev_charge_plan")(
+        coordinator, stamps, retail_import_prices=coordinator._last_display_import_prices,
+    )
+    assert intent.smart_optimizer_only_slots == (False, True, True, False)
+    if opportunity_value is not None:
+        ev_load = importlib.import_module('power_sync.optimization.ev_load_plan')
+        price = type(intent)(vehicle_id=profile, max_power_kw=(0., 4., 0., 0.),
+            energy_needed_kwh=0., charge_efficiency=1., optional_capacity_kwh=8.,
+            optional_value_per_ac_kwh=opportunity_value, allow_battery=(False,) * 4)
+        intent = ev_load.merge_deadline_opportunity(intent, price)
+    # Isolate paid-grid price and overlapping mode selection from battery supply.
+    optimizer = BatteryOptimizer(interval_minutes=60, horizon_hours=4, max_discharge_w=0)
+    result = optimizer.optimize(import_prices=[.25, .08, .25, .25], export_prices=[0.] * 4,
+        solar_forecast=[0.] * 4, load_forecast=[0.] * 4, current_soc=1.,
+        allow_grid_charge=False, allow_battery_export=False, ev_plan=[intent],
+        schedule_timestamps=stamps)
+    assert result.feasible and not result.degraded and result.solver_used == "highs"
+    price_wins = opportunity_value == .35
+    assert result.ev_charge_by_vehicle_w[profile] == pytest.approx(
+        [0, 4000 if price_wins else 2000, 0, 0], abs=1,
+    )
+    result.schedule.last_updated = now
+    coordinator._current_schedule = result.schedule
+    coordinator._pending_ev_charge_plan = [intent]
+    _extract_coordinator_method("_adopt_solved_ev_series")(coordinator, result)
+    hass.data["power_sync"][entry.entry_id]["optimization_coordinator"] = coordinator
+    monkeypatch.setattr(planner, "_get_solar_surplus_config", AsyncMock(return_value={}))
+    adopted = executor.get_execution_plan(profile, state)
+    assert state.current_plan is draft
+    if price_wins:
+        assert adopted.can_meet_target and not adopted.windows
+        monkeypatch.setattr(_ha_dt, "now", lambda: stamps[1])
+        assert not asyncio.run(planner.should_charge_now(profile, adopted, 0.0, 12.0, 100))[0]
+        return
+    assert [(win.start_time, win.price_cents_kwh) for win in adopted.windows] == [(stamps[1].isoformat(), 12.0)]
+    assert adopted.estimated_cost_cents == pytest.approx(24.0)
+    assert not asyncio.run(planner.should_charge_now(profile, adopted, 0.0, 25.0, 100))[0]
+    monkeypatch.setattr(_ha_dt, "now", lambda: stamps[1])
+    assert asyncio.run(planner.should_charge_now(profile, adopted, 0.0, 12.0, 100))[2] == "grid_cheap"
+    [rolled] = _extract_coordinator_method("_build_ev_charge_plan")(
+        coordinator, stamps[1:], retail_import_prices=coordinator._last_display_import_prices[1:],
+    )
+    assert rolled.max_power_kw[0] == 2.0
+    assert rolled.smart_optimizer_only_slots[0]
+    [repriced] = _extract_coordinator_method("_build_ev_charge_plan")(
+        coordinator, stamps[1:], retail_import_prices=[.26, .25, .25],
+    )
+    assert repriced.max_power_kw[0] == 0.0
+    # Live free grid keeps its own authorization even inside an optimizer window.
+    assert asyncio.run(planner.should_charge_now(profile, adopted, 0.0, 0.0, 100))[2] == "grid_free"
+    selector = hass.states.get('sensor.connected_vehicle')
+    selector.last_changed = stamps[1]  # Even a switch away and back invalidates the plan.
+    assert executor.get_execution_plan(profile, state) is draft
+    _extract_coordinator_method("_adopt_solved_ev_series")(coordinator, result)
+    assert profile not in coordinator._adopted_smart_handover
 
 
 def test_internal_ev_forecast_prorates_trimmed_time_critical_window():
@@ -1314,7 +2480,8 @@ def test_price_level_projection_payload_is_versioned_and_array_aligned():
     try:
         projection = SimpleNamespace(
             conditional_cap_w=(0.0, 7400.0),
-            windows=(SimpleNamespace(to_dict=lambda: {"id": "window"}),),
+            windows=(SimpleNamespace(included_in_optimizer=False,
+                                     to_dict=lambda: {"id": "window"}),),
             warnings=("diagnostic",),
         )
         coordinator = SimpleNamespace(
@@ -1328,6 +2495,8 @@ def test_price_level_projection_payload_is_versioned_and_array_aligned():
             external_w=[0.0, 0.0],
             smart_w=[7000.0, 0.0],
             price_expected_w=[0.0, 7200.0],
+            schedule_timestamps=[now, now + timedelta(minutes=5)],
+            fixed_price_windows={"car": [0.0, 7200.0]},
         )
     finally:
         _ha_dt.now = old_now
@@ -1475,3 +2644,21 @@ def test_historical_jobs_are_displayed_but_never_published_as_ev_directives():
     assert coordinator._last_ev_charge_by_vehicle_w == {'home-car': [1000, 0]}
     assert coordinator._last_planned_ev_load_forecast_w == [1000, 7000]
     assert coordinator._last_ev_charge_schedule_updated is updated
+
+
+def test_adopted_ev_display_counts_fixed_and_solved_loadpoints_once():
+    adopt = _extract_coordinator_method('_adopt_solved_ev_series')
+    coordinator = SimpleNamespace(
+        _last_planned_ev_load_forecast_w=[1200., 1200.],
+        _last_effective_ev_load_forecast_w=[1200., 1200.],
+        _pending_ev_charge_plan=[SimpleNamespace(vehicle_id='smart-car', forecast_only=False)],
+    )
+    result = SimpleNamespace(
+        schedule=SimpleNamespace(last_updated=datetime(2026, 11, 16, 10, tzinfo=timezone.utc),
+            actions=[SimpleNamespace(ev_charge_w=0), SimpleNamespace(ev_charge_w=7000)]),
+        ev_charge_by_vehicle_w={'smart-car': [0, 7000]}, ev_source_by_vehicle_w={},
+    )
+    adopt(coordinator, result, fixed_ev_load_w=[1200., 1200.])
+    assert coordinator._last_ev_charge_by_vehicle_w == {'smart-car': [0, 7000]}
+    assert coordinator._last_planned_ev_load_forecast_w == [1200., 8200.]
+    assert coordinator._last_effective_ev_load_forecast_w == [1200., 8200.]

@@ -6340,6 +6340,7 @@ class PowerSyncEVPanel extends HTMLElement {
             { key: 'max_price_cents', label: 'Max c/kWh', type: 'number', step: '0.1' },
           ],
         )}
+        ${this._evValueSettings()}
         ${this._smartScheduleCard()}
       </div>
     `;
@@ -6428,6 +6429,60 @@ class PowerSyncEVPanel extends HTMLElement {
     `;
   }
 
+  _evValuePreview(curve) {
+    const { shape, fixed_cents: fixed, cutoff_soc_percent: cutoff,
+      below_cutoff_cents: below, decline_start_cents: start, full_soc_cents: end } = curve;
+    if (![fixed, cutoff, below, start, end].every(v => Number.isFinite(v) && v >= 0)
+        || cutoff >= 100 || start < end) return 'Enter valid values to see the preview.';
+    if (shape === 'fixed') return `${this._escHtml(fixed)} c/kWh at any battery level`;
+    const max = Math.max(below, start, end, 1);
+    const point = (soc, value) => `${4 + 2 * soc},${54 - 50 * (value / max)}`;
+    const points = cutoff > 0 ? [point(0, below), point(cutoff, below)] : [];
+    for (let i = 0; i <= 32; ++i) {
+      const x = i / 32;
+      const drop = shape === 'logarithmic' ? Math.log1p(9 * x) / Math.log(10) : x;
+      points.push(point(cutoff + (100 - cutoff) * x, end + (start - end) * (1 - drop)));
+    }
+    const label = `${below} c/kWh below ${cutoff}%, ${start} c/kWh at ${cutoff}%, ${end} c/kWh at 100%`;
+    return `<svg viewBox="0 0 208 58" width="208" height="58" role="img" aria-label="${this._escAttr(label)}">
+      <polyline points="${points.join(' ')}" fill="none" stroke="currentColor" stroke-width="2"></polyline>
+    </svg><div class="smart-meta">${this._escHtml(label)}</div>`;
+  }
+
+  _evValueSettings() {
+    const configs = (this._data?.vehicleConfigs || []).filter(item =>
+      item.vehicle_id === 'shared_ev_profile_a' || item.vehicle_id === 'shared_ev_profile_b');
+    if (!configs.length) return '';
+    const number = (curve, key, label, max = '') => `<label>${label}<input data-ev-value="${key}"
+      type="number" min="0" ${max} step="any" required value="${this._escAttr(curve[key])}"></label>`;
+    return `<section class="smart-row"><div class="smart-name">Opportunistic charging value</div>
+      <div class="smart-meta">Value per metered AC kWh. Does not change charging eligibility or departure targets.</div>
+      ${configs.map(config => {
+        const id = config.vehicle_id;
+        const curve = {shape: 'fixed', fixed_cents: 35, below_cutoff_cents: 35, cutoff_soc_percent: 50,
+          decline_start_cents: 35, full_soc_cents: 0, ...config.opportunistic_value, ...this._evValueDrafts?.[id]};
+        return `<div data-ev-value-profile="${this._escAttr(id)}" class="smart-details">
+          <div class="smart-name">${this._escHtml(config.display_name || id)}</div>
+          <div class="capacity-editor"><label>Value curve<select data-ev-value="shape">
+            ${['fixed', 'linear', 'logarithmic'].map(shape => `<option value="${shape}" ${curve.shape === shape ? 'selected' : ''}>${this._title(shape)}</option>`).join('')}
+          </select></label>
+          <div data-value-fixed ${curve.shape === 'fixed' ? '' : 'hidden'}>${number(curve, 'fixed_cents', 'Fixed value (c/kWh)')}</div></div>
+          <div data-value-decline ${curve.shape === 'fixed' ? 'hidden' : ''}>
+            <div class="capacity-editor">${number(curve, 'cutoff_soc_percent', 'SoC cutoff (%)', 'max="99.999"')}
+              ${number(curve, 'below_cutoff_cents', 'Below cutoff (c/kWh)')}
+              ${number(curve, 'decline_start_cents', 'At cutoff (c/kWh)')}
+              ${number(curve, 'full_soc_cents', 'At 100% (c/kWh)')}</div></div>
+          <div data-value-preview>${this._evValuePreview(curve)}</div>
+          <button class="command" data-value-save ${this._savingKey ? 'disabled' : ''}>Save value</button>
+        </div>`;
+      }).join('')}</section>`;
+  }
+
+  _readEVValue(row) {
+    return Object.fromEntries([...row.querySelectorAll('[data-ev-value]')].map(input =>
+      [input.dataset.evValue, input.tagName === 'SELECT' ? input.value : input.valueAsNumber]));
+  }
+
   _smartScheduleCard() {
     const vehicleConfigs = this._data?.vehicleConfigs || [];
     const entries = this._visibleSmartScheduleEntries();
@@ -6505,6 +6560,23 @@ class PowerSyncEVPanel extends HTMLElement {
   }
 
   _attachEvents() {
+    this.shadowRoot.querySelectorAll('[data-ev-value-profile]').forEach(row => {
+      const vehicleId = row.dataset.evValueProfile;
+      row.addEventListener('input', () => {
+        const curve = this._readEVValue(row);
+        (this._evValueDrafts ||= {})[vehicleId] = curve;
+        row.querySelector('[data-value-fixed]').hidden = curve.shape !== 'fixed';
+        row.querySelector('[data-value-decline]').hidden = curve.shape === 'fixed';
+        row.querySelector('[data-value-preview]').innerHTML = this._evValuePreview(curve);
+      });
+      row.querySelector('[data-value-save]').addEventListener('click', async () => {
+        if (![...row.querySelectorAll('input')].every(input => input.reportValidity())) return;
+        const curve = this._readEVValue(row);
+        await this._runCommand(`ev-value:${vehicleId}`, EV_PANEL_PATHS.vehicleConfig,
+          {vehicle_id: vehicleId, opportunistic_value: curve}, 'Charging value updated',
+          () => { if (this._evValueDrafts) delete this._evValueDrafts[vehicleId]; });
+      });
+    });
     this.shadowRoot.querySelector('[data-action="refresh"]')?.addEventListener('click', () => this._refresh());
     this.shadowRoot.querySelector('[data-action="toggle-modes"]')?.addEventListener('click', () => this._toggleModes());
     this.shadowRoot.querySelector('[data-control="loadpoint"]')?.addEventListener('change', (event) => {
@@ -6687,7 +6759,7 @@ class PowerSyncEVPanel extends HTMLElement {
     return payload;
   }
 
-  async _runCommand(savingKey, path, payload, successMessage) {
+  async _runCommand(savingKey, path, payload, successMessage, onSaved = null) {
     if (!this._hass || typeof this._hass.callApi !== 'function') return;
     this._savingKey = savingKey;
     this._notice = null;
@@ -6698,6 +6770,7 @@ class PowerSyncEVPanel extends HTMLElement {
       if (response?.success === false) {
         throw new Error(response.error || 'Command failed');
       }
+      onSaved?.();
       this._notice = { type: '', message: response?.data?.message || response?.message || successMessage };
       this._lastFetch = 0;
       this._lastRequestStartedAt = 0;

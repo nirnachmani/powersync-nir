@@ -29,7 +29,8 @@ panel._runCommand = async (key, path, payload) => { calls.push({key, path, paylo
   await panel._startPolicy();
   await panel._stopLoadpoint();
   await panel._boostLoadpoint();
-  console.log(JSON.stringify({options, calls}));
+  const valueSettings = panel._data.vehicleConfigs ? panel._evValueSettings() : undefined;
+  console.log(JSON.stringify({options, calls, valueSettings}));
 })().catch(error => { console.error(error); process.exit(1); });
 """
     result = subprocess.run(
@@ -70,3 +71,19 @@ def test_unbound_dashboard_keeps_existing_physical_command_id():
     }})
     assert result["options"] == [{"id": "generic_ev", "name": "EV"}]
     assert result["calls"][0]["path"] == "power_sync/ev/vehicles/generic_ev/command"
+
+
+def test_opportunistic_value_preview_and_profile_exist_without_smart_schedule():
+    result = _exercise({"vehicleConfigs": [
+        {"vehicle_id": "shared_ev_profile_a", "display_name": "Car A", "opportunistic_value": {
+            "shape": "logarithmic", "cutoff_soc_percent": 50, "below_cutoff_cents": 100,
+            "decline_start_cents": 35, "full_soc_cents": 20,
+        }},
+        {"vehicle_id": "shared_ev_profile_b", "display_name": "Car B"},
+    ]})
+    html = result["valueSettings"]
+    assert 'data-ev-value-profile="shared_ev_profile_a"' in html
+    assert 'data-ev-value-profile="shared_ev_profile_b"' in html
+    assert '100 c/kWh below 50%, 35 c/kWh at 50%, 20 c/kWh at 100%' in html
+    assert 'points="4,4 104,4 104,36.5 ' in html
+    assert '35 c/kWh at any battery level' in html

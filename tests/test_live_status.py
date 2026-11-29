@@ -44,6 +44,9 @@ def test_coordinator_data_to_ev_live_status_converts_kw_to_watts():
         "ev_power": 7100.0,
         # Absent from the payload: this coordinator's telemetry is one vintage.
         "ev_power_at_site_sample": None,
+        "evac_power_at_site_sample": None,
+        "evac_site_observed_at": None,
+        "evac_plant_observed_at": None,
         "home_load_basis": "includes_ev",
         "is_curtailed": True,
         "native_zero_export": False,

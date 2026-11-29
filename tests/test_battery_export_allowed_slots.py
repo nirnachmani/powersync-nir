@@ -3544,6 +3544,19 @@ def test_covau_forecast_partitions_caps_by_adelaide_tariff_day(opt_module):
     assert saved["provider"] == "covau"
     assert saved["settled_kwh"][opt_module.COVAU_IMPORT_RULE_ID] == 1.0
 
+    # Reject adoption after fetching a fresh tariff: the live guard must
+    # still apply the premium at the producer's slot, not one slot early.
+    bonuses = coordinator._last_zerohero_bonus_prices
+    first_bonus = next(i for i, rate in enumerate(bonuses) if rate > 0)
+    assert first_bonus > 0 and bonuses[first_bonus - 1] == 0
+    coordinator._last_price_timestamps = [ts - (timestamps[1] - timestamps[0]) for ts in timestamps]
+    coordinator._pending_price_timestamps = None
+    settlement = coordinator._last_settlement_export_prices
+    for i in (first_bonus - 1, first_bonus):
+        assert coordinator._current_effective_export_price_for_action(
+            settlement, SimpleNamespace(timestamp=timestamps[i]),
+        ) == pytest.approx(settlement[i] + bonuses[i])
+
 
 def test_covau_cumulative_pcc_settlement_counts_only_matching_windows(opt_module):
     snapshot = _covau_snapshot_dict()
@@ -3733,7 +3746,8 @@ def test_zero_export_floor_preserves_legacy_bonus_window_behavior(opt_module):
     assert coordinator._battery_export_allowed_slots(1, [0.0]) == [True]
 
 
-def test_external_energy_second_stage_offsets_only_native_home_import(opt_module):
+@pytest.mark.parametrize("joint_ev", [False, True])
+def test_external_energy_second_stage_offsets_only_native_home_import(opt_module, joint_ev):
     coordinator = object.__new__(opt_module.OptimizationCoordinator)
     coordinator.entry_id = "entry-1"
     coordinator._config = opt_module.OptimizationConfig(
@@ -3766,10 +3780,12 @@ def test_external_energy_second_stage_offsets_only_native_home_import(opt_module
         grid_import_w=[2000.0, 2000.0],
         grid_export_w=[0.0, 1000.0],
         lp_stats={},
+        ev_source_by_vehicle_w={"shared_ev_profile_a": {"grid": [2000.0, 1500.0]}} if joint_ev else {},
     )
 
-    returned = asyncio.run(
-        coordinator._apply_external_energy_plan(
+    previous = coordinator._last_external_energy_allocation = SimpleNamespace(reason="previous")
+    returned, allocation, ledger = asyncio.run(
+        coordinator._prepare_external_energy_plan(
             result,
             timestamps=timestamps,
             native_home_load_w=[2000.0, 2000.0],
@@ -3782,8 +3798,15 @@ def test_external_energy_second_stage_offsets_only_native_home_import(opt_module
     assert returned is result
     assert result.schedule is schedule
     assert result.grid_export_w == [0.0, 1000.0]
-    assert result.grid_import_w == pytest.approx([1800.0, 1000.0])
-    assert coordinator._last_external_energy_allocation.external_energy_kwh == pytest.approx(0.1)
+    assert result.grid_import_w == pytest.approx([2000.0, 1500.0] if joint_ev else [1800.0, 1000.0])
+    assert not store.saved  # An unpublished candidate cannot consume the external energy budget.
+    assert coordinator._last_external_energy_allocation is previous
+    assert coordinator._external_energy_ledger is not ledger
+    asyncio.run(coordinator._commit_external_energy_plan(allocation, ledger))
+    assert coordinator._external_energy_ledger is ledger
+    assert coordinator._last_external_energy_allocation.external_energy_kwh == pytest.approx(0.5 / 12 if joint_ev else 0.1)
+    if joint_ev:
+        assert result.ev_source_by_vehicle_w["shared_ev_profile_a"]["grid"] == [2000.0, 1500.0]
     assert store.saved
 
 
@@ -4464,6 +4487,33 @@ def _run_to_acquisition_cost(coordinator):
     with pytest.raises(_AcquisitionCostCaptured):
         # Private no-paywall coordinator has no optimizer-access wrapper.
         asyncio.run(coordinator._run_optimization())
+
+
+@pytest.mark.parametrize('grid_kw, import_cost, export_earnings', [
+    (6., 0., 0.),
+    (-6., 0., .17 * .1),
+])
+def test_measured_settlement_uses_covering_slot_on_fresh_tariff_grid(
+    opt_module, monkeypatch, grid_kw, import_cost, export_earnings,
+):
+    first = datetime(2026, 10, 27, 6, tzinfo=timezone.utc)
+    second = first + timedelta(minutes=5)
+    clock = {'now': second, 'data': {
+        'battery_level': 50., 'battery_power': 0., 'grid_power': grid_kw, 'solar_power': 0.,
+    }}
+    coordinator = _charging_solve_coordinator(opt_module, monkeypatch, clock)
+    coordinator._config.interval_minutes = 5
+    coordinator._last_price_timestamps = [second]  # Unchanged adopted schedule.
+    coordinator._track_actual_cost(force=True)
+    coordinator._set_settlement_price_series([.31, 0.], [.02, .17], [first, second])
+    coordinator._last_display_import_prices = [.31, 0.]
+    coordinator._last_display_export_prices = [.02, .17]
+    coordinator._pending_price_timestamps = None  # A newer solve was rejected.
+    clock['now'] += timedelta(minutes=1)
+    coordinator._track_actual_cost(force=True)
+
+    assert coordinator._actual_import_cost_today == pytest.approx(import_cost)
+    assert coordinator._actual_export_earnings_today == pytest.approx(export_earnings)
 
 
 @pytest.mark.parametrize(("seconds", "efficiency"), [(50, 1.0), (50, 0.93), (10, 0.93)])
@@ -6357,6 +6407,12 @@ def test_api_current_action_uses_effective_runtime_action(opt_module):
 
     coordinator._config.min_export_price = 0.30
     coordinator._last_price_timestamps = [now]
+    coordinator._last_display_import_prices = [0.32]
+    coordinator._last_display_export_prices = [0.42]
+    coordinator._commit_price_forecast_cache([0.31], [0.41])
+    # A price refresh can succeed even if the next optimization does not.
+    coordinator._last_display_import_prices = [0.22]
+    coordinator._last_display_export_prices = [0.09]
     coordinator._last_settlement_export_prices = [0.09]
     forecast_status = {
         "preferred_provider": "solcast", "active_provider": "open_meteo",
@@ -6366,6 +6422,8 @@ def test_api_current_action_uses_effective_runtime_action(opt_module):
     data = coordinator.get_api_data()
 
     assert data["solar_forecast_status"] == forecast_status
+    assert data["schedule"]["import_price"] == [0.32]
+    assert data["schedule"]["export_price"] == [0.42]
     assert data["planned_current_action"] == "export"
     assert data["planned_current_power_w"] == 5000
     assert data["effective_current_action"] == "self_consumption"
@@ -9674,6 +9732,141 @@ def test_optimizer_owned_priority_export_holds_after_one_solve_drops_export(opt_
     assert battery.restore_normal_calls == 0
     assert coordinator._optimizer_force_state["active"] is True
     assert coordinator._last_executed_action == "export"
+
+
+@pytest.mark.parametrize("pending_forecast", [False, True])
+def test_cached_export_commitment_uses_the_adopted_slot_grid(
+    opt_module, monkeypatch, pending_forecast,
+):
+    battery = _FakeBattery()
+    coordinator = _execution_coordinator(opt_module, battery, soc=0.90)
+    coordinator._enabled = True
+    coordinator.battery_system = "fronius_reserva"
+    coordinator._optimizer = SimpleNamespace(efficiency=0.92)
+    coordinator._config.battery_capacity_wh = 38_600
+    coordinator._config.max_discharge_w = 8_000
+    start = datetime(2026, 8, 6, 7, 55, tzinfo=timezone.utc)
+    boundary = start + timedelta(minutes=5)
+    now = start
+    monkeypatch.setattr(opt_module.dt_util, "now", lambda: now)
+    monkeypatch.setattr(opt_module.dt_util, "utcnow", lambda: now)
+    initial = SimpleNamespace(action="export", power_w=8000, timestamp=start, soc=0.88)
+    after_window = SimpleNamespace(action="self_consumption", power_w=0, timestamp=boundary, soc=0.88)
+    coordinator._last_price_timestamps = [start, boundary]
+    coordinator._last_battery_export_allowed_slots = [True, True]
+    coordinator._last_priority_export_slots = [True, True]
+    next_export = SimpleNamespace(action="export", power_w=8000, timestamp=boundary, soc=0.86)
+    coordinator._current_schedule = SimpleNamespace(actions=[initial, next_export])
+
+    async def run():
+        nonlocal now
+        await coordinator._execute_optimizer_action(initial)
+        assert coordinator._optimizer_force_state["active"]
+        assert battery.force_discharge_calls == [(10, 8000, False, None)]
+        coordinator._current_schedule = SimpleNamespace(actions=[initial, after_window])
+        coordinator._last_battery_export_allowed_slots = [True, False]
+        coordinator._last_priority_export_slots = [True, False]
+        now = boundary
+        if pending_forecast:
+            coordinator._execute_lock = asyncio.Lock()
+            coordinator._optimization_lock = asyncio.Lock()
+            entered = asyncio.Event()
+            original = coordinator._effective_runtime_action
+
+            def effective_runtime_action(*args):
+                entered.set()
+                return original(*args)
+
+            monkeypatch.setattr(coordinator, "_effective_runtime_action", effective_runtime_action)
+            async with coordinator._execute_lock:
+                task = asyncio.create_task(coordinator._execute_cached_current_action_if_changed())
+                await asyncio.wait_for(entered.wait(), timeout=1)
+                # Replan starts after the cached action has passed the check.
+                await coordinator._optimization_lock.acquire()
+                coordinator._pending_price_timestamps = [boundary, boundary + timedelta(minutes=5)]
+            try:
+                await task
+            finally:
+                coordinator._optimization_lock.release()
+        else:
+            await coordinator._execute_cached_current_action_if_changed()
+        assert not coordinator._optimizer_force_state["active"]
+        assert battery.restore_normal_calls == 1
+
+    asyncio.run(run())
+
+
+def test_failed_site_replan_does_not_replace_adopted_export_permissions(opt_module, monkeypatch):
+    """A rejected site revision cannot change adopted export or EV display data."""
+    from unittest.mock import AsyncMock
+
+    now = datetime(2026, 8, 6, 8, tzinfo=timezone.utc)
+    monkeypatch.setattr(opt_module.dt_util, "now", lambda: now)
+    monkeypatch.setattr(opt_module.dt_util, "utcnow", lambda: now)
+
+    async def run():
+        coordinator = opt_module.OptimizationCoordinator(
+            SimpleNamespace(data={}), "entry-1", "sigenergy", None,
+        )
+        coordinator._enabled = True
+        coordinator._optimizer = SimpleNamespace(
+            update_config=lambda **_: None, apply_resolved_parameters=lambda _: None,
+        )
+        coordinator._battery_specs_source = "configured"
+        coordinator._energy_telemetry_ready = lambda: True
+        coordinator._observe_battery_efficiency = lambda **_: None
+        coordinator._schedule_battery_efficiency_learning_save = lambda: None
+        coordinator._track_actual_cost = lambda **_: None
+        coordinator._reconcile_battery_provenance_from_telemetry = lambda **_: None
+        coordinator._get_price_forecast = AsyncMock(return_value=([0.3, 0.3], [0.1, 0.1]))
+        coordinator._get_solar_forecast = AsyncMock(return_value=[])
+        coordinator.config_entry = SimpleNamespace(entry_id="entry-1")
+        coordinator.hass.config = SimpleNamespace(time_zone="UTC")
+        coordinator._get_load_forecast = AsyncMock(return_value=[1000.0, 1000.0])
+        coordinator._get_battery_state = AsyncMock(return_value=(0.8, 10000))
+        coordinator._build_price_level_projection = AsyncMock(return_value=SimpleNamespace(
+            expected_w=[0, 0],
+            with_suppressed_expected=lambda **_: SimpleNamespace(
+                conditional_cap_w=[0, 0], windows=(), warnings=(),
+            ),
+        ))
+        coordinator._get_planned_ev_load_forecast = lambda _: [3200.0, 0.0]
+        coordinator._last_price_timestamps = [now, now + timedelta(minutes=5)]
+        adopted_ev_display = {
+            "_last_grid_export_limits_w": [5000.0, 4000.0],
+            "_last_planned_ev_load_forecast_w": [0.0, 7200.0],
+            "_last_effective_ev_load_forecast_w": [0.0, 7200.0],
+            "_last_ev_optimizer_policy": {"car": {"current": {"max_power_kw": 0}}},
+            "_last_smart_schedule_ev_load_w": [0.0, 7200.0],
+            "_last_price_level_expected_ev_load_w": [0.0, 0.0],
+            "_last_price_level_projection": {"effective_source": "internal"},
+        }
+        for field, value in adopted_ev_display.items():
+            setattr(coordinator, field, value)
+        coordinator._last_battery_export_allowed_slots = [True, True]
+        coordinator._last_priority_export_slots = [True, False]
+        coordinator._last_profit_max_solar_export_slots = [False, True]
+        action = SimpleNamespace(action="self_consumption", timestamp=now)
+        adopted = SimpleNamespace(actions=[action])
+        coordinator._current_schedule = adopted
+        active_force = {"active": True, "type": "discharge", "scope": "optimizer",
+                        "started_at": now - timedelta(minutes=5)}
+        assert coordinator._optimizer_force_discharge_commitment_remaining(active_force, action) is not None
+        during_failure = {}
+
+        def fail_after_candidate_permissions(_):
+            during_failure.update({field: getattr(coordinator, field) for field in adopted_ev_display})
+            raise RuntimeError("simulated failed replan")
+
+        coordinator._spread_export_prices_for_run = fail_after_candidate_permissions
+        assert not await coordinator._run_optimization()
+        assert during_failure == adopted_ev_display
+        assert {field: getattr(coordinator, field) for field in adopted_ev_display} == adopted_ev_display
+        assert coordinator._current_schedule is adopted
+        assert coordinator._optimizer_force_discharge_commitment_remaining(active_force, action) is not None
+        assert coordinator._last_profit_max_solar_export_slots == [False, True]
+
+    asyncio.run(run())
 
 
 def test_optimizer_owned_priority_export_releases_when_fresh_gate_closes(opt_module):

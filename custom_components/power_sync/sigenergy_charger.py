@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
 import logging
 from typing import Optional
@@ -308,6 +309,7 @@ class SigenergyEVChargerController:
         self.slave_id = int(slave_id)
         self.charger_type = str(charger_type or SIGENERGY_CHARGER_EVAC).lower()
         self._client: Optional[AsyncModbusTcpClient] = None
+        self._shared_write_authorized: Callable[[], bool] | None = None
         self._connected = False
         self._lock = asyncio.Lock()
 

@@ -121,6 +121,26 @@ def _reviewed_maintenance_diff_is_allowlisted(actual: str, path: Path) -> bool:
     return hashlib.sha256(diff.encode("utf-8")).hexdigest() == _REVIEWED_MAINTENANCE_DELTAS[path]
 
 
+# Keep the previous maintenance and historical EV checkpoints independently
+# verifiable. This layer admits only the reviewed unified-EV delta from them.
+_UNIFIED_EV_BASE = "e0658783bbe636d5f480fc2779057a52d0958675"
+_UNIFIED_EV_DELTAS = {
+    BATTERY_OPTIMIZER: "ae4ab9b1f1e1d2f030ab45c74e13dacaac5b8185ae84f7802cd7ae108dfd7730",
+    COORDINATOR: "a20f16d1967ec456cddc7432d8d4288882b2e62cf7c2149d38255b45b51a3704",
+    OPTIMIZATION / "ev_load_plan.py": "f87337cfc2ac50d88a2ea37a245ec477ff3d2e70a20172f1722c6309ed576629",
+    OPTIMIZATION / "price_level_projection.py": "8cbef8a2f9f2cb61a1daef2de9df42fb433da4fbf01bc04f966e218cba87986d",
+}
+
+
+def _unified_ev_diff_is_allowlisted(actual: str, path: Path) -> bool:
+    previous = _git_show(_UNIFIED_EV_BASE, path)
+    diff = "\n".join(difflib.unified_diff(
+        previous.splitlines(), actual.splitlines(), fromfile="pre_unified_ev_" + path.name,
+        tofile="unified_ev_" + path.name, lineterm="",
+    ))
+    return hashlib.sha256(diff.encode("utf-8")).hexdigest() == _UNIFIED_EV_DELTAS[path]
+
+
 def _expected_battery_optimizer_source() -> str:
     """Return the immutable baseline plus this reviewed solar-only hunk."""
     baseline = _git_show(BASELINE_COMMIT, BATTERY_OPTIMIZER)
@@ -968,7 +988,8 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
             assert _historical_ev_diff_is_allowlisted(_git_show(_SOLAR_HOLD_PREDECESSOR, COORDINATOR), COORDINATOR)
             assert _solar_hold_diff_is_allowlisted(_git_show(_REVIEWED_CYCLE_BASE, COORDINATOR), COORDINATOR)
             assert _reviewed_cycle_diff_is_allowlisted(_git_show(_REVIEWED_MAINTENANCE_BASE, COORDINATOR), COORDINATOR)
-            assert _reviewed_maintenance_diff_is_allowlisted(actual, COORDINATOR)
+            assert _reviewed_maintenance_diff_is_allowlisted(_git_show(_UNIFIED_EV_BASE, COORDINATOR), COORDINATOR)
+            assert _unified_ev_diff_is_allowlisted(actual, COORDINATOR)
         elif relative_path == BATTERY_OPTIMIZER:
             # Preserve proof that e3c17217 itself contains only the earlier,
             # reviewed solar-refill and reachable-deadline changes before
@@ -1010,14 +1031,19 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
             assert _historical_ev_diff_is_allowlisted(_git_show(_SOLAR_HOLD_PREDECESSOR, BATTERY_OPTIMIZER), BATTERY_OPTIMIZER)
             assert _solar_hold_diff_is_allowlisted(_git_show(_REVIEWED_CYCLE_BASE, BATTERY_OPTIMIZER), BATTERY_OPTIMIZER)
             assert _reviewed_cycle_diff_is_allowlisted(_git_show(_REVIEWED_MAINTENANCE_BASE, BATTERY_OPTIMIZER), BATTERY_OPTIMIZER)
-            assert _reviewed_maintenance_diff_is_allowlisted(actual, BATTERY_OPTIMIZER)
+            assert _reviewed_maintenance_diff_is_allowlisted(_git_show(_UNIFIED_EV_BASE, BATTERY_OPTIMIZER), BATTERY_OPTIMIZER)
+            assert _unified_ev_diff_is_allowlisted(actual, BATTERY_OPTIMIZER)
         elif relative_path == OPTIMIZATION / "battery_efficiency.py":
             assert _git_show(_REVIEWED_CYCLE_BASE, relative_path) == expected
             assert _reviewed_cycle_diff_is_allowlisted(_git_show(_REVIEWED_MAINTENANCE_BASE, relative_path), relative_path)
             assert _reviewed_maintenance_diff_is_allowlisted(actual, relative_path)
         elif relative_path in _HISTORICAL_EV_DELTAS:
             assert _git_show(_HISTORICAL_EV_PREDECESSOR, relative_path) == expected
-            assert _historical_ev_diff_is_allowlisted(actual, relative_path)
+            if relative_path in _UNIFIED_EV_DELTAS:
+                assert _historical_ev_diff_is_allowlisted(_git_show(_UNIFIED_EV_BASE, relative_path), relative_path)
+                assert _unified_ev_diff_is_allowlisted(actual, relative_path)
+            else:
+                assert _historical_ev_diff_is_allowlisted(actual, relative_path)
         elif relative_path == OPTIMIZATION / "solar_export.py":
             diff = "\n".join(difflib.unified_diff(
                 expected.splitlines(), actual.splitlines(),
@@ -1038,7 +1064,7 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
 
 
 def test_stepped_soc_allowlist_rejects_unreviewed_change():
-    actual = (ROOT / COORDINATOR).read_text(encoding="utf-8")
+    actual = _git_show(_UNIFIED_EV_BASE, COORDINATOR)
     predecessor = _git_show(_IDLE_SOC_SOURCE, COORDINATOR)
     assert _stepped_soc_diff_is_allowlisted(predecessor)
     assert not _stepped_soc_diff_is_allowlisted(predecessor + "\n# unreviewed change\n")
@@ -1086,13 +1112,20 @@ def test_stepped_soc_allowlist_rejects_unreviewed_change():
         published = _git_show(_REVIEWED_MAINTENANCE_BASE, path)
         assert _reviewed_cycle_diff_is_allowlisted(published, path)
         assert not _reviewed_cycle_diff_is_allowlisted(published + "\n# unreviewed change\n", path)
-        source = (ROOT / path).read_text(encoding="utf-8")
+        source = _git_show(_UNIFIED_EV_BASE, path) if path in _UNIFIED_EV_DELTAS else (ROOT / path).read_text(encoding="utf-8")
         assert _reviewed_maintenance_diff_is_allowlisted(source, path)
         assert not _reviewed_maintenance_diff_is_allowlisted(source + "\n# unreviewed change\n", path)
     for path in (OPTIMIZATION / "ev_load_plan.py", OPTIMIZATION / "price_level_projection.py"):
-        source = (ROOT / path).read_text(encoding="utf-8")
+        source = _git_show(_UNIFIED_EV_BASE, path)
         assert _historical_ev_diff_is_allowlisted(source, path)
         assert not _historical_ev_diff_is_allowlisted(source + "\n# unreviewed change\n", path)
+
+
+def test_unified_ev_allowlist_rejects_unreviewed_changes():
+    for path in _UNIFIED_EV_DELTAS:
+        source = (ROOT / path).read_text(encoding="utf-8")
+        assert _unified_ev_diff_is_allowlisted(source, path)
+        assert not _unified_ev_diff_is_allowlisted(source + "\n# unreviewed change\n", path)
 
 
 def test_amber_optimizer_allowlist_rejects_an_unreviewed_coordinator_change():

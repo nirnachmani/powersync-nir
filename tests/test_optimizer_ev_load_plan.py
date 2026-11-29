@@ -27,6 +27,22 @@ SPEC.loader.exec_module(ev_load_plan)
 EVChargePlan = ev_load_plan.EVChargePlan
 
 
+@pytest.mark.parametrize('shape', ['linear', 'logarithmic'])
+def test_declining_opportunistic_value_uses_independent_cutoff_values(shape):
+    curve = ev_load_plan.EVOpportunisticValue(
+        shape=shape, below_cutoff_cents=100, cutoff_soc_percent=50,
+        decline_start_cents=35, full_soc_cents=20,
+    )
+    bands = curve.bands(capacity_kwh=80, starting_soc_percent=45, target_soc_percent=53)
+    assert curve.cents_per_ac_kwh(49.99) == 100
+    assert curve.cents_per_ac_kwh(50) == 35
+    assert curve.cents_per_ac_kwh(100) == 20
+    assert bands[0] == pytest.approx((4.0, 1.0))
+    assert bands[1][1] < 0.35
+    assert sum(size for size, _ in bands) == pytest.approx(6.4)
+    assert curve.bands(capacity_kwh=80, starting_soc_percent=53, target_soc_percent=53) == ()
+
+
 def _plan(**overrides):
     kwargs = {
         "vehicle_id": "car",

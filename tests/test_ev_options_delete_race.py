@@ -34,6 +34,7 @@ def test_options_price_replan_cannot_revive_deleted_profile(monkeypatch):
             async def _regenerate_plan(self, *args):
                 entered.set()
                 await release.wait()
+            def request_shared_smart_replan(self, profile): pass
         profiles, settings, executor = Profiles(), Settings(), Executor()
         hass = _Hass([], config_entries=[], entry_data={'automation_store': profiles, 'store': settings, 'auto_schedule_executor': executor})
         monkeypatch.setattr(planner, 'get_auto_schedule_executor', lambda: executor)

@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+import textwrap
 import types
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -518,6 +520,126 @@ def test_sigenergy_shared_ev_spread_retains_physical_import_headroom(opt_module)
     assert sum(a.battery_charge_w for a in result.actions) == pytest.approx(23300, abs=.1)
     for action in result.actions:
         assert action.battery_charge_w + action.ev_charge_w + 500 <= 16100 + .1
+
+
+@pytest.mark.parametrize("overlay", ["spread_import", "spread_export", "bridge", "off_grid"])
+def test_schedule_preparation_preserves_a_solved_ev(
+    opt_module, monkeypatch, overlay,
+):
+    from test_optimizer_ev_cooptimization import optimizer_module
+    from test_run_optimization_atomicity import (
+        _run_optimization_source,
+        _schedule_preparation_source,
+    )
+
+    solver_fixture = getattr(optimizer_module, "__wrapped__")()
+    solver = next(solver_fixture)
+    try:
+        coordinator = _coordinator(opt_module, "amber")
+        spread_import = overlay == "spread_import"
+        spread_export = overlay == "spread_export"
+        bridge = overlay == "bridge"
+        off_grid = overlay == "off_grid"
+        coordinator.battery_system = "tesla" if off_grid else "sigenergy"
+        coordinator._config.spread_import_enabled = spread_import
+        coordinator._config.spread_export_enabled = spread_export
+        if off_grid:
+            const = sys.modules["power_sync.const"]
+            coordinator._entry.data.update({
+                "battery_system": "tesla",
+                const.CONF_POWERWALL_LOCAL_PAIRED: True,
+                const.CONF_POWERWALL_OFFGRID_AS_CURTAILMENT: True,
+            })
+        coordinator._config.battery_capacity_wh = 10_000
+        coordinator._config.max_charge_w = 5_000
+        coordinator._config.max_grid_import_w = 10_000
+        coordinator._config.max_discharge_w = 10_000 if spread_export or bridge else 0
+        coordinator._last_zerocharge_bonus_prices = None
+        coordinator._last_zerocharge_bonus_cap_kwh = None
+        monkeypatch.setattr(opt_module, "ScheduleAction", solver.ScheduleAction)
+        monkeypatch.setattr(opt_module, "OptimizationSchedule", solver.OptimizationSchedule)
+        optimizer = coordinator._optimizer = solver.BatteryOptimizer(
+            capacity_wh=10_000, max_charge_w=5_000,
+            max_discharge_w=coordinator._config.max_discharge_w,
+            max_grid_import_w=10_000, backup_reserve=.05,
+            interval_minutes=5, horizon_hours=48,
+        )
+        n = 576
+        soc = {"spread_import": .58, "spread_export": .601, "bridge": .95, "off_grid": 1.}[overlay]
+        floor = .60
+        buy, zeros, masks = [.05] * n, [0.] * n, [False] * n
+        sell_rate = {"spread_import": 0., "spread_export": .41, "bridge": .21, "off_grid": -.1}[overlay]
+        priced_slots = 3 if bridge else 8
+        sell = [sell_rate] * priced_slots + zeros[priced_slots:]
+        export_allowed = [spread_export or bridge] * priced_slots + masks[priced_slots:]
+        ev_slot = 4 if off_grid else 1
+        if bridge:
+            export_allowed[ev_slot] = False
+        vehicle = "shared_ev_profile_a"
+        anchor = datetime(2026, 8, 19, tzinfo=timezone.utc)
+        result = optimizer.optimize(
+            import_prices=buy, export_prices=sell, solar_forecast=zeros,
+            load_forecast=zeros, current_soc=soc, allow_grid_charge=spread_import,
+            allow_battery_export=export_allowed,
+            prevent_simultaneous_grid_flow=True,
+            schedule_timestamps=[anchor + timedelta(minutes=5*i) for i in range(n)],
+            ev_plan=solver.EVChargePlan(
+                vehicle_id=vehicle,
+                max_power_kw=(0.,) * ev_slot + (4.,) + (0.,) * (n - ev_slot - 1),
+                energy_needed_kwh=0., optional_capacity_kwh=4./12,
+                optional_value_per_ac_kwh=.35, charge_efficiency=1., min_power_kw=1.4,
+                allow_grid=(not bridge,) * n, allow_battery=(bridge,) * n,
+                min_start_soc=(floor,) * n, battery_floor_soc=(floor,) * n,
+                stop_at_battery_floor=(True,) * n,
+            ),
+        )
+        assert result.feasible and not result.degraded and result.solver_used == "highs"
+        assert result.schedule.actions[0].soc >= floor
+        assert result.ev_charge_by_vehicle_w[vehicle][ev_slot] == pytest.approx(4000)
+        if bridge:
+            assert [action.action for action in result.schedule.actions[:3]] == [
+                "export", "self_consumption", "export",
+            ]
+        source = "battery" if bridge else "grid"
+        expected_grid_w = 0 if bridge else 4000
+        assert result.ev_source_by_vehicle_w[vehicle][source][ev_slot] == pytest.approx(4000)
+        assert result.grid_import_w[ev_slot] == pytest.approx(expected_grid_w)
+
+        # Both normal and reserve-rerun publication call this exact helper.
+        namespace: dict[str, Any] = dict(vars(opt_module), self=coordinator, soc=soc,
+            import_prices=buy, export_prices=sell, solar_forecast=zeros, load_forecast=zeros,
+            spread_import_blocked=masks, battery_charge_blocked=masks,
+            battery_export_allowed=export_allowed, priority_export_slots=masks,
+            spread_export_prices=sell, cost_neutral_export_prices=sell,
+            manual_control_projection=None, cost_neutral_cap=None, cost_neutral_slots=None,
+            cost_neutral_forecast_import_cost=0., cost_neutral_fixed_cost_allowance=0.,
+            cost_neutral_plan=None)
+        exec(textwrap.dedent(_schedule_preparation_source(_run_optimization_source())), namespace)
+        final, _ = namespace["_prepare_schedule"](result, .05)
+
+        actions = final.schedule.actions
+        if spread_import:
+            assert actions[0].soc >= floor
+            assert actions[0].action == "charge"
+        elif spread_export:
+            assert actions[0].soc >= floor
+            assert actions[ev_slot].action not in {"export", "discharge"}
+            assert any(a.action == "export" for a in actions[ev_slot + 1:8])
+        elif bridge:
+            assert [action.action for action in actions[:3]] == [
+                "export", "self_consumption", "export",
+            ]
+        else:
+            assert actions[0].action == "off_grid"
+            assert actions[ev_slot - 1].action == "self_consumption"
+            assert actions[ev_slot].action == "self_consumption"
+            assert actions[ev_slot + 1].action == "off_grid"
+        assert actions[ev_slot].ev_charge_w == pytest.approx(4000)
+        assert final.grid_import_w[ev_slot] == pytest.approx(expected_grid_w)
+        assert final.ev_source_by_vehicle_w[vehicle][source][ev_slot] == pytest.approx(4000)
+        assert not any(masks)  # Do not leak EV boundaries into other rerun inputs.
+    finally:
+        solver_fixture.close()
 
 
 @pytest.mark.parametrize("import_limit", [None, 14900])

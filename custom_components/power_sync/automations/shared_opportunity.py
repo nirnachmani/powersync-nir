@@ -10,6 +10,29 @@ import math
 from uuid import uuid4
 
 
+def opportunity_is_in_first_slot(timestamps, *, now, decided_at):
+    """Require the observation and its use to fall in the same solved slot."""
+    try:
+        start, end = timestamps[:2]
+        if any(value.utcoffset() is None for value in (start, end, now, decided_at)):
+            return False
+        # Compare instants: local datetime ordering can fold at DST rollover.
+        lower, upper = start.timestamp(), end.timestamp()
+        return lower <= now.timestamp() < upper and lower <= decided_at.timestamp() < upper
+    except (AttributeError, TypeError, ValueError, OverflowError, OSError):
+        return False
+
+
+def opportunity_is_recent(now, decided_at, *, skew_seconds: float = 0.0) -> bool:
+    """Check elapsed time, not the difference between local clock readings."""
+    try:
+        if now.utcoffset() is None or decided_at.utcoffset() is None:
+            return False
+        return -skew_seconds <= now.timestamp() - decided_at.timestamp() <= 90
+    except (AttributeError, TypeError, ValueError, OverflowError, OSError):
+        return False
+
+
 def update_opportunity_request(entry: dict, facts: dict, now):
     """Publish a fresh, identity-bound decision; return (request, changed).
 
@@ -19,7 +42,13 @@ def update_opportunity_request(entry: dict, facts: dict, now):
     """
     old = entry.get('_shared_opportunity_request')
     try:
-        fresh = isinstance(old, dict) and 0 <= (now - old['decided_at']).total_seconds() <= 90
+        fresh = isinstance(old, dict) and opportunity_is_recent(now, old.get('decided_at'))
+        interval = getattr(getattr(entry.get('optimization_coordinator'), '_config', None),
+                           'interval_minutes', None)
+        if isinstance(old, dict) and fresh and type(interval) is int and interval > 0:
+            start = now.replace(minute=(now.minute // interval) * interval, second=0, microsecond=0)
+            # Identical live facts in a new interval still need a new solve.
+            fresh = old['decided_at'].timestamp() >= start.timestamp()
     except (KeyError, TypeError, ValueError, OverflowError):
         fresh = False
     previous = {key: value for key, value in old.items()
@@ -35,6 +64,21 @@ def update_opportunity_request(entry: dict, facts: dict, now):
 def withdraw_opportunity_request(entry: dict) -> bool:
     """Invalidate the exact request and any result previously bound to it."""
     return entry.pop('_shared_opportunity_request', None) is not None
+
+
+def shared_arbitration_request_matches(request, *, now, profile, selection_changed, price, stored):
+    """Validate the existing arbitration episode against current live facts."""
+    if not isinstance(request, dict) or not request.get('solar_arbitrated'):
+        return False
+    try:
+        return (profile is not None and request.get('profile') == profile
+                and selection_changed is not None and request.get('selection_changed') == selection_changed
+                and opportunity_is_recent(now, request.get('decided_at'))
+                and price is not None and float(price) == request.get('price_cents')
+                and request.get('solar_config') == (stored.get('solar_surplus_config') or {})
+                and request.get('price_config') == (stored.get('price_level_charging') or {}))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
 
 
 @dataclass

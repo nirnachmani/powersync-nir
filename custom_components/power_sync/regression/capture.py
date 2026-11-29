@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from functools import wraps
 from inspect import signature
+import math
 import re
 import time
 from threading import RLock
@@ -124,6 +125,8 @@ class CaptureRecorder:
             self.dropped += 1
         self.active = {"generation": self.generation, "attempts": [], "stages": [],
                        "complete": True, "bytes": 0, "outstanding": 0}
+        if self.local_diagnostics:
+            self.active["aliases"] = {}
         if len(self.cycles) >= self.max_cycles or self._retained_bytes >= self.max_bytes:
             self._drop()
 
@@ -164,6 +167,8 @@ class CaptureRecorder:
                 raise ContractError("unsupported_signature")
             provided = [name for name in provided if name in INPUT_FIELDS]
             codec = Codec()
+            if self.local_diagnostics:
+                codec.aliases.update(cycle["aliases"])
             inputs = {}
             for key in INPUT_FIELDS:
                 if key not in arguments:
@@ -238,23 +243,35 @@ class CaptureRecorder:
                 body["coverage"]["unsupported_inputs"] = ticket["unsupported_inputs"]
             cycle["attempts"].append(body)
             cycle["bytes"] += codec.bytes
+            if self.local_diagnostics:
+                cycle["aliases"].update(codec.aliases)
         finally:
             if ticket is not None:
                 self.pending.pop(id(ticket),None)
             self.capture_seconds += time.monotonic() - start
 
     @expendable
-    def record_stage(self, stage, schedule):
+    def record_stage(self, stage, schedule, *, result=None):
         if self.active is None or not self.active["complete"]:
             return
         if stage not in ("committed", "post_solve"):
             raise ContractError("unsupported_stage")
         codec = Codec()
         rows = schedule_snapshot(schedule, codec)
+        record = {"stage": stage, "schedule": rows}
+        if self.local_diagnostics and stage == "committed" and result is not None:
+            codec.aliases.update(self.active["aliases"])
+            try:
+                outcome = _committed_ev_outcome(result, codec)
+                if outcome is not None:
+                    record["ev_outcome"] = outcome
+            except (ContractError, TypeError, ValueError, OverflowError, AttributeError) as error:
+                self._note_error(_safe_error_reason(error))
+                record["ev_outcome"] = {"complete": False}
         if self._retained_bytes + self.active["bytes"] + codec.bytes > self.max_bytes:
             self._drop()
             return
-        self.active["stages"].append({"stage": stage, "schedule": rows})
+        self.active["stages"].append(record)
         self.active["bytes"] += codec.bytes
 
     @expendable
@@ -269,6 +286,7 @@ class CaptureRecorder:
             if cycle["complete"]:
                 self.dropped += 1
             return
+        cycle.pop("aliases", None)
         self.cycles.append(cycle)
         self._retained_bytes += cycle["bytes"]
 
@@ -289,6 +307,58 @@ class CaptureRecorder:
         import json
         return json.loads(canonical({"schema_version": VERSION, "cycles": cycles,
             **counters}))
+
+
+def _committed_ev_outcome(result, codec):
+    """Encode reconciled first-slot power and separately label solver predictions."""
+    plans = getattr(result, "ev_charge_by_vehicle_w", None) or {}
+    stats = getattr(result, "lp_stats", None) or {}
+    shortfalls = stats.get("ev_smart_shortfalls_kwh") or ()
+    if not plans and not shortfalls:
+        return None
+    complete = True
+
+    def number(value):
+        nonlocal complete
+        if value is not None and (type(value) not in (int, float) or not math.isfinite(value)):
+            complete = False
+            value = None
+        return codec.encode(value)
+
+    sources = getattr(result, "ev_source_by_vehicle_w", None) or {}
+    deadlines = getattr(result, "ev_solver_deadlines", None) or {}
+    modes = stats.get("ev_current_economic_mode") or {}
+    verified_zero = set(stats.get("ev_joint_economic_zero_vehicles") or ())
+    paired = set(stats.get("ev_joint_economic_vehicles") or ())
+    by_vehicle = {}
+    for vehicle_id, power in plans.items():
+        mode = modes.get(vehicle_id)
+        by_vehicle[codec.alias(vehicle_id)] = {
+            "first_slot_w": number(power[0] if len(power) else None),
+            "first_slot_source_w": {
+                key: number(series[0] if len(series) else None)
+                for key, series in (sources.get(vehicle_id) or {}).items()
+                if key in ("solar", "battery", "grid")
+            },
+            "solver_first_slot_economic_outcome": (
+                mode if mode in ("solar", "price") else
+                "verified_zero" if vehicle_id in verified_zero else
+                "unverified" if vehicle_id in paired else None
+            ),
+            "solver_smart_deadlines": [
+                {"through_slot_index": number(slot),
+                 "required_stored_kwh": number(required),
+                 "shortfall_stored_kwh": number(shortfall)}
+                for slot, required, shortfall in deadlines.get(vehicle_id, ())
+            ],
+        }
+    return {
+        "by_vehicle": by_vehicle,
+        "solver_smart_shortfall_kwh_by_stage": [number(value) for value in shortfalls],
+        "feasible": bool(result.feasible),
+        "degraded": bool(result.degraded),
+        "complete": complete,
+    }
 
 
 def capture_attempt(function):

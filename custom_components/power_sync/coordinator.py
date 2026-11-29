@@ -8,7 +8,7 @@ import logging
 import math
 import re
 import time
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 import asyncio
 
 import aiohttp
@@ -5904,6 +5904,24 @@ class SigenergyEnergyCoordinator(DataUpdateCoordinator):
         finally:
             await controller.disconnect()
 
+    async def _async_read_boost_evac_state(self):
+        """Pair the configured physical EVAC meter with this native plant poll."""
+        from .automations.actions import _evac_battery_boost_cutoff
+        from .automations.shared_loadpoint import PROFILE_A_ID, canonical_shared_loadpoint_id
+
+        entry = self.hass.config_entries.async_get_entry(self._entry_id)
+        if (entry is None or _evac_battery_boost_cutoff(entry) is None
+                or canonical_shared_loadpoint_id(entry, PROFILE_A_ID) != "sigenergy_charger"):
+            return None
+        from . import _read_sigenergy_charger_state_for_entry
+
+        try:
+            return await asyncio.wait_for(_read_sigenergy_charger_state_for_entry(entry, self.hass), timeout=5)
+        except Exception:
+            # Do not take down site metering when the optional EVAC read fails.
+            _LOGGER.debug("Sigenergy Battery Boost EVAC meter unavailable", exc_info=True)
+            return None
+
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetch data from Sigenergy system via Modbus."""
         if not self._energy_acc._last_update:
@@ -5928,6 +5946,9 @@ class SigenergyEnergyCoordinator(DataUpdateCoordinator):
                         "grid_status": None,
                         "on_off_grid_status": None,
                         "grid_sensor_connected": None,
+                        "evac_power_at_site_sample": None,
+                        "evac_site_observed_at": None,
+                        "evac_plant_observed_at": None,
                     }
                     if getattr(self, "_additional_solar_enabled", False) is True:
                         return self._energy_acc.invalidate_site_solar(previous)
@@ -5947,6 +5968,18 @@ class SigenergyEnergyCoordinator(DataUpdateCoordinator):
             # So we negate the value to match Tesla convention
             battery_kw_raw = attrs.get("battery_power_kw", 0)
             battery_kw = -battery_kw_raw  # Flip sign to match Tesla convention
+
+            evac_plant_ready = (attrs.get("grid_sensor_connected") is not False
+                                and all(_finite_float(attrs.get(key)) is not None for key in
+                                        ("grid_power_kw", "pv_power_kw", "battery_power_kw", "battery_soc")))
+            evac_state = await self._async_read_boost_evac_state() if evac_plant_ready else None
+            evac_power_kw = None
+            if (evac_state is not None and evac_state.charger_type == "evac"
+                    and evac_state.raw_state in (0x04, 0x05)
+                    and timedelta(0) <= dt_util.utcnow() - battery_observed_at <= timedelta(seconds=15)):
+                power = _finite_float(evac_state.power_kw)
+                if power is not None and power > 0.05:
+                    evac_power_kw = power
 
             evdc_state = await self._async_read_evdc_charger_state()
             evdc_power_kw = (
@@ -6042,6 +6075,9 @@ class SigenergyEnergyCoordinator(DataUpdateCoordinator):
                 "site_load_power": max(0.0, raw_load_kw) if raw_load_kw is not None else None,
                 "ev_power": observed_ev_power_kw,
                 "ev_power_kw": observed_ev_power_kw,
+                "evac_power_at_site_sample": evac_power_kw,
+                "evac_site_observed_at": battery_observed_at if evac_power_kw is not None else None,
+                "evac_plant_observed_at": battery_observed_at if evac_plant_ready else None,
                 "ev_charger_type": evdc_state.charger_type if evdc_state else None,
                 "ev_charger_status": evdc_state.status if evdc_state else None,
                 "ev_charger_connected": evdc_state.is_connected if evdc_state else False,
@@ -6102,9 +6138,20 @@ class SigenergyEnergyCoordinator(DataUpdateCoordinator):
         async with self._controller:
             return await self._controller.set_standby_mode()
 
-    async def set_no_discharge_mode(self) -> bool:
+    async def read_ev_no_discharge_mode(self, *, allow_force_charge: bool = False) -> bool | None:
+        async with self._controller:
+            return await self._controller.read_ev_no_discharge_mode(
+                allow_force_charge=allow_force_charge,
+            )
+
+    async def set_no_discharge_mode(self, *, authorized: Callable[[], bool] | None = None) -> bool:
         """Block Sigenergy battery discharge while still allowing battery charge."""
         async with self._controller:
+            if authorized is not None:
+                async with self._controller._modbus_transaction():
+                    if not authorized() or not await self._controller.set_self_consumption_mode(authorized=authorized):
+                        return False
+                    return await self._controller.set_discharge_rate_limit(0, authorized=authorized)
             mode_ok = await self._controller.set_self_consumption_mode()
             limit_ok = await self._controller.set_discharge_rate_limit(0)
             return bool(mode_ok and limit_ok)

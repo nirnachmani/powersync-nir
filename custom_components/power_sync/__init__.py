@@ -17687,6 +17687,34 @@ class VehicleChargingConfigView(HomeAssistantView):
                 entries and binding_for_entry(entries[0])
                 and vehicle_id in (PROFILE_A_ID, PROFILE_B_ID)
             )
+            if "opportunistic_value" in data:
+                # A value edit is not a general charger-policy edit. Never
+                # touch an external lease or regenerate Smart settings here.
+                if not logical_profile or not existing_config or set(data) != {"vehicle_id", "opportunistic_value"}:
+                    return web.json_response({
+                        "success": False, "error": "Edit the EV value separately on an existing shared EV profile",
+                    }, status=400)
+                from dataclasses import asdict
+                from .optimization.ev_load_plan import EVOpportunisticValue
+
+                try:
+                    curve = EVOpportunisticValue.from_config(data["opportunistic_value"])
+                except ValueError as err:
+                    return web.json_response({"success": False, "error": str(err)}, status=400)
+                saved = {**existing_config, "opportunistic_value": asdict(curve)}
+                updated = [saved if item is existing_config else item for item in vehicle_configs]
+                store._data["vehicle_charging_configs"] = updated
+                try:
+                    await store.async_save()
+                except Exception:
+                    if store._data.get("vehicle_charging_configs") is updated:
+                        store._data["vehicle_charging_configs"] = vehicle_configs
+                    raise
+                entry_data = self._hass.data.get(DOMAIN, {}).get(entries[0].entry_id, {})
+                coordinator = entry_data.get("optimization_coordinator")
+                if coordinator is not None:
+                    coordinator._schedule_settings_reoptimization()
+                return web.json_response({"success": True, "config": saved})
             physical_fields = {}
             if logical_profile:
                 from .automations.shared_loadpoint import (
@@ -20648,20 +20676,27 @@ class AutoScheduleSettingsView(HomeAssistantView):
 
             # Regenerate plan immediately with new settings
             plan_data = None
+            plan_source = "unavailable" if updated_settings.enabled else "disabled"
             try:
                 settings = executor.get_settings(vehicle_id)
                 executor._sync_charger_params_from_vehicle_configs(vehicle_id, settings)
                 state = executor.get_state(vehicle_id)
                 await executor._regenerate_plan(vehicle_id, settings, state)
-                if state.current_plan:
-                    plan_data = state.current_plan.to_dict()
+                effective_plan = executor.get_execution_plan(vehicle_id, state)
+                plan_source = executor.execution_plan_source(
+                    vehicle_id, state, effective_plan, enabled=settings.enabled,
+                )
+                if effective_plan:
+                    plan_data = effective_plan.to_dict()
             except Exception as e:
                 _LOGGER.warning(f"Failed to regenerate plan after settings update: {e}")
+            executor.request_shared_smart_replan(vehicle_id)
 
             return web.json_response({
                 "success": True,
                 "settings": updated_settings.to_dict(),
                 "plan": plan_data,
+                "plan_source": plan_source,
             })
 
         except Exception as e:
@@ -20801,12 +20836,10 @@ class AutoScheduleToggleView(HomeAssistantView):
                 }, status=503)
 
             settings = executor.get_settings(vehicle_id)
-
-            if enabled is not None:
-                settings.enabled = bool(enabled)
-            else:
-                # Toggle
-                settings.enabled = not settings.enabled
+            enabled = bool(enabled) if enabled is not None else not settings.enabled
+            changed = settings.enabled != enabled
+            if changed:
+                settings = executor.update_settings(vehicle_id, {"enabled": enabled})
 
             # Save to storage
             entry_id = self._config_entry.entry_id
@@ -20814,6 +20847,14 @@ class AutoScheduleToggleView(HomeAssistantView):
             if store:
                 await executor.save_settings(store)
 
+            if changed:
+                if settings.enabled and executor._shared_smart_optimizer(settings.vehicle_id) is not None:
+                    try:
+                        executor._sync_charger_params_from_vehicle_configs(vehicle_id, settings)
+                        await executor._regenerate_plan(vehicle_id, settings, executor.get_state(vehicle_id))
+                    except Exception as err:
+                        _LOGGER.warning("Could not regenerate Smart Schedule after enabling %s: %s", vehicle_id, err)
+                executor.request_shared_smart_replan(vehicle_id)
             _LOGGER.info(f"Auto-schedule {'enabled' if settings.enabled else 'disabled'} for {vehicle_id}")
 
             return web.json_response({

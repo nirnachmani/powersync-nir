@@ -596,6 +596,36 @@ def test_shared_solar_preflight_allows_selected_generic_with_fresh_matched_conte
     assert "ev_manual_stop_holds" not in hass.data["power_sync"]["entry-1"]
 
 
+@pytest.mark.parametrize('joint', [True, False])
+def test_solar_high_export_price_is_only_a_gate_without_a_usable_joint_plan(monkeypatch, joint):
+    hass, entry = _shared_solar_preflight_setup()
+    _install_preflight_plug_probe(monkeypatch)
+    selector = hass.states.get('sensor.connected_vehicle')
+    now = datetime(2026, 8, 21, tzinfo=timezone.utc)
+    monkeypatch.setattr(actions.dt_util, 'now', lambda: now, raising=False)
+    selector.last_changed = now
+    profile = 'shared_ev_profile_a'
+    action = object()
+    coordinator = SimpleNamespace(_enabled=True,
+        _joint_opportunistic_profiles={profile} if joint else set(),
+        _current_schedule=SimpleNamespace(last_updated=now, actions=[action]),
+        _last_ev_charge_schedule_updated=now, _last_ev_charge_by_vehicle_w={profile: [0]},
+        _get_current_action=lambda: action)
+    hass.data['power_sync'][entry.entry_id]['optimization_coordinator'] = coordinator
+    monkeypatch.setattr(actions, '_dynamic_ev_full_soc_reason', AsyncMock(return_value=None))
+    monkeypatch.setattr(actions, '_get_tesla_live_status', AsyncMock(return_value={
+        'battery_soc': 100, 'solar_power': 5000, 'grid_power': -4800, 'battery_power': 0,
+    }))
+    monkeypatch.setattr(actions, '_get_current_ev_export_price', lambda *_: 50)
+    monkeypatch.setattr(actions, '_get_observed_ev_power_reading_kw', AsyncMock(return_value=(0, True)))
+    candidate = asyncio.run(actions._evaluate_shared_solar_candidate(hass, entry,
+        {**_generic_params(), 'vehicle_id': 'generic_ev', 'active_logical_vehicle_id': profile}))
+    assert candidate['eligible'] is joint
+    if not joint:
+        assert candidate['reason'] == 'export_price'
+    hass.services.async_call.assert_not_awaited()
+
+
 def test_shared_solar_preflight_allows_selected_evac_with_fresh_matched_context(monkeypatch):
     hass, entry = _shared_solar_preflight_setup(
         charger_type="sigenergy", physical_id="sigenergy_charger"

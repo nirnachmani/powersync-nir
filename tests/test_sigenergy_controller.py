@@ -71,19 +71,27 @@ def test_sigenergy_grid_status_uses_plant_slave_and_preserves_unknown(
     assert set(calls) == {(30009, 1, 247), (30004, 1, 247)}
 
 
-def _sigenergy_grid_coordinator(attrs, previous=None):
+def _sigenergy_grid_coordinator(attrs, previous=None, *, timestamps=None, evac_state=None, hass=None):
+    from datetime import timedelta
+
     source = ast.parse((COMPONENT_ROOT / "coordinator.py").read_text())
     cls = next(n for n in source.body if isinstance(n, ast.ClassDef) and n.name == "SigenergyEnergyCoordinator")
-    method = next(n for n in cls.body if getattr(n, "name", None) == "_async_update_data")
+    methods = [n for n in cls.body if getattr(n, "name", None) in {
+        "_async_update_data", "_async_read_boost_evac_state",
+    }]
     namespace = {
+        "__package__": "power_sync",
+        "asyncio": asyncio,
         "_LOGGER": logging.getLogger(__name__),
         "UpdateFailed": RuntimeError,
-        "dt_util": types.SimpleNamespace(utcnow=lambda: 123),
+        "dt_util": types.SimpleNamespace(utcnow=timestamps or (lambda: 123)),
+        "timedelta": timedelta,
         "_fresh_site_ev_load": lambda *args: (0, True),
         "_get_current_prices": lambda *args: (0, 0),
         "_finite_float": lambda value: float(value) if value is not None else None,
     }
-    exec(compile("from __future__ import annotations\n" + ast.unparse(method), "coordinator.py", "exec"), namespace)
+    exec(compile("from __future__ import annotations\n" + "\n".join(map(ast.unparse, methods)),
+                 "coordinator.py", "exec"), namespace)
 
     async def get_status():
         return types.SimpleNamespace(attributes=attrs, is_curtailed=False)
@@ -91,17 +99,48 @@ def _sigenergy_grid_coordinator(attrs, previous=None):
     async def read_ev():
         return None
 
+    async def read_evac():
+        return evac_state
+
     coordinator = types.SimpleNamespace(
         _controller=types.SimpleNamespace(get_status=get_status),
         _energy_acc=types.SimpleNamespace(_last_update=1, update=lambda *args: None, as_dict=lambda: {}),
         data=previous,
-        hass=types.SimpleNamespace(config_entries=types.SimpleNamespace(async_get_entry=lambda _: None)),
+        hass=hass or types.SimpleNamespace(config_entries=types.SimpleNamespace(async_get_entry=lambda _: None)),
         _entry_id="synthetic-site",
         _rated_charge_power_kw=5,
         _rated_discharge_power_kw=5,
         _async_read_evdc_charger_state=read_ev,
+        _async_read_boost_evac_state=read_evac,
     )
+    if hass is not None:
+        coordinator._async_read_boost_evac_state = types.MethodType(namespace["_async_read_boost_evac_state"], coordinator)
     return coordinator, namespace["_async_update_data"]
+
+
+@pytest.mark.parametrize("outcome", ["paired", "delayed", "fault", "missing_grid", "cached"])
+def test_native_sigenergy_boost_uses_only_a_paired_evac_meter(outcome):
+    from datetime import datetime, timedelta, timezone
+
+    start = datetime(2026, 11, 29, tzinfo=timezone.utc)
+    times = iter([start, start + timedelta(seconds=16 if outcome == "delayed" else 2)])
+    last_poll = start + timedelta(seconds=3)
+    attrs = {"battery_soc": 70, "pv_power_kw": 0, "grid_power_kw": 0,
+             "battery_power_kw": -2}
+    if outcome == "missing_grid":
+        del attrs["grid_power_kw"]
+    prior = None
+    if outcome == "cached":
+        attrs = {}
+        prior = {"evac_power_at_site_sample": 1.44, "evac_site_observed_at": start}
+    meter = types.SimpleNamespace(charger_type="evac", is_connected=True,
+                                  raw_state=6 if outcome == "fault" else 5, power_kw=1.44)
+    native, update = _sigenergy_grid_coordinator(
+        attrs, prior, timestamps=lambda: next(times, last_poll), evac_state=meter,
+    )
+    result = asyncio.run(update(native))
+    assert result.get("evac_power_at_site_sample") == (1.44 if outcome == "paired" else None)
+    assert result.get("evac_site_observed_at") == (start if outcome == "paired" else None)
 
 
 @pytest.mark.parametrize("status", ["Active", "Inactive", None])
@@ -258,6 +297,30 @@ def _stub_force_discharge_reads(controller, *, rated_discharge_w=19200):
 
     controller._read_holding_registers = read_holding
     controller._read_input_registers = read_input
+
+
+@pytest.mark.parametrize('enabled,mode,limit,force_charge,expected', [
+    (1, 2, [0, 0], False, True),
+    (1, 2, [0, 10], False, False),
+    (1, 2, None, False, None),
+    (1, 5, [0, 0], False, None),
+    (1, 4, [0, 10], True, True),
+    (1, 4, [0, 10], False, None),
+])
+def test_ev_preserve_verifies_live_control_registers(sigenergy_module, enabled, mode, limit, force_charge, expected):
+    controller = sigenergy_module.SigenergyController('test-host')
+
+    async def connect():
+        return True
+
+    async def read(address, count=1):
+        return {controller.REG_REMOTE_EMS_ENABLE: [enabled],
+                controller.REG_REMOTE_EMS_CONTROL_MODE: [mode],
+                controller.REG_ESS_MAX_DISCHARGE_LIMIT: limit}[address]
+
+    controller.connect = connect
+    controller._read_holding_registers = read
+    assert asyncio.run(controller.read_ev_no_discharge_mode(allow_force_charge=force_charge)) is expected
 
 
 def test_force_charge_applies_requested_charge_limit_before_mode(sigenergy_module):

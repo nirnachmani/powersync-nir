@@ -6,14 +6,34 @@ command; the live PriceLevelChargingExecutor remains the command authority.
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 import math
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
+
+if TYPE_CHECKING:
+    from .ev_load_plan import EVChargePlan
 
 
 FULL_EV_SOC = 100.0
 CHARGING_EFFICIENCY = 0.9
+
+
+def shared_forecast_settings_snapshot(entry: Any, entry_data: dict) -> dict[str, Any]:
+    """Detach the settings read by a future shared EV forecast from live storage."""
+    stored = getattr(entry_data.get("automation_store"), "_data", {}) or {}
+    options = {**entry.data, **entry.options}
+    return deepcopy({
+        "stored": {key: stored.get(key) for key in (
+            "price_level_charging", "solar_surplus_config", "vehicle_charging_configs",
+        )},
+        "options": {key: value for key, value in options.items()
+                    if key.startswith(("shared_loadpoint_", "generic_charger_",
+                                       "sigenergy_charger_", "sigenergy_evac_"))
+                    or key in ("solar_opportunistic_policy", "price_level_timing",
+                               "demand_allow_grid_charging")},
+    })
 
 
 def manual_force_block_reason(force_state: Any) -> str | None:
@@ -190,6 +210,10 @@ class PriceLevelProjection:
     expected_by_loadpoint: dict[str, tuple[float, ...]]
     windows: tuple[PriceLevelProjectionWindow, ...]
     warnings: tuple[str, ...] = ()
+    joint_price_plans: tuple[EVChargePlan, ...] = ()
+    joint_solar_plans: tuple[EVChargePlan, ...] = ()
+    joint_selector: tuple[str, str, datetime] | None = None
+    shared_forecast_settings: dict[str, Any] | None = field(default=None, repr=False)
 
     @classmethod
     def empty(cls, length: int, warning: str | None = None) -> "PriceLevelProjection":
@@ -228,6 +252,10 @@ class PriceLevelProjection:
             expected_w=tuple(0.0 for _ in self.expected_w),
             expected_by_loadpoint={},
             windows=windows,
+            joint_price_plans=(),
+            joint_solar_plans=(),
+            joint_selector=None,
+            shared_forecast_settings=None,
         )
 
 
@@ -322,6 +350,63 @@ def _expected_snapshot_reason(
                 f"the {home_battery_minimum:g}% minimum"
             )
     return None
+
+
+def opportunistic_headroom_kwh(vehicle: PriceLevelVehicleSnapshot) -> float | None:
+    """Return real stored-energy headroom to full for a connected EV."""
+    if _expected_snapshot_reason(
+        vehicle, home_battery_minimum=0,
+        preserve_home_battery=False, no_grid_import=False,
+    ) is not None:
+        return None
+    soc, capacity, power = vehicle.ev_soc_percent, vehicle.battery_capacity_kwh, vehicle.charger_power_w
+    if (soc is None or not 0 <= soc < FULL_EV_SOC or capacity is None
+            or not math.isfinite(capacity) or power is None or not math.isfinite(power)):
+        return None
+    return capacity * (FULL_EV_SOC - soc) / 100
+
+
+def price_level_joint_envelope(
+    vehicle: PriceLevelVehicleSnapshot,
+    *,
+    prices_cents: Sequence[float | None],
+    demand_blocked: Sequence[bool],
+    recovery_soc: float,
+    recovery_price_cents: float,
+    opportunity_price_cents: float,
+    home_battery_minimum: float,
+) -> tuple[tuple[float, ...], tuple[int, ...], float, float] | None:
+    """Build capability, not a prediction that a recovery purchase will happen."""
+    remaining = opportunistic_headroom_kwh(vehicle)
+    if remaining is None or (home_battery_minimum > 0 and vehicle.home_battery_soc_percent is None):
+        return None
+    soc = vehicle.ev_soc_percent
+    capacity = vehicle.battery_capacity_kwh
+    power = vehicle.charger_power_w
+    if (soc is None or capacity is None or power is None
+            or not 0 <= recovery_soc <= FULL_EV_SOC
+            or not all(math.isfinite(x) for x in (opportunity_price_cents, recovery_price_cents))):
+        return None
+
+    recovery_remaining = capacity * max(0.0, recovery_soc - soc) / 100
+    capability, gates = [], []
+    for index, price in enumerate(prices_cents):
+        if price is not None and not math.isfinite(price):
+            price = None
+        can_recover = (price is not None and recovery_remaining > 0
+                       and price <= recovery_price_cents)
+        can_charge_ordinarily = (price is not None and recovery_soc < FULL_EV_SOC
+                                 and price <= opportunity_price_cents)
+        if (index < len(demand_blocked) and demand_blocked[index]) or not (
+            can_recover or can_charge_ordinarily
+        ):
+            capability.append(0.0)
+            gates.append(0)
+        else:
+            capability.append(power / 1000)
+            gates.append(0 if can_recover == can_charge_ordinarily
+                         or recovery_remaining == 0 else -1 if can_recover else 1)
+    return tuple(capability), tuple(gates), recovery_remaining, remaining
 
 
 def build_price_level_projection(

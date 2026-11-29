@@ -102,6 +102,44 @@ def test_policy_boundaries_match_live_semantics(
     assert decision.mode == mode
 
 
+def test_unknown_soc_can_pass_live_recovery_without_creating_expected_future_load(
+    projection_module,
+):
+    module = projection_module
+    vehicle = _vehicle(module, ev_soc_percent=None)
+    live = module.classify_price_level_policy(
+        ev_soc_percent=vehicle.ev_soc_percent, price_cents=25,
+        recovery_soc=40, recovery_price_cents=30, opportunity_price_cents=10,
+    )
+    projection = _build(module, prices=[25, 10], vehicles=[vehicle])
+    assert live.should_charge and live.trigger == 'recovery'
+    assert projection.expected_w == (0.0, 0.0)
+    assert all(not window.included_in_optimizer for window in projection.windows)
+    assert projection.conditional_cap_w == (7200.0, 7200.0)
+
+
+def test_joint_price_envelope_does_not_simulate_a_fixed_recovery_draw(projection_module):
+    module = projection_module
+    vehicle = _vehicle(module, ev_soc_percent=30.0)
+    settings = dict(recovery_soc=40, recovery_price_cents=30,
+                    opportunity_price_cents=10, home_battery_minimum=20)
+    options = dict(prices_cents=[8, 26, 35, 5], demand_blocked=[False, False, False, True])
+    joint = module.price_level_joint_envelope(vehicle, **settings, **options)
+    assert joint == ((7.2, 7.2, 0.0, 0.0), (0, -1, 0, 0), 6.0, 42.0)
+    assert module.price_level_joint_envelope(
+        _vehicle(module, ev_soc_percent=None), **settings, **options,
+    ) is None
+    assert module.price_level_joint_envelope(
+        _vehicle(module, blocked_by='manual_stop'), **settings, **options,
+    ) is None
+    # A present low home battery doesn't erase later availability. The LP
+    # still enforces the floor on its modeled SoC, and live eligibility gates now.
+    assert module.price_level_joint_envelope(
+        _vehicle(module, ev_soc_percent=30.0, home_battery_soc_percent=10.0),
+        **settings, **options,
+    ) == joint
+
+
 def test_optimizer_force_state_does_not_suppress_price_level_projection(
     projection_module,
 ):

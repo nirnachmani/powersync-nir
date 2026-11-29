@@ -8181,6 +8181,139 @@ def test_deadline_first_command_respects_site_headroom(monkeypatch, charger_type
         assert reservations == [0.0]
 
 
+@pytest.mark.parametrize(
+    "charger_type, initial_solar_w, grid_w, switch_only, source, urgent, expected",
+    [
+        ("generic", 0, 2000, False, "grid_offpeak", False, [8]),
+        ("generic", 3000, 2000, False, "grid_offpeak", False, [16, 8, 16]),
+        ("generic", 0, 1000, False, "grid_offpeak", False, []),
+        ("generic", 0, 2000, True, "grid_offpeak", False, []),
+        ("generic", 0, 2000, False, "grid_free", False, [16]),
+        ("generic", 0, 2000, False, "grid_deadline_fallback", True, [16]),
+        ("sigenergy", 0, 2000, False, "grid_offpeak", False, [8]),
+        ("sigenergy", 3000, 2000, False, "grid_offpeak", False, [16, 8, 16]),
+    ],
+)
+def test_adopted_mixed_smart_rate_caps_paid_import(
+    monkeypatch, charger_type, initial_solar_w, grid_w, switch_only, source, urgent, expected
+):
+    vehicle_id = "generic_ev" if charger_type == "generic" else "sigenergy_charger"
+    hass, entry = _Hass([]), _Entry()
+    action = object()
+    plan = SimpleNamespace(priority="time_critical" if urgent else "balanced")
+    monkeypatch.setattr(actions.dt_util, "now", lambda: datetime.now(timezone.utc))
+    refresh_calls = []
+
+    def refresh():
+        refresh_calls.append(None)
+
+    def adopt(grid_share):
+        updated = actions.dt_util.now()
+        coordinator._current_schedule = SimpleNamespace(last_updated=updated, actions=[action])
+        coordinator._last_ev_charge_schedule_updated = updated
+        coordinator._adopted_smart_handover = {
+            vehicle_id: {"schedule_updated": updated, "plan": plan, "source": source},
+        }
+        coordinator._last_ev_source_by_vehicle_w = {
+            vehicle_id: {"grid": [grid_share], "solar": [4000 - grid_share], "battery": [0]},
+        }
+
+    coordinator = SimpleNamespace(
+        _enabled=True,
+        _get_current_action=lambda: action,
+        _last_ev_charge_by_vehicle_w={vehicle_id: [4000]},
+        _schedule_settings_reoptimization=refresh,
+    )
+    adopt(grid_w)
+    hass.data["power_sync"]["entry-1"]["optimization_coordinator"] = coordinator
+    assert actions._optimizer_planned_ev_charge_kw(hass, entry, vehicle_id) == 4
+    commands = AsyncMock(return_value=True)
+    monkeypatch.setattr(actions, "_set_vehicle_amps", commands)
+    monkeypatch.setattr(actions, "_dynamic_ev_state", {})
+    monkeypatch.setattr(actions, "_clear_ble_dynamic_session_if_unplugged", AsyncMock(return_value=False))
+    initial = {"grid_power": 1000 - initial_solar_w, "solar_power": initial_solar_w,
+               "battery_power": 0, "battery_soc": 50, "ev_power": 0}
+    monkeypatch.setattr(actions, "_get_initial_smart_schedule_live_status", AsyncMock(return_value=initial))
+
+    async def exercise():
+        await actions._action_start_ev_charging_dynamic(hass, entry, {
+            "vehicle_id": vehicle_id, "charger_type": charger_type, "charger_switch_entity": "switch.ev",
+            "sigenergy_charger_type": "evac",
+            "charger_amps_entity": None if switch_only else "number.ev_amps",
+            "dynamic_mode": "battery_target", "owner_mode": "smart_schedule",
+            "_smart_handover_plan_id": id(plan), "_smart_handover_source": source,
+            "max_grid_import_kw": 12, "target_battery_charge_kw": 0,
+            "reserve_battery_charge": not urgent, "min_charge_amps": 6,
+            "max_charge_amps": 16, "voltage": 240, "phases": 1,
+        })
+        if not initial_solar_w:
+            return
+        # Cloud arrives: no replacement of lost solar by paid import.
+        live = AsyncMock(return_value={**initial, "grid_power": 4840, "solar_power": 0, "ev_power": 3840})
+        monkeypatch.setattr(actions, "_get_tesla_live_status", live)
+        await actions._dynamic_ev_update(hass, entry, "entry-1", vehicle_id)
+        # A stale solve or a solve against another action cannot widen the allowance.
+        coordinator._last_ev_charge_schedule_updated = None
+        live.return_value = {**initial, "grid_power": 2920, "solar_power": 0, "ev_power": 1920}
+        await actions._dynamic_ev_update(hass, entry, "entry-1", vehicle_id)
+        assert commands.await_count == 2
+        assert len(refresh_calls) == 1
+        # Simulate a newly adopted all-grid plan after the forecast is refreshed.
+        adopt(4000)
+        await actions._dynamic_ev_update(hass, entry, "entry-1", vehicle_id)
+
+    asyncio.run(exercise())
+    assert [call.args[3] for call in commands.await_args_list] == expected
+
+
+@pytest.mark.parametrize("site_report", [None, {"solar_power": 3000, "grid_power": -2000, "battery_power": 0}])
+def test_mixed_smart_group_does_not_double_spend_solar(monkeypatch, site_report):
+    hass, entry = _Hass([]), _Entry()
+    states = {
+        vin: {
+            "active": True, "current_amps": 16, "params": {
+                "owner_mode": "smart_schedule", "charger_type": "tesla",
+                "voltage": 250, "phases": 1, "min_charge_amps": 6, "max_charge_amps": 16,
+                "target_battery_charge_kw": 0, "_smart_paid_grid_share": (2.0, 2.0, 0.0),
+            },
+        }
+        for vin in ("VIN_A", "VIN_B")
+    }
+    monkeypatch.setattr(actions, "_dynamic_ev_state", {"entry-1": states})
+    monkeypatch.setattr(actions, "_get_tesla_live_status", AsyncMock(return_value=site_report))
+    monkeypatch.setattr(actions, "_release_dynamic_tesla_if_away", AsyncMock(return_value=False))
+    monkeypatch.setattr(actions, "_refresh_dynamic_tesla_charger_capability", AsyncMock(return_value=True))
+    monkeypatch.setattr(actions, "_reconcile_stopped_smart_schedule_tesla", AsyncMock(return_value=False))
+    commands = AsyncMock(return_value=True)
+    monkeypatch.setattr(actions, "_set_vehicle_amps", commands)
+    asyncio.run(actions._update_smart_schedule_battery_target_group(hass, entry, "entry-1", list(states.items())))
+    expected = [] if site_report else [("VIN_A", 8)]
+    expected.append(("VIN_B", 8))
+    assert [call.args[2:4] for call in commands.await_args_list] == expected
+
+
+def test_mixed_smart_credits_metered_battery_without_spending_its_reserve():
+    # 4 kW EV + 1 kW home, covered by 2 kW battery and 3 kW import.
+    site_report = {"solar_power": 0, "grid_power": 3000, "battery_power": 2000,
+                   "ev_power": 6000, "ev_power_at_site_sample": 4000}
+    assert actions._smart_grid_share_live_sources_kw(site_report, 0) == (0, 1)
+    assert actions._smart_grid_share_live_sources_kw(site_report, 1) == (0, 0)
+    assert actions._smart_grid_share_live_sources_kw(site_report, 0, starting=True) == (0, 0)
+
+
+def test_mixed_smart_ha_native_does_not_start_if_rate_write_is_rejected(monkeypatch):
+    hass, entry = _Hass([]), _Entry()
+    set_amps = AsyncMock(return_value=False)
+    start = AsyncMock(return_value=True)
+    monkeypatch.setattr(actions, "_set_ha_native_charging_amps", set_amps)
+    monkeypatch.setattr(actions, "_start_ha_native_charger", start)
+    assert asyncio.run(actions._set_vehicle_amps(hass, entry, "wallbox_ev", 8, {
+        "charger_type": "wallbox", "_enforce_smart_paid_rate": True,
+    })) is False
+    set_amps.assert_awaited_once()
+    start.assert_not_awaited()
+
+
 def test_deadline_battery_reservation_ignores_optimizer_target():
     assert actions._resolve_battery_reservation_kw(
         session_target_kw=0, planned_charge_kw=7, reserve_battery_charge=False,

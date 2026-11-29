@@ -21,7 +21,7 @@ import math
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
-from functools import wraps
+from functools import partial, wraps
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any
@@ -167,7 +167,7 @@ def _fallback_ev_slot_policy(
             else 0.0
         )
         supplied = solar_part + battery_part + grid_part
-        if supplied <= 1e-9:
+        if supplied <= 1e-9 or supplied + 1e-9 < vehicle["min_power_kw"]:
             running[index] = False
             continue
 
@@ -775,6 +775,11 @@ def _solve_lp_highs(
         for name, value in (("output_flag", False), ("log_to_console", False),
                             ("time_limit", float(time_limit))):
             _check_highs_status(h.setOptionValue(name, value))
+        if integers and solve_role in ("smart_deadline", "smart_minimum_excess"):
+            # These objectives are kWh, not dollars. A feasible incumbent
+            # inside the default relative gap need not be the smallest charge.
+            _check_highs_status(h.setOptionValue("mip_abs_gap", 1e-7))
+            _check_highs_status(h.setOptionValue("mip_rel_gap", 0.0))
         benchmark = _SOLVER_BENCHMARK.get()
         if benchmark is not None:
             _check_highs_status(h.setOptionValue("random_seed", benchmark["seed"]))
@@ -962,6 +967,9 @@ class OptimizerResult:
     degraded: bool = False
     # Keep solver-resolved eligibility for the final schedule reconciliation.
     ev_grid_reallocation_allowed: dict[str, list[bool]] = field(default_factory=dict)
+    ev_smart_overlap_slots: dict[str, list[bool]] = field(default_factory=dict)
+    # Solver evidence for the local recorder; not an actuator directive or API stat.
+    ev_solver_deadlines: dict[str, list[tuple[int, float, float]]] = field(default_factory=dict)
 
 
 class BatteryOptimizer:
@@ -2476,6 +2484,7 @@ class BatteryOptimizer:
         cost_neutral_slots: list[bool] | None = None,
         cost_neutral_day_ids: list[str | None] | None = None,
         ev_plan: EVChargePlan | list[EVChargePlan] | None = None,
+        refine_smart_slots: bool = False,
     ) -> list[_LpPeriod]:
         """Aggregate base 5-minute slots into internal LP periods."""
         near_slots = int(LP_NEAR_HORIZON_HOURS * 60 / self.interval_minutes)
@@ -2499,6 +2508,8 @@ class BatteryOptimizer:
             else ([ev_plan] if ev_plan is not None else [])
         )
 
+        ev_plans += [plan.smart_overlap for plan in ev_plans if plan.smart_overlap is not None]
+
         def _ev_signature(slot: int) -> tuple:
             return tuple(
                 (
@@ -2513,7 +2524,13 @@ class BatteryOptimizer:
                     plan.limit_grid_import[slot],
                     plan.allow_min_start_solar_exception[slot],
                     round(plan.solar_battery_reserve_kw[slot], 6),
+                    round(plan.solar_household_buffer_kw[slot], 6),
                     plan.window_source[slot],
+                    bool(plan.opportunistic_slots and plan.opportunistic_slots[slot]),
+                    bool(plan.solar_fallback_slots and plan.solar_fallback_slots[slot]),
+                    bool(plan.smart_optimizer_only_slots and plan.smart_optimizer_only_slots[slot]),
+                    round(plan.smart_solar_preference_per_kwh[slot], 6)
+                    if plan.smart_solar_preference_per_kwh else 0.0,
                 )
                 for plan in ev_plans
             )
@@ -2562,9 +2579,26 @@ class BatteryOptimizer:
             # coarse far-horizon period. Keep every policy transition on an LP
             # boundary; the public schedule remains at the base interval.
             if ev_plans and end > idx + 1:
+                # A Smart completion exception can only be measured in
+                # actual control intervals, not an entire coarse block.
+                if refine_smart_slots and any(
+                    plan.energy_needed_kwh > 1e-6 and plan.min_power_kw > 1e-6
+                    and plan.max_power_kw[idx] > 1e-6
+                    and not (plan.opportunistic_slots and plan.opportunistic_slots[idx])
+                    for plan in ev_plans
+                ):
+                    end = idx + 1
+                if any(idx < len(plan.price_soc_gate) and plan.price_soc_gate[idx]
+                       for plan in ev_plans):
+                    end = idx + 1
+                end = min((slot + 1 for plan in ev_plans if plan.opportunistic_slots
+                           for slot, _ in plan.staged_requirements if idx <= slot < end), default=end)
                 first_ev_signature = _ev_signature(idx)
                 for candidate in range(idx + 1, end):
-                    if _ev_signature(candidate) != first_ev_signature:
+                    if (_ev_signature(candidate) != first_ev_signature or any(
+                        candidate < len(plan.price_soc_gate) and plan.price_soc_gate[candidate]
+                        for plan in ev_plans
+                    )):
                         end = candidate
                         break
 
@@ -3014,6 +3048,8 @@ class BatteryOptimizer:
                 modes[idx] = "export"
             elif action.action == "idle":
                 modes[idx] = "idle"
+            elif action.action == "no_discharge":
+                modes[idx] = "no_discharge"
             else:
                 modes[idx] = "self_use"
                 required_self_use_kw[idx] = max(
@@ -3190,7 +3226,8 @@ class BatteryOptimizer:
             required_self_use_kw: list[float] | None = None
             last_result: OptimizerResult | None = None
             for iteration in range(MODE_PROJECTION_MAX_ITERATIONS):
-                result = self._solve_lp_inner(
+                solve = partial(
+                    self._solve_lp_inner,
                     n, import_prices, export_prices, solar, load, soc_0,
                     cost_function,
                     acquisition_cost_kwh,
@@ -3228,6 +3265,25 @@ class BatteryOptimizer:
                     price_valid_slots=price_valid_slots,
                     negative_import_pv_slots=negative_import_pv_slots,
                 )
+                result = solve()
+                if result.lp_stats.get("ev_smart_completion") == "base_intervals_required":
+                    # Keep the usual resolution unless the strict solve falls
+                    # short. Use the existing per-pass budget for the retry.
+                    remaining = LP_SOLVER_TIME_LIMIT_SECONDS - result.lp_stats["solver_time_s"]
+                    if remaining > 0:
+                        refined = solve(refine_smart_slots=True, solve_time_limit=remaining)
+                        before = result.lp_stats["ev_smart_shortfalls_kwh"]
+                        after = refined.lp_stats.get("ev_smart_shortfalls_kwh", [])
+                        if (refined.solver_used == "highs" and refined.feasible
+                                and len(after) == len(before)
+                                and all(y <= x + 1e-6 for x, y in zip(before, after))
+                                and any(y < x - 1e-6 for x, y in zip(before, after))):
+                            refined.lp_stats["ev_smart_coarse_solver_time_s"] = result.lp_stats["solver_time_s"]
+                            result = refined
+                        else:
+                            result.lp_stats["ev_smart_refinement"] = (
+                                refined.lp_stats.get("ev_smart_completion") or "no_proven_improvement"
+                            )
                 result.lp_stats["mode_iterations"] = iteration + 1
                 if result.solver_used != "highs":
                     if last_result is not None:
@@ -3523,9 +3579,13 @@ class BatteryOptimizer:
         ev_plan: EVChargePlan | None = None,
         price_valid_slots: list[bool] | None = None,
         negative_import_pv_slots: list[bool] | None = None,
+        refine_smart_slots: bool = False,
+        solve_time_limit: float | None = None,
     ) -> OptimizerResult:
         """Inner LP solver (separated for SOC-below-reserve guard in _solve_lp)."""
         formulation_start = time.monotonic()
+        if solve_time_limit is None:
+            solve_time_limit = LP_SOLVER_TIME_LIMIT_SECONDS
         eff = self.efficiency
         cap = self.capacity_kwh
         # Solve-local terminal weight so callers can override without mutating
@@ -3592,6 +3652,7 @@ class BatteryOptimizer:
             cost_neutral_slots,
             cost_neutral_day_ids,
             ev_plan=ev_plan,
+            refine_smart_slots=refine_smart_slots,
         )
         p_n = len(periods)
         p_price_valid_slots = [
@@ -4107,6 +4168,11 @@ class BatteryOptimizer:
             if isinstance(ev_plan, (list, tuple))
             else ([ev_plan] if ev_plan is not None else [])
         )
+        overlap_by_vehicle = {}
+        for vehicle, plan in enumerate(tuple(ev_plans_lp)):
+            if plan.smart_overlap is not None:
+                overlap_by_vehicle[vehicle] = len(ev_plans_lp)
+                ev_plans_lp.append(plan.smart_overlap)
         p_ev_max_by_vehicle = [
             ev_charge_bounds_kw(
                 plan,
@@ -4119,23 +4185,20 @@ class BatteryOptimizer:
         for vehicle, plan in enumerate(ev_plans_lp):
             if p_ev_max_by_vehicle[vehicle] and periods[0].start == 0 and periods[0].end == 1:
                 p_ev_max_by_vehicle[vehicle][0] = max(
-                    p_ev_max_by_vehicle[vehicle][0], plan.opportunity_power_kw
+                    p_ev_max_by_vehicle[vehicle][0], plan.opportunity_power_kw,
+                    plan.current_economic_solar[0] if plan.current_economic_solar else 0.0,
                 )
+        # A reduced source envelope can make the slot unusable, but cannot
+        # lower the charger's minimum. Keep the deadline row to record unmet
+        # demand when the minimum and upper bound force EV power to zero.
         p_ev_min_power_by_vehicle = [
-            [
-                min(
-                    capability,
-                    max(0.0, float(plan.min_power_kw or 0.0)),
-                )
-                for capability in p_ev_max_by_vehicle[vehicle]
-            ]
-            for vehicle, plan in enumerate(ev_plans_lp)
+            [plan.min_power_kw] * p_n for plan in ev_plans_lp
         ]
         for vehicle, plan in enumerate(ev_plans_lp):
             if plan.opportunity_power_kw > 1e-6 and p_ev_min_power_by_vehicle[vehicle]:
                 p_ev_min_power_by_vehicle[vehicle][0] = min(
-                    p_ev_max_by_vehicle[vehicle][0],
                     plan.opportunity_min_power_kw or plan.min_power_kw,
+                    plan.current_economic_solar[1] if plan.current_economic_solar else math.inf,
                 )
         p_ev_allow_grid = [
             [all(plan.allow_grid[period.start:period.end]) for period in periods]
@@ -4167,6 +4230,11 @@ class BatteryOptimizer:
             [any(plan.stop_at_battery_floor[period.start:period.end]) for period in periods]
             for plan in ev_plans_lp
         ]
+
+        def ev_stop_floor_soc(vehicle: int, t: int) -> float:
+            floor = p_ev_battery_floor_soc[vehicle][t]
+            return min(1.0, floor + .001) if floor > 0.0 and p_ev_stop_at_floor[vehicle][t] else 0.0
+
         p_ev_preserve_battery = [
             [any(plan.preserve_home_battery[period.start:period.end]) for period in periods]
             for plan in ev_plans_lp
@@ -4202,6 +4270,14 @@ class BatteryOptimizer:
             if any(power > 1e-6 for power in capability)
         ]
         p_ev_required_max_by_vehicle = [p_ev_required_max_by_vehicle[index] for index in usable]
+        overlap_by_vehicle = {
+            usable.index(vehicle): usable.index(branch)
+            for vehicle, branch in overlap_by_vehicle.items()
+            if vehicle in usable and branch in usable
+        }
+        overlap_branches = set(overlap_by_vehicle.values())
+        overlap_primary = {branch: vehicle for vehicle, branch in overlap_by_vehicle.items()}
+        overlap_lane_ids = overlap_branches | overlap_by_vehicle.keys()
         ev_plans_lp = [ev_plans_lp[index] for index in usable]
         p_ev_max_by_vehicle = [p_ev_max_by_vehicle[index] for index in usable]
         p_ev_min_power_by_vehicle = [
@@ -4235,9 +4311,57 @@ class BatteryOptimizer:
         ev_stages = [
             (vehicle, stage_slot, stage_kwh)
             for vehicle, plan in enumerate(ev_plans_lp)
+            if vehicle not in overlap_branches
             for stage_slot, stage_kwh in plan.staged_requirements
         ]
-        ev_charge_active = bool(ev_plans_lp) and bool(ev_stages)
+        ev_optional_plans = [
+            (vehicle, plan) for vehicle, plan in enumerate(ev_plans_lp)
+            if plan.optional_only or any(plan.opportunistic_slots)
+        ]
+        def is_opportunistic_period(vehicle: int, t: int) -> bool:
+            plan = ev_plans_lp[vehicle]
+            return plan.optional_only or bool(
+                plan.opportunistic_slots and plan.opportunistic_slots[periods[t].start]
+            )
+        smart_targets = {
+            vehicle: plan.energy_needed_kwh for vehicle, plan in enumerate(ev_plans_lp)
+            if plan.energy_needed_kwh > 1e-6 and vehicle not in overlap_branches
+        }
+        smart_deadlines = {v: max(slot for slot, _ in ev_plans_lp[v].staged_requirements)
+                           for v in smart_targets}
+        mixed_priority = {
+            v for v, plan in ev_optional_plans if v in smart_targets
+            and is_opportunistic_period(v, 0) and plan.opportunity_power_kw > 1e-6
+            and (plan.charge_now or plan.solar_priority_now)
+        }
+        physical_ev_caps = {
+            vehicle: plan.physical_energy_cap_kwh for vehicle, plan in enumerate(ev_plans_lp)
+            if plan.physical_energy_cap_kwh is not None and vehicle not in overlap_branches
+        }
+        overlapping_periods = {
+            vehicle: {t for t, power in enumerate(p_ev_max_by_vehicle[branch]) if power > 1e-6}
+            for vehicle, branch in overlap_by_vehicle.items()
+        }
+        for vehicle, plan in ev_optional_plans:
+            minimum = plan.forecast_opportunity_min_power_kw
+            if minimum is not None:
+                # The merged future policy owns its minimum whether or not
+                # Smart also has a window here. Slot zero uses live limits.
+                for t, period in enumerate(periods):
+                    if period.start > 0 and is_opportunistic_period(vehicle, t):
+                        p_ev_min_power_by_vehicle[vehicle][t] = minimum
+
+        def vehicle_lanes(vehicle: int) -> tuple[int, ...]:
+            branch = overlap_by_vehicle.get(vehicle)
+            return (vehicle, branch) if branch is not None else (vehicle,)
+        ev_charge_active = bool(ev_stages or ev_optional_plans)
+        ev_price_gates = [
+            (vehicle, t, plan.price_soc_gate[period.start], plan)
+            for vehicle, plan in ev_optional_plans
+            for t, period in enumerate(periods)
+            if period.start < len(plan.price_soc_gate)
+            and plan.price_soc_gate[period.start] and p_ev_max_by_vehicle[vehicle][t] > 1e-6
+        ]
         n_ev_vehicles = len(ev_plans_lp) if ev_charge_active else 0
         ev_charge_offset = next_offset
         if ev_charge_active:
@@ -4267,6 +4391,63 @@ class BatteryOptimizer:
         ev_solar_exception_binary_offset = next_offset
         if ev_charge_active:
             next_offset += n_ev_vehicles * p_n
+
+        price_gate_slots = {(vehicle, t) for vehicle, t, _, _ in ev_price_gates}
+        ev_solar_fallback_columns = {
+            (v, t): next_offset + i
+            for i, (v, t) in enumerate(
+                (v, t) for v, plan in ev_optional_plans
+                for t, period in enumerate(periods)
+                if p_ev_max_by_vehicle[v][t] > 1e-6 and (
+                    (period.start == 0 and period.end == 1 and plan.current_economic_solar is not None
+                     and plan.opportunity_power_kw > 1e-6 and is_opportunistic_period(v, t))
+                    or (period.start > 0 and plan.solar_fallback_policy is not None
+                        and plan.solar_fallback_slots and plan.solar_fallback_slots[period.start]
+                        and p_solar[t] > p_load[t] and (plan.solar_economic_alternative
+                            or (v, t) in price_gate_slots or ev_stop_floor_soc(v, t) > 0.0))
+                )
+            )
+        }
+        next_offset += len(ev_solar_fallback_columns)
+
+        # At a positive recovery-only tariff, forecast Solar takes priority
+        # if it can reach the charger's minimum. Keep ordinary opportunity
+        # and free/negative tariff selection unchanged.
+        # Use opening battery SoC, not battery charge the solver could choose
+        # to divert from the EV in the same period. None records that the
+        # parallel reserve still leaves enough PV even below the start floor.
+        solar_priority_price_ceiling = {}
+        for v, t, gate, plan in ev_price_gates:
+            if (t == 0 or gate != -1 or not plan.solar_priority_recovery_slots
+                    or not plan.solar_priority_recovery_slots[periods[t].start]
+                    or plan.solar_fallback_policy is None or (v, t) not in ev_solar_fallback_columns):
+                continue
+            threshold = p_ev_min_power_by_vehicle[v][t]
+            start_soc, floor_soc, buffer_kw, parallel, reserve = plan.solar_fallback_policy
+            available = max(0., p_solar[t] - p_load[t] - buffer_kw)
+            if available + 1e-8 < threshold:
+                continue
+            minimum_soc = max(start_soc, min(1.0, floor_soc + .001) if floor_soc > 0.0 and not parallel else 0.0)
+            solar_priority_price_ceiling[v, t] = (
+                None if minimum_soc == 0.0 or (parallel and available - reserve + 1e-8 >= threshold)
+                else minimum_soc * cap
+            )
+
+        # Unless Solar may compete or has recovery-slot priority, it can
+        # replace Price only when Price fails its EV-SoC gate OR its house
+        # battery floor. Use a branch witness only where both reasons exist.
+        solar_price_floor = {
+            (v, t): floor * cap
+            for v, t in ev_solar_fallback_columns
+            if t > 0 and not ev_plans_lp[v].solar_economic_alternative
+            and (v, t) not in solar_priority_price_ceiling
+            and (floor := ev_stop_floor_soc(v, t)) > 0.0
+        }
+        solar_price_floor_columns = {
+            key: next_offset + i
+            for i, key in enumerate(key for key in solar_price_floor if key in price_gate_slots)
+        }
+        next_offset += len(solar_price_floor_columns)
 
         # Cost Neutral needs a physical mode witness because the public action
         # builder naturally absorbs solar surplus whenever no explicit charge
@@ -4319,6 +4500,52 @@ class BatteryOptimizer:
         cost_neutral_day_export_offset = next_offset
         next_offset += len(cost_neutral_final_solar_days)
 
+        # Allocate cumulative stored energy across marginal bands. The
+        # objective fills descending bands in order; an upward step at an
+        # independently configurable cutoff needs one additional binary.
+        ev_value_bands = {}
+        ev_required_value_bands = {}
+        ev_value_steps = []
+        for vehicle, plan in ev_optional_plans:
+            bands = plan.opportunistic_value_bands
+            if not bands:
+                continue
+            ev_value_bands[vehicle] = tuple(
+                (next_offset + index, energy, value / plan.charge_efficiency)
+                for index, (energy, value) in enumerate(bands)
+            )
+            next_offset += len(bands)
+
+        # For a mixed plan, debit the value of energy used by Smart before
+        # crediting the value at the final SoC. Both fill the same physical
+        # curve; the net reward is for the later energy only.
+        for vehicle, bands in ev_value_bands.items():
+            if ev_plans_lp[vehicle].optional_only:
+                continue
+            ev_required_value_bands[vehicle] = tuple(
+                (next_offset + i, energy, value)
+                for i, (_, energy, value) in enumerate(bands)
+            )
+            next_offset += len(bands)
+
+        def add_value_steps(bands, *, always: bool):
+            nonlocal next_offset
+            for index in range(1, len(bands)):
+                if always or bands[index][2] > bands[index - 1][2]:
+                    ev_value_steps.append((next_offset, bands[:index], bands[index:]))
+                    next_offset += 1
+        for bands in ev_value_bands.values():
+            add_value_steps(bands, always=False)
+        for bands in ev_required_value_bands.values():
+            add_value_steps(bands, always=True)
+
+        smart_excess_columns = {vehicle: next_offset + i for i, vehicle in enumerate(smart_targets)}
+        next_offset += len(smart_excess_columns)
+        smart_used_columns = {
+            vehicle: next_offset + i
+            for i, vehicle in enumerate(sorted(overlap_by_vehicle.keys() | mixed_priority))
+        }
+        next_offset += len(smart_used_columns)
         energy_offset = next_offset
         num_vars = energy_offset + p_n + 1
 
@@ -4421,7 +4648,7 @@ class BatteryOptimizer:
         def cost_neutral_day_export_var(day: str) -> int:
             return cost_neutral_day_export_offset + cost_neutral_final_solar_days.index(day)
 
-        def ev_stage_credit(stage_slot: int, t: int, efficiency: float) -> float:
+        def ev_stage_credit(plan: EVChargePlan, stage_slot: int, t: int) -> float:
             """Return period ``t``'s energy coefficient toward a stage.
 
             A period that straddles the stage's deadline counts only for the
@@ -4433,7 +4660,23 @@ class BatteryOptimizer:
             inside = max(0, min(period.end, stage_slot + 1) - period.start)
             if inside <= 0:
                 return 0.0
-            return p_dt[t] * (inside / span) * efficiency
+            hours = p_dt[t] * inside / span
+            if plan.partial_departure_slot is not None:
+                slot, usable_hours = plan.partial_departure_slot
+                if slot == stage_slot and period.start <= slot < period.end:
+                    hours -= max(0.0, p_dt[t] / span - usable_hours)
+            return hours * plan.charge_efficiency
+
+        def ev_delivered_per_kw(plan: EVChargePlan, lane: int, t: int) -> float:
+            # Only Smart stops at the departure. Keep the site power balance
+            # at the executable rate, but account for usable time in EV kWh.
+            period = periods[t]
+            hours = p_dt[t]
+            if plan.partial_departure_slot is not None and not is_opportunistic_period(lane, t):
+                slot, usable_hours = plan.partial_departure_slot
+                if period.start <= slot < period.end:
+                    hours -= max(0.0, hours / period.slot_count - usable_hours)
+            return hours * plan.charge_efficiency
 
         # === Objective function: cost minimization ===
         # minimize SUM(import_price * grid_import - export_price * grid_export) * dt
@@ -4495,6 +4738,8 @@ class BatteryOptimizer:
             price <= 0.001 for price in p_import
         )
         charging_tiebreak_objective = [0.0] * num_vars
+        tariff_timing_bias: dict[int, float] = {}
+        prefer_economic_solar = any(plan.solar_economic_alternative for _, plan in ev_optional_plans)
 
         # The two tie-break branches below share one epsilon scale, so without
         # an offset they interleave: the pre-bias branch costs eps*(p_n - t),
@@ -4530,6 +4775,8 @@ class BatteryOptimizer:
             c[grid_import_var(t)] = (
                 p_import[t] + (0.0 if free_charge_tiebreak_slot else import_eps)
             ) * p_dt[t]
+            if prefer_economic_solar and not free_charge_tiebreak_slot:
+                tariff_timing_bias[grid_import_var(t)] = import_eps * p_dt[t]
             # Prefer direct grid supply over a price-identical battery cycle.
             # This is only a deterministic tie-breaker (0.001 c/kWh per side),
             # not a degradation-cost model.
@@ -4565,6 +4812,8 @@ class BatteryOptimizer:
                 c[grid_export_var(t)] = -(
                     p_export[t] + export_eps
                 ) * p_dt[t]  # grid_export: prefer earlier
+                if prefer_economic_solar:
+                    tariff_timing_bias[grid_export_var(t)] = -export_eps * p_dt[t]
             elif bonus_export_active and p_export_bonus[t] > 0:
                 # ZeroHero-style capped bonuses make otherwise-zero exports
                 # valuable only through the linked bonus variable below.
@@ -4637,6 +4886,22 @@ class BatteryOptimizer:
                 # feasible value so the cap constrains real grid-to-battery
                 # energy, not arbitrary solver slack.
                 c[grid_charge_var(t)] = 1e-9 * p_dt[t]
+
+        smart_solar_preference = {}
+        for vehicle in (*smart_targets, *overlap_branches):
+            plan = ev_plans_lp[vehicle]
+            if not plan.smart_solar_preference_per_kwh or plan.forecast_only:
+                continue
+            for t, period in enumerate(periods):
+                bonus = plan.smart_solar_preference_per_kwh[period.start]
+                if (bonus > 0 and p_import[t] > 0
+                        and plan.max_power_kw[period.start] > 1e-6
+                        and not is_opportunistic_period(vehicle, t)
+                        and p_ev_allow_solar[vehicle][t]):
+                    col = ev_solar_source_var(vehicle, t)
+                    credit = bonus * p_dt[t]
+                    c[col] -= credit
+                    smart_solar_preference[col] = credit
 
         # === Terminal valuation: incentivize keeping charge at end of horizon ===
         # Use the cheapest available recharge price as the replacement cost.
@@ -4716,6 +4981,16 @@ class BatteryOptimizer:
             # windows, anchoring charging to the window's front.
             for stage in range(len(ev_stages)):
                 c[ev_shortfall_var(stage)] = EV_SHORTFALL_PENALTY_PER_KWH
+            for vehicle, plan in ev_optional_plans:
+                if vehicle in ev_value_bands:
+                    for idx, _, value_per_stored_kwh in ev_value_bands[vehicle]:
+                        c[idx] = -value_per_stored_kwh
+                else:
+                    for t in range(p_n):
+                        if is_opportunistic_period(vehicle, t):
+                            c[ev_charge_var(vehicle, t)] -= plan.optional_value_per_ac_kwh * p_dt[t]
+                for idx, _, value_per_stored_kwh in ev_required_value_bands.get(vehicle, ()):
+                    c[idx] = value_per_stored_kwh
             elapsed_hours = 0.0
             for t in range(p_n):
                 for vehicle in range(n_ev_vehicles):
@@ -4939,7 +5214,29 @@ class BatteryOptimizer:
 
         if ev_charge_active:
             # One soft EV energy-delivery row per cumulative deadline stage.
-            A_ub_rows += len(ev_stages)
+            A_ub_rows += len(ev_stages) + len(ev_optional_plans) + len(ev_value_bands)
+            A_ub_rows += 2 * len(ev_required_value_bands)
+            A_ub_rows += len(smart_targets) + len(physical_ev_caps)
+            A_ub_rows += sum(len(slots) for slots in overlapping_periods.values())
+            A_ub_rows += sum(
+                p_ev_max_by_vehicle[lane][t] > 1e-6 and not is_opportunistic_period(lane, t)
+                for vehicle in smart_used_columns for lane in vehicle_lanes(vehicle)
+                for t in range(p_n)
+            )
+            A_ub_rows += 2 * len(ev_value_steps)
+            A_ub_rows += len(ev_price_gates)
+            A_ub_rows += 7 * len(ev_solar_fallback_columns)
+            A_ub_rows += len(solar_priority_price_ceiling)
+            A_ub_rows += len(solar_price_floor)
+            A_ub_rows += 3 * sum(
+                t == 0 and ev_plans_lp[v].current_economic_solar is not None
+                for v, t in ev_solar_fallback_columns
+            )
+            A_ub_rows += sum(
+                (vehicle, t) in ev_solar_fallback_columns and not plan.solar_economic_alternative
+                and (vehicle, t) not in solar_priority_price_ceiling
+                for vehicle, t, _, plan in ev_price_gates
+            )
             # Five source-conservation rows per period plus seventeen exact
             # charger/policy rows per vehicle-period (on, start, minimum
             # power, minimum start SOC, consume floor and preserve mode).
@@ -5288,6 +5585,27 @@ class BatteryOptimizer:
                 for t in range(p_n):
                     capability = p_ev_max_by_vehicle[vehicle][t]
                     minimum_power = p_ev_min_power_by_vehicle[vehicle][t]
+                    # Switching from an independent opportunity to Smart (or
+                    # back) is a new start, not continuity on the shared plug.
+                    previous = ev_on_var(vehicle, t - 1) if t > 0 else None
+                    if t > 0 and vehicle in overlap_lane_ids:
+                        primary = overlap_primary.get(vehicle, vehicle)
+                        previous_optional = is_opportunistic_period(primary, t - 1)
+                        if is_opportunistic_period(vehicle, t):
+                            previous = ev_on_var(primary, t - 1) if previous_optional else None
+                        else:
+                            branch = overlap_by_vehicle[primary]
+                            prior_smart = branch if t - 1 in overlapping_periods[primary] else primary
+                            # Stay continuous across the two Smart lanes, but
+                            # not across a Smart Solar -> Smart Grid handover.
+                            prior_source = ev_plans_lp[prior_smart].window_source[periods[t - 1].start]
+                            source = plan.window_source[periods[t].start]
+                            previous = (
+                                ev_on_var(prior_smart, t - 1)
+                                if not is_opportunistic_period(prior_smart, t - 1)
+                                and prior_source.startswith("grid_") == source.startswith("grid_")
+                                else None
+                            )
 
                     A_ub[len(b_ub), ev_charge_var(vehicle, t)] = 1.0
                     A_ub[len(b_ub), ev_on_var(vehicle, t)] = -capability
@@ -5299,40 +5617,36 @@ class BatteryOptimizer:
 
                     A_ub[len(b_ub), ev_on_var(vehicle, t)] = 1.0
                     A_ub[len(b_ub), ev_start_var(vehicle, t)] = -1.0
-                    if t == 0:
-                        b_ub.append(initial_on)
-                    else:
-                        A_ub[len(b_ub), ev_on_var(vehicle, t - 1)] = -1.0
-                        b_ub.append(0.0)
+                    if previous is not None:
+                        A_ub[len(b_ub), previous] = -1.0
+                    b_ub.append(initial_on if t == 0 else 0.0)
 
                     A_ub[len(b_ub), ev_start_var(vehicle, t)] = 1.0
                     A_ub[len(b_ub), ev_on_var(vehicle, t)] = -1.0
                     b_ub.append(0.0)
 
                     A_ub[len(b_ub), ev_start_var(vehicle, t)] = 1.0
-                    if t == 0:
-                        b_ub.append(1.0 - initial_on)
-                    else:
-                        A_ub[len(b_ub), ev_on_var(vehicle, t - 1)] = 1.0
-                        b_ub.append(1.0)
+                    if previous is not None:
+                        A_ub[len(b_ub), previous] = 1.0
+                    b_ub.append(1.0 - initial_on if t == 0 else 1.0)
 
                     min_start = p_ev_min_start_soc[vehicle][t]
+                    solar_fallback = ev_solar_fallback_columns.get((vehicle, t))
                     A_ub[len(b_ub), energy_var(t)] = -1.0
                     A_ub[len(b_ub), ev_start_var(vehicle, t)] = cap
                     A_ub[
                         len(b_ub), ev_solar_exception_var(vehicle, t)
                     ] = -cap
+                    if solar_fallback is not None:
+                        A_ub[len(b_ub), solar_fallback] = -cap
                     b_ub.append(cap - min_start * cap)
 
                     raw_floor = p_ev_battery_floor_soc[vehicle][t]
-                    stop_floor = (
-                        min(1.0, raw_floor + 0.001)
-                        if raw_floor > 0.0
-                        and p_ev_stop_at_floor[vehicle][t]
-                        else 0.0
-                    )
+                    stop_floor = ev_stop_floor_soc(vehicle, t)
                     A_ub[len(b_ub), energy_var(t + 1)] = -1.0
                     A_ub[len(b_ub), ev_on_var(vehicle, t)] = cap
+                    if solar_fallback is not None:
+                        A_ub[len(b_ub), solar_fallback] = -cap
                     b_ub.append(cap - stop_floor * cap)
 
                     # Stop-at-floor is evaluated by the runtime before any
@@ -5342,6 +5656,8 @@ class BatteryOptimizer:
                     # is limited to energy that actually exists above it.
                     A_ub[len(b_ub), energy_var(t)] = -1.0
                     A_ub[len(b_ub), ev_on_var(vehicle, t)] = cap
+                    if solar_fallback is not None:
+                        A_ub[len(b_ub), solar_fallback] = -cap
                     b_ub.append(cap - stop_floor * cap)
 
                     # Classify whether usable battery energy exists above the
@@ -5354,13 +5670,20 @@ class BatteryOptimizer:
                     A_ub[
                         len(b_ub), ev_battery_available_var(vehicle, t)
                     ] = -cap
-                    b_ub.append(floor_energy)
+                    # Unchosen lanes must not classify the same battery
+                    # against their unused floor or impose its deadband.
+                    inactive_margin = cap + floor_epsilon if vehicle in overlap_lane_ids else 0.0
+                    if inactive_margin:
+                        A_ub[len(b_ub), ev_on_var(vehicle, t)] = inactive_margin
+                    b_ub.append(floor_energy + inactive_margin)
 
                     A_ub[len(b_ub), energy_var(t)] = -1.0
                     A_ub[
                         len(b_ub), ev_battery_available_var(vehicle, t)
                     ] = cap
-                    b_ub.append(cap - floor_energy - floor_epsilon)
+                    if inactive_margin:
+                        A_ub[len(b_ub), ev_on_var(vehicle, t)] = inactive_margin
+                    b_ub.append(cap - floor_energy - floor_epsilon + inactive_margin)
 
                     A_ub[
                         len(b_ub), ev_battery_source_var(vehicle, t)
@@ -5399,6 +5722,8 @@ class BatteryOptimizer:
                         len(b_ub), ev_solar_exception_var(vehicle, t)
                     ] = 1.0
                     A_ub[len(b_ub), ev_start_var(vehicle, t)] = -1.0
+                    if solar_fallback is not None:
+                        A_ub[len(b_ub), solar_fallback] = -1.0
                     b_ub.append(0.0)
 
                     # The below-minimum start exception is solar-only even if
@@ -5419,14 +5744,88 @@ class BatteryOptimizer:
                     A_ub[
                         len(b_ub), ev_solar_exception_var(vehicle, t)
                     ] = reserve_kw
-                    b_ub.append(max(0.0, p_solar[t] - p_load[t]))
+                    period = periods[t]
+                    solar_buffer_kw = max(
+                        plan.solar_household_buffer_kw[period.start:period.end], default=0.0,
+                    )
+                    b_ub.append(max(0.0, p_solar[t] - p_load[t] - solar_buffer_kw))
 
                     A_ub[len(b_ub), discharge_var(t)] = 1.0
                     if p_ev_preserve_battery[vehicle][t]:
                         A_ub[len(b_ub), ev_on_var(vehicle, t)] = (
                             self.max_discharge_kw
                         )
+                        if solar_fallback is not None:
+                            A_ub[len(b_ub), solar_fallback] = -self.max_discharge_kw
                     b_ub.append(self.max_discharge_kw)
+
+                    if solar_fallback is not None:
+                        current_solar = plan.current_economic_solar if t == 0 else None
+                        policy = current_solar[2:] if current_solar else plan.solar_fallback_policy
+                        assert policy is not None
+                        solar_start, solar_floor, buffer_kw, parallel, solar_reserve = policy
+                        exception = ev_solar_exception_var(vehicle, t)
+                        A_ub[len(b_ub), solar_fallback] = 1.0
+                        A_ub[len(b_ub), ev_on_var(vehicle, t)] = -1.0
+                        b_ub.append(0.0)
+                        A_ub[len(b_ub), solar_fallback] = capability
+                        A_ub[len(b_ub), ev_grid_source_var(vehicle, t)] = 1.0
+                        A_ub[len(b_ub), ev_battery_source_var(vehicle, t)] = 1.0
+                        b_ub.append(capability)
+                        A_ub[len(b_ub), exception] = 1.0
+                        if parallel:
+                            A_ub[len(b_ub), solar_fallback] = -1.0
+                        b_ub.append(0.0)
+                        # A Price-Level session does not establish a Solar
+                        # session; enforce Solar's own start and floor policy.
+                        A_ub[len(b_ub), energy_var(t)] = -1.0
+                        A_ub[len(b_ub), solar_fallback] = cap
+                        A_ub[len(b_ub), exception] = -cap
+                        b_ub.append(cap - solar_start * cap)
+                        floor = min(1.0, solar_floor + .001) if solar_floor > 0 and not parallel else 0.0
+                        for at in (t, t + 1):
+                            A_ub[len(b_ub), energy_var(at)] = -1.0
+                            A_ub[len(b_ub), solar_fallback] = cap
+                            b_ub.append(cap - floor * cap)
+                        surplus = max(0.0, p_solar[t] - p_load[t])
+                        A_ub[len(b_ub), ev_solar_source_var(vehicle, t)] = 1.0
+                        A_ub[len(b_ub), exception] = solar_reserve if parallel else 0.0
+                        A_ub[len(b_ub), solar_fallback] = min(buffer_kw, surplus)
+                        b_ub.append(surplus)
+                        price_floor = solar_price_floor.get((vehicle, t))
+                        if price_floor is not None:
+                            witness = solar_price_floor_columns.get((vehicle, t), solar_fallback)
+                            A_ub[len(b_ub), energy_var(t)] = 1.0
+                            A_ub[len(b_ub), witness] = cap
+                            b_ub.append(cap + price_floor)
+                        if (vehicle, t) in solar_priority_price_ceiling:
+                            ceiling = solar_priority_price_ceiling[vehicle, t]
+                            # The Price branch is on iff on=1 and Solar=0.
+                            # It can run only if the forecast battery starts
+                            # below Solar's floor and parallel PV cannot help.
+                            A_ub[len(b_ub), ev_on_var(vehicle, t)] = cap if ceiling is not None else 1.0
+                            A_ub[len(b_ub), solar_fallback] = -cap if ceiling is not None else -1.0
+                            if ceiling is not None:
+                                A_ub[len(b_ub), energy_var(t)] = 1.0
+                            b_ub.append(cap + ceiling - min(1e-4, ceiling / 2) if ceiling is not None else 0.0)
+                        if current_solar:
+                            solar_max, solar_min = current_solar[:2]
+                            price_max = plan.opportunity_power_kw
+                            price_min = plan.opportunity_min_power_kw or plan.min_power_kw
+                            # One physical allocation with the selected mode's power limits.
+                            A_ub[len(b_ub), ev_charge_var(vehicle, t)] = 1.0
+                            A_ub[len(b_ub), ev_on_var(vehicle, t)] = -price_max
+                            A_ub[len(b_ub), solar_fallback] = price_max - solar_max
+                            b_ub.append(0.0)
+                            A_ub[len(b_ub), ev_charge_var(vehicle, t)] = -1.0
+                            A_ub[len(b_ub), ev_on_var(vehicle, t)] = price_min
+                            A_ub[len(b_ub), solar_fallback] = solar_min - price_min
+                            b_ub.append(0.0)
+                            # A running Solar session is not a Price start.
+                            A_ub[len(b_ub), energy_var(t)] = -1.0
+                            A_ub[len(b_ub), ev_on_var(vehicle, t)] = cap
+                            A_ub[len(b_ub), solar_fallback] = -cap
+                            b_ub.append(cap - min_start * cap)
 
         if future_solar_reservation_active:
             # Track opening inventory and actual stored solar separately from
@@ -5861,7 +6260,117 @@ class BatteryOptimizer:
             "acquisition_blocked_periods": acquisition_blocked_periods,
         }
 
+        smart_target_rows = {}
         if ev_charge_active:
+            for vehicle, branch in overlap_by_vehicle.items():
+                for t in overlapping_periods[vehicle]:
+                    # One physical charger, with mutually exclusive policy lanes.
+                    A_ub[len(b_ub), ev_on_var(vehicle, t)] = 1.0
+                    A_ub[len(b_ub), ev_on_var(branch, t)] = 1.0
+                    b_ub.append(1.0)
+            for vehicle, physical_cap in physical_ev_caps.items():
+                plan = ev_plans_lp[vehicle]
+                for lane in vehicle_lanes(vehicle):
+                    for t in range(p_n):
+                        A_ub[len(b_ub), ev_charge_var(lane, t)] = ev_delivered_per_kw(plan, lane, t)
+                b_ub.append(physical_cap)
+            for vehicle, target in smart_targets.items():
+                plan = ev_plans_lp[vehicle]
+                branch = overlap_by_vehicle.get(vehicle)
+                periods_shared = overlapping_periods.get(vehicle, ())
+                smart_used = smart_used_columns.get(vehicle)
+                if smart_used is not None:
+                    for lane in vehicle_lanes(vehicle):
+                        for t in range(p_n):
+                            if (p_ev_max_by_vehicle[lane][t] > 1e-6
+                                    and not is_opportunistic_period(lane, t)):
+                                A_ub[len(b_ub), ev_on_var(lane, t)] = 1.0
+                                A_ub[len(b_ub), smart_used] = -1.0
+                                b_ub.append(0.0)
+                smart_target_rows[vehicle] = len(b_ub)
+                for t in range(p_n):
+                    if (not is_opportunistic_period(vehicle, t) or t in periods_shared
+                            or (vehicle in mixed_priority and periods[t].start <= smart_deadlines[vehicle])):
+                        A_ub[len(b_ub), ev_charge_var(vehicle, t)] = ev_stage_credit(
+                            plan, smart_deadlines[vehicle], t
+                        )
+                    if branch is not None and t in periods_shared:
+                        A_ub[len(b_ub), ev_charge_var(branch, t)] = ev_stage_credit(
+                            plan, smart_deadlines[vehicle], t
+                        )
+                A_ub[len(b_ub), smart_excess_columns[vehicle]] = -1.0
+                # Optional energy can already exceed the target. Apply the
+                # target cap only when Smart also contributes energy.
+                allowance = plan.optional_capacity_kwh if smart_used is not None else 0.0
+                if smart_used is not None:
+                    A_ub[len(b_ub), smart_used] = allowance
+                b_ub.append(target + allowance)
+            for vehicle, plan in ev_optional_plans:
+                for lane in vehicle_lanes(vehicle):
+                    for t in range(p_n):
+                        A_ub[len(b_ub), ev_charge_var(lane, t)] = ev_delivered_per_kw(plan, lane, t)
+                b_ub.append(plan.optional_capacity_kwh)
+                if vehicle in ev_value_bands:
+                    for idx, _, _ in ev_value_bands[vehicle]:
+                        A_ub[len(b_ub), idx] = 1.0
+                    for lane in vehicle_lanes(vehicle):
+                        for t in range(p_n):
+                            A_ub[len(b_ub), ev_charge_var(lane, t)] = -ev_delivered_per_kw(plan, lane, t)
+                    b_ub.append(0.0)
+                required_bands = ev_required_value_bands.get(vehicle)
+                if required_bands:
+                    for sign in (-1.0, 1.0):
+                        for idx, _, _ in required_bands:
+                            A_ub[len(b_ub), idx] = sign
+                        for lane in vehicle_lanes(vehicle):
+                            for t in range(p_n):
+                                if not is_opportunistic_period(lane, t):
+                                    A_ub[len(b_ub), ev_charge_var(lane, t)] = -sign * ev_delivered_per_kw(plan, lane, t)
+                        b_ub.append(0.0)
+            for vehicle, t, gate, plan in ev_price_gates:
+                # Reproduce the live cutoff at the beginning of an actual
+                # control slot (not a hard cap that could mandate subminimum
+                # amps). All earlier delivered energy counts regardless of
+                # whether it came from grid, solar or the home battery.
+                big_m = plan.optional_capacity_kwh + plan.recovery_threshold_kwh + 1.0
+                sign = -gate
+                for lane in vehicle_lanes(vehicle):
+                    for earlier in range(t):
+                        A_ub[len(b_ub), ev_charge_var(lane, earlier)] = (
+                            sign * ev_delivered_per_kw(plan, lane, earlier)
+                        )
+                A_ub[len(b_ub), ev_on_var(vehicle, t)] = big_m
+                solar_fallback = ev_solar_fallback_columns.get((vehicle, t))
+                if solar_fallback is not None:
+                    A_ub[len(b_ub), solar_fallback] = -big_m
+                # At threshold the live policy uses the ordinary cutoff.
+                b_ub.append(big_m + sign * plan.recovery_threshold_kwh - (1e-4 if gate < 0 else 0.0))
+                # Priority Solar can displace eligible Price, and economic
+                # Solar can compete with it. Otherwise require ineligibility
+                # by EV SoC unless the separate battery-floor witness is on.
+                if (solar_fallback is not None and not plan.solar_economic_alternative
+                        and (vehicle, t) not in solar_priority_price_ceiling):
+                    for lane in vehicle_lanes(vehicle):
+                        for earlier in range(t):
+                            A_ub[len(b_ub), ev_charge_var(lane, earlier)] = (
+                                -sign * ev_delivered_per_kw(plan, lane, earlier)
+                            )
+                    A_ub[len(b_ub), solar_fallback] = big_m
+                    floor_witness = solar_price_floor_columns.get((vehicle, t))
+                    if floor_witness is not None:
+                        A_ub[len(b_ub), floor_witness] = -big_m
+                    b_ub.append(big_m - sign * plan.recovery_threshold_kwh - (1e-4 if gate > 0 else 0.0))
+            for gate, before, after in ev_value_steps:
+                # No later energy can earn value before all stored kWh below
+                # the upward step have actually been filled.
+                for idx, _, _ in before:
+                    A_ub[len(b_ub), idx] = -1.0
+                A_ub[len(b_ub), gate] = sum(energy for _, energy, _ in before)
+                b_ub.append(0.0)
+                for idx, _, _ in after:
+                    A_ub[len(b_ub), idx] = 1.0
+                A_ub[len(b_ub), gate] = -sum(energy for _, energy, _ in after)
+                b_ub.append(0.0)
             # Deliver the requested EV energy by the end of its window.
             # Deliberately soft: a hard row would make the whole solve
             # infeasible whenever the car cannot physically finish in time,
@@ -5871,11 +6380,10 @@ class BatteryOptimizer:
             for stage, (vehicle, stage_slot, stage_kwh) in enumerate(ev_stages):
                 plan = ev_plans_lp[vehicle]
                 for t in range(p_n):
-                    credit = ev_stage_credit(
-                        stage_slot, t, plan.charge_efficiency
-                    )
+                    credit = ev_stage_credit(plan, stage_slot, t)
                     if credit > 0.0:
-                        A_ub[len(b_ub), ev_charge_var(vehicle, t)] = -credit
+                        for lane in vehicle_lanes(vehicle):
+                            A_ub[len(b_ub), ev_charge_var(lane, t)] = -credit
                 A_ub[len(b_ub), ev_shortfall_var(stage)] = -1.0
                 b_ub.append(-stage_kwh)
 
@@ -5923,7 +6431,7 @@ class BatteryOptimizer:
             if p_mode[t] in ("export", "idle"):
                 bounds.append((0, 0.0))
                 continue
-            if p_mode[t] == "self_use":
+            if p_mode[t] in ("self_use", "no_discharge"):
                 bounds.append((
                     0,
                     0.0
@@ -5987,7 +6495,7 @@ class BatteryOptimizer:
                 ))  # battery_charge
 
         for t in range(p_n):
-            if p_mode[t] in ("charge", "idle"):
+            if p_mode[t] in ("charge", "idle", "no_discharge"):
                 bounds.append((0, 0.0))
                 continue
             if p_mode[t] == "self_use":
@@ -6191,9 +6699,12 @@ class BatteryOptimizer:
                     bounds.append(
                         (0.0, 1.0)
                         if p_ev_max_by_vehicle[vehicle][t] > 1e-9
-                        and p_ev_allow_min_start_solar_exception[vehicle][t]
+                        and (p_ev_allow_min_start_solar_exception[vehicle][t]
+                             or (vehicle, t) in ev_solar_fallback_columns)
                         else (0.0, 0.0)
                     )
+            bounds.extend((0.0, 1.0) for _ in ev_solar_fallback_columns)
+            bounds.extend((0.0, 1.0) for _ in solar_price_floor_columns)
 
         if cost_neutral_active:
             for t in range(p_n):
@@ -6237,6 +6748,15 @@ class BatteryOptimizer:
                     )
 
         bounds.extend((0.0, 1.0) for _ in cost_neutral_final_solar_days)
+        for bands in ev_value_bands.values():
+            bounds.extend((0.0, energy) for _, energy, _ in bands)
+        for bands in ev_required_value_bands.values():
+            bounds.extend((0.0, energy) for _, energy, _ in bands)
+        bounds.extend((0.0, 1.0) for _ in ev_value_steps)
+        # Most solves can meet Smart targets without any excess. Start with
+        # an exact cap, even when importing more would improve the bill.
+        bounds.extend((0.0, 0.0) for _ in smart_excess_columns)
+        bounds.extend((0.0, 1.0) for _ in smart_used_columns)
 
         bounds.append((soc_0 * cap, soc_0 * cap))
         for t in range(1, p_n + 1):
@@ -6258,28 +6778,48 @@ class BatteryOptimizer:
             num_vars,
             A_eq.shape[0] + A_ub.shape[0],
             A_eq.nnz + A_ub.nnz,
-            LP_SOLVER_TIME_LIMIT_SECONDS,
+            solve_time_limit,
         )
 
         solver_start = time.monotonic()
         opportunity_bounds = list(bounds)
-        has_opportunity = ev_charge_active and any(
-            plan.opportunity_power_kw > 1e-6 for plan in ev_plans_lp
-        )
-        if has_opportunity:
+        # Establish present battery priority without this car's speculative
+        # horizon demand. Otherwise it can cause the very lack of headroom that
+        # makes its forecast deferral appear feasible. Other cars/deadlines do
+        # not belong to this counterfactual.
+        charge_now_vehicles = [
+            vehicle for vehicle, plan in ev_optional_plans
+            if plan.charge_now and plan.opportunity_power_kw > 1e-6
+        ]
+        solar_priority_vehicles = [
+            vehicle for vehicle, plan in ev_optional_plans
+            if plan.solar_priority_now and plan.opportunity_power_kw > 1e-6
+        ]
+        priority_now_vehicles = set(charge_now_vehicles) | set(solar_priority_vehicles)
+        joint_economic_ids = [
+            plan.vehicle_id for vehicle, plan in ev_optional_plans
+            if vehicle not in priority_now_vehicles and plan.optional_only and plan.opportunity_power_kw > 1e-6
+        ]
+        legacy_opportunity_vehicles = [
+            vehicle for vehicle, plan in enumerate(ev_plans_lp)
+            if ev_charge_active and not plan.optional_only and plan.opportunity_power_kw > 1e-6
+            and not is_opportunistic_period(vehicle, 0)
+        ]
+        if legacy_opportunity_vehicles or charge_now_vehicles or mixed_priority:
             bounds = list(bounds)
-            for vehicle in range(n_ev_vehicles):
+            for vehicle in legacy_opportunity_vehicles:
                 idx = ev_charge_var(vehicle, 0)
                 bounds[idx] = (bounds[idx][0], p_ev_required_max_by_vehicle[vehicle][0])
-        solve_args = (
-            c,
-            A_ub,
-            b_ub,
-            A_eq,
-            b_eq,
-            bounds,
-        )
-        integer_indices: list[int] = []
+            for vehicle in charge_now_vehicles:
+                for t in range(p_n):
+                    if is_opportunistic_period(vehicle, t):
+                        bounds[ev_charge_var(vehicle, t)] = (0.0, 0.0)
+            for vehicle in mixed_priority.intersection(solar_priority_vehicles):
+                bounds[ev_charge_var(vehicle, 0)] = (0.0, 0.0)
+        integer_indices = [gate for gate, _, _ in ev_value_steps]
+        integer_indices.extend(smart_used_columns.values())
+        integer_indices.extend(ev_solar_fallback_columns.values())
+        integer_indices.extend(solar_price_floor_columns.values())
         if direction_binary_active:
             integer_indices.extend(
                 range(
@@ -6363,20 +6903,289 @@ class BatteryOptimizer:
             cost_neutral_day_export_offset,
             cost_neutral_day_export_offset + len(cost_neutral_final_solar_days),
         ))
-        if integer_indices:
-            result = _solve_lp_highs(
-                *solve_args,
-                time_limit=LP_SOLVER_TIME_LIMIT_SECONDS,
-                integer_indices=integer_indices,
+        solar_tie_columns = {
+            ev_solar_source_var(vehicle, t): -p_dt[t]
+            for vehicle, plan in ev_optional_plans if plan.solar_economic_alternative
+            for t, period in enumerate(periods)
+            if period.start > 0 and is_opportunistic_period(vehicle, t)
+            and p_import[t] > 0 and p_ev_allow_solar[vehicle][t]
+            and p_ev_max_by_vehicle[vehicle][t] > 1e-6 and p_solar[t] > p_load[t]
+        }
+
+        current_solar_columns = {
+            v: col for (v, t), col in ev_solar_fallback_columns.items()
+            if t == 0 and ev_plans_lp[v].current_economic_solar is not None
+        }
+        if current_solar_columns:
+            # Prefer the Solar owner, not just PV-sourced Price charging. A
+            # current tie takes precedence over a future solar allocation tie.
+            weight = 1.0 + sum(
+                sum(power * dt for power, dt in zip(p_ev_max_by_vehicle[v], p_dt))
+                for v, _ in ev_optional_plans
             )
-        else:
-            # Preserve the established wrapper call contract for every tariff
-            # that does not need mixed-integer grid-direction exclusion.
-            result = _solve_lp_highs(
-                *solve_args,
-                time_limit=LP_SOLVER_TIME_LIMIT_SECONDS,
-            )
+            solar_tie_columns.update({col: -weight for col in current_solar_columns.values()})
+
+        def prefer_equal_cost_solar(reference, objective, candidate_bounds, rhs, *,
+                                    prior_preference=None, budget=None):
+            """Maximize eligible solar kWh without changing the economic optimum."""
+            remaining = (solve_time_limit if budget is None else budget) - (time.monotonic() - solver_start)
+            if (not solar_tie_columns or remaining <= 0 or not reference.success
+                    or reference.status != int(highspy.HighsModelStatus.kOptimal)):
+                return reference
+            preference = [0.0] * num_vars
+            for column, weight in solar_tie_columns.items():
+                if candidate_bounds[column][1] != 0:
+                    preference[column] = weight
+            if not any(preference):
+                return reference
+            # Numerical feasibility tolerance only, not a solar price bonus.
+            def value(coefficients, point):
+                return math.fsum(weight * power for weight, power in zip(coefficients, point))
+
+            economic = list(objective)
+            for column, bias in tariff_timing_bias.items():
+                economic[column] -= bias
+            economic_limit = value(economic, reference.x) + 1e-7
+            inequalities = A_ub.with_row(economic)
+            limits = [*rhs, economic_limit]
+            if prior_preference is not None:
+                inequalities = inequalities.with_row(prior_preference)
+                limits.append(value(prior_preference, reference.x) + 1e-7)
+            try:
+                preferred = _solve_lp_highs(
+                    preference, inequalities, limits, A_eq, b_eq, candidate_bounds,
+                    time_limit=remaining, integer_indices=integer_indices,
+                    solve_role="ev_solar_economic_tiebreak", initial_solution=reference.x,
+                )
+                if (preferred.success
+                        and preferred.status == int(highspy.HighsModelStatus.kOptimal)
+                        and value(preference, preferred.x) < value(preference, reference.x) - 1e-6
+                        and value(economic, preferred.x) <= economic_limit + 1e-8
+                        and _solver_point_is_feasible(
+                            preferred.x, inequalities, limits, A_eq, b_eq, candidate_bounds,
+                            integer_indices, getattr(preferred, "stats", {}).get("feasibility_tolerance", 1e-7),
+                        )):
+                    preferred.fun = value(objective, preferred.x)
+                    return preferred
+            except Exception as error:
+                _LOGGER.warning("EV solar tie-break failed; retaining the economic plan: %s", error)
+            return reference
+
+        # Select pre-departure opportunities without that vehicle's Smart
+        # demand. Lock deliberate zeroes as well as positive power before any
+        # deadline penalty can steer those slots. Both solves enforce the same
+        # source/site constraints; the final solve can reallocate the battery.
+        independent = {
+            v: [t for t, period in enumerate(periods)
+                if period.start <= deadline and is_opportunistic_period(v, t)
+                and (t != 0 or v not in mixed_priority)
+                and p_ev_max_by_vehicle[v][t] > 1e-6]
+            for v, deadline in smart_deadlines.items()
+        }
+        independent = {v: slots for v, slots in independent.items() if slots}
+        independent_status = None
+        recovery_forecasts = {}
+        independent_energy = {}
+        if independent:
+            reference_bounds = list(bounds)
+            reference_cost = list(c)
+            for v in independent:
+                for t in range(p_n):
+                    if not is_opportunistic_period(v, t):
+                        reference_bounds[ev_charge_var(v, t)] = (0.0, 0.0)
+                    elif v in mixed_priority and t != 0:
+                        reference_bounds[ev_charge_var(v, t)] = opportunity_bounds[ev_charge_var(v, t)]
+                    if v in overlap_by_vehicle:
+                        reference_bounds[ev_on_var(overlap_by_vehicle[v], t)] = (0.0, 0.0)
+            for stage, (v, _, _) in enumerate(ev_stages):
+                if v in independent:
+                    reference_cost[ev_shortfall_var(stage)] = 0.0
+            selected = None
+            independent_status = "unproven"
+            try:
+                reference = _solve_lp_highs(
+                    reference_cost, A_ub, b_ub, A_eq, b_eq, reference_bounds,
+                    time_limit=solve_time_limit * 0.25, integer_indices=integer_indices,
+                    solve_role="ev_independent_opportunity",
+                )
+                if (reference.success and reference.status == int(highspy.HighsModelStatus.kOptimal)
+                        and _solver_point_is_feasible(
+                            reference.x, A_ub, b_ub, A_eq, b_eq, reference_bounds, integer_indices,
+                            getattr(reference, "stats", {}).get("feasibility_tolerance", 1e-7),
+                        )):
+                    selected = prefer_equal_cost_solar(
+                        reference, reference_cost, reference_bounds, b_ub,
+                        budget=solve_time_limit * 0.25,
+                    ).x
+                    independent_status = "verified"
+            except Exception as error:
+                _LOGGER.warning("Independent EV opportunity selection failed: %s", error)
+            for v, slots in independent.items():
+                plan = ev_plans_lp[v]
+                delivered = 0.0
+                for t in slots:
+                    i = ev_charge_var(v, t)
+                    fixed = (min(p_ev_max_by_vehicle[v][t], max(0.0, float(selected[i])))
+                             if selected is not None else 0.0)
+                    if t in overlapping_periods.get(v, ()) or v in mixed_priority:
+                        # A deadline cannot cause opportunity purchases. A
+                        # positive choice can yield to Smart or to actual
+                        # priority delivery that changes the recovery tariff.
+                        opportunity_bounds[i] = (0.0, fixed)
+                        if v not in charge_now_vehicles:
+                            bounds[i] = opportunity_bounds[i]
+                        branch = overlap_by_vehicle.get(v)
+                        extras = ev_plans_lp[branch].smart_optimizer_only_slots if branch is not None else ()
+                        if (t in overlapping_periods.get(v, ()) and selected is None
+                                and extras and extras[periods[t].start]):
+                            # An unavailable opportunity result is not a
+                            # verified zero on which to base a new window.
+                            alternate_on = ev_on_var(branch, t)
+                            bounds[alternate_on] = opportunity_bounds[alternate_on] = (0.0, 0.0)
+                        continue
+                    bounds[i] = opportunity_bounds[i] = (fixed, fixed)
+                    energy = fixed * ev_stage_credit(plan, smart_deadlines[v], t)
+                    delivered += energy
+                    if (t > 0 and energy > 1e-6 and periods[t].start < len(plan.price_soc_gate)
+                            and plan.price_soc_gate[periods[t].start] == -1
+                            and any(p_ev_max_by_vehicle[v][j] > 1e-6 and not is_opportunistic_period(v, j)
+                                    for j in range(t))):
+                        recovery_forecasts.setdefault(v, {})[i] = energy
+                independent_energy[v] = delivered
+                row = smart_target_rows[v]
+                allowance = plan.optional_capacity_kwh if v in smart_used_columns else 0.0
+                b_ub[row] = max(0.0, smart_targets[v] - delivered) + allowance
+                if selected is not None and 0 in slots:
+                    joint_economic_ids.append(ev_plans_lp[v].vehicle_id)
+
+        primary_options = {"integer_indices": integer_indices} if integer_indices else {}
+        primary_budget = (max(1e-3, solve_time_limit - (time.monotonic() - solver_start))
+                          if independent else solve_time_limit)
+        result = _solve_lp_highs(
+            c, A_ub, b_ub, A_eq, b_eq, bounds, time_limit=primary_budget, **primary_options,
+        )
+        primary_optimal = result.success and result.status == int(highspy.HighsModelStatus.kOptimal)
+        # A future recovery forecast assumes the car will still be below its
+        # threshold. Do not hold Smart back to make that assumption true.
+        # Compare with the speculative recovery removed; never change live
+        # intent or enable any opportunity the independent selection rejected.
+        smart_shortfall_columns = [
+            ev_shortfall_var(i) for i, (v, _, _) in enumerate(ev_stages) if v in smart_targets
+        ]
+        if (recovery_forecasts and result.success
+                and any(result.x[i] > 1e-6 for i in smart_shortfall_columns)):
+            remaining = solve_time_limit - (time.monotonic() - solver_start)
+            if remaining > 0:
+                retry_bounds, retry_rhs = list(bounds), list(b_ub)
+                for v, reservations in recovery_forecasts.items():
+                    for i in reservations:
+                        retry_bounds[i] = (0.0, 0.0)
+                    retry_rhs[smart_target_rows[v]] = max(
+                        0.0, smart_targets[v] - independent_energy[v] + sum(reservations.values()),
+                    ) + (ev_plans_lp[v].optional_capacity_kwh if v in smart_used_columns else 0.0)
+                try:
+                    without_recovery = _solve_lp_highs(
+                        c, A_ub, retry_rhs, A_eq, b_eq, retry_bounds,
+                        time_limit=remaining, solve_role="ev_recovery_forecast_recheck", **primary_options,
+                    )
+                    if (without_recovery.success
+                            and all(without_recovery.x[i] <= result.x[i] + 1e-6 for i in smart_shortfall_columns)
+                            and any(without_recovery.x[i] < result.x[i] - 1e-6 for i in smart_shortfall_columns)
+                            and _solver_point_is_feasible(
+                                without_recovery.x, A_ub, retry_rhs, A_eq, b_eq, retry_bounds,
+                                integer_indices, getattr(without_recovery, "stats", {}).get("feasibility_tolerance", 1e-7),
+                            )):
+                        result, bounds, b_ub = without_recovery, retry_bounds, retry_rhs
+                        for reservations in recovery_forecasts.values():
+                            for i in reservations:
+                                opportunity_bounds[i] = (0.0, 0.0)
+                except Exception as error:
+                    _LOGGER.warning("EV recovery forecast recheck failed: %s", error)
         primary_solver_stats = dict(getattr(result, "stats", {}))
+        smart_completion_status = None
+        smart_shortfall = smart_shortfall_columns and (
+            not result.success or any(result.x[i] > 1e-6 for i in smart_shortfall_columns)
+        )
+        needs_refinement = smart_shortfall and any(
+            period.slot_count > 1 and ev_plans_lp[vehicle].min_power_kw > 1e-6
+            and p_ev_max_by_vehicle[vehicle][t] > 1e-6
+            and not is_opportunistic_period(vehicle, t)
+            for vehicle in (*smart_targets, *overlap_branches) for t, period in enumerate(periods)
+        )
+        if needs_refinement and result.success:
+            smart_completion_status = "base_intervals_required"
+        elif smart_shortfall and not needs_refinement:
+            # Relax only for genuine target fulfillment. Reserve the minimum
+            # excess before economics can prefer paid-to-import energy.
+            def smart_stage(objective, stage_bounds, role, *, optimal=True, initial=None):
+                remaining = solve_time_limit - (time.monotonic() - solver_start)
+                if remaining <= 0:
+                    return None
+                candidate = _solve_lp_highs(
+                    objective, A_ub, b_ub, A_eq, b_eq, stage_bounds,
+                    time_limit=remaining, integer_indices=integer_indices,
+                    solve_role=role, initial_solution=initial,
+                )
+                if not candidate.success or (
+                    optimal and candidate.status != int(highspy.HighsModelStatus.kOptimal)
+                ) or not _solver_point_is_feasible(
+                    candidate.x, A_ub, b_ub, A_eq, b_eq, stage_bounds,
+                    integer_indices, getattr(candidate, "stats", {}).get("feasibility_tolerance", 1e-7),
+                ):
+                    return None
+                return candidate
+
+            smart_completion_status = "shortfall_priority_unproven"
+            try:
+                completion_bounds = list(bounds)
+                for vehicle, i in smart_excess_columns.items():
+                    plan = ev_plans_lp[vehicle]
+                    completion_bounds[i] = (
+                        0.0, plan.min_power_kw * self.dt_hours * plan.charge_efficiency,
+                    )
+                if result.success:
+                    # Never trade away a different deadline to justify extra
+                    # energy. All strict-plan shortfalls already have witnesses.
+                    for i in smart_shortfall_columns:
+                        completion_bounds[i] = (0.0, max(0.0, result.x[i]))
+                completion_objective = [0.0] * num_vars
+                for i in smart_shortfall_columns:
+                    completion_objective[i] = 1.0
+                completion = smart_stage(
+                    completion_objective, completion_bounds, "smart_deadline",
+                    initial=result.x if result.success else None,
+                )
+                if completion is not None:
+                    if result.success and sum(result.x[i] for i in smart_shortfall_columns) <= completion.fun + 1e-6:
+                        # Giving up the exact cap cannot help a deadline.
+                        smart_completion_status = "no_improvement_possible"
+                    else:
+                        for i in smart_shortfall_columns:
+                            completion_bounds[i] = (0.0, max(0.0, completion.x[i]))
+                        excess_objective = [0.0] * num_vars
+                        for i in smart_excess_columns.values():
+                            excess_objective[i] = 1.0
+                        minimum = smart_stage(
+                            excess_objective, completion_bounds, "smart_minimum_excess",
+                            initial=completion.x,
+                        )
+                        smart_completion_status = "minimum_excess_unproven"
+                        if minimum is not None:
+                            for i in smart_excess_columns.values():
+                                completion_bounds[i] = (0.0, max(0.0, minimum.x[i]))
+                            for i in (*smart_excess_columns.values(), *smart_shortfall_columns):
+                                opportunity_bounds[i] = completion_bounds[i]
+                            bounds = completion_bounds
+                            result = minimum
+                            result.fun = math.fsum(coefficient * value for coefficient, value in zip(c, result.x))
+                            smart_completion_status = "minimum_excess_verified"
+                            economic = smart_stage(
+                                c, bounds, "smart_economic", optimal=False, initial=minimum.x,
+                            )
+                            if economic is not None and economic.fun <= result.fun:
+                                result = economic
+            except Exception as error:
+                _LOGGER.warning("EV deadline preference failed; retaining the proven result: %s", error)
         charging_tiebreak_stats = None
         charging_tiebreak_used = False
         export_tiebreak_active = (
@@ -6394,7 +7203,7 @@ class BatteryOptimizer:
                 if not p_manual_control[t]:
                     charging_tiebreak_objective[cost_neutral_export_mode_var(t)] = 1.0
         if (cost_neutral_free_charge_tiebreak or export_tiebreak_active) and result.success:
-            remaining_time = LP_SOLVER_TIME_LIMIT_SECONDS - (
+            remaining_time = solve_time_limit - (
                 time.monotonic() - solver_start
             )
             if remaining_time > 0.0:
@@ -6440,10 +7249,107 @@ class BatteryOptimizer:
                 export_tiebreak_used = charging_tiebreak_used
                 charging_tiebreak_stats = None
                 charging_tiebreak_used = False
+        if primary_optimal and smart_completion_status in (None, "no_improvement_possible"):
+            result = prefer_equal_cost_solar(
+                result, c, bounds, b_ub,
+                prior_preference=charging_tiebreak_objective
+                if charging_tiebreak_used or export_tiebreak_used else None,
+            )
         opportunity_solver_stats = None
         opportunity_solve_used = False
-        if has_opportunity and result.success:
-            remaining_time = LP_SOLVER_TIME_LIMIT_SECONDS - (time.monotonic() - solver_start)
+        optimal_status = int(highspy.HighsModelStatus.kOptimal)
+        reference_proven = primary_optimal and result.success and result.status == optimal_status
+        charge_now_stats = (
+            {"adoptable": False, "reason": "battery_reference_unproven"}
+            if priority_now_vehicles else None
+        )
+        if charge_now_stats is not None and reference_proven:
+            # Protect only the actual current battery allocation. The rest of
+            # its trajectory must be free to respond to the car's updated SoC.
+            joint_bounds = list(opportunity_bounds)
+            current_battery = [charge_var(0), discharge_var(0), grid_charge_var(0)]
+            if battery_to_grid_active:
+                current_battery.append(battery_to_grid_var(0))
+            if charge_now_vehicles:
+                for idx in current_battery:
+                    value = max(0.0, float(result.x[idx]))
+                    joint_bounds[idx] = (value, value)
+            # Preserve-home-battery requests no discharge *while charging*.
+            # Predicted self-use without the EV is not itself a reason to
+            # deny an eligible start. Manual/physical lower bounds still apply.
+            preserve_during_charge = any(p_ev_preserve_battery[v][0] for v in charge_now_vehicles)
+            if preserve_during_charge:
+                for idx in current_battery[1:]:
+                    if idx != grid_charge_var(0):
+                        lower = opportunity_bounds[idx][0]
+                        joint_bounds[idx] = (lower, max(lower, joint_bounds[idx][1]))
+            for vehicle in range(n_ev_vehicles):
+                if vehicle not in priority_now_vehicles:
+                    idx = ev_charge_var(vehicle, 0)
+                    value = max(0.0, float(result.x[idx]))
+                    joint_bounds[idx] = (value, value)
+            for stage in range(len(ev_stages)):
+                idx = ev_shortfall_var(stage)
+                joint_bounds[idx] = (0.0, max(0.0, float(result.x[idx])))
+
+            def solve_charge_now(objective, candidate_bounds, initial):
+                remaining = solve_time_limit - (time.monotonic() - solver_start)
+                if remaining <= 0:
+                    return None
+                attempt = _solve_lp_highs(
+                    objective, A_ub, b_ub, A_eq, b_eq, candidate_bounds,
+                    time_limit=remaining, integer_indices=integer_indices,
+                    solve_role="tiebreak", initial_solution=initial,
+                )
+                tolerance = getattr(attempt, "stats", {}).get("feasibility_tolerance", 1e-7)
+                if not attempt.success or not _solver_point_is_feasible(
+                    attempt.x, A_ub, b_ub, A_eq, b_eq, candidate_bounds,
+                    integer_indices, tolerance,
+                ):
+                    return None
+                return attempt
+
+            charge_now_stats["reason"] = "immediate_power_unproven"
+            preference = [0.0] * num_vars
+            for vehicle in priority_now_vehicles:
+                preference[ev_charge_var(vehicle, 0)] = -1.0
+            try:
+                immediate = solve_charge_now(preference, joint_bounds, result.x)
+                if (immediate is not None
+                        and immediate.status == optimal_status):
+                    charge_now_stats["reason"] = "joint_schedule_unavailable"
+                    for vehicle in priority_now_vehicles:
+                        idx = ev_charge_var(vehicle, 0)
+                        value = max(0.0, float(immediate.x[idx]))
+                        joint_bounds[idx] = (value, value)
+                    # Spare headroom may still help the battery if it does not
+                    # reduce immediate EV charging or displace its reference
+                    # battery allocation. At zero EV power, do not let a new
+                    # battery allocation become the reason it cannot start.
+                    if charge_now_vehicles and all(
+                        immediate.x[ev_charge_var(v, 0)] > 1e-6 for v in charge_now_vehicles
+                    ):
+                        for idx in (charge_var(0), grid_charge_var(0)):
+                            lower = joint_bounds[idx][0]
+                            joint_bounds[idx] = (lower, max(lower, opportunity_bounds[idx][1]))
+                    if preserve_during_charge and not any(
+                        immediate.x[ev_charge_var(v, 0)] > 1e-6 for v in charge_now_vehicles
+                    ):
+                        for idx in current_battery:
+                            value = max(0.0, float(result.x[idx]))
+                            joint_bounds[idx] = (value, value)
+                    final = solve_charge_now(c, joint_bounds, immediate.x)
+                    if final is not None and final.status == optimal_status:
+                        result = final
+                        charge_now_stats["adoptable"] = True
+                        charge_now_stats.pop("reason", None)
+                    elif final is not None:
+                        charge_now_stats["reason"] = "joint_schedule_unproven"
+            except Exception as error:
+                charge_now_stats["error"] = type(error).__name__
+                _LOGGER.warning("Immediate EV priority solve failed; retaining primary schedule: %s", error)
+        elif legacy_opportunity_vehicles and reference_proven:
+            remaining_time = solve_time_limit - (time.monotonic() - solver_start)
             if remaining_time > 0:
                 # Freeze the economically selected battery trajectory and the
                 # future deadline allocation, then maximize current eligible EV
@@ -6465,9 +7371,12 @@ class BatteryOptimizer:
                         else:
                             preference_bounds[index] = (value, preference_bounds[index][1])
                 preference_objective = [0.0] * num_vars
-                for vehicle, plan in enumerate(ev_plans_lp):
-                    if plan.opportunity_power_kw > 1e-6:
-                        preference_objective[ev_charge_var(vehicle, 0)] = -1.0
+                for vehicle in legacy_opportunity_vehicles:
+                    preference_objective[ev_charge_var(vehicle, 0)] = -1.0
+                    if vehicle in smart_excess_columns:
+                        # This is a separately authorized current opportunity;
+                        # every future Smart slot is frozen to the primary plan.
+                        preference_bounds[smart_excess_columns[vehicle]] = (0.0, None)
                 try:
                     preferred = _solve_lp_highs(
                         preference_objective, A_ub, b_ub, A_eq, b_eq, preference_bounds,
@@ -6475,7 +7384,7 @@ class BatteryOptimizer:
                         solve_role="tiebreak", initial_solution=result.x,
                     )
                     opportunity_solver_stats = dict(getattr(preferred, "stats", {}))
-                    if preferred.success and _solver_point_is_feasible(
+                    if preferred.success and preferred.status == optimal_status and _solver_point_is_feasible(
                         preferred.x, A_ub, b_ub, A_eq, b_eq, preference_bounds,
                         integer_indices, opportunity_solver_stats.get("feasibility_tolerance", 1e-7),
                     ):
@@ -6485,11 +7394,81 @@ class BatteryOptimizer:
                 except Exception as error:
                     opportunity_solver_stats = {"error": type(error).__name__}
                     _LOGGER.warning("EV opportunity solve failed; preserving primary plan: %s", error)
+        price_continuations = []
+        # A rollover bridge is not a second battery schedule. Test the exact
+        # already-commanded EV rate against the accepted trajectory, keeping
+        # battery dispatch, all other EV allocations and deadlines untouched.
+        if (charge_now_stats or {}).get("adoptable") and p_n > 1 and periods[1].start == 1 and periods[1].end == 2:
+            for vehicle in charge_now_vehicles:
+                plan = ev_plans_lp[vehicle]
+                hold_kw = plan.price_continuation_kw
+                hold_idx = ev_charge_var(vehicle, 1)
+                if (hold_kw < max(1e-6, plan.min_power_kw, plan.opportunity_min_power_kw)
+                        or result.x[ev_charge_var(vehicle, 0)] < hold_kw - 1e-6
+                        or hold_kw > opportunity_bounds[hold_idx][1] + 1e-9):
+                    continue
+                remaining = solve_time_limit - (time.monotonic() - solver_start)
+                if remaining <= 0:
+                    break
+                hold_bounds = list(opportunity_bounds)
+                for t in range(p_n):
+                    fixed = [charge_var(t), discharge_var(t), grid_charge_var(t)]
+                    if battery_to_grid_active:
+                        fixed.append(battery_to_grid_var(t))
+                    fixed.extend(ev_charge_var(v, t) for v in range(n_ev_vehicles)
+                                 if (v, t) != (vehicle, 1))
+                    for index in fixed:
+                        value = max(0.0, float(result.x[index]))
+                        hold_bounds[index] = (value, value)
+                hold_bounds[hold_idx] = (hold_kw, hold_kw)
+                for stage in range(len(ev_stages)):
+                    index = ev_shortfall_var(stage)
+                    hold_bounds[index] = (0.0, max(0.0, float(result.x[index])))
+                solar_col = ev_solar_fallback_columns.get((vehicle, 1))
+                if solar_col is not None:
+                    hold_bounds[solar_col] = (0.0, 0.0)
+                try:
+                    held = _solve_lp_highs(c, A_ub, b_ub, A_eq, b_eq, hold_bounds,
+                        time_limit=remaining, integer_indices=integer_indices,
+                        solve_role="tiebreak", initial_solution=result.x)
+                    if (held.success and held.status == int(highspy.HighsModelStatus.kOptimal)
+                            and _solver_point_is_feasible(held.x, A_ub, b_ub, A_eq, b_eq, hold_bounds,
+                                integer_indices, getattr(held, "stats", {}).get("feasibility_tolerance", 1e-7))):
+                        result = held
+                        price_continuations.append(plan.vehicle_id)
+                except Exception:
+                    _LOGGER.debug("Unproven EV continuation; keeping the current plan", exc_info=True)
         solver_time_s = time.monotonic() - solver_start
+        economic_selection_proven = primary_optimal and result.success and result.status == optimal_status
         lp_stats = {
             "backend": "highspy",
+            "ev_independent_opportunity": independent_status,
             "ev_opportunity_solve_used": opportunity_solve_used,
             "ev_opportunity_solver": opportunity_solver_stats,
+            "ev_charge_now_joint": charge_now_stats,
+            "ev_price_continuations": price_continuations,
+            "ev_smart_solar_preference_credit": math.fsum(
+                weight * max(0.0, float(result.x[col]))
+                for col, weight in smart_solar_preference.items()
+            ) if result.success else 0.0,
+            "ev_joint_economic_vehicles": joint_economic_ids if economic_selection_proven else [],
+            "ev_current_economic_mode": {
+                ev_plans_lp[v].vehicle_id: (
+                    None if result.x[ev_charge_var(v, 0)] <= 1e-6 else
+                    'solar' if result.x[col] >= .5 else 'price'
+                )
+                for v, col in current_solar_columns.items()
+                if ev_plans_lp[v].vehicle_id in joint_economic_ids
+            } if economic_selection_proven else {},
+            "ev_joint_economic_zero_vehicles": [
+                plan.vehicle_id for v, plan in ev_optional_plans
+                if plan.vehicle_id in joint_economic_ids and result.x[ev_charge_var(v, 0)] <= 1e-9
+            ] if economic_selection_proven else [],
+            "ev_smart_completion": smart_completion_status,
+            "ev_smart_shortfalls_kwh": (
+                [max(0.0, float(result.x[i])) for i in smart_shortfall_columns]
+                if result.success else []
+            ),
             "base_steps": n,
             "period_count": p_n,
             "variables": num_vars,
@@ -6497,7 +7476,7 @@ class BatteryOptimizer:
             "nonzeros": int(A_eq.nnz + A_ub.nnz),
             "formulation_time_s": round(formulation_time_s, 4),
             "solver_time_s": round(solver_time_s, 4),
-            "time_limit_s": LP_SOLVER_TIME_LIMIT_SECONDS,
+            "time_limit_s": solve_time_limit,
             "status": getattr(result, "status", None),
             "message": getattr(result, "message", ""),
             "cost_neutral_charging_tiebreak_used": charging_tiebreak_used,
@@ -6635,6 +7614,8 @@ class BatteryOptimizer:
         ev_charge_kw_by_vehicle: dict[str, list[float]] = {}
         ev_source_kw_by_vehicle: dict[str, dict[str, list[float]]] = {}
         ev_grid_reallocation_allowed: dict[str, list[bool]] = {}
+        ev_smart_overlap_slots: dict[str, list[bool]] = {}
+        preserve_ev_slots = [False] * n
         if ev_charge_active:
             for vehicle in range(n_ev_vehicles):
                 # HiGHS can leave trace power in an inactive period within
@@ -6646,7 +7627,17 @@ class BatteryOptimizer:
                     for t in range(p_n)
                 ]
                 expanded = self._expand_period_values(periods, period_values, n)
+                for period_index, (period, preserve, power) in enumerate(zip(
+                    periods, p_ev_preserve_battery[vehicle], period_values,
+                )):
+                    solar_col = ev_solar_fallback_columns.get((vehicle, period_index))
+                    if (preserve and power > 1e-6
+                            and (solar_col is None or x[solar_col] < .5)):
+                        for t in range(period.start, period.end):
+                            preserve_ev_slots[t] = True
                 vehicle_id = str(ev_plans_lp[vehicle].vehicle_id)
+                if vehicle in overlap_branches:
+                    ev_smart_overlap_slots[vehicle_id] = [power > 1e-6 for power in expanded]
                 if vehicle_id in ev_charge_kw_by_vehicle:
                     expanded = [
                         previous + value
@@ -6692,11 +7683,15 @@ class BatteryOptimizer:
                             p_ev_allow_grid[vehicle][t]
                             and not p_ev_limit_grid_import[vehicle][t]
                             and x[ev_solar_exception_var(vehicle, t)] < 0.5
+                            and ((vehicle, t) not in ev_solar_fallback_columns
+                                 or x[ev_solar_fallback_columns[vehicle, t]] < .5)
                         )
+                        if vehicle in overlap_lane_ids:
+                            allowed = allowed and period_values[t] > 1e-6
                         grid_allowed[period.start:period.end] = [allowed] * period.slot_count
                     if vehicle_id in ev_grid_reallocation_allowed:
                         grid_allowed = [
-                            prior and allowed
+                            (prior or allowed) if vehicle in overlap_branches else (prior and allowed)
                             for prior, allowed in zip(
                                 ev_grid_reallocation_allowed[vehicle_id], grid_allowed
                             )
@@ -6710,9 +7705,14 @@ class BatteryOptimizer:
             if ev_charge_kw_by_vehicle
             else [0.0] * n
         )
+        smart_deadline_evidence: dict[str, list[tuple[int, float, float]]] = {}
         if ev_charge_active:
             for stage, (vehicle, stage_slot, stage_kwh) in enumerate(ev_stages):
-                stage_unmet = max(0.0, x[ev_shortfall_var(stage)])
+                stage_unmet = max(0.0, float(x[ev_shortfall_var(stage)]))
+                if vehicle in smart_targets:
+                    smart_deadline_evidence.setdefault(ev_plans_lp[vehicle].vehicle_id, []).append(
+                        (stage_slot, stage_kwh, stage_unmet),
+                    )
                 if stage_unmet > 0.01:
                     _LOGGER.info(
                         "EV plan: %.2f kWh of %s's %.2f kWh due by slot %d "
@@ -6722,6 +7722,7 @@ class BatteryOptimizer:
                         stage_kwh,
                         stage_slot,
                     )
+
         effective_export_prices = [
             export_prices[t] + export_bonus_prices[t]
             for t in range(n)
@@ -6749,6 +7750,7 @@ class BatteryOptimizer:
             profit_max_solar_export_slots,
             manual_control_slots,
             ev_charge_kw=ev_charge_kw,
+            preserve_ev_slots=preserve_ev_slots,
         )
 
         provisional_grid_import, _ = self._grid_flows_from_schedule(
@@ -6932,6 +7934,8 @@ class BatteryOptimizer:
             ),
             free_import_command_slots=free_import_command_slots,
             solar_curtailment_w=[value * 1000 for value in solar_curtailment],
+            ev_smart_overlap_slots=ev_smart_overlap_slots,
+            ev_solver_deadlines=smart_deadline_evidence,
             ev_charge_by_vehicle_w={
                 vehicle_id: [value * 1000 for value in series]
                 for vehicle_id, series in ev_charge_kw_by_vehicle.items()
@@ -9232,6 +10236,7 @@ class BatteryOptimizer:
         ev_charge_kw: list[float] | None = None,
         future_export_source_floor_slots: list[float] | None = None,
         required_charge_kw: list[float] | None = None,
+        preserve_ev_slots: list[bool] | None = None,
     ) -> OptimizationSchedule:
         """
         Map LP solution to battery actions.
@@ -9776,6 +10781,12 @@ class BatteryOptimizer:
                 else:
                     power_w = 0.0
 
+            if (preserve_ev_slots and preserve_ev_slots[t]
+                    and manual_mode is None and action != "charge"):
+                # This EV hold still allows solar battery charge. Do not
+                # substitute economic IDLE or restore natural discharge.
+                action = "no_discharge"
+                power_w = 0.0
             reported_charge_w = charge_kw * 1000
             reported_discharge_w = discharge_kw * 1000
             if action == "idle":

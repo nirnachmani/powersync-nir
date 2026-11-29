@@ -8,6 +8,7 @@ import importlib.util
 import logging
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Sequence
 from zoneinfo import ZoneInfo
 
 
@@ -34,21 +35,23 @@ def _coordinator(fixed_now: datetime):
         for node in tree.body
         if isinstance(node, ast.ClassDef) and node.name == "OptimizationCoordinator"
     )
-    method = next(
+    methods = [
         node
         for node in coordinator.body
         if isinstance(node, ast.FunctionDef)
-        and node.name == "_generate_tou_price_forecast"
-    )
+        and node.name in {"_generate_tou_price_forecast", "_set_settlement_price_series"}
+    ]
     extracted = ast.ClassDef(
         name="_ExtractedCoordinator",
         bases=[],
         keywords=[],
-        body=[method],
+        body=list(methods),
         decorator_list=[],
     )
     namespace = {
         "dt_util": SimpleNamespace(now=lambda: fixed_now),
+        "Sequence": Sequence,
+        "datetime": datetime,
         "period_entries": tariff_time.period_entries,
         "find_matching_tou_period": tariff_time.find_matching_tou_period,
         "tariff_components_for_datetime": tariff_time.tariff_components_for_datetime,
@@ -110,6 +113,8 @@ def test_optimizer_uses_new_season_after_month_boundary():
     target_index = coordinator._pending_price_timestamps.index(target)
 
     assert import_prices[target_index] == 0.54
+    assert coordinator._last_settlement_price_timestamps[target_index] == target
+    assert coordinator._last_settlement_import_prices[target_index] == 0.54
 
 
 def test_current_tariff_price_reselects_season_without_reload():

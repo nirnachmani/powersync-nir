@@ -148,12 +148,15 @@ def test_realistic_ev_window_sources_are_persisted_in_complete_capture(api, tmp_
     plan = module.EVChargePlan(vehicle_id='VIN_PRIVATE_CANARY', max_power_kw=(0.0,) + (7.36,) * (n - 1),
                                energy_needed_kwh=5.0, deadline_requirements=((100, 5.0),),
                                opportunity_power_kw=3.0, opportunity_min_power_kw=1.4,
+                               physical_energy_cap_kwh=9.0,
                                window_source=(sources * 53)[:n])
     values['ev_plan'] = [plan]
     recorder = capture.CaptureRecorder(None, currency='AUD', local_diagnostics=True)
     optimizer = module.BatteryOptimizer(interval_minutes=5, horizon_hours=48)
     with capture.record_cycle(optimizer, recorder):
-        optimizer.optimize(**values)
+        result = optimizer.optimize(**values)
+        recorder.record_stage('committed', result.schedule, result=result)
+        recorder.finish_cycle('committed')
     async def persist():
         writer = AsyncDecisionWriter(tmp_path)
         writer.start()
@@ -169,6 +172,20 @@ def test_realistic_ev_window_sources_are_persisted_in_complete_capture(api, tmp_
     assert decoded.window_source == plan.window_source
     assert decoded.opportunity_power_kw == 3.0
     assert decoded.opportunity_min_power_kw == 1.4
+    assert decoded.physical_energy_cap_kwh == 9.0
+    committed = report['cycles'][0]['stages'][0]['ev_outcome']
+    assert committed['feasible'] is True and committed['degraded'] is False
+    assert committed['solver_smart_shortfall_kwh_by_stage'] == pytest.approx([0.0])
+    ev = committed['by_vehicle'][decoded.vehicle_id]
+    assert ev['solver_smart_deadlines'] == [{
+        'through_slot_index': 100, 'required_stored_kwh': 5.0,
+        'shortfall_stored_kwh': pytest.approx(0.0),
+    }]
+    assert ev['first_slot_w'] == pytest.approx(result.ev_charge_by_vehicle_w[plan.vehicle_id][0])
+    assert ev['first_slot_source_w'] == pytest.approx({
+        source: series[0] for source, series in result.ev_source_by_vehicle_w[plan.vehicle_id].items()
+    })
+    assert ev['solver_first_slot_economic_outcome'] is None  # No paired economic winner in this case.
     assert 'VIN_PRIVATE_CANARY' not in json.dumps(report)
 
 
@@ -184,11 +201,79 @@ def test_current_opportunity_survives_capture_and_strict_replay(api):
     assert repeated is not None
 
 
+def test_economic_horizon_and_charge_now_survive_strict_replay(api):
+    module, _, contract = api
+    plan = module.EVChargePlan(
+        vehicle_id='VIN_PRIVATE', max_power_kw=(0.0, 4.0) + (0.0,) * 6,
+        energy_needed_kwh=0.0, optional_capacity_kwh=6.0,
+        optional_value_per_ac_kwh=0.35, charge_now=True,
+        opportunistic_value_bands=((2.0, 1.0), (4.0, 0.35)),
+        opportunity_power_kw=4.0, opportunity_min_power_kw=1.4,
+    )
+    _, bundle, _ = capture_one(api, values={**inputs(), 'ev_plan': [plan]})
+    trusted.validate_bundle(bundle)
+    decoded = contract.decode(bundle['inputs']['ev_plan'], module)[0]
+    assert decoded.optional_capacity_kwh == plan.optional_capacity_kwh
+    assert decoded.optional_value_per_ac_kwh == plan.optional_value_per_ac_kwh
+    assert decoded.opportunistic_value_bands == plan.opportunistic_value_bands
+    assert decoded.charge_now is True
+    assert 'VIN_PRIVATE' not in json.dumps(bundle)
+    from regression_runner.runtime import replay
+    assert replay(bundle, COMPONENT) is not None
+
+
+@pytest.mark.parametrize('solar_priority', [False, True])
+def test_departure_and_opportunity_mask_share_capacity_through_strict_replay(api, solar_priority):
+    module, _, contract = api
+    plan = module.EVChargePlan(
+        vehicle_id='VIN_PRIVATE', max_power_kw=(4., 0., 4.) + (0.,) * 5,
+        energy_needed_kwh=2., deadline_requirements=((2, 2.),), min_power_kw=1.4,
+        charge_efficiency=1., optional_capacity_kwh=4., physical_energy_cap_kwh=4.,
+        opportunistic_slots=(False, False, True) + (False,) * 5,
+        opportunistic_value_bands=((2., 1.), (2., .35)),
+        recovery_threshold_kwh=1., price_soc_gate=(0, 0, -1) + (0,) * 5,
+        solar_fallback_slots=(False, False, True) + (False,) * 5,
+        solar_fallback_policy=(.50, .40, .5, True, 1.0),
+        solar_economic_alternative=not solar_priority,
+        solar_priority_recovery_slots=(False, False, True) + (False,) * 5 if solar_priority else (),
+        smart_solar_preference_per_kwh=(.075,) + (0.,) * 7,
+        smart_optimizer_only_slots=(True,) + (False,) * 7,
+        smart_overlap=module.EVChargePlan(
+            vehicle_id='VIN_PRIVATE', max_power_kw=(0., 0., 2.) + (0.,) * 5,
+            energy_needed_kwh=2., charge_efficiency=1., min_power_kw=1.4,
+            allow_grid=(False,) * 8, window_source=('', '', 'solar_surplus'),
+        ),
+        forecast_opportunity_min_power_kw=1.6,
+        current_economic_solar=(3., 1.5, .55, .45, .2, True, 1.),
+        partial_departure_slot=(2, .25),
+    )
+    _, bundle, _ = capture_one(api, values={**inputs(), 'ev_plan': [plan]})
+    trusted.validate_bundle(bundle)
+    decoded, = contract.decode(bundle['inputs']['ev_plan'], module)
+    assert decoded.opportunistic_slots == plan.opportunistic_slots
+    assert decoded.solar_fallback_slots == plan.solar_fallback_slots
+    assert decoded.solar_fallback_policy == plan.solar_fallback_policy
+    assert decoded.solar_economic_alternative is not solar_priority
+    assert decoded.solar_priority_recovery_slots == plan.solar_priority_recovery_slots
+    assert decoded.smart_solar_preference_per_kwh == plan.smart_solar_preference_per_kwh
+    assert decoded.smart_optimizer_only_slots == plan.smart_optimizer_only_slots
+    assert decoded.smart_overlap.vehicle_id == decoded.vehicle_id
+    assert decoded.smart_overlap.max_power_kw == plan.smart_overlap.max_power_kw
+    assert decoded.smart_overlap.allow_grid == plan.smart_overlap.allow_grid
+    assert decoded.forecast_opportunity_min_power_kw == 1.6
+    assert decoded.current_economic_solar == plan.current_economic_solar
+    assert decoded.partial_departure_slot == (2, .25)
+    assert decoded.physical_energy_cap_kwh == plan.physical_energy_cap_kwh
+    assert 'VIN_PRIVATE' not in json.dumps(bundle)
+    from regression_runner.runtime import replay
+    assert replay(bundle, COMPONENT) is not None
+
+
 def test_ev_window_sources_round_trip_in_strict_replay_and_unknown_is_private(api):
     module, capture, contract = api
     labels = ('solar_surplus', 'grid_offpeak', 'grid_shoulder', 'grid_peak',
-              'grid_super_offpeak', 'grid_epex', 'price_blocked', 'demand_blocked')
-    plan = module.EVChargePlan(vehicle_id='VIN_PRIVATE', max_power_kw=(3.0,) * 8,
+              'grid_super_offpeak', 'grid_epex', 'price_blocked', 'demand_blocked', 'solar_only')
+    plan = module.EVChargePlan(vehicle_id='VIN_PRIVATE', max_power_kw=(3.0,) * len(labels),
                                energy_needed_kwh=1.0, window_source=labels)
     _, bundle, _ = capture_one(api, values={**inputs(), 'ev_plan': [plan]})
     trusted.validate_bundle(bundle)
@@ -958,7 +1043,8 @@ async def test_real_coordinator_closure_records_override_and_restores_on_error(a
         "grid_export_limits_w": None, "cost_neutral_cap": None, "cost_neutral_slots": None,
         "cost_neutral_forecast_import_cost": 0.0, "cost_neutral_fixed_cost_allowance": None,
         "cost_neutral_plan": None, "profit_max_solar_export_slots": None,
-        "manual_control_payload": None, "ev_charge_plan": None, "limits_w": None}
+        "manual_control_payload": None, "ev_charge_plan": None, "limits_w": None,
+        "rollover_prepared": None}
     exec(compile(ast.Module(body=[method], type_ignores=[]), "coordinator-closure", "exec"), namespace)
     rec = capture.CaptureRecorder(source_binding(COMPONENT, module), currency="AUD")
     with capture.record_cycle(optimizer, rec):

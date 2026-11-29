@@ -73,6 +73,21 @@ def test_request_identity_is_stable_only_while_policy_facts_match():
     assert not module.withdraw_opportunity_request(entry)
 
 
+def test_first_slot_guard_uses_instants_across_adelaide_clock_fallback():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    tz = ZoneInfo('Australia/Adelaide')
+    start = datetime(2026, 4, 5, 2, 55, tzinfo=tz)
+    end = datetime(2026, 4, 5, 2, 0, tzinfo=tz, fold=1)
+    decision = start.replace(minute=59, second=50)
+    assert module.opportunity_is_in_first_slot((start, end), now=decision, decided_at=decision)
+    assert not module.opportunity_is_in_first_slot((start, end), now=end, decided_at=decision)
+    following = end.replace(minute=5)
+    assert not module.opportunity_is_in_first_slot((end, following), now=end, decided_at=decision)
+    assert module.opportunity_is_in_first_slot((end, following), now=end, decided_at=end)
+
+
 def test_loss_of_solar_eligibility_does_not_wait_for_boundary_timer():
     state = SolarBoundary(full=True)
     result = choose_positive_price_owner(state, now=10, solar_eligible=False,

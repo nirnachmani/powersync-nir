@@ -45,6 +45,7 @@ _STUBS = (
 _METHODS = (
     "_profit_max_solar_export_slots", "_revise_solar_export_holds",
     "_check_solar_export_counterfactual", "_solar_hold_delays_deadline_charge",
+    "_adopt_solved_ev_series",
 )
 
 INTERVAL_MINUTES = 5
@@ -94,7 +95,7 @@ def optimizer_module():
 
 @pytest.fixture(scope="module")
 def coordinator_methods():
-    """Exec the two coordinator methods standalone, without a coordinator."""
+    """Execute the production coordinator methods without real HA services."""
     path = COMPONENT_ROOT / "optimization" / "coordinator.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))
     class_node = next(
@@ -364,6 +365,124 @@ def test_high_feed_in_hold_survives_the_guard_and_still_pays(
     )
     assert chosen is held
     assert chosen_mask == held_mask
+
+
+def test_discretionary_export_counterfactual_keeps_matching_ev_plan(optimizer_module, coordinator_methods):
+    """An economically eligible later EV can consume the battery's future replenishment."""
+    from test_run_optimization_atomicity import _publication_pipeline
+
+    module = optimizer_module
+    optimizer = module.BatteryOptimizer(capacity_wh=10000, max_charge_w=4500,
+        max_discharge_w=4000, max_grid_import_w=6000, backup_reserve=.05,
+        interval_minutes=60, horizon_hours=8)
+    optimizer.terminal_weight = 0
+    ev = module.EVChargePlan(vehicle_id='car', max_power_kw=(0., 0., 4.) + (0.,) * 5,
+        energy_needed_kwh=0., optional_capacity_kwh=4., optional_value_per_ac_kwh=.60,
+        charge_efficiency=1., min_power_kw=1.4, allow_grid=(True,) * 8, allow_battery=(True,) * 8)
+    hard_blocks = [False] * 8
+    imports = [.30, .30, .34] + [.30] * 5
+    exports = [.18, .075] + [.01] * 6
+    # Cheap replenishment earns a provisional hold, but arrives after the EV.
+    solar = [0., 4.5, 0., 4.5] + [0.] * 4
+    load = [0.] * 8
+    coordinator = _fake_coordinator()
+    coordinator._optimizer = optimizer
+    coordinator._config.interval_minutes = 60
+    coordinator._config.battery_capacity_wh = 10000
+    coordinator._config.max_charge_w = 4500
+    coordinator._config.allow_grid_charge = False
+    held_slots = coordinator_methods['_profit_max_solar_export_slots'](
+        coordinator, imports, exports, solar, load, .45, hard_blocks, hard_blocks,
+    )
+    assert held_slots == [False, True] + [False] * 6
+
+    def solve(blocked, holds):
+        return optimizer.optimize(import_prices=imports, export_prices=exports,
+            solar_forecast=solar, load_forecast=load, current_soc=.45,
+            allow_battery_export=[True] + [False] * 7, allow_grid_charge=False,
+            prevent_simultaneous_grid_flow=True, block_battery_charge=blocked,
+            profit_max_solar_export_slots=holds, ev_plan=ev)
+
+    held = solve(held_slots, held_slots)
+    assert held.feasible and not held.degraded and held.solver_used == 'highs'
+    assert held.ev_charge_by_vehicle_w['car'][2] == pytest.approx(4000)
+    assert held.grid_export_w[0] == pytest.approx(0)
+    assert held.grid_import_w[2] == pytest.approx(320, abs=1)
+
+    # The costlier-repayment guard keeps this hold: the grid power in the
+    # charging window feeds the EV, not home-battery replenishment.
+    assert coordinator_methods['_revise_solar_export_holds'](
+        coordinator, held, imports, exports, held_slots,
+    ) == held_slots
+
+    async def rerun(_reserve, *, charge_blocked_slots, solar_export_slots):
+        assert charge_blocked_slots == solar_export_slots == hard_blocks
+        return solve(charge_blocked_slots, solar_export_slots)
+
+    chosen, holds = asyncio.run(coordinator_methods['_check_solar_export_counterfactual'](
+        coordinator, held, held_slots, hard_blocks, rerun, None))
+    assert holds == hard_blocks
+    assert chosen.feasible and not chosen.degraded and chosen.solver_used == 'highs'
+    assert chosen.objective_value < held.objective_value - .01
+    assert chosen.ev_charge_by_vehicle_w['car'][2] == pytest.approx(4000)
+    assert chosen.schedule.ev_charging_w == pytest.approx(chosen.ev_charge_by_vehicle_w['car'])
+    assert chosen.ev_source_by_vehicle_w['car']['battery'][2] == pytest.approx(4000)
+    assert chosen.grid_export_w[0] > 3000
+    assert chosen.grid_import_w[2] == pytest.approx(0, abs=1)
+
+    # Exercise the production reconciliation and publication stages with
+    # unrelated overlays and external I/O disabled in the fixture.
+    async def no_external_allocation(result, **kwargs):
+        return result, None, None
+
+    async def no_external_commit(*args):
+        assert args == (None, None)
+
+    async def unexpected_rerun(*args, **kwargs):
+        pytest.fail('No reserve change requires a further solve')
+
+    coordinator._current_schedule = held.schedule
+    coordinator._pending_ev_charge_plan = (ev,)
+    coordinator._last_planned_ev_load_forecast_w = []
+    coordinator._last_effective_ev_load_forecast_w = []
+    coordinator._last_zerohero_bonus_prices = []
+    coordinator._last_zerohero_bonus_cap_kwh = None
+    coordinator._last_zerocharge_bonus_prices = []
+    coordinator._last_zerocharge_bonus_cap_kwh = None
+    coordinator._should_spread_import_schedule = lambda: False
+    coordinator._should_spread_export_schedule = lambda: False
+    coordinator._should_apply_offgrid_overlay = lambda: False
+    coordinator._reference_export_bridge_windows = lambda *args: []
+    coordinator._merge_export_protection_floors = lambda *args: []
+    coordinator._bridge_short_export_gaps = lambda schedule, *args, **kwargs: schedule
+    coordinator._annotate_manual_control_schedule = lambda schedule, *args: schedule
+    coordinator._restore_bridged_export_gap_provenance = lambda *args: None
+    coordinator._set_forecast_bridge_reserve_recommendation = lambda *args: None
+    coordinator._auto_reserve_inputs = lambda: (False, 0.0, None, None)
+    coordinator._prepare_auto_reserve_recommendation = lambda result: None
+    coordinator._prepare_external_energy_plan = no_external_allocation
+    coordinator._commit_external_energy_plan = no_external_commit
+    coordinator._commit_price_forecast_cache = lambda *args: None
+    coordinator._record_solar_forecast_availability = lambda _: None
+    coordinator._adopt_solved_ev_series = lambda result, **kwargs: coordinator_methods['_adopt_solved_ev_series'](
+        coordinator, result, **kwargs,
+    )
+    publish = _publication_pipeline(rerun=False, solve_inputs={
+        'import_prices': imports, 'export_prices': exports, 'soc': .45,
+        'solar_forecast': solar, 'load_forecast': load,
+        'raw_solar_forecast': solar, 'adjusted_solar_forecast': solar,
+        'solver_solar_forecast': solar,
+        'battery_charge_blocked': hard_blocks,
+    })
+    asyncio.run(publish(coordinator, chosen, unexpected_rerun, None))
+
+    published = coordinator._last_optimizer_result
+    assert coordinator._current_schedule is published.schedule
+    assert published.schedule is not held.schedule
+    assert published.grid_import_w[2] == pytest.approx(0, abs=1)
+    assert coordinator._last_ev_source_by_vehicle_w['car']['battery'][2] == pytest.approx(4000)
+    assert coordinator._last_planned_ev_load_forecast_w == pytest.approx(published.schedule.ev_charging_w)
+    assert coordinator._adopted_shared_opportunity is None  # Future load is not current authority.
 
 
 def test_solar_repayment_after_valuable_export_does_not_fund_hold(

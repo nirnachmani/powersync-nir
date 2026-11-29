@@ -70,6 +70,20 @@ CLASS_FIELDS = {
         "limit_grid_import", "allow_min_start_solar_exception",
         "solar_battery_reserve_kw", "window_source", "initially_charging", "forecast_only",
         "deadline_requirements", "opportunity_power_kw", "opportunity_min_power_kw",
+        "optional_capacity_kwh", "optional_value_per_ac_kwh", "opportunistic_value_bands",
+        "charge_now", "solar_priority_now", "solar_household_buffer_kw",
+        "recovery_threshold_kwh", "price_soc_gate",
+        "physical_energy_cap_kwh",
+        "opportunistic_slots",
+        "solar_fallback_slots", "solar_fallback_policy", "solar_economic_alternative",
+        "solar_priority_recovery_slots",
+        "price_continuation_kw",
+        "smart_solar_preference_per_kwh",
+        "smart_optimizer_only_slots",
+        "smart_overlap",
+        "forecast_opportunity_min_power_kw",
+        "current_economic_solar",
+        "partial_departure_slot",
     ),
     "CostNeutralPlan": (
         "day_ids", "earnings_caps_by_day", "forecast_import_costs_by_day",
@@ -89,6 +103,7 @@ EV_WINDOW_SOURCES = frozenset((
     "", "solar_surplus", "grid_free", "grid_negative", "grid_offpeak",
     "grid_cheap", "grid_opportunistic", "grid_deadline_fallback", "grid_peak",
     "grid_shoulder", "grid_super_offpeak", "grid_epex", "price_blocked", "demand_blocked",
+    "solar_only",
 ))
 ENUMS = frozenset((
     "", "cost", "idle", "charge", "discharge", "export", "consume",

@@ -14,7 +14,7 @@ import math
 import statistics
 import time
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, time as dt_time, timezone
 from typing import Optional, List, Dict, Any, Tuple, Iterator, Mapping, Sequence
 from enum import Enum
@@ -39,6 +39,7 @@ from ..const import (
 )
 from ..optimization.load_estimator import SolcastForecaster as SharedSolarForecaster
 from ..optimization.price_level_projection import (
+    PriceLevelPolicyDecision,
     PriceLevelVehicleSnapshot,
     classify_price_level_policy,
     manual_force_block_reason,
@@ -768,6 +769,9 @@ class ChargingPlan:
     warning: Optional[str] = None
     priority: Optional[str] = None
     max_grid_price_cents: Optional[float] = None
+    # Planning inputs; never serialized to the app or used as live authority.
+    available_from: Optional[datetime] = field(default=None, init=False)
+    charger_power_kw: Optional[float] = field(default=None, init=False)
 
     def to_dict(self) -> dict:
         """Convert to dictionary for API response."""
@@ -3314,6 +3318,8 @@ class ChargingPlanner:
         plan.battery_capacity_source = resolved_capacity.battery_capacity_source
         plan.priority = priority.value
         plan.max_grid_price_cents = max_grid_price_cents
+        plan.available_from = available_from
+        plan.charger_power_kw = charger_power_kw
         try:
             observer = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id, {}).get('decision_diagnostics')
             if observer is not None:
@@ -4480,7 +4486,12 @@ class ChargingPlanner:
                 )
 
                 if window_start <= comparison_now < window_end:
-                    if window.source == "solar_surplus":
+                    optimized = getattr(window, "reason", None) == "optimizer"
+                    if (optimized and window.source.startswith("grid_")
+                            and current_price_cents is not None
+                            and current_price_cents <= FREE_GRID_PRICE_EPSILON_CENTS):
+                        return True, f"Free grid power ({current_price_cents:.1f}c/kWh)", "grid_free"
+                    if window.source == "solar_surplus" and not optimized:
                         solar_allowed, solar_reason = _solar_export_gate()
                         if not solar_allowed:
                             return False, solar_reason, "waiting"
@@ -4999,6 +5010,75 @@ async def save_shared_auto_schedule_price_caps(store, updates: dict[str, float])
     await run_ev_store_transaction(store, save)
 
 
+def project_optimizer_smart_plan(
+    draft, intent, actions, watts, sources, retail_prices, interval, *, smart_overlap_slots=(),
+):
+    """Project accepted Smart slots, not independent Price/Solar allocations."""
+    if not isinstance(draft, ChargingPlan) or not actions or len(watts) != len(actions):
+        return None
+    if any(len(sources.get(kind, ())) != len(actions) for kind in ("grid", "solar", "battery")):
+        return None
+    try:
+        deadline = datetime.fromisoformat(str(draft.target_time))
+    except (TypeError, ValueError):
+        return None
+    if deadline.tzinfo is None:
+        deadline = deadline.replace(tzinfo=dt_util.DEFAULT_TIME_ZONE)
+    deadline = deadline.astimezone(timezone.utc)
+    windows = []
+    window_sources: list[str | None] = [None] * len(actions)
+    grid_energy = solar_energy = cost_cents = before_departure_kwh = 0.0
+    for i, action in enumerate(actions):
+        if watts[i] <= 1e-6:
+            continue
+        start = action.timestamp.astimezone(timezone.utc)
+        end = min(deadline, actions[i + 1].timestamp.astimezone(timezone.utc)
+                  if i + 1 < len(actions) else start + interval)
+        if end <= start:
+            continue
+        hours = (end - start).total_seconds() / 3600
+        energy = watts[i] / 1000 * hours
+        before_departure_kwh += energy
+        policy = intent
+        if i < len(smart_overlap_slots) and smart_overlap_slots[i]:
+            policy = getattr(intent, "smart_overlap", None)
+            if policy is None:
+                return None
+        elif ((i < len(intent.opportunistic_slots) and intent.opportunistic_slots[i])
+                or (i == 0 and intent.opportunity_power_kw > 0)):
+            continue
+        if i >= len(policy.max_power_kw) or policy.max_power_kw[i] <= 1e-6:
+            continue
+        grid_w, solar_w, battery_w = (sources[kind][i] for kind in ("grid", "solar", "battery"))
+        if not math.isclose(grid_w + solar_w + battery_w, watts[i], abs_tol=1.0):
+            return None
+        policy_source = policy.window_source[i] if i < len(policy.window_source) else ""
+        # A rate/source-share change is not a controller transition. Keep the
+        # grid-capable controller for grid-eligible Smart slots, even if this
+        # particular optimum uses all PV (and therefore grants zero paid kW).
+        grid_slot = policy_source.startswith("grid_") or grid_w > 1e-6 or battery_w > 1e-6
+        retail = retail_prices[i] if i < len(retail_prices) else None
+        if grid_slot and (retail is None or not math.isfinite(retail)):
+            return None
+        price = 100 * retail if grid_slot and retail is not None else 0.0
+        source = (policy_source if policy_source.startswith("grid_") and policy_source != "grid_free"
+                  else "grid_offpeak") if grid_slot else "solar_surplus"
+        window_sources[i] = source
+        grid_energy += grid_w / 1000 * hours
+        solar_energy += solar_w / 1000 * hours
+        cost_cents += grid_w / 1000 * hours * price
+        windows.append(PlannedChargingWindow(
+            start.isoformat(), end.isoformat(), source, watts[i] / 1000, energy, price, "optimizer",
+        ))
+    can_meet = before_departure_kwh + 1e-5 >= draft.energy_needed_kwh
+    return replace(
+        draft, windows=windows, estimated_grid_kwh=grid_energy,
+        estimated_solar_kwh=solar_energy, estimated_cost_cents=cost_cents,
+        can_meet_target=can_meet,
+        warning=None if can_meet else "Target not covered by the current optimizer forecast",
+    ), tuple(window_sources)
+
+
 @dataclass
 class AutoScheduleState:
     """Current state of auto-schedule execution for a vehicle."""
@@ -5019,6 +5099,7 @@ class AutoScheduleState:
     # Cached SoC - used when vehicle is asleep and can't report live SoC
     last_known_soc: Optional[int] = None
     last_soc_update: Optional[datetime] = None
+    settings_revision: int = 0
 
     def to_dict(self) -> dict:
         """Convert to dictionary for API."""
@@ -5741,6 +5822,8 @@ class AutoScheduleExecutor:
 
     def update_settings(self, vehicle_id: str, updates: dict) -> AutoScheduleSettings:
         """Update settings for a vehicle."""
+        from copy import deepcopy
+
         vehicle_id = _canonical_auto_schedule_vehicle_id(
             getattr(self, "hass", None),
             getattr(self, "config_entry", None),
@@ -5750,6 +5833,8 @@ class AutoScheduleExecutor:
         )
         settings = self.get_settings(vehicle_id)
 
+        coordinator = self._shared_smart_optimizer(vehicle_id)
+        previous = deepcopy(settings) if coordinator is not None else None
         for key, value in updates.items():
             if key in (
                 "battery_capacity_kwh",
@@ -5810,7 +5895,41 @@ class AutoScheduleExecutor:
             settings.departure_days = sorted(settings.departure_times)
 
         self.resolve_vehicle_capacity(vehicle_id, settings)
+        if coordinator is not None and settings != previous:
+            # Neither an awaited save nor a pending forecast may leave the
+            # previous settings' plan authorized. Preserve active-session
+            # bookkeeping and let the existing controller settle it.
+            from .actions import _smart_schedule_effective_authorizations
+
+            state = self.get_state(vehicle_id)
+            state.settings_revision += 1
+            state.current_plan = None
+            state.last_plan_update = None
+            if not state.is_charging:
+                state.current_window = None
+            (getattr(coordinator, "_adopted_smart_handover", None) or {}).pop(vehicle_id, None)
+            records = _smart_schedule_effective_authorizations.get(self.config_entry.entry_id, {})
+            records.pop(vehicle_id.upper(), None)
+            coordinator._smart_availability_generation = getattr(coordinator, "_smart_availability_generation", 0) + 1
         return settings
+
+    def _shared_smart_optimizer(self, vehicle_id: str):
+        from .shared_loadpoint import PROFILE_A_ID, PROFILE_B_ID, binding_for_entry
+
+        entry = getattr(self, "config_entry", None)
+        hass = getattr(self, "hass", None)
+        if (entry is None or hass is None or vehicle_id not in (PROFILE_A_ID, PROFILE_B_ID)
+                or binding_for_entry(entry) is None):
+            return None
+        coordinator = getattr(hass, "data", {}).get(DOMAIN, {}).get(entry.entry_id, {}).get("optimization_coordinator")
+        return coordinator if getattr(coordinator, "_enabled", False) else None
+
+    def request_shared_smart_replan(self, vehicle_id: str) -> None:
+        """Replan after a settings transaction has regenerated the draft."""
+        coordinator = self._shared_smart_optimizer(vehicle_id)
+        if coordinator is not None:
+            coordinator._smart_availability_generation = getattr(coordinator, "_smart_availability_generation", 0) + 1
+            coordinator._schedule_settings_reoptimization()
 
     def get_state(self, vehicle_id: str) -> AutoScheduleState:
         """Get current state for a vehicle."""
@@ -5843,6 +5962,34 @@ class AutoScheduleExecutor:
         _bind_shared_executor_runtime(self, state, vehicle_id, "smart_schedule")
         return True
 
+    def get_execution_plan(self, vehicle_id: str, state: AutoScheduleState) -> ChargingPlan | None:
+        """Resolve the accepted optimizer view without feeding it back into planning."""
+        draft = state.current_plan
+        entry = getattr(self, "config_entry", None)
+        if draft is None or entry is None:
+            return draft
+        data = getattr(getattr(self, "hass", None), "data", {}).get(DOMAIN, {})
+        coordinator = data.get(entry.entry_id, {}).get("optimization_coordinator")
+        if not getattr(coordinator, "_enabled", False):
+            return draft
+        record = (getattr(coordinator, "_adopted_smart_handover", None) or {}).get(vehicle_id) or {}
+        updated = record.get("schedule_updated")
+        if (updated is not None and record.get("input_plan") is draft
+                and updated == getattr(getattr(coordinator, "_current_schedule", None), "last_updated", None)
+                and -60 <= (dt_util.now() - updated).total_seconds()
+                <= 120 * getattr(getattr(coordinator, "_config", None), "interval_minutes", 5)):
+            if record.get("optimizer_only_starts"):
+                from .shared_loadpoint import binding_for_entry, resolve_active_shared_profile
+
+                binding = binding_for_entry(self.config_entry)
+                selected = resolve_active_shared_profile(self.hass, self.config_entry) if binding else None
+                selector = self.hass.states.get(binding.connected_vehicle_entity) if binding else None
+                changed = getattr(selector, "last_changed", None)
+                if selected != vehicle_id or changed is None or changed != record.get("selector_changed"):
+                    return draft
+            return record["plan"]
+        return draft
+
     def get_all_states(self, *, enabled_only: bool = False) -> Dict[str, dict]:
         """Get API-safe vehicle states, optionally limited to enabled schedules."""
         states: Dict[str, dict] = {}
@@ -5854,8 +6001,10 @@ class AutoScheduleExecutor:
             if enabled_only and not enabled:
                 continue
 
-            state_data = state.to_dict()
+            effective = self.get_execution_plan(vehicle_id, state) if enabled else state.current_plan
+            state_data = (state if effective is state.current_plan else replace(state, current_plan=effective)).to_dict()
             state_data["enabled"] = enabled
+            state_data["plan_source"] = self.execution_plan_source(vehicle_id, state, effective, enabled=enabled)
             state_data["display_name"] = (
                 settings.display_name
                 if settings and str(settings.display_name or "").strip()
@@ -5878,6 +6027,18 @@ class AutoScheduleExecutor:
 
         return states
 
+    def execution_plan_source(
+        self, vehicle_id: str, state: AutoScheduleState, effective: ChargingPlan | None, *, enabled: bool,
+    ) -> str:
+        """Distinguish forecast-only drafts from a matching adopted solve."""
+        if not enabled:
+            return "disabled"
+        if effective is None:
+            return "unavailable"
+        if effective is not state.current_plan:
+            return "adopted"
+        return "draft" if self._shared_smart_optimizer(vehicle_id) is not None else "planner"
+
     def get_logical_schedule_presentations(
         self,
         now: datetime | None = None,
@@ -5899,15 +6060,20 @@ class AutoScheduleExecutor:
             return {}
         presentation_now = now or dt_util.now() or datetime.now(timezone.utc)
         selected_profile_id = resolve_active_shared_profile(self.hass, self.config_entry)
-        return {
-            profile_id: logical_schedule_snapshot(
+        snapshots = {}
+        for profile_id in (PROFILE_A_ID, PROFILE_B_ID):
+            state = self._state.get(profile_id)
+            if state is not None and profile_id == selected_profile_id:
+                effective = self.get_execution_plan(profile_id, state)
+                if effective is not state.current_plan:
+                    state = replace(state, current_plan=effective)
+            snapshots[profile_id] = logical_schedule_snapshot(
                 profile_id=profile_id,
                 selected_profile_id=selected_profile_id,
-                state=self._state.get(profile_id),
+                state=state,
                 now=presentation_now,
             )
-            for profile_id in (PROFILE_A_ID, PROFILE_B_ID)
-        }
+        return snapshots
 
     async def _cache_vehicle_soc(self, vehicle_id: str, soc: int) -> None:
         """Cache the vehicle SoC for use when vehicle is asleep.
@@ -6947,7 +7113,8 @@ class AutoScheduleExecutor:
         # STANDARD CHARGING PLANNER
         # =====================================================================
 
-        if state.current_plan is None:
+        execution_plan = self.get_execution_plan(vehicle_id, state)
+        if execution_plan is None:
             state.last_decision = "no_plan"
             state.last_decision_reason = "No charging plan available"
             self._sync_active_charging_preserve_intent(
@@ -6988,7 +7155,7 @@ class AutoScheduleExecutor:
         # Use the departure-day policy that built the current plan. Falling
         # back to the current HA-local day preserves behavior when there is
         # no deadline or when an older plan has no target timestamp.
-        policy_weekday = _plan_policy_weekday(state.current_plan, weekday)
+        policy_weekday = _plan_policy_weekday(execution_plan, weekday)
         effective_priority = settings.get_effective_priority(policy_weekday)
         effective_limit_grid = settings.get_effective_limit_grid_import(weekday)
         # A user can lower the ceiling while a previous plan remains cached
@@ -7054,7 +7221,7 @@ class AutoScheduleExecutor:
         )
         should_charge, reason, source = await self.planner.should_charge_now(
             vehicle_id=vehicle_id,
-            plan=state.current_plan,
+            plan=execution_plan,
             current_surplus_kw=current_surplus_kw,
             current_price_cents=current_price_cents,
             current_export_price_cents=current_export_price_cents,
@@ -7089,7 +7256,11 @@ class AutoScheduleExecutor:
         # Apply additional constraints based on priority mode
         if should_charge and source.startswith("grid"):
             # Check price constraint (but not for time_critical - deadline takes priority)
-            if not is_smart_schedule_grid_price_allowed(
+            if (execution_plan is not state.current_plan and source != "grid_free"
+                    and not is_time_critical and current_price_cents is None):
+                should_charge = False
+                reason = "Current retail price unavailable"
+            elif not is_smart_schedule_grid_price_allowed(
                 source=source,
                 price_cents=current_price_cents,
                 max_grid_price_cents=effective_max_price,
@@ -7338,11 +7509,16 @@ class AutoScheduleExecutor:
                 allowed=should_charge,
                 source=source,
                 hass=self.hass,
+                # A fresh adopted schedule can leave this slot empty. That
+                # yields live ownership but is not a ban on reconsidering it.
+                optimizer_wait=(not should_charge and source == "waiting"
+                                and execution_plan is not state.current_plan
+                                and (is_time_critical or current_price_cents is not None)),
             )
 
         # Find current window (if in one)
         current_window = None
-        for window in state.current_plan.windows:
+        for window in execution_plan.windows:
             try:
                 window_start, window_end, comparison_now = (
                     _schedule_window_for_comparison(
@@ -7406,6 +7582,8 @@ class AutoScheduleExecutor:
 
         # Take action
         if should_charge and (not state.is_charging or switch_active_controller):
+            if self.get_execution_plan(vehicle_id, state) is not execution_plan:
+                return
             started = await self._start_charging(
                 vehicle_id,
                 settings,
@@ -7563,6 +7741,7 @@ class AutoScheduleExecutor:
         available_from: Optional[datetime] = None,
     ) -> None:
         """Regenerate the charging plan based on current forecasts."""
+        settings_revision = getattr(state, "settings_revision", 0)
         # HA-local, not OS-local: on UTC-container installs with a non-UTC HA
         # timezone, datetime.now() can disagree with the true local weekday
         # for the whole UTC-offset window each day, picking the wrong day's
@@ -7610,6 +7789,8 @@ class AutoScheduleExecutor:
         # done so for availability/target checks.
         if current_soc is None:
             current_soc = await self._get_vehicle_soc(vehicle_id)
+        if getattr(state, "settings_revision", 0) != settings_revision:
+            return
         if current_soc is None:
             state.current_plan = None
             state.current_window = None
@@ -7689,6 +7870,8 @@ class AutoScheduleExecutor:
                 ),
             )
 
+            if getattr(state, "settings_revision", 0) != settings_revision:
+                return
             state.current_plan = plan
             state.last_plan_update = now
 
@@ -8523,6 +8706,7 @@ class AutoScheduleExecutor:
         """Start dynamic charging after per-vehicle admission succeeds."""
         from .actions import _action_start_ev_charging_dynamic
 
+        execution_plan = self.get_execution_plan(vehicle_id, state)
         failure = getattr(self, "_start_failure_state", {}).get(vehicle_id)
         if failure:
             _count, retry_at = failure
@@ -8625,8 +8809,13 @@ class AutoScheduleExecutor:
             "dynamic_mode": dynamic_mode,
             "owner_mode": "smart_schedule_solar_surplus" if source == "solar_surplus" else "smart_schedule",
             "allow_ownership_takeover": True,
-            "_smart_handover_plan_id": id(state.current_plan) if state.current_plan else None,
+            "_smart_handover_plan_id": id(execution_plan) if execution_plan else None,
             "_smart_handover_source": source,
+            "_optimizer_smart_start": execution_plan is not state.current_plan and source != "grid_free",
+            "_smart_max_grid_price_cents": settings.get_effective_max_grid_price(
+                _plan_policy_weekday(execution_plan, dt_util.now().weekday())
+            ),
+            "preserve_home_battery": settings.get_effective_preserve_home_battery(dt_util.now().weekday()),
             "min_charge_amps": settings.min_charge_amps,
             "configured_max_charge_amps": settings.max_charge_amps,
             "max_charge_amps": effective_max_amps,
@@ -8711,6 +8900,8 @@ class AutoScheduleExecutor:
                 "reserve_battery_charge": False,
             })
 
+        if self.get_execution_plan(vehicle_id, state) is not execution_plan:
+            return False
         try:
             success = await _action_start_ev_charging_dynamic(
                 self.hass, self.config_entry, params, context=None
@@ -10148,12 +10339,70 @@ async def _shared_live_opportunity_decision(executor, selected, price_decision, 
         maximum_kw=maximum, price_cents=price,
         opportunity_price_cents=executor._get_settings().get('opportunity_price_cents', 10),
         price_eligible=bool(price_decision[0]), start_delay_s=start_delay, stop_delay_s=stop_delay)
+    if (result is not None and tracker['eligible'] and 'capacity_kw' in candidate and price_decision[0]
+            and (data.get('_shared_loadpoint_cycle_context') or {}).get('origin') != 'external'
+            and opts.get('solar_opportunistic_policy') == 'economic'
+            and opts.get('price_level_timing') == 'optimize_timing'
+            and getattr(data.get('optimization_coordinator'), '_enabled', False)):
+        return 'economic_pair', candidate
     if result == 'solar_surplus' and not tracker['eligible']:
         result = 'price_level' if price_decision[0] else None
+    if (result == 'solar_surplus' and price_decision[0]
+            and opts.get('solar_opportunistic_policy') == 'economic'
+            and opts.get('price_level_timing', 'charge_now') == 'charge_now'):
+        deferred_until = _shared_solar_deferral_until(executor, selected, candidate, price)
+        if deferred_until is not None:
+            return 'price_level', {**candidate, 'solar_deferred_until': deferred_until}
     return result, candidate
 
 
-def _publish_price_only_shared_opportunity(executor, selected, should_charge, mode, price, *, solar_arbitrated=False):
+def _shared_solar_deferral_until(executor, selected, candidate, price):
+    """Accept only an exact, optimal current Solar zero; carry it through one slot."""
+    from .actions import _optimizer_ev_slot, _shared_smart_intent
+    from .ev_pricing import get_automation_import_price
+    from .shared_opportunity import opportunity_is_in_first_slot, shared_arbitration_request_matches
+
+    hass, entry = executor.hass, executor.config_entry
+    data = hass.data.get(executor._domain, {}).get(entry.entry_id, {})
+    coordinator = data.get('optimization_coordinator')
+    request = data.get('_shared_opportunity_request')
+    params = candidate.get('params') or {}
+    physical = params.get('vehicle_id')
+    if (not coordinator or not getattr(coordinator, '_enabled', False) or not isinstance(request, dict)
+            or not physical or _shared_smart_intent(hass, entry, physical, params) is True):
+        return None
+    stored = getattr(data.get('automation_store'), '_data', {}) or {}
+    now = dt_util.now()
+    try:
+        if (request.get('price_cents') != float(price) or not shared_arbitration_request_matches(
+                request, now=now, profile=selected, selection_changed=candidate.get('selection_changed'),
+                price=get_automation_import_price(data), stored=stored)):
+            return None
+        if str(request.get('mode') or '').startswith('price_level_'):
+            until = request.get('solar_deferred_until')
+            return until if until is not None and now.timestamp() < until.timestamp() else None
+
+        adopted = getattr(coordinator, '_adopted_shared_opportunity', None) or {}
+        schedule = getattr(coordinator, '_current_schedule', None)
+        if (schedule is None or request.get('mode') != 'solar_surplus'
+                or request.get('solar_opportunistic_policy') != 'economic'
+                or adopted.get('request') is not request or adopted.get('economic_zero') is not True
+                or adopted.get('schedule_updated') != getattr(schedule, 'last_updated', None)):
+            return None
+        slot = _optimizer_ev_slot(hass, entry, physical, params)
+        if slot is None or slot[2:] != (0, 0.0):
+            return None
+        timestamps = [action.timestamp for action in schedule.actions[:2]]
+        return timestamps[1] if opportunity_is_in_first_slot(
+            timestamps, now=now, decided_at=request.get('decided_at'),
+        ) else None
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def _publish_price_only_shared_opportunity(executor, selected, should_charge, mode, price, *,
+                                          solar_arbitrated=False, solar_deferred_until=None,
+                                          prepare_only=False):
     """Publish Price's real decision when no Solar arbitration is needed.
 
     Solar-enabled decisions are deliberately left to the shared arbiter: the
@@ -10171,7 +10420,7 @@ def _publish_price_only_shared_opportunity(executor, selected, should_charge, mo
     changed_at = getattr(selector, "last_changed", None)
     old = entry.get("_shared_opportunity_request")
     def withdraw():
-        if isinstance(old, dict) and str(old.get("mode", "")).startswith("price_level"):
+        if not prepare_only and isinstance(old, dict) and str(old.get("mode", "")).startswith("price_level"):
             if withdraw_opportunity_request(entry) and coordinator and getattr(coordinator, "_enabled", False):
                 coordinator._schedule_settings_reoptimization()
     try:
@@ -10217,6 +10466,7 @@ def _publish_price_only_shared_opportunity(executor, selected, should_charge, mo
         withdraw()
         return False
     facts = {"profile": selected, "mode": mode, "selection_changed": changed_at,
+             "price_level_timing": opts.get("price_level_timing", "charge_now"),
              "price_config": dict(price_config),
              "solar_config": dict(stored_data.get("solar_surplus_config") or {}),
              "solar_arbitrated": bool(solar_arbitrated),
@@ -10226,18 +10476,33 @@ def _publish_price_only_shared_opportunity(executor, selected, should_charge, mo
              "allow_grid": not bool(settings.get("no_grid_import", False)),
              "allow_battery": not preserve, "battery_floor_soc": floor,
              "min_start_soc": floor, "preserve_home_battery": preserve}
+    if solar_deferred_until is not None:
+        facts['solar_deferred_until'] = solar_deferred_until
+    if prepare_only:
+        return facts
     request, changed = update_opportunity_request(entry, facts, dt_util.now())
     if changed:
         coordinator._schedule_settings_reoptimization()
     return request
 
 
-async def _request_solar_takeover(executor, selected, candidate, price):
+def _economic_solar_terms(candidate):
+    """Same sustained live Solar policy, independent of the winning owner."""
+    params = candidate['params']
+    floor = candidate['floor_soc']
+    parallel = candidate['parallel']
+    return (candidate['max_kw'], candidate['min_kw'], floor,
+            max(0.0, floor - .1), max(0.0, float(params.get('household_buffer_kw', 0.0))),
+            parallel, float(params.get('max_battery_charge_rate_kw', 5)) if parallel else 0.0)
+
+
+async def _request_solar_takeover(executor, selected, candidate, price, *,
+                                  prepare_only=False, economic_request=None):
     """Ask the optimizer before Solar displaces an existing Price controller."""
     from .actions import (_action_start_ev_charging_dynamic, _dynamic_ev_state,
                           _record_automated_shared_loadpoint_decision,
                           _shared_smart_has_inactive_intent, _shared_opportunity_handover_adopted)
-    from .ev_ownership import owner_family
+    from .ev_ownership import get_ev_ownership, owner_family
     from .shared_opportunity import update_opportunity_request
     hass, entry = executor.hass, executor.config_entry
     data = hass.data.get(executor._domain, {}).get(entry.entry_id, {})
@@ -10252,18 +10517,42 @@ async def _request_solar_takeover(executor, selected, candidate, price):
     outgoing_smart = (runtime.get('active') and runtime.get('active_profile_id') == selected
                       and owner_family(runtime.get('params', {}).get('owner_mode')) == 'smart_schedule'
                       and _shared_smart_has_inactive_intent(hass, entry, physical, params))
-    if not outgoing_price and not outgoing_smart and not retained_handover:
-        return
-    _record_automated_shared_loadpoint_decision(
-        hass, entry, allowed=True, responsible_mode='solar_surplus',
-        reason='', source='solar_surplus')
+    handoff = outgoing_price or outgoing_smart or retained_handover
     coordinator = data.get('optimization_coordinator')
+    solar_policy = entry.options.get(
+        'solar_opportunistic_policy', entry.data.get('solar_opportunistic_policy', 'surplus'))
+    if not handoff and economic_request is None:
+        if not physical or solar_policy != 'economic' or not getattr(coordinator, '_enabled', False):
+            return
+        _, lease = get_ev_ownership(hass, entry, physical)
+        if lease is not None and (owner_family(lease.get('owner_mode')) != 'solar_surplus'
+                                  or lease.get('stop_settling')):
+            return
+    if economic_request is None and handoff and not prepare_only:
+        _record_automated_shared_loadpoint_decision(
+            hass, entry, allowed=True, responsible_mode='solar_surplus',
+            reason='', source='solar_surplus')
     params.update(owner_mode='solar_surplus', dynamic_mode='solar_surplus',
                   allow_ownership_takeover=True)
+    if economic_request is not None:
+        params['_opportunity_generation'] = economic_request['generation']
+        if not _shared_opportunity_handover_adopted(hass, entry, physical, params):
+            return
+        _record_automated_shared_loadpoint_decision(
+            hass, entry, allowed=True, responsible_mode='solar_surplus', reason='', source='solar_surplus')
+        if (runtime.get('active') and runtime.get('active_profile_id') == selected
+                and runtime.get('params', {}).get('owner_mode') == 'solar_surplus'):
+            old_params = runtime['params']
+            if old_params.get('_opportunity_generation') != params['_opportunity_generation']:
+                runtime['params'] = {**old_params, '_opportunity_generation': params['_opportunity_generation']}
+            return  # Do not restart an already monitored Solar session.
+        await _action_start_ev_charging_dynamic(hass, entry, params)
+        return
     store = data.get('automation_store')
     stored = getattr(store, '_data', {}) or {}
     facts = {'profile': selected, 'mode': 'solar_surplus',
         'selection_changed': candidate['selection_changed'],
+        'solar_opportunistic_policy': solar_policy,
         'price_cents': float(price), 'price_config': dict(stored.get('price_level_charging') or {}),
         'solar_config': dict(stored.get('solar_surplus_config') or {}), 'solar_arbitrated': True,
         'power_kw': candidate['max_kw'], 'min_power_kw': candidate['min_kw'],
@@ -10271,14 +10560,66 @@ async def _request_solar_takeover(executor, selected, candidate, price):
         'battery_floor_soc': candidate['floor_soc'], 'min_start_soc': candidate['floor_soc'],
         'allow_min_start_solar_exception': candidate['parallel'],
         'solar_battery_reserve_kw': float(params.get('max_battery_charge_rate_kw', 5)) if candidate['parallel'] else 0.0}
+    if prepare_only:
+        return facts
     request, changed = update_opportunity_request(data, facts, dt_util.now())
     params['_opportunity_generation'] = request['generation']
     if coordinator and getattr(coordinator, '_enabled', False):
         if changed:
             coordinator._schedule_settings_reoptimization()
+        if not handoff:
+            return
         if not _shared_opportunity_handover_adopted(hass, entry, physical, params):
             return
     await _action_start_ev_charging_dynamic(hass, entry, params)
+
+
+async def _stage_running_price_solar_rollover(executor, selected, decision, price, candidate):
+    """Compare Solar against active Price privately, before replacing its plan."""
+    from .actions import _dynamic_ev_state
+    from .ev_ownership import get_ev_ownership
+    from .shared_opportunity import update_opportunity_request
+
+    entry = executor.config_entry
+    options = {**entry.data, **entry.options}
+    data = executor.hass.data.get(executor._domain, {}).get(entry.entry_id, {})
+    current = data.get('_shared_opportunity_request')
+    coordinator = data.get('optimization_coordinator')
+    adopted = getattr(coordinator, '_adopted_shared_opportunity', None) or {}
+    physical = candidate.get('params', {}).get('vehicle_id')
+    runtime = _dynamic_ev_state.get(entry.entry_id, {}).get(physical, {})
+    params = runtime.get('params') or {}
+    if (options.get('solar_opportunistic_policy') != 'economic'
+            or options.get('price_level_timing', 'charge_now') != 'charge_now'
+            or not runtime.get('active') or not runtime.get('charging_started')
+            or runtime.get('pending_stop') or runtime.get('active_profile_id') != selected
+            or not isinstance(current, dict) or current.get('solar_deferred_until') is None
+            or adopted.get('request') is not current
+            or current.get('mode') != params.get('owner_mode')):
+        return False
+    _, lease = get_ev_ownership(executor.hass, entry, physical)
+    if (lease is None or lease.get('owner') != 'powersync' or lease.get('stop_settling')
+            or lease.get('active_profile_id') != selected or lease.get('owner_mode') != current['mode']):
+        return False
+    price_facts = _publish_price_only_shared_opportunity(
+        executor, selected, decision[0], decision[2], price, solar_arbitrated=True, prepare_only=True)
+    solar_facts = await _request_solar_takeover(executor, selected, candidate, price, prepare_only=True)
+    if not isinstance(price_facts, dict) or not isinstance(solar_facts, dict):
+        return False
+    if any(current.get(key) != price_facts[key] for key in ('profile', 'selection_changed', 'mode',
+           'price_config', 'solar_config', 'price_level_timing', 'allow_grid', 'allow_battery')):
+        # Protect continuity, not a superseded Price setting or owner.
+        return False
+    # Reuse the same generation for repeated polls with unchanged facts.
+    pending = {'_shared_opportunity_request': data.get('_shared_solar_rollover')}
+    request, changed = update_opportunity_request(pending, {
+        'solar': solar_facts, 'price': price_facts, 'prior_generation': current['generation'],
+        'physical': physical, 'runtime_id': id(runtime), 'session_id': runtime.get('session_id'),
+    }, dt_util.now())
+    data['_shared_solar_rollover'] = request
+    if changed:
+        coordinator._schedule_settings_reoptimization()
+    return True
 
 
 async def _evaluate_solar_for_idle_smart(executor):
@@ -10371,6 +10712,32 @@ async def _select_shared_price_opportunity(executor, selected, decision, price):
             pass
     if solar_enabled and positive and decision[0]:
         choice, candidate = await _shared_live_opportunity_decision(executor, selected, decision, price)
+        if choice == 'economic_pair':
+            from .actions import _shared_economic_opportunity_mode
+            from .shared_opportunity import update_opportunity_request
+
+            facts = _publish_price_only_shared_opportunity(
+                executor, selected, True, decision[2], price, solar_arbitrated=True, prepare_only=True)
+            if not isinstance(facts, dict) or facts['selection_changed'] != candidate['selection_changed']:
+                return False
+            data.pop('_shared_solar_rollover', None)
+            request, changed = update_opportunity_request(
+                data, {**facts, 'economic_solar': _economic_solar_terms(candidate)}, dt_util.now())
+            if changed:
+                data['optimization_coordinator']._schedule_settings_reoptimization()
+            mode = _shared_economic_opportunity_mode(data, request)
+            if mode == 'solar_surplus':
+                await _request_solar_takeover(executor, selected, candidate, price, economic_request=request)
+            elif mode == facts['mode']:
+                _refresh_running_economic_price(executor, selected, request)
+            _emit_shared_opportunity_decision(executor, selected, decision, price,
+                'price_level' if mode == facts['mode'] else mode, candidate)
+            return request if mode == facts['mode'] else False
+        if (choice == 'solar_surplus' and candidate
+                and await _stage_running_price_solar_rollover(executor, selected, decision, price, candidate)):
+            _emit_shared_opportunity_decision(executor, selected, decision, price, 'price_level', candidate)
+            return False
+        data.pop('_shared_solar_rollover', None)
         if choice != 'price_level':
             _publish_price_only_shared_opportunity(executor, selected, False, decision[2], price)
             if choice == 'solar_surplus' and candidate:
@@ -10378,10 +10745,37 @@ async def _select_shared_price_opportunity(executor, selected, decision, price):
             _emit_shared_opportunity_decision(executor, selected, decision, price, choice, candidate)
             return False
         request = _publish_price_only_shared_opportunity(
-            executor, selected, decision[0], decision[2], price, solar_arbitrated=True)
+            executor, selected, decision[0], decision[2], price, solar_arbitrated=True,
+            solar_deferred_until=(candidate or {}).get('solar_deferred_until'))
+        _refresh_running_economic_price(executor, selected, request)
         _emit_shared_opportunity_decision(executor, selected, decision, price, choice, candidate)
         return request
-    return _publish_price_only_shared_opportunity(executor, selected, decision[0], decision[2], price)
+    data.pop('_shared_solar_rollover', None)
+    request = _publish_price_only_shared_opportunity(executor, selected, decision[0], decision[2], price)
+    _refresh_running_economic_price(executor, selected, request)
+    return request
+
+
+def _refresh_running_economic_price(executor, selected, request):
+    """Roll an active same-mode session onto freshly adopted authority only."""
+    if not isinstance(request, dict) or request.get('price_level_timing') != 'optimize_timing':
+        return
+    from .actions import _dynamic_ev_state, _shared_opportunity_handover_adopted
+    from .shared_loadpoint import canonical_shared_loadpoint_id
+
+    entry = executor.config_entry
+    physical = canonical_shared_loadpoint_id(entry, selected)
+    if not physical:
+        return
+    runtime = _dynamic_ev_state.get(entry.entry_id, {}).get(physical, {})
+    params = runtime.get('params') or {}
+    generation = request['generation']
+    if (runtime.get('active') and not runtime.get('pending_stop')
+            and runtime.get('active_profile_id') == selected and params.get('owner_mode') == request['mode']
+            and params.get('_opportunity_generation') != generation):
+        updated = {**params, '_opportunity_generation': generation}
+        if _shared_opportunity_handover_adopted(executor.hass, entry, physical, updated):
+            runtime['params'] = updated
 
 
 def _build_dynamic_stop_params(
@@ -10541,6 +10935,7 @@ async def _start_coordinated_charging(
     cooldown_state: Optional[Any] = None,
     require_physical_start_confirmation: bool = False,
     opportunity_generation: Optional[str] = None,
+    price_preserve_prestart: Optional[dict] = None,
     log_prefix: str = "EV charging",
 ) -> bool:
     """Start charging through the configured dynamic charger action."""
@@ -10637,6 +11032,37 @@ async def _start_coordinated_charging(
     from .actions import _action_start_ev_charging_dynamic
 
     try:
+        if price_preserve_prestart is not None:
+            from .actions import _shared_opportunity_handover_adopted, _shared_smart_intent
+
+            def authorized() -> bool:
+                if not price_preserve_prestart["authorized"]():
+                    return False
+                if params.get("shared_loadpoint_binding") and (
+                    _shared_smart_intent(hass, config_entry, loadpoint_id, params) is True
+                    or (opportunity_generation is not None and not _shared_opportunity_handover_adopted(
+                        hass, config_entry, loadpoint_id, params,
+                    ))
+                ):
+                    return False
+                return can_claim_ev_ownership(
+                    hass, config_entry, loadpoint_id, owner_mode=owner_mode,
+                    allow_takeover=allow_ownership_takeover,
+                )[0]
+
+            async def prepare() -> bool:
+                price_preserve_prestart["waiting"] = True
+                ok = await price_preserve_prestart["optimizer"].prepare_price_ev_preserve(
+                    price_preserve_prestart, authorized,
+                )
+                price_preserve_prestart["waiting"] = not ok
+                return ok
+
+            if not authorized():
+                return False
+            params["_price_preserve_authorized"] = authorized
+            params["_price_preserve_prepare"] = prepare
+            params["_price_preserve_ready"] = lambda: price_preserve_prestart.get("ready", lambda: False)()
         success = await _action_start_ev_charging_dynamic(
             hass,
             config_entry,
@@ -11126,6 +11552,52 @@ class PriceLevelChargingExecutor:
         self._state = PriceLevelChargingState()  # Legacy single-vehicle state
         self._vehicle_states: Dict[str, PriceLevelChargingState] = {}  # Per-VIN state tracking
         self._preserve_home_battery_active = False
+        self._missing_soc_notified: set[str] = set()
+
+    def _optimize_price_level_timing(self) -> bool:
+        return self.config_entry.options.get(
+            "price_level_timing", self.config_entry.data.get("price_level_timing"),
+        ) == "optimize_timing"
+
+    async def _paid_start_soc_gate(self, decision, price, soc, state, vehicle_id=None):
+        """Keep missing EV telemetry from turning Optimize timing into Charge now."""
+        key = vehicle_id or "default"
+        valid_soc = isinstance(soc, (int, float)) and not isinstance(soc, bool) and 0 <= soc <= 100
+        optimize_timing = self._optimize_price_level_timing()
+        pending_stop = state.pending_shared_stop or {}
+        continuing = state.is_charging and pending_stop.get("settled_observation") is None
+        block = bool(optimize_timing and not continuing and not valid_soc
+                     and decision.should_charge and price is not None and price > 0)
+        create = block and key not in self._missing_soc_notified
+        dismiss = key in self._missing_soc_notified and (valid_soc or not optimize_timing)
+        if create or dismiss:
+            import hashlib
+
+            key_hash = hashlib.sha256(key.encode()).hexdigest()[:16]
+            notification_id = f"power_sync_ev_soc_{self.config_entry.entry_id}_{key_hash}"
+            data = {"notification_id": notification_id}
+            if create:
+                self._missing_soc_notified.add(key)
+                data.update(title="PowerSync: EV SoC is unavailable",
+                            message="Price-Level Optimize timing is waiting for a usable EV "
+                                    "battery level before starting paid charging. Check the EV "
+                                    "battery level sensor for the connected vehicle.")
+            else:
+                self._missing_soc_notified.discard(key)
+            try:
+                await self.hass.services.async_call(
+                    "persistent_notification", "create" if create else "dismiss", data,
+                    blocking=True,
+                )
+            except Exception:
+                if create:
+                    self._missing_soc_notified.discard(key)
+                else:
+                    self._missing_soc_notified.add(key)
+                _LOGGER.warning("Could not update EV SoC notification", exc_info=True)
+        if block:
+            return PriceLevelPolicyDecision(False, "EV SoC is unavailable; Optimize timing is waiting")
+        return decision
 
     def _get_settings(self) -> dict:
         """Get price-level charging settings from store."""
@@ -11649,6 +12121,13 @@ class PriceLevelChargingExecutor:
                 )
             except (TypeError, ValueError):
                 charger_power_w = None
+            try:
+                charger_min_power_w = (
+                    float(charger_params["min_charge_amps"])
+                    * float(charger_params["voltage"]) * float(charger_params["phases"])
+                )
+            except (KeyError, TypeError, ValueError):
+                charger_min_power_w = None
 
             charger_type = str(
                 config.get("charger_type")
@@ -11786,6 +12265,9 @@ class PriceLevelChargingExecutor:
                     options=(
                         ("charger_type", charger_type),
                         ("capacity_source", capacity_source),
+                        ("min_power_w", charger_min_power_w),
+                        ("opportunistic_value", config.get("opportunistic_value")),
+                        ("solar_charging_enabled", config.get("solar_charging_enabled", True)),
                     ),
                     blocked_by=blocked_by,
                     blocking_reason=blocking_reason,
@@ -11992,6 +12474,44 @@ class PriceLevelChargingExecutor:
         else:
             self._clear_preserve_home_battery_intent(reason)
 
+    def _price_preserve_prestart_request(self, vehicle_vin, state, settings):
+        """Capture the exact live Price-Level request, without publishing an intent."""
+        from ..const import CONF_MONITORING_MODE
+        from .ev_ownership import manual_stop_hold_reason
+        from .ev_pricing import get_automation_import_price
+        from .shared_loadpoint import binding_for_entry, resolve_active_shared_profile
+
+        hass, entry = self.hass, self.config_entry
+        data = hass.data.get(self._domain, {}).get(entry.entry_id, {})
+        optimizer = data.get("optimization_coordinator")
+        binding = binding_for_entry(entry)
+        selector_changed = getattr(hass.states.get(binding.connected_vehicle_entity), "last_changed", None) if binding else None
+        generation = state.charging_generation
+        current_price = get_automation_import_price(data)
+        request = {"optimizer": optimizer}
+
+        def authorized() -> bool:
+            opts = {**entry.data, **entry.options}
+            return bool(
+                hass.data.get(self._domain, {}).get(entry.entry_id) is data
+                and data.get("optimization_coordinator") is optimizer
+                and getattr(optimizer, "_price_ev_preserve_control_available", lambda: False)()
+                and not (opts.get(CONF_MONITORING_MODE) or data.get("_monitoring_handoff_active"))
+                and settings.get("enabled") and self._get_settings() == settings
+                and get_automation_import_price(data) == current_price
+                and state.charging_generation == generation and not state.is_charging
+                and not manual_stop_hold_reason(hass, entry, vehicle_vin)
+                and binding_for_entry(entry) == binding
+                and (binding is None or (
+                    selector_changed is not None
+                    and resolve_active_shared_profile(hass, entry) == vehicle_vin
+                    and getattr(hass.states.get(binding.connected_vehicle_entity), "last_changed", None) == selector_changed
+                ))
+            )
+
+        request["authorized"] = authorized
+        return request
+
     async def _start_charging(
         self,
         mode: str,
@@ -12014,6 +12534,9 @@ class PriceLevelChargingExecutor:
             if vehicle_vin
             else self._state
         )
+        settings = self._get_settings()
+        prestart = (self._price_preserve_prestart_request(vehicle_vin, state, settings)
+                    if settings.get("preserve_home_battery") else None)
 
         if vehicle_vin and await _is_vehicle_charge_complete(self.hass, vehicle_vin):
             state.is_charging = False
@@ -12062,22 +12585,49 @@ class PriceLevelChargingExecutor:
                 state.last_decision_reason = "Waiting for an adopted optimizer opportunity"
                 return False
 
+        if prestart is None:
+            settings = self._get_settings()
+            if settings.get("preserve_home_battery"):
+                state.last_decision = "waiting"
+                state.last_decision_reason = "Waiting for home battery no-discharge mode"
+                return False
+        elif not (
+            prestart["authorized"]()
+            and callable(getattr(prestart["optimizer"], "prepare_price_ev_preserve", None))
+        ):
+            state.last_decision = "waiting"
+            state.last_decision_reason = "Waiting for home battery no-discharge mode"
+            return False
         retry_already_pending = state.start_cooldown_until > time.time()
-        success = await _start_coordinated_charging(
-            self.hass,
-            self._domain,
-            self.config_entry,
-            owner_mode=mode,
-            reason=reason,
-            vehicle_vin=vehicle_vin,
-            no_grid_import=self._get_settings().get("no_grid_import", False),
-            allow_ownership_takeover=True,
-            cooldown_state=state,
-            require_physical_start_confirmation=True,
-            **({"opportunity_generation": opportunity_generation}
-               if opportunity_generation is not None else {}),
-            log_prefix="Price-level charging",
-        )
+        start_options: dict[str, Any] = {}
+        if opportunity_generation is not None:
+            start_options["opportunity_generation"] = opportunity_generation
+        if prestart is not None:
+            start_options["price_preserve_prestart"] = prestart
+        try:
+            success = await _start_coordinated_charging(
+                self.hass,
+                self._domain,
+                self.config_entry,
+                owner_mode=mode,
+                reason=reason,
+                vehicle_vin=vehicle_vin,
+                no_grid_import=settings.get("no_grid_import", False),
+                allow_ownership_takeover=True,
+                cooldown_state=state,
+                require_physical_start_confirmation=True,
+                log_prefix="Price-level charging",
+                **start_options,
+            )
+            if prestart is not None and success:
+                await self.apply_preserve_home_battery(True, reason)
+        finally:
+            if prestart is not None:
+                prestart["optimizer"].finish_price_ev_preserve(prestart)
+        if not success and prestart is not None and prestart.get("waiting"):
+            state.last_decision = "waiting"
+            state.last_decision_reason = "Waiting for home battery no-discharge mode"
+            return False
         if not success:
             state.is_charging = False
             state.charging_mode = ""
@@ -12115,7 +12665,18 @@ class PriceLevelChargingExecutor:
             state.last_decision_reason = reason
             _LOGGER.info(f"Price-level charging: Started ({mode}) - {reason}")
         _bind_shared_executor_runtime(self, state, vehicle_vin, "price_level")
-        await self.apply_preserve_home_battery(True, reason)
+        if prestart is None:
+            await self.apply_preserve_home_battery(True, reason)
+        if opportunity_generation is not None and not settings.get('preserve_home_battery'):
+            entry_data = self.hass.data.get(self._domain, {}).get(self.config_entry.entry_id, {})
+            request = entry_data.get('_shared_opportunity_request') or {}
+            optimizer = entry_data.get('optimization_coordinator')
+            if (getattr(optimizer, '_enabled', False) and request.get('generation') == opportunity_generation
+                    and request.get('solar_deferred_until') and request.get('allow_grid')
+                    and request.get('price_level_timing') == 'charge_now'):
+                # A forecast at the next scheduled boundary is too late; use
+                # the existing coalesced refresh after the confirmed start.
+                optimizer._schedule_settings_reoptimization()
         return True
 
     async def _stop_charging(self, reason: str, vehicle_vin: Optional[str] = None) -> bool:
@@ -12246,6 +12807,15 @@ class PriceLevelChargingExecutor:
             recovery_price_cents=settings.get("recovery_price_cents", 30),
             opportunity_price_cents=settings.get("opportunity_price_cents", 10),
         )
+        if self._optimize_price_level_timing() or self._missing_soc_notified:
+            shared, selected = _selected_shared_coordinated_vehicle(self.hass, self.config_entry)
+            if shared and selected:
+                decision = await self._paid_start_soc_gate(
+                    decision, current_price_cents, ev_soc,
+                    self._get_or_create_vehicle_state(selected), selected,
+                )
+            else:
+                decision = await self._paid_start_soc_gate(decision, current_price_cents, ev_soc, self._state)
         self._state.last_decision = (
             "wants_charge" if decision.should_charge else "waiting"
         )
@@ -12363,6 +12933,7 @@ class PriceLevelChargingExecutor:
             recovery_price_cents=settings.get("recovery_price_cents", 30),
             opportunity_price_cents=settings.get("opportunity_price_cents", 10),
         )
+        decision = await self._paid_start_soc_gate(decision, current_price_cents, ev_soc, vehicle_state, vehicle_vin)
         vehicle_state.last_decision = (
             "wants_charge" if decision.should_charge else "waiting"
         )

@@ -310,6 +310,39 @@ def test_logical_profile_capacity_does_not_inherit_shared_charger_fallback(monke
     assert status["battery_capacity_source"] == "default_estimate"
 
 
+def test_vehicle_opportunistic_value_edit_is_independent_of_smart_and_sibling(monkeypatch):
+    power_sync = _power_sync_module()
+    a, b = 'shared_ev_profile_a', 'shared_ev_profile_b'
+    first = {'vehicle_id': a, 'charger_type': 'generic', 'external_control_policy': 'override'}
+    second = {'vehicle_id': b, 'charger_type': 'generic', 'opportunistic_value': {'fixed_cents': 55}}
+    class Store:
+        _data = {'vehicle_charging_configs': [first, second]}
+        async def async_save(self):
+            pass
+    store = Store()
+    hass = _Hass([], entry_data={'automation_store': store}, config_entries=[_shared_entry()])
+    monkeypatch.setattr(power_sync.web, 'json_response', lambda body, **kwargs: (kwargs.get('status', 200), body))
+    ownership = importlib.import_module('power_sync.automations.ev_ownership')
+    def unexpected_ownership(*args):
+        raise AssertionError('a value-only edit must not inspect or change EV ownership')
+    monkeypatch.setattr(ownership, 'get_ev_ownerships', unexpected_ownership)
+    view = power_sync.VehicleChargingConfigView(hass)
+    curve = {'shape': 'logarithmic', 'below_cutoff_cents': 100,
+             'cutoff_soc_percent': 50, 'decline_start_cents': 35, 'full_soc_cents': 20}
+    async def post(fields):
+        async def json():
+            return {'vehicle_id': a, 'opportunistic_value': fields}
+        return await view.post(SimpleNamespace(json=json))
+    status, body = asyncio.run(post(curve))
+    assert status == 200 and body['success'] is True
+    _, body = asyncio.run(view.get(None))
+    by_id = {item['vehicle_id']: item for item in body['configs']}
+    assert all(by_id[a]['opportunistic_value'][key] == val for key, val in curve.items())
+    assert by_id[b]['opportunistic_value'] == second['opportunistic_value']
+    assert asyncio.run(post({**curve, 'full_soc_cents': 36}))[0] == 400
+    assert store._data['vehicle_charging_configs'][0]['opportunistic_value']['full_soc_cents'] == 20
+
+
 def test_logical_capacity_post_round_trip_and_selected_status_are_per_profile(monkeypatch):
     power_sync = _power_sync_module()
     shared = importlib.import_module("power_sync.automations.shared_loadpoint")
@@ -449,6 +482,227 @@ def test_charging_schedule_preview_uses_each_logical_evs_capacity(monkeypatch):
         assert captured[-1]["resolved_capacity"].battery_capacity_source == (
             "manual" if profile.endswith("a") else "default_estimate"
         )
+
+
+def test_smart_settings_post_distinguishes_pending_draft_and_adopted_plan(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from math import isclose
+    from unittest.mock import AsyncMock
+
+    from test_ev_load_profile_bucketing import _extract_coordinator_method
+
+    power_sync = _power_sync_module()
+    smart = importlib.import_module('power_sync.automations.ev_charging_planner')
+    battery = importlib.import_module('power_sync.optimization.battery_optimizer')
+    profile = 'shared_ev_profile_a'
+    sibling = 'shared_ev_profile_b'
+    now = datetime(2026, 8, 21, tzinfo=timezone.utc)
+    slots = [now + timedelta(minutes=5 * i) for i in range(12)]
+    selector = SimpleNamespace(entity_id='select.connected_ev', state='tank',
+                               last_changed=now - timedelta(minutes=1))
+    entry = _shared_entry()
+    monkeypatch.setattr(smart.dt_util, 'now', lambda: now)
+    monkeypatch.setattr(smart.dt_util, 'UTC', timezone.utc, raising=False)
+    monkeypatch.setattr(smart.dt_util, 'parse_datetime', datetime.fromisoformat, raising=False)
+    monkeypatch.setattr(power_sync.web, 'json_response', lambda body, **_kwargs: body)
+
+    async def scenario():
+        saving, saved = asyncio.Event(), asyncio.Event()
+        old_planning, finish_old_plan = asyncio.Event(), asyncio.Event()
+        persisted = {}
+
+        async def save(data):
+            saving.set()
+            await saved.wait()
+            persisted.update(data)
+
+        store = SimpleNamespace(async_save=save)
+        hass = _Hass([selector], entry_data={'store': store}, config_entries=[entry])
+        entry_data = hass.data['power_sync'][entry.entry_id]
+        planner = smart.ChargingPlanner(hass, entry)
+        executor = smart.AutoScheduleExecutor(hass, entry, planner)
+        executor._get_vehicle_soc = AsyncMock(return_value=50)
+        executor._resolve_effective_charger_capability = AsyncMock(return_value=None)
+        monkeypatch.setattr(smart, 'get_auto_schedule_executor', lambda: executor)
+        # Distinct draft and adopted kWh make a stale-plan leak observable.
+        executor.get_settings(profile).enabled = True
+        executor.get_settings(sibling).target_soc = 71
+        state = executor.get_state(profile)
+        old_draft = smart.ChargingPlan(profile, 50, 80, slots[-1].isoformat(), 1.)
+        old_adopted = smart.ChargingPlan(profile, 50, 80, slots[-1].isoformat(), 1., estimated_grid_kwh=.5)
+        state.current_plan = old_draft
+        requests = []
+        coordinator = SimpleNamespace(_enabled=True, hass=hass, config_entry=entry,
+            _config=SimpleNamespace(interval_minutes=5),
+            _current_schedule=SimpleNamespace(last_updated=now),
+            _adopted_smart_handover={profile: {'input_plan': old_draft, 'plan': old_adopted,
+                                             'schedule_updated': now}},
+            _last_planned_ev_load_forecast_w=None, _last_effective_ev_load_forecast_w=None,
+            _schedule_settings_reoptimization=lambda: requests.append('solve'))
+        entry_data['optimization_coordinator'] = coordinator
+        draft = smart.ChargingPlan(profile, 50, 60, slots[-1].isoformat(), .25, estimated_grid_kwh=.4)
+
+        async def plan(**kwargs):
+            if kwargs['target_soc'] == 80:
+                old_planning.set()
+                await finish_old_plan.wait()
+                return old_draft
+            return draft
+
+        planner.plan_charging = AsyncMock(side_effect=plan)
+        status = power_sync.AutoScheduleStatusView(hass, entry)
+        settings = power_sync.AutoScheduleSettingsView(hass, entry)
+
+        class Update:
+            async def json(self):
+                return {'vehicle_id': profile, 'target_soc': 60,
+                        'departure_times': {str(now.weekday()): '00:55'}}
+
+        assert (await status.get(None))['states'][profile]['plan_summary']['estimated_grid_kwh'] == .5
+        old_generation = asyncio.create_task(executor._regenerate_plan(
+            profile, executor.get_settings(profile), state,
+        ))
+        await asyncio.wait_for(old_planning.wait(), 2)
+        pending = asyncio.create_task(settings.post(Update()))
+        try:
+            await asyncio.wait_for(saving.wait(), 2)
+            finish_old_plan.set()
+            await old_generation
+            during = await status.get(None)
+            assert during['settings'][profile]['target_soc'] == 60
+            assert during['states'][profile]['plan_summary'] is None
+            assert during['states'][profile]['plan_source'] == 'unavailable'
+            assert profile not in coordinator._adopted_smart_handover
+        finally:
+            finish_old_plan.set()
+            await old_generation
+            saved.set()
+            posted = await pending
+
+        assert posted['success'] and posted['plan_source'] == 'draft'
+        assert posted['plan']['target_soc'] == 60
+        assert planner.plan_charging.call_args.kwargs['target_soc'] == 60
+        assert persisted['auto_schedule_settings'][profile]['target_soc'] == 60
+        assert persisted['auto_schedule_settings'][sibling]['target_soc'] == 71
+        assert requests == ['solve']
+        assert coordinator._smart_availability_generation > 0
+        assert (await status.get(None))['states'][profile]['plan_source'] == 'draft'
+
+        intent = battery.EVChargePlan(profile, (0., 3., *(0.,) * 10), .25,
+            charge_efficiency=1., min_power_kw=1.4, deadline_requirements=((10, .25),),
+            allow_battery=(False,) * 12)
+        solver = battery.BatteryOptimizer(interval_minutes=5, horizon_hours=1, max_discharge_w=0)
+        prices = [.2] * 12
+        result = solver.optimize(import_prices=prices, export_prices=[0.] * 12,
+            solar_forecast=[0.] * 12, load_forecast=[0.] * 12, current_soc=1.,
+            allow_battery_export=False, allow_grid_charge=False, ev_plan=intent,
+            schedule_timestamps=slots)
+        assert result.feasible and not result.degraded and result.solver_used == 'highs'
+        result.schedule.last_updated = now
+        coordinator._current_schedule = result.schedule
+        coordinator._pending_ev_charge_plan = (intent,)
+        coordinator._pending_smart_plan_refs = {profile: draft}
+        coordinator._last_display_import_prices = prices
+        adopt = _extract_coordinator_method('_adopt_solved_ev_series')
+        result.degraded = True
+        adopt(coordinator, result)
+        failed = (await status.get(None))['states'][profile]
+        assert failed['plan_source'] == 'draft'
+        assert failed['plan_summary']['estimated_grid_kwh'] == .4
+        result.degraded = False
+        adopt(coordinator, result)
+        accepted = (await status.get(None))['states'][profile]
+        assert accepted['plan_source'] == 'adopted'
+        assert isclose(accepted['plan_summary']['estimated_grid_kwh'], .25, abs_tol=1e-6)
+        assert state.current_plan is draft
+
+    asyncio.run(scenario())
+
+
+def test_shared_smart_toggle_invalidates_adopted_plan_before_save(monkeypatch):
+    from datetime import datetime, timezone
+    from unittest.mock import AsyncMock, Mock
+
+    power_sync = _power_sync_module()
+    smart = importlib.import_module('power_sync.automations.ev_charging_planner')
+    profile, sibling = 'shared_ev_profile_a', 'shared_ev_profile_b'
+    entry = _shared_entry()
+    now = datetime(2026, 8, 21, tzinfo=timezone.utc)
+    monkeypatch.setattr(smart.dt_util, 'now', lambda: now)
+    monkeypatch.setattr(smart.dt_util, 'UTC', timezone.utc, raising=False)
+    monkeypatch.setattr(power_sync.web, 'json_response', lambda body, **_kwargs: body)
+
+    async def scenario():
+        entered, finish = asyncio.Event(), asyncio.Event()
+
+        async def save(_data):
+            entered.set()
+            await finish.wait()
+
+        hass = _Hass([], entry_data={'store': SimpleNamespace(async_save=save)}, config_entries=[entry])
+        executor = smart.AutoScheduleExecutor(hass, entry, smart.ChargingPlanner(hass, entry))
+        monkeypatch.setattr(smart, 'get_auto_schedule_executor', lambda: executor)
+        executor.get_settings(profile).enabled = True
+        state = executor.get_state(profile)
+        draft = smart.ChargingPlan(profile, 50, 80, now.isoformat(), 1.)
+        adopted = smart.ChargingPlan(profile, 50, 80, now.isoformat(), 1., estimated_grid_kwh=.5)
+        other = executor.get_state(sibling)
+        other.current_plan = smart.ChargingPlan(sibling, 50, 70, now.isoformat(), 1.)
+        state.current_plan = draft
+        state.is_charging = True
+        active_window = object()
+        state.current_window = active_window
+        coordinator = SimpleNamespace(_enabled=True, _smart_availability_generation=4,
+            _config=SimpleNamespace(interval_minutes=5), _current_schedule=SimpleNamespace(last_updated=now),
+            _adopted_smart_handover={profile: {'input_plan': draft, 'plan': adopted,
+                                             'schedule_updated': now}},
+            _schedule_settings_reoptimization=Mock())
+        hass.data['power_sync'][entry.entry_id]['optimization_coordinator'] = coordinator
+        toggle = power_sync.AutoScheduleToggleView(hass, entry)
+
+        class Request:
+            async def json(self):
+                return {'vehicle_id': profile, 'enabled': False}
+
+        assert executor.get_execution_plan(profile, state) is adopted
+        task = asyncio.create_task(toggle.post(Request()))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            assert not executor.get_settings(profile).enabled
+            assert state.current_plan is None
+            assert executor.get_execution_plan(profile, state) is None
+            assert coordinator._smart_availability_generation > 4
+            assert profile not in coordinator._adopted_smart_handover
+            assert state.is_charging and state.current_window is active_window
+            assert other.current_plan is not None
+        finally:
+            finish.set()
+            response = await task
+        assert response == {'success': True, 'vehicle_id': profile, 'enabled': False}
+        coordinator._schedule_settings_reoptimization.assert_called_once()
+
+        replacement = smart.ChargingPlan(profile, 50, 60, now.isoformat(), .25)
+
+        async def regenerate(vehicle_id, settings, target_state):
+            assert vehicle_id == profile and settings.enabled and target_state is state
+            assert not coordinator._adopted_smart_handover
+            state.current_plan = replacement
+
+        executor._regenerate_plan = AsyncMock(side_effect=regenerate)
+        posted_plans = []
+        coordinator._schedule_settings_reoptimization.side_effect = (
+            lambda: posted_plans.append(executor.get_execution_plan(profile, state))
+        )
+
+        class Reenable:
+            async def json(self):
+                return {'vehicle_id': profile}
+
+        response = await toggle.post(Reenable())
+        assert response == {'success': True, 'vehicle_id': profile, 'enabled': True}
+        assert posted_plans == [replacement]
+
+    asyncio.run(scenario())
 
 
 def test_auto_schedule_keeps_stored_legacy_record_but_refuses_edits(monkeypatch):

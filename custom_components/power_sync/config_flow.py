@@ -8463,16 +8463,22 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                     entry_data = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id, {})
                     executor = entry_data.get("auto_schedule_executor")
                     if executor is not None:
-                        for profile_id, value in price_updates.items():
-                            settings = executor.update_settings(
+                        # Apply both persisted caps before either forecast can
+                        # yield; the selected profile may be the second one.
+                        updated_settings = {
+                            profile_id: executor.update_settings(
                                 profile_id, {"max_grid_price_cents": float(value)}
                             )
+                            for profile_id, value in price_updates.items()
+                        }
+                        for profile_id, settings in updated_settings.items():
                             try:
                                 await executor._regenerate_plan(
                                     profile_id, settings, executor.get_state(profile_id)
                                 )
                             except Exception as err:
                                 _LOGGER.warning("Could not replan %s after price-cap edit: %s", profile_id, err)
+                            executor.request_shared_smart_replan(profile_id)
                 if updates:
                     settings_store = self._get_shared_schedule_store()
                     if settings_store is None:
@@ -16276,6 +16282,24 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
         schema_dict: dict[vol.Marker, Any] = {
             # EV Charging settings
             vol.Optional(
+                "price_level_timing", default=self._get_option("price_level_timing", "charge_now"),
+            ): SelectSelector(SelectSelectorConfig(options=[
+                SelectOptionDict(value="charge_now", label="Charge now"),
+                SelectOptionDict(value="optimize_timing", label="Optimize timing"),
+            ], mode=SelectSelectorMode.DROPDOWN)),
+            vol.Optional(
+                "solar_opportunistic_policy", default=self._get_option("solar_opportunistic_policy", "surplus"),
+            ): SelectSelector(SelectSelectorConfig(options=[
+                SelectOptionDict(value="surplus", label="Use available surplus"),
+                SelectOptionDict(value="economic", label="Optimize economically"),
+            ], mode=SelectSelectorMode.DROPDOWN)),
+            vol.Optional(
+                "smart_solar_preference_cents",
+                default=self._get_option("smart_solar_preference_cents", 10.0),
+            ): NumberSelector(NumberSelectorConfig(
+                min=0, step=0.1, mode=NumberSelectorMode.BOX, unit_of_measurement="c/kWh",
+            )),
+            vol.Optional(
                 CONF_EV_CHARGING_ENABLED,
                 default=current_ev_enabled,
             ): BooleanSelector(),
@@ -16473,6 +16497,13 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                 CONF_SIGENERGY_CHARGER_ENABLED,
                 default=self._get_option(CONF_SIGENERGY_CHARGER_ENABLED, False),
             ): BooleanSelector(),
+            vol.Optional(
+                "sigenergy_evac_battery_boost_cutoff_soc",
+                default=self._get_option("sigenergy_evac_battery_boost_cutoff_soc", -1),
+            ): NumberSelector(NumberSelectorConfig(
+                min=-1, max=99.9, step=0.1, mode=NumberSelectorMode.BOX,
+                unit_of_measurement="%",
+            )),
             vol.Optional(
                 CONF_SIGENERGY_CHARGER_TYPE,
                 default=self._get_option(CONF_SIGENERGY_CHARGER_TYPE, SIGENERGY_CHARGER_EVAC),
@@ -16686,6 +16717,21 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
         final_data.update(flow_options)
 
         # Add EV settings
+        for key, allowed in (
+            ("price_level_timing", ("charge_now", "optimize_timing")),
+            ("solar_opportunistic_policy", ("surplus", "economic")),
+        ):
+            if key in ev_input:
+                if ev_input[key] not in allowed:
+                    raise ValueError(f"Invalid EV charging policy for {key}")
+                final_data[key] = ev_input[key]
+        if "smart_solar_preference_cents" in ev_input:
+            from math import isfinite
+
+            bonus = ev_input["smart_solar_preference_cents"]
+            if type(bonus) not in (int, float) or not isfinite(bonus) or bonus < 0:
+                raise ValueError("Smart Solar Preferred bonus must be finite and non-negative")
+            final_data["smart_solar_preference_cents"] = float(bonus)
         final_data[CONF_EV_CHARGING_ENABLED] = ev_input.get(
             CONF_EV_CHARGING_ENABLED, False
         )
@@ -16778,6 +16824,12 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
             final_data[key] = str(ev_input.get(key, "") or "").strip()
 
         # Add Sigenergy EV charger settings
+        key = "sigenergy_evac_battery_boost_cutoff_soc"
+        if key in ev_input:
+            cutoff = ev_input[key]
+            if type(cutoff) not in (int, float) or not (cutoff == -1 or 0 <= cutoff < 100):
+                raise ValueError("EVAC Battery Boost cutoff must be -1 (off) or a percentage below 100")
+            final_data[key] = float(cutoff)
         final_data[CONF_SIGENERGY_CHARGER_ENABLED] = ev_input.get(
             CONF_SIGENERGY_CHARGER_ENABLED, False
         )

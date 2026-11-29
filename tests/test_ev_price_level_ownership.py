@@ -5343,11 +5343,10 @@ def test_coordinator_does_not_stop_price_level_session_twice_after_release(
     assert high_state["active_modes"] == []
 
 
-def test_price_level_preserve_home_battery_sets_optimizer_intent(fake_actions):
+def test_price_level_preserve_home_battery_waits_without_optimizer(fake_actions):
     fake_actions._action_start_ev_charging_dynamic = AsyncMock(return_value=True)
-    fake_actions._action_stop_ev_charging_dynamic = AsyncMock(return_value=True)
 
-    hass = _FakeHass(price_settings={"preserve_home_battery": True})
+    hass = _FakeHass(price_settings={"enabled": True, "preserve_home_battery": True})
 
     executor = ev_planner.PriceLevelChargingExecutor(hass, _FakeConfigEntry())
     result = asyncio.run(
@@ -5358,18 +5357,12 @@ def test_price_level_preserve_home_battery_sets_optimizer_intent(fake_actions):
         )
     )
 
-    assert result is True
-    preserve_state = hass.data["power_sync"]["entry-1"]["scheduled_ev_preserve_state"]
-    assert preserve_state["active"] is True
-    assert preserve_state["source"] == "price_level_charging"
-    assert preserve_state["mode"] == "no_discharge_charge_allowed"
-
-    result = asyncio.run(executor._stop_charging("Price above threshold", "generic_ev"))
-
-    assert result is True
-    preserve_state = hass.data["power_sync"]["entry-1"]["scheduled_ev_preserve_state"]
-    assert preserve_state["active"] is False
-    assert preserve_state["source"] == "price_level_charging"
+    assert result is False
+    fake_actions._action_start_ev_charging_dynamic.assert_not_awaited()
+    assert not hass.data["power_sync"]["entry-1"].get("scheduled_ev_preserve_state", {}).get("active")
+    state = executor._get_or_create_vehicle_state("generic_ev")
+    assert state.last_decision == "waiting"
+    assert state.start_cooldown_until == 0
 
 
 def test_scheduled_does_not_yield_an_ambiguous_default_loadpoint(monkeypatch, fake_actions):
@@ -8635,6 +8628,55 @@ def test_enabled_price_level_leaves_away_vehicle_charging_alone(
 
     assert state.last_decision == "away"
     assert state.last_decision_reason == "Vehicle not at home (location: work)"
+
+
+@pytest.mark.parametrize('profile', [None, 'generic_ev'])
+def test_optimize_timing_waits_and_notifies_once_for_missing_soc(monkeypatch, profile):
+    entry = _FakeConfigEntry()
+    entry.options = {'price_level_timing': 'optimize_timing'}
+    hass = _FakeHass(price_settings={'home_battery_minimum': 0})
+    monkeypatch.setattr(ev_planner, 'get_ev_location', AsyncMock(return_value='home'))
+    monkeypatch.setattr(ev_planner, 'is_ev_plugged_in', AsyncMock(return_value=True))
+    executor = ev_planner.PriceLevelChargingExecutor(hass, entry)
+    read_soc = AsyncMock(return_value=None)
+    monkeypatch.setattr(executor, '_get_ev_soc', read_soc)
+
+    async def scenario():
+        async def decide(price):
+            if profile:
+                return await executor.get_charging_decision_for_vehicle(profile, price)
+            return await executor.get_charging_decision(price)
+
+        assert not (await decide(40))[0]  # Ineligible even with legacy fallback.
+        assert not hass.services.async_call.await_count
+        for _ in range(2):
+            should_charge, reason, _mode = await decide(25)
+            assert not should_charge and 'EV SoC is unavailable' in reason
+        assert hass.services.async_call.await_count == 1
+        assert hass.services.async_call.await_args.args[:2] == ('persistent_notification', 'create')
+        assert (await decide(0))[0]  # Existing free-grid decision stays intact.
+        assert hass.services.async_call.await_count == 1
+        read_soc.return_value = 20
+        assert (await decide(25))[0]
+        assert hass.services.async_call.await_args.args[:2] == ('persistent_notification', 'dismiss')
+
+    asyncio.run(scenario())
+
+
+def test_optimize_timing_missing_soc_does_not_stop_running_shared_price_session(monkeypatch):
+    entry = _FakeConfigEntry()
+    entry.options = {'price_level_timing': 'optimize_timing'}
+    hass = _FakeHass(price_settings={'home_battery_minimum': 0})
+    monkeypatch.setattr(ev_planner, '_selected_shared_coordinated_vehicle',
+                        lambda *_: (True, 'shared_ev_profile_a'))
+    monkeypatch.setattr(ev_planner, 'get_ev_location', AsyncMock(return_value='home'))
+    monkeypatch.setattr(ev_planner, 'is_ev_plugged_in', AsyncMock(return_value=True))
+    executor = ev_planner.PriceLevelChargingExecutor(hass, entry)
+    monkeypatch.setattr(executor, '_get_ev_soc', AsyncMock(return_value=None))
+    active = executor._get_or_create_vehicle_state('shared_ev_profile_a')
+    active.is_charging = True
+    assert asyncio.run(executor.get_charging_decision(25))[0]
+    hass.services.async_call.assert_not_awaited()
 
 
 def test_unknown_soc_uses_recovery_price_fallback(monkeypatch):

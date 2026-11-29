@@ -10,11 +10,16 @@ from __future__ import annotations
 import ast
 import asyncio
 import copy
+import importlib
+import math
 import re
+import runpy
+import sys
 import textwrap
-from datetime import datetime, timezone
-from types import SimpleNamespace
+from datetime import datetime, timedelta, timezone
+from types import MethodType, ModuleType, SimpleNamespace
 from pathlib import Path
+from typing import Any, Callable, Coroutine, cast
 
 import pytest
 
@@ -64,6 +69,23 @@ def _schedule_preparation_source(method_source: str) -> str:
     return segment
 
 
+def _bind_reserve_policy(subject):
+    tree = ast.parse(COORDINATOR_PATH.read_text())
+    coordinator = next(node for node in tree.body if isinstance(node, ast.ClassDef)
+                       and node.name == 'OptimizationCoordinator')
+    names = {
+        '_prepare_auto_reserve_recommendation', '_apply_auto_reserve_recommendation',
+        '_auto_reserve_inputs', '_recommended_auto_reserve_ratio', '_force_discharge_reserve_floor',
+    }
+    methods = [node for node in coordinator.body if isinstance(node, ast.FunctionDef)
+               and node.name in names]
+    namespace: dict[str, Any] = {'OptimizerResult': object, 'math': math, 'Any': Any,
+                                 '_LOGGER': SimpleNamespace(info=lambda *args: None)}
+    exec(compile(ast.Module(body=list(methods), type_ignores=[]), str(COORDINATOR_PATH), 'exec'), namespace)
+    for method in methods:
+        setattr(subject, method.name, MethodType(namespace[method.name], subject))
+
+
 def test_override_chain_blocks_are_present_and_ordered():
     """Both solves must use the shared overlays before external planning."""
     method_source = _run_optimization_source()
@@ -80,7 +102,7 @@ def test_override_chain_blocks_are_present_and_ordered():
     ]
     assert method_source.index(
         "result, _ = _prepare_schedule(result, applied_reserve_floor)"
-    ) < method_source.index("result = await self._apply_external_energy_plan(")
+    ) < method_source.index("await self._prepare_external_energy_plan(")
     positions = [helper.index(marker) for marker in _OVERLAY_CALL_MARKERS]
     assert positions == sorted(positions)
 
@@ -96,7 +118,7 @@ def test_current_schedule_committed_once_after_every_planning_stage():
         assignments = list(re.finditer(rf"self\.{field}\s*=", method_source))
         assert len(assignments) == 1
         assert assignments[0].start() > method_source.index(
-            "result = await self._apply_external_energy_plan("
+            "await self._prepare_external_energy_plan("
         )
 
 
@@ -154,7 +176,9 @@ def test_spread_export_uses_effective_bonus_prices_in_both_solve_chains():
     assert helper.count("export_prices=spread_export_prices") == 1
 
 
-def _publication_pipeline(*, rerun=True):
+def _publication_pipeline(*, rerun=True, rollover_prepared=None, rollover_results=None,
+                          package="power_sync.optimization", joint_selector=None,
+                          solve_inputs=None):
     """Execute the real post-solve orchestration, with only its inputs faked."""
     method = ast.parse(textwrap.dedent(_run_optimization_source())).body[0]
     body = next(node.body for node in method.body if isinstance(node, ast.Try))
@@ -167,31 +191,64 @@ def _publication_pipeline(*, rerun=True):
                and isinstance(node.test, ast.Call)
                and isinstance(node.test.func, ast.Attribute)
                and node.test.func.attr == "isEnabledFor")
-    function = ast.parse("async def pipeline(self, result, _run_optimizer_once, resolved_parameters): pass").body[0]
-    function.body = copy.deepcopy(body[start:end])
-    namespace = dict.fromkeys((
+    function = ast.parse(
+        "async def pipeline(self, result, _run_optimizer_once, resolved_parameters):\n"
+        "    reserve_inputs = self._auto_reserve_inputs()\n"
+    ).body[0]
+    assert isinstance(function, ast.AsyncFunctionDef)
+    function.body.extend(copy.deepcopy(body[start:end]))
+    namespace: dict[str, object] = dict.fromkeys((
         "import_prices", "export_prices", "spread_import_blocked", "solar_forecast",
         "load_forecast", "battery_export_allowed", "spread_export_prices",
         "cost_neutral_export_prices", "schedule_timestamps", "native_home_load_w",
         "cost_neutral_import_prices", "battery_charge_blocked", "cost_neutral_slots",
-        "priority_export_slots",
+        "priority_export_slots", "profit_max_solar_export_slots",
     ), [])
     namespace.update(solve_reserve_override=0.0 if rerun else None, soc=0.8, reference_reserve_floor=0.0,
+                     __package__=package, DOMAIN="power_sync",
                      manual_control_projection=None, octopus_revision=None,
                      cost_neutral_cap=None, cost_neutral_forecast_import_cost=None,
                      cost_neutral_fixed_cost_allowance=None, cost_neutral_plan=None,
                      solve_timestamp=None, historical_ev_generation=0, smart_availability_generation=0,
+                     rollover_prepared=rollover_prepared, rollover_results=rollover_results or {},
+                     joint_selector=joint_selector, joint_forecast_settings=None,
+                     manual_control_payload=None, external_ev_load_w=None,
+                     fixed_ev_load_w=None, ev_policy_diagnostics=None,
+                     smart_schedule_ev_load_w=None, price_level_expected_ev_load_w=None,
+                     price_level_projection_payload=None, regression_recorder=None,
+                     published_grid_export_limits_w=None,
                      dt_util=SimpleNamespace(now=lambda: datetime(2026, 1, 1, tzinfo=timezone.utc)))
+    namespace.update(solve_inputs or {})
+    namespace['derive_solar_forecast_provenance'] = runpy.run_path(
+        str(COORDINATOR_PATH.with_name('solar_provenance.py')),
+    )['derive_solar_forecast_provenance']
     exec(compile(ast.fix_missing_locations(ast.Module(body=[function], type_ignores=[])),
                  str(COORDINATOR_PATH), "exec"), namespace)
-    return namespace["pipeline"]
+    pipeline = namespace["pipeline"]
+    assert callable(pipeline)
+    return cast(Callable[..., Coroutine[Any, Any, bool | None]], pipeline)
 
 
 @pytest.mark.parametrize(("rerun", "failure_stage"), [
     (True, None), (True, "reserve"), (True, "external"), (True, "cancel"),
-    (False, None), (False, "external"), (False, "smart_change"),
+    (False, None), (False, "external"), (False, "smart_change"), (True, "smart_selector_changed"),
+    (True, "rollover_stale"), (True, "rollover_unproven"), (True, "rollover_price"),
+    (True, "continuation_waiting"), (True, "economic_pair_replaced"),
+    (True, "economic_pair_repriced"), (True, "economic_pair_selector_changed"),
+    (True, "economic_pair_fresh"),
+    (True, "single_price_repriced"), (True, "single_price_withdrawn"),
+    (False, "single_price_settings_changed"), (False, "single_price_unknown"), (False, "single_price_fresh"),
+    (True, "single_solar_new_episode"), (False, "single_solar_policy_changed"),
+    (False, "single_solar_fresh"), (True, "single_solar_settings_changed"),
+    (True, "single_price_slot_expired"), (False, "single_solar_slot_expired"),
+    (True, "manual_reserve_changed"), (True, "degraded_reserve_rerun"),
+    (True, "joint_forecast_other_profile"), (True, "joint_forecast_same_profile_new_episode"),
+    (False, "joint_forecast_unknown"), (False, "joint_forecast_fresh"),
+    (False, "joint_forecast_price_disabled"), (True, "joint_forecast_solar_changed"),
+    (True, "joint_forecast_vehicle_value_changed"),
+    (False, "joint_forecast_timing_changed"), (False, "joint_forecast_unrelated_setting"),
 ])
-def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_stage):
+def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_stage, monkeypatch):
     """A refresh during either await must keep the previously committed plan."""
     async def run():
         old_schedule = SimpleNamespace(actions=["self_consumption"])
@@ -200,19 +257,29 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
         resolved_parameters = object()
         reference = SimpleNamespace(schedule=SimpleNamespace(actions=["export"]),
                                     future_export_protection_floor_slots=[], lp_stats={},
-                                    reserve_recommendation={})
+                                    solar_curtailment_w=[1000., 0.],
+                                    reserve_recommendation={'suggested_optimizer_reserve_percent': 45})
         final = SimpleNamespace(schedule=SimpleNamespace(actions=["self_consumption", "export"]),
                                 future_export_protection_floor_slots=[], lp_stats={},
-                                reserve_recommendation={})
+                                solar_curtailment_w=[1000., 0.],
+                                reserve_recommendation={}, feasible=True, degraded=False)
         old_time = datetime(2025, 12, 31, tzinfo=timezone.utc)
         adopted = []
         committed_prices = []
         subject = SimpleNamespace(
             _current_schedule=old_schedule, _last_optimizer_result=old_result,
             _last_published_optimizer_parameters=old_parameters,
+            _last_battery_export_allowed_slots=[False, True],
+            _last_priority_export_slots=[False, True],
+            _last_profit_max_solar_export_slots=[True, False],
+            _last_grid_export_limits_w=[5000., 4000.],
+            _last_solar_forecast=[4., 5.], _last_load_forecast=[0.5, 1.],
+            _last_planned_solar_forecast=[3., 5.],
+            _record_solar_forecast_availability=lambda _: None,
             _last_update_time=old_time, _last_diagnostic_plan_trace_id="old",
             _decision_diagnostic_trace_id="new",
-            _config=SimpleNamespace(backup_reserve=0.2), auto_apply_reserve_enabled=True,
+            _config=SimpleNamespace(backup_reserve=0.2), auto_apply_reserve_enabled=rerun,
+            _auto_apply_reserve_enabled=rerun, _manual_backup_reserve=0.2,
             _optimizer=SimpleNamespace(reconcile_result_with_schedule=lambda result, schedule, **kw: result),
             _should_spread_import_schedule=lambda: False,
             _should_spread_export_schedule=lambda: False,
@@ -223,50 +290,270 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
             _annotate_manual_control_schedule=lambda schedule, *args: schedule,
             _restore_bridged_export_gap_provenance=lambda *args: None,
             _set_forecast_bridge_reserve_recommendation=lambda *args: None,
-            _adopt_solved_ev_series=adopted.append,
+            _adopt_solved_ev_series=lambda result, **_: adopted.append(result),
             _commit_price_forecast_cache=lambda *args: committed_prices.append(args),
-            _apply_auto_reserve_recommendation=lambda result: rerun,
-            _reserve_ratio=lambda value, default: value,
+            _reserve_ratio=lambda value, default: default if value is None else value,
             _last_zerohero_bonus_prices=[], _last_zerohero_bonus_cap_kwh=None,
             _last_zerocharge_bonus_prices=[], _last_zerocharge_bonus_cap_kwh=None,
         )
+        reserve_writes = []
+
+        def update_config(*, backup_reserve):
+            reserve_writes.append(backup_reserve)
+            subject._config.backup_reserve = backup_reserve
+
+        subject.update_config = update_config
+        _bind_reserve_policy(subject)
+        selector = None
+        slot_start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        slot_end = slot_start + timedelta(minutes=5)
+        now = slot_end - timedelta(seconds=10)
+        live: dict[str, Any] = {}
+        pair = {}
+        package = "power_sync.optimization"
+        economic_pair = (failure_stage or '').startswith('economic_pair_')
+        single_price = (failure_stage or '').startswith('single_price_')
+        single_solar = (failure_stage or '').startswith('single_solar_')
+        single_opportunity = single_price or single_solar
+        joint_forecast = (failure_stage or '').startswith('joint_forecast_')
+        joint_selector = None
+        joint_forecast_settings = None
+        if failure_stage == "smart_selector_changed" or economic_pair or single_opportunity or joint_forecast:
+            # Import the real pure selector resolver without loading another
+            # test module's process-wide Home Assistant stubs.
+            root = "_atomicity_power_sync"
+            component = COORDINATOR_PATH.parents[1]
+            for name, path in ((root, component),
+                               (f"{root}.automations", component / "automations"),
+                               (f"{root}.optimization", component / "optimization")):
+                stub = ModuleType(name)
+                stub.__path__ = [str(path)]
+                monkeypatch.setitem(sys.modules, name, stub)
+            package = f"{root}.optimization"
+            binding = importlib.import_module(f"{root}.automations.shared_loadpoint")
+            entity = "sensor.connected_vehicle"
+            selector = SimpleNamespace(state="tank", last_changed=old_time)
+            subject.hass = SimpleNamespace(states=SimpleNamespace(get={entity: selector}.get))
+            subject.config_entry = SimpleNamespace(data={}, options={
+                "generic_charger_enabled": True,
+                "shared_loadpoint_connected_vehicle_entity": entity,
+                "shared_loadpoint_profile_a_name": "Tank",
+                "shared_loadpoint_profile_a_state": "tank",
+                "shared_loadpoint_profile_b_name": "Other",
+                "shared_loadpoint_profile_b_state": "other",
+            })
+            assert binding.resolve_active_shared_profile(subject.hass, subject.config_entry) == "shared_ev_profile_a"
+            if economic_pair or single_opportunity:
+                const = ModuleType(f"{root}.const")
+                const.__dict__["DOMAIN"] = "power_sync"
+                monkeypatch.setitem(sys.modules, const.__name__, const)
+                subject.config_entry.entry_id = 'entry'
+                subject.config_entry.options.update(
+                    solar_opportunistic_policy='economic', price_level_timing='optimize_timing')
+                live = {'amber_prices': {'import_cents': 12}}
+                subject.hass.data = {'power_sync': {'entry': live}}
+                pair = {'mode': 'price_level_recovery', 'profile': 'shared_ev_profile_a',
+                        'decided_at': now,
+                        'selection_changed': old_time, 'price_cents': 12,
+                        'solar_arbitrated': True, 'solar_config': {}, 'price_config': {},
+                        'economic_solar': (4., 1.4, .5, .45, .2, False, 0.)}
+                if single_opportunity:
+                    pair.pop('economic_solar')
+                    pair['solar_arbitrated'] = False
+                    if single_price:
+                        pair['price_config'] = {'enabled': True}
+                        live['automation_store'] = SimpleNamespace(_data={
+                            'price_level_charging': dict(pair['price_config']),
+                        })
+                        subject.config_entry.options['price_level_timing'] = 'charge_now'
+                    else:
+                        pair.update(mode='solar_surplus', solar_opportunistic_policy='economic')
+                        for key in ('price_cents', 'price_config'):
+                            pair.pop(key)
+                        pair['solar_config'] = {'enabled': True, 'household_buffer_kw': 0.3}
+                        live['automation_store'] = SimpleNamespace(_data={
+                            'solar_surplus_config': dict(pair['solar_config']),
+                        })
+                live['_shared_opportunity_request'] = subject._pending_shared_opportunity = pair
+            elif joint_forecast:
+                # No live request or Smart plan: only the future Price/Solar
+                # envelope binds the candidate site schedule to this episode.
+                joint_selector = ("shared_ev_profile_a", entity, old_time)
+                subject.config_entry.entry_id = 'entry'
+                subject.config_entry.options['price_level_timing'] = 'optimize_timing'
+                live['automation_store'] = SimpleNamespace(_data={
+                    'price_level_charging': {'enabled': True},
+                    'solar_surplus_config': {'enabled': True, 'household_buffer_kw': 0.3},
+                    'vehicle_charging_configs': [{
+                        'vehicle_id': 'shared_ev_profile_a', 'opportunistic_value': {'fixed_cents': 25},
+                    }],
+                })
+                subject.hass.data = {'power_sync': {'entry': live}}
+                projection = importlib.import_module(f'{package}.price_level_projection')
+                joint_forecast_settings = projection.shared_forecast_settings_snapshot(subject.config_entry, live)
+            else:
+                subject._pending_smart_selector = ("shared_ev_profile_a", entity, old_time)
 
         def assert_previous_plan():
             assert subject._current_schedule is old_schedule
             assert subject._last_optimizer_result is old_result
             assert subject._last_published_optimizer_parameters is old_parameters
+            assert subject._last_battery_export_allowed_slots == [False, True]
+            assert subject._last_priority_export_slots == [False, True]
+            assert subject._last_profit_max_solar_export_slots == [True, False]
+            assert subject._last_grid_export_limits_w == [5000., 4000.]
+            assert subject._last_solar_forecast == [4., 5.]
+            assert subject._last_load_forecast == [0.5, 1.]
+            assert subject._last_planned_solar_forecast == [3., 5.]
             assert subject._last_update_time is old_time
             assert subject._last_diagnostic_plan_trace_id == "old"
             assert adopted == []
             assert committed_prices == []
+            assert subject._force_discharge_reserve_floor() == 0.2
+            assert reserve_writes == []
 
-        async def solve_again():
+        async def solve_again(reserve_floor=None):
             assert rerun
             await asyncio.sleep(0)
             assert_previous_plan()
+            assert reserve_floor == 0.45
             if failure_stage == "reserve":
                 raise RuntimeError("reserve solve failed")
             if failure_stage == "cancel":
                 raise asyncio.CancelledError()
+            if failure_stage == "degraded_reserve_rerun":
+                final.feasible = False
+                final.degraded = True
             return final
 
         async def external(result, **kwargs):
+            nonlocal now
             await asyncio.sleep(0)
             assert_previous_plan()
             if failure_stage == "external":
                 raise RuntimeError("external plan failed")
             if failure_stage == "smart_change":
                 subject._smart_availability_generation = 1
-            return result
+            if failure_stage == "manual_reserve_changed":
+                subject._manual_backup_reserve = 0.35
+            if failure_stage == "smart_selector_changed":
+                # Same selected profile after an intervening selector change.
+                assert selector is not None
+                selector.last_changed = datetime(2026, 1, 1, tzinfo=timezone.utc)
+            if failure_stage == 'economic_pair_replaced':
+                live['_shared_opportunity_request'] = dict(pair)
+            if failure_stage in ('economic_pair_repriced', 'single_price_repriced'):
+                live['amber_prices']['import_cents'] = 13
+            if failure_stage == 'single_price_unknown':
+                live['amber_prices']['import_cents'] = 'unavailable'
+            if failure_stage == 'single_price_withdrawn':
+                live.pop('_shared_opportunity_request')
+            if failure_stage == 'single_price_settings_changed':
+                live['automation_store']._data['price_level_charging']['recovery_soc'] = 45
+            if failure_stage == 'single_solar_policy_changed':
+                subject.config_entry.options['solar_opportunistic_policy'] = 'surplus'
+            if failure_stage == 'single_solar_settings_changed':
+                live['automation_store']._data['solar_surplus_config']['household_buffer_kw'] = 0.5
+            if failure_stage in ('single_price_slot_expired', 'single_solar_slot_expired'):
+                now = slot_end
+            if failure_stage in ('economic_pair_selector_changed', 'single_solar_new_episode'):
+                assert selector is not None
+                selector.last_changed = datetime(2026, 1, 1, tzinfo=timezone.utc)
+            if failure_stage in ('joint_forecast_other_profile', 'joint_forecast_same_profile_new_episode',
+                                  'joint_forecast_unknown'):
+                assert selector is not None
+                selector.last_changed = datetime(2026, 1, 1, tzinfo=timezone.utc)
+                if failure_stage == 'joint_forecast_other_profile':
+                    selector.state = 'other'
+                if failure_stage == 'joint_forecast_unknown':
+                    selector.state = 'unavailable'
+            if failure_stage == 'joint_forecast_price_disabled':
+                live['automation_store']._data['price_level_charging']['enabled'] = False
+            if failure_stage == 'joint_forecast_solar_changed':
+                live['automation_store']._data['solar_surplus_config']['household_buffer_kw'] = 0.5
+            if failure_stage == 'joint_forecast_vehicle_value_changed':
+                live['automation_store']._data['vehicle_charging_configs'][0]['opportunistic_value']['fixed_cents'] = 10
+            if failure_stage == 'joint_forecast_timing_changed':
+                subject.config_entry.options['price_level_timing'] = 'charge_now'
+            if failure_stage == 'joint_forecast_unrelated_setting':
+                live['automation_store']._data['unrelated'] = True
+            return result, resource_allocation, resource_ledger
 
-        subject._apply_external_energy_plan = external
+        resource_allocation, resource_ledger = object(), object()
+        resource_commits = []
+        capture_calls = []
+        recorder = SimpleNamespace(
+            record_stage=lambda stage, schedule, **data: capture_calls.append((stage, schedule, data['result'])),
+            finish_cycle=lambda outcome: capture_calls.append(outcome),
+        )
+        async def commit_external(allocation, ledger):
+            published = final if rerun else reference
+            assert subject._current_schedule is published.schedule
+            assert adopted == [published]
+            assert subject._force_discharge_reserve_floor() == (0.45 if rerun and final.feasible else 0.2)
+            if rerun and final.feasible:
+                assert published.reserve_recommendation["applied_optimizer_reserve_percent"] == 45
+            assert subject._last_battery_export_allowed_slots == [True, False]
+            assert subject._last_priority_export_slots == [True, False]
+            assert subject._last_profit_max_solar_export_slots == [False, True]
+            assert subject._last_grid_export_limits_w == [1000., 2000.]
+            assert subject._last_solar_forecast == [2., 3.]
+            assert subject._last_load_forecast == [1., 1.5]
+            assert subject._last_planned_solar_forecast == [1., 3.]
+            assert subject._last_raw_solar_forecast == [2., 3.]
+            assert subject._last_solar_curtailment_forecast == [1., 0.]
+            assert capture_calls == [('committed', published.schedule, published), 'committed']
+            resource_commits.append((allocation, ledger))
+        subject._prepare_external_energy_plan = external
+        subject._commit_external_energy_plan = commit_external
         subject._schedule_settings_reoptimization = lambda: committed_prices.append('retry')
-        publish = _publication_pipeline(rerun=rerun)
-        if failure_stage == 'smart_change':
+        rollover = object() if (failure_stage or '').startswith('rollover_') else None
+        commit_calls = []
+        def commit_rollover(prepared, winner, result):
+            assert_previous_plan()
+            commit_calls.append((prepared, winner, result))
+            return failure_stage == 'rollover_price' and winner == 'price'
+        subject._commit_shared_solar_rollover = commit_rollover
+        subject._adopted_shared_price_continuation = {'schedule': old_schedule} if failure_stage == 'continuation_waiting' else None
+        subject._shared_price_continuation_waiting = lambda: True
+        publish = _publication_pipeline(rerun=rerun, rollover_prepared=rollover, package=package,
+            joint_selector=joint_selector,
+            solve_inputs={'schedule_timestamps': [slot_start, slot_end],
+                          'battery_export_allowed': [True, False],
+                          'priority_export_slots': [True, False],
+                          'profit_max_solar_export_slots': [False, True],
+                          'published_grid_export_limits_w': [1000., 2000.],
+                          'solar_forecast': [2., 3.], 'load_forecast': [1., 1.5],
+                          'raw_solar_forecast': [2., 3.],
+                          'adjusted_solar_forecast': [2., 3.],
+                          'solver_solar_forecast': [2., 3.],
+                          'regression_recorder': recorder, 'joint_forecast_settings': joint_forecast_settings,
+                          'dt_util': SimpleNamespace(now=lambda: now)},
+            rollover_results={id(final): (final, None if failure_stage == 'rollover_unproven' else 'price')})
+        if failure_stage in ('rollover_stale', 'rollover_unproven'):
+            assert await publish(subject, reference, solve_again, resolved_parameters) is False
+            assert commit_calls == [(rollover, None if failure_stage == 'rollover_unproven' else 'price', final)]
+            assert_previous_plan()
+        elif failure_stage == 'continuation_waiting':
+            assert await publish(subject, reference, solve_again, resolved_parameters) is False
+            assert_previous_plan()
+        elif failure_stage in ('smart_change', 'smart_selector_changed', 'economic_pair_replaced',
+                               'economic_pair_repriced', 'economic_pair_selector_changed',
+                               'single_price_repriced', 'single_price_withdrawn',
+                               'single_price_settings_changed', 'single_price_unknown', 'single_solar_new_episode',
+                               'single_solar_policy_changed', 'single_solar_settings_changed',
+                               'single_price_slot_expired', 'single_solar_slot_expired',
+                               'manual_reserve_changed',
+                               'joint_forecast_other_profile', 'joint_forecast_same_profile_new_episode',
+                               'joint_forecast_unknown', 'joint_forecast_price_disabled',
+                               'joint_forecast_solar_changed', 'joint_forecast_vehicle_value_changed',
+                               'joint_forecast_timing_changed'):
             assert await publish(subject, reference, solve_again, resolved_parameters) is False
             assert committed_prices.pop() == 'retry'
             assert_previous_plan()
-        elif failure_stage:
+        elif failure_stage and failure_stage not in ('rollover_price', 'economic_pair_fresh', 'joint_forecast_fresh',
+                                                       'single_price_fresh', 'single_solar_fresh',
+                                                       'degraded_reserve_rerun', 'joint_forecast_unrelated_setting'):
             error = asyncio.CancelledError if failure_stage == "cancel" else RuntimeError
             with pytest.raises(error):
                 await publish(subject, reference, solve_again, resolved_parameters)
@@ -280,6 +567,10 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
             assert subject._last_update_time != old_time
             assert subject._last_diagnostic_plan_trace_id == "new"
             assert adopted == [expected]
+            if rollover is not None:
+                assert commit_calls == [(rollover, 'price', final)]
             assert len(committed_prices) == 1
+        assert resource_commits == ([(resource_allocation, resource_ledger)] if adopted else [])
+        assert reserve_writes == ([0.45] if adopted and rerun and final.feasible else [])
 
     asyncio.run(run())

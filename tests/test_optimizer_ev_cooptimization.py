@@ -8,6 +8,7 @@ against the whole limit and the car silently ate into it at runtime.
 from __future__ import annotations
 
 import importlib
+import math
 import sys
 import types
 from datetime import datetime, timedelta, timezone
@@ -75,6 +76,55 @@ def _optimizer(module, *, max_grid_import_w=16_100):
         interval_minutes=60,
         horizon_hours=8,
     )
+
+
+@pytest.mark.parametrize(('export_price', 'solar_w', 'grid_w'), [(.12, 4000, 0), (.1201, 0, 4000)])
+def test_economic_evs_prefer_solar_only_at_equal_cost(optimizer_module, export_price, solar_w, grid_w):
+    module = optimizer_module
+    optimizer = module.BatteryOptimizer(capacity_wh=40_000, max_charge_w=0, max_discharge_w=0,
+        backup_reserve=.05, interval_minutes=60, horizon_hours=8)
+    plan = module.EVChargePlan(vehicle_id='car', max_power_kw=(0., 4., 4.)+(0.,)*5,
+        energy_needed_kwh=0., optional_capacity_kwh=4., optional_value_per_ac_kwh=.35,
+        charge_efficiency=1., min_power_kw=1.4, solar_economic_alternative=True,
+        allow_solar=(False, True)+(False,)*6, allow_battery=(False,)*8,
+        allow_grid=(False, False, True)+(False,)*5)
+    result = optimizer.optimize(import_prices=[.60, .20, .12]+[.60]*5,
+        export_prices=[0., export_price]+[0.]*6, solar_forecast=[0., 4.]+[0.]*6,
+        load_forecast=[0.]*8, current_soc=.50, allow_grid_charge=False,
+        allow_battery_export=False, prevent_simultaneous_grid_flow=True, ev_plan=plan)
+    assert result.feasible and not result.degraded
+    assert result.ev_charge_by_vehicle_w['car'] == pytest.approx([0., solar_w, grid_w]+[0.]*5, abs=1)
+    assert result.ev_source_by_vehicle_w['car']['solar'][1] == pytest.approx(solar_w, abs=1)
+
+
+@pytest.mark.parametrize(('buy', 'sell', 'pv', 'price_min', 'solar_min', 'selected', 'watts'), [
+    (.12, .50, 2., 4., 1.4, 'price', 4000),  # recovery beats exporting all PV
+    (.12, .01, 4., 1.4, 1.4, 'solar', 4000),  # identical energy via either mode
+    (.34, .01, 2., 1.4, 1.4, 'price', 4000),  # strictly better by $0.02
+    (.36, .01, 2., 1.4, 1.4, 'solar', 2000),  # no economic grid top-up
+    (.60, .50, 2., 1.4, 1.4, None, 0),
+    (.36, .01, 2., 1.4, 3.0, 'price', 2000),  # Price cannot borrow Solar policy or vice versa
+])
+def test_current_economic_modes_compete_on_one_loadpoint(
+    optimizer_module, buy, sell, pv, price_min, solar_min, selected, watts,
+):
+    module = optimizer_module
+    optimizer = module.BatteryOptimizer(capacity_wh=40_000, max_charge_w=0, max_discharge_w=0,
+        max_grid_import_w=2000, backup_reserve=.05, interval_minutes=60, horizon_hours=8)
+    plan = module.EVChargePlan(vehicle_id='car', max_power_kw=(0.,)*8,
+        energy_needed_kwh=0., optional_capacity_kwh=4., optional_value_per_ac_kwh=.35,
+        charge_efficiency=1., min_power_kw=price_min, opportunity_power_kw=4.,
+        opportunity_min_power_kw=price_min, current_economic_solar=(4., solar_min, 0., 0., 0., False, 0.),
+        allow_solar=(True,)*8, allow_battery=(False,)*8, allow_grid=(True,)*8)
+    result = optimizer.optimize(import_prices=[buy]+[.60]*7, export_prices=[sell]+[0.]*7,
+        solar_forecast=[pv]+[0.]*7, load_forecast=[0.]*8, current_soc=.50,
+        allow_grid_charge=False, allow_battery_export=False, prevent_simultaneous_grid_flow=True,
+        ev_plan=plan)
+    assert result.feasible and not result.degraded and result.solver_used == 'highs'
+    assert result.ev_charge_by_vehicle_w == {'car': pytest.approx([watts]+[0.]*7, abs=1)}
+    assert result.lp_stats['ev_current_economic_mode'] == {'car': selected}
+    if selected == 'solar':
+        assert result.ev_source_by_vehicle_w['car']['grid'][0] == pytest.approx(0, abs=1)
 
 
 def test_eligible_solar_opportunity_uses_surplus_after_battery_plan(optimizer_module):
@@ -277,7 +327,8 @@ def test_negative_import_plan_uses_useful_pv_above_grid_capacity(optimizer_modul
     assert result.solar_curtailment_w[0] == pytest.approx(0, abs=1)
 
 
-def test_negative_import_plan_uses_pv_for_battery_and_ev(optimizer_module):
+@pytest.mark.parametrize(('target', 'available_pv_kw'), [(4., 11.8), (28., 14.8)])
+def test_negative_import_plan_uses_pv_for_battery_and_ev(optimizer_module, target, available_pv_kw):
     module = optimizer_module
     start = datetime(2026, 11, 17, 12, tzinfo=timezone.utc)
     optimizer = module.BatteryOptimizer(
@@ -287,17 +338,20 @@ def test_negative_import_plan_uses_pv_for_battery_and_ev(optimizer_module):
     )
     ev = module.EVChargePlan(
         vehicle_id="car", max_power_kw=(7.0,) * 4,
-        energy_needed_kwh=28, charge_efficiency=1, min_power_kw=1.4,
+        energy_needed_kwh=target, charge_efficiency=1, min_power_kw=1.4,
     )
     result = optimizer.optimize(
         import_prices=[-.10] * 4, export_prices=[-.05] * 4,
-        load_forecast=[2] * 4, solar_forecast=[14.8] * 4, current_soc=.1,
+        load_forecast=[2] * 4, solar_forecast=[available_pv_kw] * 4, current_soc=.1,
         schedule_timestamps=[start + timedelta(hours=i) for i in range(4)],
         allow_grid_charge=True, prevent_simultaneous_grid_flow=True, ev_plan=ev,
     )
-    assert result.feasible
-    assert result.schedule.actions[0].battery_charge_w == pytest.approx(20000)
-    assert result.schedule.actions[0].ev_charge_w == pytest.approx(7000)
+    assert result.feasible and not result.degraded
+    assert sum(result.ev_charge_by_vehicle_w['car']) / 1000 == pytest.approx(target)
+    charging_slot = max(range(4), key=result.ev_charge_by_vehicle_w['car'].__getitem__)
+    assert result.grid_import_w[charging_slot] == pytest.approx(14200)
+    assert result.solar_curtailment_w[charging_slot] == pytest.approx(0)
+    assert result.schedule.actions[charging_slot].battery_charge_w == pytest.approx(20000)
 
 
 def test_negative_import_pv_is_curtailed_when_battery_charge_is_blocked(optimizer_module):
@@ -355,6 +409,682 @@ def _flows(result, dt_hours=1.0):
         (action.battery_charge_w / 1000.0, action.ev_charge_w / 1000.0)
         for action in result.schedule.actions
     ]
+
+
+@pytest.mark.parametrize('target, delivered', [(4.0, 4.0), (0.06, 0.105)])
+def test_smart_deadline_minimizes_excess_even_at_negative_import_prices(optimizer_module, target, delivered):
+    module = optimizer_module
+    optimizer = module.BatteryOptimizer(interval_minutes=5, horizon_hours=8)
+    args = _kwargs()
+    start = args['schedule_timestamps'][0]
+    args.update(schedule_timestamps=[start + timedelta(minutes=5*i) for i in range(8)],
+                import_prices=[-.10] * 8, export_prices=[0.] * 8, load_forecast=[0.] * 8,
+                allow_grid_charge=False, current_soc=1.)
+    ev = _ev_plan(module, energy_needed_kwh=target, charge_efficiency=.9,
+                  allow_battery=(False,) * 8)
+    result = optimizer.optimize(**args, ev_plan=ev)
+    assert result.feasible and not result.degraded
+    power = result.ev_charge_by_vehicle_w['car']
+    assert .9 * sum(power) / (1000 * 12) == pytest.approx(delivered, abs=1e-5)
+    assert min(value for value in power if value > 1) >= 1399
+
+
+def test_smart_completion_only_uses_one_base_interval_in_a_late_window(optimizer_module):
+    n = 48 * 12
+    start = _kwargs()['schedule_timestamps'][0]
+    optimizer = optimizer_module.BatteryOptimizer(interval_minutes=5, horizon_hours=48)
+    result = optimizer.optimize(
+        import_prices=[.25] * n, export_prices=[0.] * n,
+        load_forecast=[0.] * n, solar_forecast=[0.] * n, current_soc=1.,
+        allow_grid_charge=False, allow_battery_export=False,
+        schedule_timestamps=[start + timedelta(minutes=5*i) for i in range(n)],
+        ev_plan=_ev_plan(optimizer_module, energy_needed_kwh=.06, charge_efficiency=.9,
+                         max_power_kw=(0.,) * (n - 12) + (4.,) * 12, allow_battery=(False,) * n),
+    )
+    assert result.feasible and not result.degraded
+    assert [w for w in result.ev_charge_by_vehicle_w['car'] if w > 1] == pytest.approx([1400], abs=1)
+
+
+def test_exact_smart_target_keeps_coarse_forecast_periods(optimizer_module):
+    n = 48 * 12
+    start = _kwargs()['schedule_timestamps'][0]
+    optimizer = optimizer_module.BatteryOptimizer(interval_minutes=5, horizon_hours=48)
+    result = optimizer.optimize(
+        import_prices=[-.10] * n, export_prices=[0.] * n,
+        load_forecast=[0.] * n, solar_forecast=[0.] * n, current_soc=1.,
+        allow_grid_charge=False, allow_battery_export=False,
+        schedule_timestamps=[start + timedelta(minutes=5*i) for i in range(n)],
+        ev_plan=_ev_plan(optimizer_module, energy_needed_kwh=4., charge_efficiency=.9,
+                         max_power_kw=(4.,) * n, allow_battery=(False,) * n),
+    )
+    assert result.feasible and not result.degraded
+    assert .9 * sum(result.ev_charge_by_vehicle_w['car']) / 12000 == pytest.approx(4.)
+    assert result.lp_stats['period_count'] < n
+
+
+def test_smart_completion_does_not_use_unproven_excess_after_timeout(optimizer_module, monkeypatch):
+    module = optimizer_module
+    solve = module._solve_lp_highs
+
+    def limit_only_excess(*args, **kwargs):
+        result = solve(*args, **kwargs)
+        if kwargs.get('solve_role') == 'smart_minimum_excess':
+            assert result.success and result.fun > 0
+            result.status = int(module.highspy.HighsModelStatus.kTimeLimit)
+        return result
+
+    monkeypatch.setattr(module, '_solve_lp_highs', limit_only_excess)
+    optimizer = _optimizer(module)
+    ev = _ev_plan(module, energy_needed_kwh=.5)
+    result = optimizer.optimize(**_kwargs(), ev_plan=ev)
+    assert result.feasible and not result.degraded
+    assert result.lp_stats['ev_smart_completion'] == 'minimum_excess_unproven'
+    assert not any(w > 1 for w in result.ev_charge_by_vehicle_w['car'])
+
+
+@pytest.mark.parametrize("export_price, expected_ev_kw", [(0.10, 4.0), (0.40, 0.0)])
+def test_optional_solar_has_value_without_a_smart_departure(
+    optimizer_module, export_price, expected_ev_kw
+):
+    module = optimizer_module
+    optimizer = _optimizer(module)
+    args = _kwargs()
+    args.update(current_soc=1.0, load_forecast=[0.0] * 8,
+                solar_forecast=[0.0, 6.0] + [0.0] * 6,
+                export_prices=[export_price] * 8, allow_battery_export=False,
+                allow_grid_charge=False)
+    ev = _ev_plan(module, energy_needed_kwh=0.0,
+                  optional_capacity_kwh=4.0, optional_value_per_ac_kwh=0.35,
+                  allow_grid=(False,) * 8, allow_battery=(False,) * 8,
+                  max_power_kw=(0.0, 7.0) + (0.0,) * 6)
+
+    result = optimizer.optimize(**args, ev_plan=ev)
+
+    assert ev.staged_requirements == ()
+    assert result.feasible and not result.degraded
+    assert result.ev_charge_by_vehicle_w['car'] == pytest.approx(
+        [0.0, 1000 * expected_ev_kw] + [0.0] * 6, abs=1
+    )
+
+
+def test_opportunistic_marginal_value_changes_at_soc_cutoff(optimizer_module):
+    module = optimizer_module
+    optimizer = _optimizer(module)
+    args = _kwargs()
+    args.update(current_soc=1.0, load_forecast=[0.0] * 8,
+                import_prices=[0.40] * 8, export_prices=[0.0] * 8,
+                allow_battery_export=False, allow_grid_charge=False)
+    ev = _ev_plan(
+        module, energy_needed_kwh=0.0, optional_capacity_kwh=8.0,
+        charge_efficiency=0.8, allow_battery=(False,) * 8,
+        # 3.2 stored kWh below the cutoff takes 4 metered AC kWh.
+        opportunistic_value_bands=((3.2, 1.0), (4.8, 0.35)),
+    )
+    result = optimizer.optimize(**args, ev_plan=ev)
+    assert result.feasible and not result.degraded
+    assert sum(result.ev_charge_by_vehicle_w['car']) == pytest.approx(4000, abs=1)
+
+
+def test_ev_cannot_collect_above_cutoff_value_without_charging_to_cutoff(optimizer_module):
+    module = optimizer_module
+    optimizer = _optimizer(module)
+    args = _kwargs()
+    args.update(current_soc=1.0, load_forecast=[0.0] * 8,
+                import_prices=[0.40] * 8, export_prices=[0.0] * 8,
+                allow_battery_export=False, allow_grid_charge=False)
+    ev = _ev_plan(
+        module, energy_needed_kwh=0.0, optional_capacity_kwh=4.0,
+        allow_battery=(False,) * 8,
+        opportunistic_value_bands=((2.0, 0.10), (1.0, 1.0), (1.0, 0.90)),
+    )
+    result = optimizer.optimize(**args, ev_plan=ev)
+    assert result.feasible and not result.degraded
+    assert sum(result.ev_charge_by_vehicle_w['car']) == pytest.approx(4000, abs=1)
+
+
+@pytest.mark.parametrize(('bonus', 'solar_kw', 'grid_kw'), [(0., 0., 4.), (.04, 0., 4.), (.10, 4., 0.)])
+def test_smart_solar_preference_has_finite_value_not_a_tariff_discount(
+    optimizer_module, bonus, solar_kw, grid_kw,
+):
+    module = optimizer_module
+    args = _kwargs()
+    args.update(current_soc=1., load_forecast=[0.] * 8,
+                solar_forecast=[4.] + [0.] * 7,
+                import_prices=[.30, .12] + [.6] * 6,
+                export_prices=[.18] + [0.] * 7,
+                allow_battery_export=False, allow_grid_charge=False)
+    plan = _ev_plan(module, energy_needed_kwh=4., physical_energy_cap_kwh=4.,
+                    max_power_kw=(4., 4.) + (0.,) * 6,
+                    allow_battery=(False,) * 8,
+                    smart_solar_preference_per_kwh=(bonus, bonus))
+    optimizer = module.BatteryOptimizer(capacity_wh=40_000, max_charge_w=0, max_discharge_w=0,
+        backup_reserve=.05, interval_minutes=60, horizon_hours=8)
+    result = optimizer.optimize(**args, ev_plan=[plan])
+    assert result.feasible and not result.degraded
+    sources = result.ev_source_by_vehicle_w['car']
+    assert sources['solar'][0] == pytest.approx(solar_kw * 1000, abs=1)
+    assert sources['grid'][1] == pytest.approx(grid_kw * 1000, abs=1)
+    assert result.schedule.predicted_cost == pytest.approx(grid_kw * .12 - (4. - solar_kw) * .18)
+    assert result.lp_stats['ev_smart_solar_preference_credit'] == pytest.approx(solar_kw * bonus)
+
+
+def test_future_recovery_eligibility_uses_projected_ev_soc(optimizer_module):
+    module = optimizer_module
+    optimizer = _optimizer(module)
+    args = _kwargs()
+    args.update(current_soc=1.0, load_forecast=[0.0] * 8,
+                import_prices=[0.05, 0.25, 0.10] + [0.60] * 5,
+                export_prices=[0.0] * 8, allow_battery_export=False,
+                allow_grid_charge=False)
+    ev = _ev_plan(
+        module, energy_needed_kwh=0.0, optional_capacity_kwh=8.0,
+        optional_value_per_ac_kwh=.35, allow_battery=(False,) * 8,
+        max_power_kw=(0.0, 4.0, 2.0) + (0.0,) * 5,
+        charge_now=True, opportunity_power_kw=4.0,
+        recovery_threshold_kwh=4.0,
+        price_soc_gate=(0, -1, 0) + (0,) * 5,
+    )
+    result = optimizer.optimize(**args, ev_plan=ev)
+    assert result.feasible and not result.degraded
+    assert result.ev_charge_by_vehicle_w['car'][:3] == pytest.approx([4000, 0, 2000], abs=1)
+
+
+@pytest.mark.parametrize('reason', ['recovery_cutoff', 'declining_value'])
+def test_post_departure_opportunity_uses_soc_after_smart_delivery(optimizer_module, reason):
+    from power_sync.optimization.ev_load_plan import merge_deadline_opportunity
+
+    module = optimizer_module
+    args = _kwargs()
+    args.update(current_soc=1., load_forecast=[0.] * 8,
+                import_prices=[.05, .25, .05 if reason == 'recovery_cutoff' else .60] + [.60] * 5,
+                export_prices=[0.] * 8, allow_battery_export=False, allow_grid_charge=False)
+    smart = _ev_plan(module, energy_needed_kwh=2., max_power_kw=(4.,) + (0.,) * 7,
+                     physical_energy_cap_kwh=4., allow_battery=(False,) * 8)
+    price = _ev_plan(module, energy_needed_kwh=0., optional_capacity_kwh=3.6,
+                     charge_efficiency=.9, allow_battery=(False,) * 8,
+                     max_power_kw=(0., 4., 4.) + (0.,) * 5, optional_value_per_ac_kwh=.35,
+                     **({'recovery_threshold_kwh': 1.8, 'price_soc_gate': (0, -1, 0)}
+                        if reason == 'recovery_cutoff'
+                        else {'opportunistic_value_bands': ((1.8, 1.), (1.8, .1))}))
+    plan = merge_deadline_opportunity(smart, price)
+    result = _optimizer(module).optimize(**args, ev_plan=[plan])
+    assert result.feasible and not result.degraded
+    expected_later = 2000 if reason == 'recovery_cutoff' else 0
+    assert result.ev_charge_by_vehicle_w['car'] == pytest.approx([2000, 0, expected_later] + [0.] * 5, abs=1)
+
+
+@pytest.mark.parametrize(('later_power_kw', 'later_price', 'defer_early'), [
+    pytest.param(0., .02, False, id='no-later-opportunity'),
+    pytest.param(2., .02, True, id='later-preferred-independently'),
+    pytest.param(2., .40, False, id='later-unprofitable-independently'),
+])
+def test_price_timing_compares_opportunities_across_smart_departure(
+    optimizer_module, later_power_kw, later_price, defer_early,
+):
+    merge_deadline_opportunity = importlib.import_module(
+        'power_sync.optimization.ev_load_plan'
+    ).merge_deadline_opportunity
+
+    module = optimizer_module
+    args = _kwargs()
+    args.update(current_soc=1., load_forecast=[0.] * 8, solar_forecast=[0.] * 8,
+                import_prices=[.60, .12, .01, later_price] + [.60] * 4, export_prices=[0.] * 8,
+                allow_battery_export=False, allow_grid_charge=False)
+    smart = _ev_plan(module, max_power_kw=(0., 0., 2.) + (0.,) * 5,
+        deadline_requirements=((2, 2.),), energy_needed_kwh=2.,
+        physical_energy_cap_kwh=4., allow_battery=(False,) * 8)
+    price = _ev_plan(module, max_power_kw=(0., 2., 0., later_power_kw) + (0.,) * 4,
+        energy_needed_kwh=0., optional_capacity_kwh=4., allow_battery=(False,) * 8,
+        opportunistic_value_bands=((2., .35), (2., .005)))
+    optimizer = module.BatteryOptimizer(capacity_wh=40000, max_charge_w=0, max_discharge_w=0,
+        max_grid_import_w=16100, interval_minutes=60, horizon_hours=8)
+    independent = optimizer.optimize(**args, ev_plan=price)
+    assert independent.feasible and not independent.degraded
+    assert independent.ev_charge_by_vehicle_w['car'][1:4] == pytest.approx(
+        [0., 0., 2000.] if defer_early else [2000., 0., 0.]
+    )
+    result = optimizer.optimize(**args, ev_plan=merge_deadline_opportunity(smart, price))
+    assert result.feasible and not result.degraded
+    assert result.lp_stats['ev_smart_shortfalls_kwh'] == pytest.approx([0.])
+    # A genuinely rejected later slot cannot displace a profitable early
+    # charge. If Price independently prefers the later slot, Smart delivery
+    # consumes the valuable SoC band and avoids a redundant grid purchase.
+    expected = [0., 2000., 0.] if defer_early else [2000., 0., 0.]
+    assert result.ev_charge_by_vehicle_w['car'][1:4] == pytest.approx(expected)
+    assert result.ev_source_by_vehicle_w['car']['grid'][1:4] == pytest.approx(expected)
+
+
+def test_predeparture_recovery_forecast_cannot_displace_earlier_smart_charge(optimizer_module):
+    merge = importlib.import_module('power_sync.optimization.ev_load_plan').merge_deadline_opportunity
+    module = optimizer_module
+    args = _kwargs()
+    args.update(import_prices=[.04, .04, .12] + [.60] * 5, export_prices=[0.] * 8,
+                load_forecast=[0.] * 8, current_soc=1., allow_grid_charge=False,
+                allow_battery_export=False)
+    # Only the first two slots are fit for Smart's 10¢ grid cap. A later
+    # 12¢ recovery forecast is valid only if the EV has gained less than 1 kWh.
+    smart = _ev_plan(module, max_power_kw=(4., 4., 0.) + (0.,) * 5,
+        deadline_requirements=((3, 7.),), energy_needed_kwh=7., allow_battery=(False,) * 8)
+    price = _ev_plan(module, max_power_kw=(0., 0., 4.) + (0.,) * 5,
+        energy_needed_kwh=0., optional_capacity_kwh=60., optional_value_per_ac_kwh=.35,
+        price_soc_gate=(0, 0, -1), recovery_threshold_kwh=1., allow_battery=(False,) * 8)
+    result = _optimizer(module).optimize(**args, ev_plan=[merge(smart, price)])
+    assert result.feasible and not result.degraded
+    series = result.ev_charge_by_vehicle_w['car']
+    assert sum(series[:2]) == pytest.approx(7000, abs=1)
+    assert series[2] == pytest.approx(0, abs=1)
+    assert result.lp_stats['ev_smart_shortfalls_kwh'] == pytest.approx([0.])
+
+
+@pytest.mark.parametrize(('retail', 'ev_value', 'price_kw', 'solar_w', 'smart_wins'), [
+    pytest.param(.12, .05, 6., 3000., True, id='smart-uses-slot-price-declines'),
+    pytest.param(.04, .35, 6., 6000., False, id='price-keeps-slot-smart-does-not-need'),
+    pytest.param(.04, .35, 1.44, 3000., True, id='smart-displaces-positive-price-allocation'),
+    pytest.param(.04, .35, 6., 0., False, id='unproven-opportunity-does-not-open-new-smart-window'),
+])
+def test_omitted_smart_window_and_price_keep_separate_policies(
+    optimizer_module, build_ev_charge_plan, monkeypatch, retail, ev_value, price_kw, solar_w, smart_wins,
+):
+    module = optimizer_module
+    build, holder, warnings = build_ev_charge_plan
+    ev_plan_module = importlib.import_module('power_sync.optimization.ev_load_plan')
+
+    profile = 'shared_ev_profile_a'
+    holder['selected_profile'] = profile
+    stamps = [_NOW + timedelta(minutes=5 * i) for i in range(8)]
+    namespace = types.SimpleNamespace
+    draft = namespace(target_time=stamps[7].isoformat(), energy_needed_kwh=.25, windows=[
+        namespace(start_time=stamps[0].isoformat(), end_time=stamps[1].isoformat(),
+                  source='solar_surplus', price_cents_kwh=0., estimated_power_kw=1.6),
+    ])
+    settings = namespace(enabled=True, max_charge_amps=25, voltage=240, phases=1,
+                         min_charge_amps=6, priority='solar_only', max_grid_price_cents=10.)
+    holder['executor'] = namespace(config_entry=_ENTRY,
+        planner=namespace(_is_grid_charging_blocked_at=lambda _: False),
+        _settings={profile: settings}, _state={profile: namespace(current_plan=draft)})
+    subject = namespace(config_entry=_ENTRY, _ev_integration_enabled=True)
+    # For positive displacement, neither the old window nor the independent
+    # lower-rate opportunity can supply the departure minimum.
+    solar = [0. if price_kw < 6. else 1600., 0., 0., 0., 0., 6000., 0., 0.]
+    rates = [.50] * 8
+    rates[5] = retail
+    price = module.EVChargePlan(vehicle_id=profile, max_power_kw=(0.,) * 5 + (price_kw, 6., 0.),
+        energy_needed_kwh=0., charge_efficiency=1., min_power_kw=1.44, optional_capacity_kwh=1.,
+        optional_value_per_ac_kwh=ev_value, allow_grid=(True,) * 8,
+        allow_solar=(True,) * 8, allow_battery=(False,) * 8)
+    [smart] = build(subject, stamps, retail_import_prices=rates, solar_forecast_w=solar,
+        native_home_load_w=[0.] * 8)
+    assert warnings == []
+    plan = ev_plan_module.merge_deadline_opportunity(smart, price)
+    assert ev_plan_module.expected_ev_load_kw(plan, 8, 1 / 12)[5] == 0
+    optimizer = module.BatteryOptimizer(capacity_wh=40000, max_charge_w=0, max_discharge_w=0,
+        max_grid_import_w=11000, interval_minutes=5, horizon_hours=1)
+    inputs = dict(import_prices=rates, export_prices=[.25] * 8,
+        solar_forecast=[v / 1000 for v in solar], load_forecast=[0.] * 8,
+        schedule_timestamps=stamps, current_soc=1., allow_grid_charge=False,
+        allow_battery_export=False, prevent_simultaneous_grid_flow=True)
+    if price_kw < 6.:
+        independent = optimizer.optimize(**inputs, ev_plan=price)
+        assert independent.solver_used == 'highs'
+        assert independent.ev_charge_by_vehicle_w[profile][5] == pytest.approx(1440.)
+    unproven = solar_w == 0.
+    if unproven:
+        solve = module._solve_lp_highs
+
+        def unavailable_reference(*args, **kwargs):
+            if kwargs.get('solve_role') == 'ev_independent_opportunity':
+                return namespace(success=False)
+            return solve(*args, **kwargs)
+
+        monkeypatch.setattr(module, '_solve_lp_highs', unavailable_reference)
+    result = optimizer.optimize(**inputs, ev_plan=plan)
+
+    assert result.feasible and not result.degraded and result.solver_used == 'highs'
+    expected_shortfall = .25 - 1.6 / 12 if unproven else 0.
+    assert result.lp_stats['ev_smart_shortfalls_kwh'] == pytest.approx([expected_shortfall])
+    assert set(result.ev_charge_by_vehicle_w) == {profile}
+    sources = result.ev_source_by_vehicle_w[profile]
+    assert sources['grid'][5] == pytest.approx(0, abs=1)
+    assert sources['solar'][5] == pytest.approx(solar_w, abs=1)
+    assert result.ev_charge_by_vehicle_w[profile][5] == pytest.approx(solar_w, abs=1)
+    assert result.ev_smart_overlap_slots[profile][5] is smart_wins
+
+
+@pytest.mark.parametrize('price_slot', [1, 2], ids=['overlap', 'price-only-slot'])
+def test_future_price_cannot_borrow_smarts_lower_start_power(optimizer_module, price_slot):
+    module = optimizer_module
+    ev_load = importlib.import_module('power_sync.optimization.ev_load_plan')
+    smart = _ev_plan(module, max_power_kw=(0., 4.) + (0.,) * 6, min_power_kw=1.4,
+                     energy_needed_kwh=1.5, allow_battery=(False,) * 8)
+    price = _ev_plan(module, max_power_kw=tuple(4. if i == price_slot else 0. for i in range(8)),
+                     min_power_kw=3., energy_needed_kwh=0., optional_capacity_kwh=4.,
+                     optional_value_per_ac_kwh=.35, allow_battery=(False,) * 8)
+    args = _kwargs()
+    args.update(current_soc=1., load_forecast=[0.] * 8, import_prices=[.60, .10, .08] + [.60] * 5,
+                allow_battery_export=False, allow_grid_charge=False)
+    result = _optimizer(module, max_grid_import_w=2000).optimize(
+        **args, ev_plan=ev_load.merge_deadline_opportunity(smart, price),
+    )
+    assert result.feasible and result.solver_used == 'highs'
+    assert result.ev_charge_by_vehicle_w['car'][1:3] == pytest.approx([1500, 0], abs=1)
+    if price_slot == 1:
+        assert result.ev_smart_overlap_slots['car'][1]
+
+
+def test_smart_charge_continues_across_unchanged_policy_at_overlap_boundary(optimizer_module):
+    module = optimizer_module
+    ev_load = importlib.import_module('power_sync.optimization.ev_load_plan')
+    smart = _ev_plan(module, max_power_kw=(1.5, 1.5) + (0.,) * 6, min_power_kw=1.38,
+                     energy_needed_kwh=3., min_start_soc=(.60, .60),
+                     allow_battery=(False,) * 8)
+    price = _ev_plan(module, max_power_kw=(0., 4.) + (0.,) * 6, min_power_kw=1.38,
+                     energy_needed_kwh=0., optional_capacity_kwh=4., optional_value_per_ac_kwh=.05,
+                     allow_battery=(False,) * 8)
+    args = _kwargs()
+    args.update(current_soc=.60, load_forecast=[1.] + [0.] * 7,
+                import_prices=[.10, .10] + [.60] * 6,
+                allow_battery_export=False, allow_grid_charge=False)
+    result = _optimizer(module, max_grid_import_w=1500).optimize(
+        **args, ev_plan=ev_load.merge_deadline_opportunity(smart, price),
+    )
+    assert result.feasible and result.solver_used == 'highs'
+    assert result.ev_charge_by_vehicle_w['car'][:2] == pytest.approx([1500, 1500], abs=1)
+    assert result.ev_smart_overlap_slots['car'][1]
+
+
+def test_recovery_crossing_keeps_current_charge_now_then_rechecks_cutoff(optimizer_module):
+    from power_sync.optimization.price_level_projection import classify_price_level_policy
+
+    def decide(soc):
+        return classify_price_level_policy(ev_soc_percent=soc, price_cents=25,
+            recovery_soc=40, recovery_price_cents=30, opportunity_price_cents=10)
+
+    assert decide(39.9).mode == 'price_level_recovery'
+    assert not decide(40.4).should_charge
+    args = _kwargs()
+    start = args['schedule_timestamps'][0]
+    args.update(schedule_timestamps=[start + timedelta(minutes=5*i) for i in range(8)],
+                import_prices=[.25, .25, .08] + [.6] * 5, export_prices=[0.]*8,
+                load_forecast=[0.]*8, current_soc=1., allow_grid_charge=False,
+                allow_battery_export=False)
+    plan = _ev_plan(optimizer_module, max_power_kw=(0., 4., 4.) + (0.,) * 5,
+                   energy_needed_kwh=0., charge_efficiency=.9, optional_capacity_kwh=36.06,
+                   optional_value_per_ac_kwh=.35, charge_now=True, opportunity_power_kw=4.,
+                   opportunity_min_power_kw=1.4, allow_battery=(False,)*8,
+                   recovery_threshold_kwh=.06, price_soc_gate=(0, -1, 0) + (0,) * 5)
+    optimizer = optimizer_module.BatteryOptimizer(interval_minutes=5, horizon_hours=8)
+    result = optimizer.optimize(**args, ev_plan=plan)
+    assert result.feasible and not result.degraded
+    assert result.ev_charge_by_vehicle_w['car'][:3] == pytest.approx([4000, 0, 4000], abs=1)
+
+
+def test_future_optional_grid_can_change_the_current_battery_plan(optimizer_module):
+    module = optimizer_module
+    optimizer = _optimizer(module, max_grid_import_w=5000)
+    args = _kwargs()
+    args.update(current_soc=0.05, load_forecast=[0.0, 0.0, 4.0] + [0.0] * 5,
+                import_prices=[0.19, 0.10, 0.55] + [0.10] * 5,
+                export_prices=[0.0] * 8, allow_battery_export=False)
+    ev = _ev_plan(module, energy_needed_kwh=0.0,
+                  optional_capacity_kwh=5.0, optional_value_per_ac_kwh=0.35,
+                  allow_battery=(False,) * 8,
+                  max_power_kw=(0.0, 5.0) + (0.0,) * 6)
+
+    before = optimizer.optimize(**args)
+    after = optimizer.optimize(**args, ev_plan=ev)
+
+    # The battery alone can wait for the cheapest hour; admitting the EV at
+    # that hour makes storing energy a slot earlier worthwhile for the house.
+    assert before.feasible and after.feasible and not after.degraded
+    assert before.schedule.actions[0].battery_charge_w == pytest.approx(0, abs=1)
+    assert after.schedule.actions[0].battery_charge_w > 4000
+    assert after.ev_charge_by_vehicle_w['car'][1] == pytest.approx(5000, abs=1)
+
+
+@pytest.mark.parametrize("initially_charging", [False, True])
+def test_charge_now_does_not_move_battery_earlier_to_make_ev_wait(
+    optimizer_module, initially_charging
+):
+    module = optimizer_module
+    optimizer = _optimizer(module, max_grid_import_w=7000)
+    optimizer.terminal_weight = 0.0
+    args = _kwargs()
+    args.update(current_soc=0.05, load_forecast=[0.0, 0.0, 4.0] + [0.0] * 5,
+                import_prices=[0.25, 0.02, 0.65] + [0.10] * 5,
+                export_prices=[0.0] * 8, allow_battery_export=False)
+    ev = _ev_plan(module, energy_needed_kwh=0.0,
+                  optional_capacity_kwh=7.0, optional_value_per_ac_kwh=0.35,
+                  allow_battery=(False,) * 8, min_power_kw=4.0,
+                  initially_charging=initially_charging,
+                  max_power_kw=(0.0, 7.0) + (0.0,) * 6,
+                  opportunity_power_kw=7.0, opportunity_min_power_kw=4.0,
+                  charge_now=True)
+
+    result = optimizer.optimize(**args, ev_plan=ev)
+
+    assert result.feasible and not result.degraded
+    assert result.ev_charge_by_vehicle_w['car'] == pytest.approx([7000.0] + [0.0] * 7, abs=1)
+    assert result.schedule.actions[0].battery_charge_w == pytest.approx(0, abs=1)
+    assert result.schedule.actions[1].battery_charge_w > 4000
+    assert result.grid_import_w[2] == pytest.approx(0, abs=1)
+
+
+def test_charge_now_counts_future_demand_when_it_can_share_current_headroom(optimizer_module):
+    module = optimizer_module
+    optimizer = _optimizer(module, max_grid_import_w=7000)
+    optimizer.terminal_weight = 0.0
+    args = _kwargs()
+    args.update(current_soc=0.05, load_forecast=[0.0, 0.0, 4.0] + [0.0] * 5,
+                import_prices=[0.19, 0.10, 0.55] + [0.10] * 5,
+                export_prices=[0.0] * 8, allow_battery_export=False)
+    ev = _ev_plan(module, energy_needed_kwh=0.0,
+                  optional_capacity_kwh=10.0, optional_value_per_ac_kwh=0.35,
+                  allow_battery=(False,) * 8,
+                  max_power_kw=(0.0, 7.0) + (0.0,) * 6,
+                  opportunity_power_kw=3.0, opportunity_min_power_kw=1.4,
+                  charge_now=True)
+
+    result = optimizer.optimize(**args, ev_plan=ev)
+
+    assert result.feasible and not result.degraded
+    assert result.ev_charge_by_vehicle_w['car'][0] == pytest.approx(3000, abs=1)
+    assert result.ev_charge_by_vehicle_w['car'][1] > 6000
+    assert result.schedule.actions[0].battery_charge_w == pytest.approx(4000, abs=1)
+    assert result.grid_import_w[0] == pytest.approx(7000, abs=1)
+
+
+@pytest.mark.parametrize('next_house_kw, expected_w', [(0.5, 4000), (5.0, 0)])
+def test_price_continuation_uses_only_capacity_left_by_accepted_battery_plan(
+    optimizer_module, next_house_kw, expected_w,
+):
+    from dataclasses import replace
+
+    optimizer = _optimizer(optimizer_module, max_grid_import_w=7000)
+    optimizer.terminal_weight = 0.0
+    args = _kwargs()
+    args.update(current_soc=.05, load_forecast=[.5, next_house_kw] + [.5] * 6,
+                import_prices=[.25] * 8, export_prices=[0.] * 8,
+                allow_grid_charge=False, allow_battery_export=False)
+    ev = _ev_plan(optimizer_module, energy_needed_kwh=0.0,
+                  optional_capacity_kwh=30., optional_value_per_ac_kwh=.01,
+                  allow_battery=(False,) * 8, min_power_kw=1.4,
+                  max_power_kw=(0., 7.) + (0.,) * 6,
+                  opportunity_power_kw=7., opportunity_min_power_kw=1.4, charge_now=True)
+    baseline = optimizer.optimize(**args, ev_plan=ev)
+    planned = optimizer.optimize(**args, ev_plan=replace(ev, price_continuation_kw=4.))
+    assert planned.feasible and not planned.degraded
+    assert baseline.ev_charge_by_vehicle_w['car'][1] == pytest.approx(0)
+    assert planned.ev_charge_by_vehicle_w['car'][1] == pytest.approx(expected_w)
+    assert planned.ev_charge_by_vehicle_w['car'][0] == pytest.approx(baseline.ev_charge_by_vehicle_w['car'][0])
+    assert [action.battery_charge_w for action in planned.schedule.actions] == pytest.approx(
+        [action.battery_charge_w for action in baseline.schedule.actions])
+    assert [action.battery_discharge_w for action in planned.schedule.actions] == pytest.approx(
+        [action.battery_discharge_w for action in baseline.schedule.actions])
+    assert ('car' in planned.lp_stats['ev_price_continuations']) is bool(expected_w)
+
+
+def test_charge_now_uses_only_leftover_capacity_when_house_needs_battery_charge(optimizer_module):
+    module = optimizer_module
+    optimizer = _optimizer(module, max_grid_import_w=7000)
+    optimizer.terminal_weight = 0.0
+    args = _kwargs(cheap_slots=(0, 2, 3, 4, 5, 6, 7))
+    args.update(current_soc=0.05, load_forecast=[0.0, 4.0] + [0.0] * 6,
+                export_prices=[0.0] * 8, allow_battery_export=False)
+    ev = _ev_plan(module, energy_needed_kwh=0.0,
+                  optional_capacity_kwh=7.0, optional_value_per_ac_kwh=0.01,
+                  allow_battery=(False,) * 8,
+                  max_power_kw=(0.0,) * 8,
+                  opportunity_power_kw=7.0, opportunity_min_power_kw=1.4,
+                  charge_now=True)
+
+    baseline = optimizer.optimize(**args)
+    result = optimizer.optimize(**args, ev_plan=ev)
+
+    expected_battery_w = baseline.schedule.actions[0].battery_charge_w
+    assert expected_battery_w > 4000
+    assert result.feasible and not result.degraded
+    assert result.schedule.actions[0].battery_charge_w == pytest.approx(expected_battery_w, abs=1)
+    assert result.ev_charge_by_vehicle_w['car'][0] == pytest.approx(7000 - expected_battery_w, abs=1)
+    assert result.grid_import_w[0] == pytest.approx(7000, abs=1)
+
+
+def test_charge_now_timeout_does_not_adopt_a_feasible_but_unproven_zero(
+    optimizer_module, monkeypatch,
+):
+    module = optimizer_module
+    original = module._solve_lp_highs
+    timed_out = []
+
+    def limited(objective, *args, **kwargs):
+        if list(value for value in objective if value) == [-1.0]:
+            timed_out.append(True)
+            # The incumbent is the feasible battery reference with zero EV.
+            return module._HighsResult(
+                x=list(kwargs["initial_solution"]), success=True,
+                message="Time limit reached", fun=0.0,
+                status=int(module.highspy.HighsModelStatus.kTimeLimit), stats={},
+            )
+        return original(objective, *args, **kwargs)
+
+    monkeypatch.setattr(module, "_solve_lp_highs", limited)
+    optimizer = _optimizer(module, max_grid_import_w=7000)
+    ev = _ev_plan(
+        module, energy_needed_kwh=0.0, optional_capacity_kwh=4.0,
+        max_power_kw=(0.0,) * 8, charge_now=True, opportunity_power_kw=4.0,
+    )
+
+    result = optimizer.optimize(**_kwargs(), ev_plan=ev)
+
+    assert timed_out
+    assert result.feasible
+    assert result.lp_stats["ev_charge_now_joint"]["adoptable"] is False
+    assert result.lp_stats["ev_charge_now_joint"]["reason"] == "immediate_power_unproven"
+    assert result.ev_charge_by_vehicle_w["car"][0] == pytest.approx(0.0, abs=1)
+
+
+@pytest.mark.parametrize('limited_stage', ['primary', 'joint_schedule'])
+def test_charge_now_does_not_replace_reference_when_an_essential_stage_times_out(
+    optimizer_module, monkeypatch, limited_stage,
+):
+    module = optimizer_module
+    optimizer = _optimizer(module, max_grid_import_w=7000)
+    optimizer.terminal_weight = 0.0
+    args = _kwargs(cheap_slots=(0, 2, 3, 4, 5, 6, 7))
+    args.update(current_soc=.05, load_forecast=[0., 4.] + [0.] * 6,
+                export_prices=[0.] * 8, allow_battery_export=False)
+    ev = _ev_plan(module, energy_needed_kwh=0., optional_capacity_kwh=7.,
+                  optional_value_per_ac_kwh=.01, allow_battery=(False,) * 8,
+                  max_power_kw=(0.,) * 8, opportunity_power_kw=7.,
+                  opportunity_min_power_kw=1.4, charge_now=True)
+    baseline = optimizer.optimize(**args, ev_plan=ev)
+    assert baseline.lp_stats['ev_charge_now_joint']['adoptable']
+    assert baseline.ev_charge_by_vehicle_w['car'][0] > 1400
+    solved = module._solve_lp_highs
+    affected = []
+
+    def limited(objective, *args, **kwargs):
+        point = solved(objective, *args, **kwargs)
+        role = kwargs.get('solve_role', 'primary')
+        if (limited_stage == 'primary' and role == 'primary') or (
+            limited_stage == 'joint_schedule' and role == 'tiebreak'
+            and [cost for cost in objective if cost] != [-1.0]
+        ):
+            assert point.success and point.status == int(module.highspy.HighsModelStatus.kOptimal)
+            point.status = int(module.highspy.HighsModelStatus.kTimeLimit)
+            affected.append(role)
+        return point
+
+    monkeypatch.setattr(module, '_solve_lp_highs', limited)
+    result = optimizer.optimize(**args, ev_plan=ev)
+    assert affected
+    assert result.feasible and not result.degraded
+    assert not result.lp_stats['ev_charge_now_joint']['adoptable']
+    assert result.ev_charge_by_vehicle_w['car'][0] == pytest.approx(0)
+    assert result.schedule.actions[0].battery_charge_w == pytest.approx(
+        baseline.schedule.actions[0].battery_charge_w, abs=1)
+
+
+def test_standalone_economic_solar_feasible_timeout_is_not_a_proven_directive(
+    optimizer_module, monkeypatch,
+):
+    module = optimizer_module
+    optimizer = _optimizer(module)
+    args = _kwargs()
+    args.update(solar_forecast=[4.] + [0.] * 7, load_forecast=[.5] * 8,
+                current_soc=1., export_prices=[.05] * 8, allow_grid_charge=False)
+    ev = _ev_plan(module, energy_needed_kwh=0., optional_capacity_kwh=7.,
+                  optional_value_per_ac_kwh=.35, max_power_kw=(0.,) * 8,
+                  allow_grid=(False,) * 8, allow_battery=(False,) * 8,
+                  opportunity_power_kw=4., opportunity_min_power_kw=1.4)
+    optimal = optimizer.optimize(**args, ev_plan=ev)
+    assert optimal.lp_stats['ev_joint_economic_vehicles'] == ['car']
+    assert optimal.ev_charge_by_vehicle_w['car'][0] == pytest.approx(3500, abs=1)
+    solved = module._solve_lp_highs
+    affected = []
+
+    def limited(*args, **kwargs):
+        point = solved(*args, **kwargs)
+        if kwargs.get('solve_role', 'primary') == 'primary':
+            assert point.success and point.status == int(module.highspy.HighsModelStatus.kOptimal)
+            point.status = int(module.highspy.HighsModelStatus.kTimeLimit)
+            affected.append(True)
+        return point
+
+    monkeypatch.setattr(module, '_solve_lp_highs', limited)
+    result = optimizer.optimize(**args, ev_plan=ev)
+    assert affected
+    assert result.feasible and not result.degraded
+    assert result.ev_charge_by_vehicle_w['car'][0] == pytest.approx(3500, abs=1)
+    assert result.lp_stats['ev_joint_economic_vehicles'] == []
+    assert result.lp_stats['ev_joint_economic_zero_vehicles'] == []
+
+
+@pytest.mark.parametrize("disable_idle", [False, True])
+def test_charge_now_preserve_battery_can_start_while_battery_would_serve_house(
+    optimizer_module, disable_idle,
+):
+    module = optimizer_module
+    optimizer = _optimizer(module, max_grid_import_w=7000)
+    args = _kwargs(cheap_slots=tuple(range(1, 8)))
+    args.update(load_forecast=[2.0] + [0.0] * 7, allow_battery_export=False,
+                disable_idle=disable_idle)
+    plan = _ev_plan(
+        module, energy_needed_kwh=0.0, optional_capacity_kwh=4.0,
+        max_power_kw=(0.0,) * 8, charge_now=True,
+        opportunity_power_kw=4.0, opportunity_min_power_kw=1.4,
+        preserve_home_battery=(True,) + (False,) * 7,
+        allow_battery=(False,) * 8,
+    )
+
+    baseline = optimizer.optimize(**args)
+    result = optimizer.optimize(**args, ev_plan=plan)
+
+    assert baseline.schedule.actions[0].battery_discharge_w > 1000
+    assert result.feasible and not result.degraded
+    assert result.schedule.actions[0].action == "no_discharge"
+    assert result.schedule.actions[0].battery_discharge_w == pytest.approx(0, abs=1)
+    assert result.ev_charge_by_vehicle_w['car'][0] == pytest.approx(4000, abs=1)
+    assert result.grid_import_w[0] == pytest.approx(6000, abs=1)
 
 
 @pytest.mark.parametrize("initially_charging", [False, True])
@@ -705,6 +1435,25 @@ def test_ev_charger_minimum_power_is_not_relaxed_by_the_lp(optimizer_module):
     assert min(active_power_kw) >= 1.4 - 0.01
 
 
+def test_subminimum_solar_envelope_leaves_smart_deadline_shortfall(optimizer_module):
+    module = optimizer_module
+    optimizer = module.BatteryOptimizer(interval_minutes=5, horizon_hours=1)
+    args = _kwargs()
+    start = args['schedule_timestamps'][0]
+    args.update(schedule_timestamps=[start + timedelta(minutes=5 * i) for i in range(8)],
+                solar_forecast=[1.] + [0.] * 7, load_forecast=[0.] * 8,
+                current_soc=1., allow_grid_charge=False)
+    plan = _ev_plan(module, energy_needed_kwh=.06, max_power_kw=(1.,) + (0.,) * 7,
+                    allow_grid=(False,) * 8, allow_battery=(False,) * 8,
+                    deadline_requirements=((0, .06),))
+
+    result = optimizer.optimize(**args, ev_plan=plan)
+
+    assert result.feasible and result.solver_used == 'highs' and not result.degraded
+    assert result.ev_charge_by_vehicle_w['car'][0] == pytest.approx(0)
+    assert result.lp_stats['ev_smart_shortfalls_kwh'] == pytest.approx([.06])
+
+
 def test_battery_plan_shrinks_when_the_car_needs_the_same_headroom(
     optimizer_module,
 ):
@@ -822,8 +1571,8 @@ def test_overlay_and_decision_variable_are_mutually_exclusive():
         / "custom_components" / "power_sync" / "optimization" / "coordinator.py"
     ).read_text()
 
-    assert 'self._pending_ev_charge_plan = self._build_ev_charge_plan(' in source
-    assert "self._build_ev_charge_plan(" in source
+    assert "deadline_plan = self._build_ev_charge_plan(" in source
+    assert "self._pending_ev_charge_plan = self._merge_shared_opportunity(" in source
     assert "self._price_timestamps(n_ev)" in source
     assert "suppressed_loadpoint_ids" in source
     # The solve must consume the plan decided at overlay time, not rebuild it
@@ -927,6 +1676,7 @@ def build_ev_charge_plan():
         },
     }
     planner.get_auto_schedule_executor = lambda: holder["executor"]
+    planner.FREE_GRID_PRICE_EPSILON_CENTS = .001
     planner.is_smart_schedule_grid_price_allowed = (
         lambda *, source, price_cents, max_grid_price_cents, priority: (
             not str(source).startswith("grid")
@@ -977,6 +1727,7 @@ def build_ev_charge_plan():
     probe.__package__ = "power_sync.optimization"
     probe.dt_util = dt
     probe.timedelta = timedelta
+    probe.__dict__["math"] = math
     probe.Any = object
     probe._LOGGER = types.SimpleNamespace(
         debug=lambda *args, **kwargs: None,
@@ -1001,7 +1752,7 @@ def build_ev_charge_plan():
                 sys.modules[name] = value
 
 
-_ENTRY = types.SimpleNamespace(entry_id="entry-1")
+_ENTRY = types.SimpleNamespace(entry_id="entry-1", data={}, options={})
 
 
 def _ev_executor(target_time):
@@ -1080,6 +1831,96 @@ def test_a_deadline_already_past_is_still_skipped(build_ev_charge_plan):
         method(types.SimpleNamespace(config_entry=_ENTRY, _ev_integration_enabled=True), _solve_timestamps())
         == []
     )
+
+
+@pytest.mark.parametrize(('minutes_after_horizon', 'expected'), [(30, 8.23), (120, 0)])
+def test_out_of_horizon_departure_requires_only_unavoidable_progress(
+    build_ev_charge_plan, minutes_after_horizon, expected,
+):
+    method, holder, warnings = build_ev_charge_plan
+    timestamps = _solve_timestamps()
+    horizon_end = timestamps[-1] + timedelta(minutes=30)
+    departure = horizon_end + timedelta(minutes=minutes_after_horizon)
+    holder['executor'] = _ev_executor(departure.isoformat())
+    plans = method(types.SimpleNamespace(config_entry=_ENTRY, _ev_integration_enabled=True,
+                         _config=types.SimpleNamespace(interval_minutes=30)), timestamps)
+    assert warnings == []
+    if expected:
+        plan, = plans
+        assert plan.staged_requirements == ((len(timestamps) - 1, pytest.approx(expected)),)
+        assert plan.energy_needed_kwh == pytest.approx(13.75)
+    else:
+        assert plans == []
+
+
+@pytest.mark.parametrize(("starting_soc", "expected_power"), [(49.9, [1440.]), (99.9, [])])
+def test_smart_completion_uses_real_window_but_never_crosses_full(
+    optimizer_module, build_ev_charge_plan, starting_soc, expected_power,
+):
+    method, holder, warnings = build_ev_charge_plan
+    args = _kwargs()
+    start = _NOW
+    timestamps = [start + timedelta(minutes=5*i) for i in range(8)]
+    departure = (start + timedelta(minutes=40)).isoformat()
+    holder['executor'] = executor = _ev_executor(departure)
+    current = executor._state['veh-1'].current_plan
+    current.current_soc = starting_soc
+    current.effective_battery_capacity_kwh = 54.
+    current.energy_needed_kwh = .06  # AC-side energy to the configured target.
+    current.windows = [types.SimpleNamespace(
+        start_time=start.isoformat(), end_time=departure, source="grid_cheap",
+        price_cents_kwh=-10., estimated_power_kw=4.,
+    )]
+    plans = method(types.SimpleNamespace(config_entry=_ENTRY, _ev_integration_enabled=True), timestamps)
+    assert warnings == [] and len(plans) == 1
+
+    args.update(schedule_timestamps=timestamps, import_prices=[-.1] * 8,
+                export_prices=[0.] * 8, load_forecast=[0.] * 8, current_soc=1.,
+                allow_grid_charge=False)
+    optimizer = optimizer_module.BatteryOptimizer(interval_minutes=5, horizon_hours=8)
+    result = optimizer.optimize(**args, ev_plan=plans)
+    assert result.feasible and not result.degraded
+    assert [w for w in result.ev_charge_by_vehicle_w['veh-1'] if w > 1] == pytest.approx(expected_power)
+    assert result.lp_stats['ev_smart_shortfalls_kwh'] == pytest.approx([0. if expected_power else .06])
+
+
+@pytest.mark.parametrize('slot,target_kwh,watts,near_full,elapsed_s', [
+    (0, .20, 4000., False, 0), (0, .20, 4000., False, 30),
+    (3, .20, 4000., False, 0), (3, .04, 2400., True, 0),
+])
+def test_smart_departure_credits_only_usable_time(
+    optimizer_module, build_ev_charge_plan, slot, target_kwh, watts, near_full, elapsed_s,
+):
+    method, holder, warnings = build_ev_charge_plan
+    timestamps = [_NOW + timedelta(minutes=5 * i, seconds=-elapsed_s) for i in range(8)]
+    departure = (timestamps[slot] + timedelta(minutes=1)).isoformat()
+    holder['executor'] = executor = _ev_executor(departure)
+    executor._settings['veh-1'].max_charge_amps = 16
+    executor._settings['veh-1'].voltage = 250
+    current = executor._state['veh-1'].current_plan
+    current.energy_needed_kwh = target_kwh
+    if near_full:
+        current.current_soc = 99.9
+        current.effective_battery_capacity_kwh = 45.
+    current.windows = [types.SimpleNamespace(
+        start_time=timestamps[slot].isoformat(), end_time=departure,
+        source='grid_cheap', price_cents_kwh=10., estimated_power_kw=4.,
+    )]
+    plans = method(types.SimpleNamespace(config_entry=_ENTRY, _ev_integration_enabled=True), timestamps)
+    assert warnings == [] and len(plans) == 1
+    assert plans[0].max_power_kw[slot] == pytest.approx(4.)
+
+    args = _kwargs()
+    args.update(schedule_timestamps=timestamps, import_prices=[.1] * 8,
+                export_prices=[0.] * 8, load_forecast=[0.] * 8,
+                solar_forecast=[0.] * 8, current_soc=1., allow_grid_charge=False)
+    optimizer = optimizer_module.BatteryOptimizer(interval_minutes=5, horizon_hours=1)
+    result = optimizer.optimize(**args, ev_plan=plans)
+    assert result.feasible and not result.degraded
+    assert [w for w in result.ev_charge_by_vehicle_w['veh-1'] if w > 1] == pytest.approx([watts])
+    (_, required, shortfall), = result.ev_solver_deadlines['veh-1']
+    assert required == pytest.approx(target_kwh)
+    assert shortfall == pytest.approx(target_kwh - watts * (60 - elapsed_s) / 3600000.)
 
 
 @pytest.mark.parametrize("selected_profile", ("shared_ev_profile_a", "shared_ev_profile_b"))
@@ -1292,7 +2133,8 @@ def test_optimizer_plan_uses_smart_schedule_windows_and_policy(
     )
 
     coordinator = types.SimpleNamespace(config_entry=_ENTRY, _ev_integration_enabled=True)
-    plan = method(coordinator, _solve_timestamps())[0]
+    policy_diagnostics = {}
+    plan = method(coordinator, _solve_timestamps(), policy_diagnostics_out=policy_diagnostics)[0]
 
     assert warnings == []
     assert plan.charge_efficiency == 1.0
@@ -1328,7 +2170,7 @@ def test_optimizer_plan_uses_smart_schedule_windows_and_policy(
         for index in solar_slots
     )
     assert all(plan.limit_grid_import[index] for index in grid_slots + solar_slots)
-    policy_segments = coordinator._last_ev_optimizer_policy["veh-1"]["segments"]
+    policy_segments = policy_diagnostics["veh-1"]["segments"]
     assert {segment["window_source"] for segment in policy_segments} >= {
         "grid_offpeak",
         "solar_surplus",
@@ -1380,16 +2222,186 @@ def test_optimizer_rejects_a_stale_grid_window_above_current_price_cap(
     )
 
     coordinator = types.SimpleNamespace(config_entry=_ENTRY, _ev_integration_enabled=True)
-    plans = method(coordinator, _solve_timestamps())
+    policy_diagnostics = {}
+    plans = method(coordinator, _solve_timestamps(), policy_diagnostics_out=policy_diagnostics)
 
     assert plans == []
     assert warnings == []
     assert any(
         segment["constraint_reason"] == "price_blocked"
-        for segment in coordinator._last_ev_optimizer_policy["veh-1"][
-            "segments"
-        ]
+        for segment in policy_diagnostics["veh-1"]["segments"]
     )
+
+
+@pytest.mark.parametrize(
+    ('departure_strategy', 'price_cents', 'expected_grid', 'expected_credit'),
+    [('solar_preferred', 10., True, .10), ('solar_preferred', 12., False, 0.),
+     ('time_critical', 32., True, 0.), ('solar_only', 8., False, 0.),
+     ('solar_only', None, False, 0.), ('solar_only', 0., True, 0.)],
+)
+def test_smart_grid_cap_and_solar_bonus_follow_departure_day_across_midnight(
+    build_ev_charge_plan, departure_strategy, price_cents, expected_grid, expected_credit,
+):
+    method, holder, warnings = build_ev_charge_plan
+    start = _NOW.replace(hour=23, minute=30)
+    midnight = start + timedelta(minutes=30)
+    departure = midnight + timedelta(hours=1)
+    settings = types.SimpleNamespace(enabled=True, max_charge_amps=32, voltage=240,
+        phases=1, min_charge_amps=6,
+        get_effective_priority=lambda day: departure_strategy if day == departure.weekday() else 'cost_optimized',
+        get_effective_max_grid_price=lambda day: 10. if day == departure.weekday() else 30.)
+    plan = types.SimpleNamespace(target_time=departure.isoformat(), energy_needed_kwh=2.,
+        windows=[types.SimpleNamespace(start_time=start.isoformat(), end_time=midnight.isoformat(),
+                    source='grid_offpeak', estimated_power_kw=4., price_cents_kwh=price_cents),
+                 types.SimpleNamespace(start_time=midnight.isoformat(), end_time=departure.isoformat(),
+                    source='solar_surplus', estimated_power_kw=4.)])
+    holder['executor'] = types.SimpleNamespace(config_entry=_ENTRY,
+        _state={'car': types.SimpleNamespace(current_plan=plan)}, _settings={'car': settings})
+    [intent] = method(types.SimpleNamespace(config_entry=_ENTRY, _ev_integration_enabled=True),
+                      [start, midnight, midnight + timedelta(minutes=30), departure])
+    assert warnings == []
+    assert intent.allow_grid[:2] == (expected_grid, False)
+    assert intent.smart_solar_preference_per_kwh[0] == expected_credit
+    assert intent.max_power_kw[1] == 4.
+
+
+def test_shared_solar_only_free_grid_exception_does_not_add_battery_permission(
+    build_ev_charge_plan,
+):
+    method, holder, warnings = build_ev_charge_plan
+    profile = 'shared_ev_profile_a'
+    holder['selected_profile'] = profile
+    stamps = [_NOW + timedelta(minutes=5 * i) for i in range(3)]
+    plan = types.SimpleNamespace(target_time=stamps[2].isoformat(), energy_needed_kwh=.3, windows=[])
+    settings = types.SimpleNamespace(enabled=True, max_charge_amps=25, voltage=240,
+        phases=1, min_charge_amps=6, priority='solar_only', max_grid_price_cents=10.)
+    holder['executor'] = types.SimpleNamespace(config_entry=_ENTRY,
+        planner=types.SimpleNamespace(_is_grid_charging_blocked_at=lambda _: False),
+        _settings={profile: settings}, _state={profile: types.SimpleNamespace(current_plan=plan)})
+    [intent] = method(types.SimpleNamespace(config_entry=_ENTRY, _ev_integration_enabled=True),
+        stamps, retail_import_prices=[.10, .0, .10])
+    assert warnings == []
+    assert intent.allow_grid == (False, True, False)
+    assert intent.allow_battery == (False, False, False)
+
+
+@pytest.mark.parametrize('priority', ['cost_optimized', 'solar_only'])
+def test_smart_solve_can_select_future_slot_the_legacy_draft_omitted(
+    build_ev_charge_plan, optimizer_module, monkeypatch, priority,
+):
+    method, holder, warnings = build_ev_charge_plan
+    stamps = [_NOW + timedelta(minutes=5 * i) for i in range(8)]
+    profile = 'shared_ev_profile_a'
+    holder['selected_profile'] = profile
+    solar_only = priority == 'solar_only'
+    plan = types.SimpleNamespace(target_time=stamps[7].isoformat(), energy_needed_kwh=.5,
+        windows=[] if solar_only else [types.SimpleNamespace(start_time=stamps[0].isoformat(),
+            end_time=stamps[1].isoformat(), source='grid_offpeak', price_cents_kwh=10.)])
+    settings = types.SimpleNamespace(enabled=True, max_charge_amps=25, voltage=240,
+        phases=1, min_charge_amps=6, priority=priority, max_grid_price_cents=10.)
+    holder['executor'] = types.SimpleNamespace(config_entry=_ENTRY,
+        planner=types.SimpleNamespace(_is_grid_charging_blocked_at=lambda ts: ts == stamps[3]),
+        _settings={profile: settings}, _state={profile: types.SimpleNamespace(current_plan=plan)})
+    retail = [.10, .12, .00, .00, .08, .06, .09, -.20]
+    solar = [0., 0., 0., 0., 0., 6000., 0., 6000.]
+    module = optimizer_module
+    optional = _ev_plan(module, vehicle_id=profile, energy_needed_kwh=0.,
+                        optional_capacity_kwh=1., max_power_kw=(0.,) * 4 + (6.,) + (0.,) * 3)
+    [intent] = method(types.SimpleNamespace(config_entry=_ENTRY, _ev_integration_enabled=True),
+        stamps, retail_import_prices=retail, priced_slots=[True, True, False, True, True, True, True, True],
+        solar_forecast_w=solar, native_home_load_w=[0.] * len(stamps))
+    assert warnings == []
+    assert intent.max_power_kw == ((0., 0., 0., 0., 0., 6., 0., 0.) if solar_only else
+                                   (6., 0., 0., 0., 6., 6., 6., 0.))
+    assert intent.allow_grid[5] is not solar_only
+    if not solar_only:
+        ev_load = sys.modules['power_sync.optimization.ev_load_plan']
+        merged = ev_load.merge_deadline_opportunity(intent, optional)
+        assert merged.opportunistic_slots[4] and not merged.opportunistic_slots[5]
+        assert merged.smart_overlap.max_power_kw[4] == 6.
+
+    def solve(**kwargs):
+        # Test future tariff/PV eligibility without a third, battery source.
+        optimizer = module.BatteryOptimizer(interval_minutes=5, horizon_hours=1, max_discharge_w=0)
+        return optimizer.optimize(import_prices=retail, export_prices=[.14] * len(stamps),
+            load_forecast=[0.] * len(stamps), solar_forecast=[w / 1000 for w in solar], current_soc=1.,
+            allow_grid_charge=False, allow_battery_export=False,
+            schedule_timestamps=stamps, **kwargs)
+
+    result = solve(ev_plan=intent)
+    assert result.feasible and not result.degraded
+    assert result.ev_charge_by_vehicle_w[profile] == pytest.approx([0] * 5 + [6000, 0, 0], abs=1)
+    if solar_only:
+        assert result.ev_source_by_vehicle_w[profile]['solar'][5] == pytest.approx(6000)
+        assert not any(result.ev_source_by_vehicle_w[profile]['grid'])
+    # An unavailable solver must not turn the added forecast slots into an
+    # ASAP charging profile or change the legacy fallback load.
+    monkeypatch.setattr(module, 'HIGHS_AVAILABLE', False)
+    legacy = method(types.SimpleNamespace(config_entry=_ENTRY, _ev_integration_enabled=True), stamps) or None
+    failed = solve(ev_plan=intent)
+    reference = solve(ev_plan=legacy)
+    assert failed.solver_used == reference.solver_used != 'highs'
+    assert failed.ev_charge_by_vehicle_w == reference.ev_charge_by_vehicle_w
+
+
+@pytest.mark.parametrize('strategy,draft,retail,covered,expected', [
+    ('cost_optimized', 5., .60, True, 0.),
+    ('cost_optimized', 5., .05, False, 0.),
+    ('solar_only', 0., .60, True, 0.),
+    ('solar_only', 0., 0., False, 0.),
+    ('solar_only', 0., 0., True, 3600.),
+    ('time_critical', 5., .60, True, 3600.),
+])
+def test_shared_smart_rechecks_cached_grid_window_against_solve_tariff(
+    build_ev_charge_plan, optimizer_module, strategy, draft, retail, covered, expected,
+):
+    method, holder, warnings = build_ev_charge_plan
+    profile = 'shared_ev_profile_a'
+    holder['selected_profile'] = profile
+    stamps = [_NOW + timedelta(minutes=5 * i) for i in range(8)]
+    plan = types.SimpleNamespace(target_time=stamps[1].isoformat(), energy_needed_kwh=.3,
+        windows=[types.SimpleNamespace(start_time=stamps[0].isoformat(),
+            end_time=stamps[1].isoformat(), source='grid_cheap', price_cents_kwh=draft)])
+    settings = types.SimpleNamespace(enabled=True, max_charge_amps=16, voltage=230,
+        phases=1, min_charge_amps=6, priority=strategy, max_grid_price_cents=15.)
+    holder['executor'] = types.SimpleNamespace(config_entry=_ENTRY,
+        planner=types.SimpleNamespace(_is_grid_charging_blocked_at=lambda _: False),
+        _settings={profile: settings}, _state={profile: types.SimpleNamespace(current_plan=plan)})
+    import_prices = [retail] + [.60] * 7
+    intents = method(types.SimpleNamespace(config_entry=_ENTRY, _ev_integration_enabled=True),
+        stamps, retail_import_prices=import_prices, priced_slots=[covered]+[True]*7)
+    assert warnings == []
+    optimizer = optimizer_module.BatteryOptimizer(interval_minutes=5, horizon_hours=1, max_discharge_w=0)
+    result = optimizer.optimize(import_prices=import_prices, export_prices=[0.] * len(stamps),
+        load_forecast=[0.] * len(stamps), solar_forecast=[0.] * len(stamps), current_soc=1.,
+        allow_grid_charge=False, allow_battery_export=False, schedule_timestamps=stamps, ev_plan=intents)
+    assert result.feasible and not result.degraded and result.solver_used == 'highs'
+    grid = result.ev_source_by_vehicle_w.get(profile, {}).get('grid', [0.])
+    assert grid[0] == pytest.approx(expected, abs=1)
+
+
+@pytest.mark.parametrize('price_option', [None, 0, 7.5])
+def test_smart_solar_preference_uses_slot_strategy_and_saved_value(build_ev_charge_plan, price_option):
+    method, holder, warnings = build_ev_charge_plan
+    stamps = _solve_timestamps()
+    entry = types.SimpleNamespace(entry_id=_ENTRY.entry_id, data={}, options={
+        'smart_solar_preference_cents': price_option,
+    } if price_option is not None else {})
+    plan = types.SimpleNamespace(target_time=(stamps[2] + timedelta(hours=1)).isoformat(),
+        energy_needed_kwh=2., windows=[types.SimpleNamespace(start_time=stamps[0].isoformat(),
+            end_time=stamps[2].isoformat(), source='grid_offpeak', price_cents_kwh=12.)])
+    settings = types.SimpleNamespace(enabled=True, max_charge_amps=32, voltage=240, phases=1,
+        get_effective_priority=lambda _: 'solar_preferred', max_grid_price_cents=25.)
+    holder['executor'] = types.SimpleNamespace(config_entry=entry,
+        _state={'veh-1': types.SimpleNamespace(current_plan=plan)}, _settings={'veh-1': settings})
+    subject = types.SimpleNamespace(config_entry=entry, _ev_integration_enabled=True)
+    expected = (10.0 if price_option is None else price_option) / 100.0
+    [solar] = method(subject, stamps)
+    assert solar.smart_solar_preference_per_kwh == (expected, expected) + (0.,) * (len(stamps) - 2)
+    settings.get_effective_priority = lambda _: 'cost_optimized'
+    [cheapest] = method(subject, stamps)
+    assert not any(cheapest.smart_solar_preference_per_kwh)
+    assert warnings == []
 
 
 @pytest.mark.parametrize("decision", ["away", "unplugged"])
@@ -1571,6 +2583,27 @@ def test_fallback_source_reporting_never_uses_a_policy_blocked_source(
         plan.energy_needed_kwh,
         abs=0.05,
     )
+
+
+@pytest.mark.parametrize('fallback', ['hold', 'greedy'])
+@pytest.mark.parametrize('pv_kw,physical_kwh,expected_w', [
+    (4., .06, 0.), (1., .3, 0.), (1.4, .3, 1400.),
+])
+def test_fallback_serves_ev_only_at_executable_power(
+    optimizer_module, fallback, pv_kw, physical_kwh, expected_w,
+):
+    module = optimizer_module
+    optimizer = module.BatteryOptimizer(interval_minutes=5, horizon_hours=1)
+    kwargs = _kwargs()
+    plan = _ev_plan(module, energy_needed_kwh=.3, max_power_kw=(4.,) + (0.,) * 7,
+                    physical_energy_cap_kwh=physical_kwh,
+                    allow_grid=(False,) * 8, allow_battery=(False,) * 8)
+    method = optimizer._solve_self_consumption_hold if fallback == 'hold' else optimizer._solve_greedy
+    result = method(8, kwargs['import_prices'], kwargs['export_prices'],
+                    [pv_kw] + [0.] * 7, [0.] * 8, 1., 'cost', ev_plan=plan)
+
+    assert result.ev_charge_by_vehicle_w['car'][0] == pytest.approx(expected_w)
+    assert result.ev_source_by_vehicle_w['car']['solar'][0] == pytest.approx(expected_w)
 
 
 def test_fallback_honours_minimum_start_soc_for_new_but_not_active_session(

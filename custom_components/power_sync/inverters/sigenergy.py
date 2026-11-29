@@ -7,6 +7,7 @@ Reference: https://github.com/TypQxQ/Sigenergy-Local-Modbus
 """
 import asyncio
 from contextlib import asynccontextmanager
+from functools import partial
 import logging
 from typing import AsyncIterator, Callable, ClassVar, Optional
 
@@ -233,7 +234,10 @@ class SigenergyController(InverterController):
                 self._connected = False
                 _LOGGER.debug(f"Disconnected from Sigenergy at {self.host}")
 
-    async def _write_holding_registers(self, address: int, values: list[int], slave_id: Optional[int] = None) -> bool:
+    async def _write_holding_registers(
+        self, address: int, values: list[int], slave_id: Optional[int] = None,
+        *, authorized: Callable[[], bool] | None = None,
+    ) -> bool:
         """Write values to holding registers.
 
         Args:
@@ -252,6 +256,8 @@ class SigenergyController(InverterController):
                 if not self._client or not self._client.connected:
                     if not await self.connect():
                         return False
+                if authorized is not None and not authorized():
+                    return False
 
                 try:
                     result = await self._client.write_registers(
@@ -1158,7 +1164,29 @@ class SigenergyController(InverterController):
         finally:
             await transaction.__aexit__(None, None, None)
 
-    async def set_discharge_rate_limit(self, limit_kw: float) -> bool:
+    async def read_ev_no_discharge_mode(self, *, allow_force_charge: bool = False) -> bool | None:
+        """Read EMS configuration, not power flow: True held, False normal, None unknown/other."""
+        async with self._modbus_transaction():
+            if not await self.connect():
+                return None
+            enabled = await self._read_holding_registers(self.REG_REMOTE_EMS_ENABLE, 1)
+            if enabled != [1]:
+                return False if enabled == [0] else None
+            mode = await self._read_holding_registers(self.REG_REMOTE_EMS_CONTROL_MODE, 1)
+            if allow_force_charge and mode in (
+                [self.REMOTE_EMS_MODE_CHARGE_GRID], [self.REMOTE_EMS_MODE_CHARGE_PV],
+            ):
+                return True
+            if mode != [self.REMOTE_EMS_MODE_SELF_CONSUMPTION]:
+                return None
+            cap = await self._read_holding_registers(self.REG_ESS_MAX_DISCHARGE_LIMIT, 2)
+            if cap is None or len(cap) != 2 or self._to_unsigned32(*cap) == 0xFFFFFFFF:
+                return None
+            return cap == [0, 0]
+
+    async def set_discharge_rate_limit(
+        self, limit_kw: float, *, authorized: Callable[[], bool] | None = None,
+    ) -> bool:
         """Set the maximum battery discharge rate.
 
         Args:
@@ -1179,7 +1207,10 @@ class SigenergyController(InverterController):
 
             _LOGGER.info(f"Setting Sigenergy discharge rate limit to {limit_kw} kW")
             values = self._from_unsigned32(scaled_value)
-            return await self._write_holding_registers(self.REG_ESS_MAX_DISCHARGE_LIMIT, values)
+            write = self._write_holding_registers
+            if authorized is not None:
+                write = partial(write, authorized=authorized)
+            return await write(self.REG_ESS_MAX_DISCHARGE_LIMIT, values)
 
         except Exception as e:
             _LOGGER.error(f"Error setting discharge rate limit: {e}")
@@ -1199,7 +1230,7 @@ class SigenergyController(InverterController):
             self._configured_discharge_rate_limit_kw = float(limit_kw)
         return success
 
-    async def set_self_consumption_mode(self) -> bool:
+    async def set_self_consumption_mode(self, *, authorized: Callable[[], bool] | None = None) -> bool:
         """Set Remote EMS to maximum self-consumption mode.
 
         Enables Remote EMS and sets mode 2 (MAXIMUM_SELF_CONSUMPTION).
@@ -1219,14 +1250,17 @@ class SigenergyController(InverterController):
                 return False
 
             # Enable Remote EMS (idempotent if already enabled)
-            ems_result = await self._write_holding_registers(self.REG_REMOTE_EMS_ENABLE, [1])
+            write = self._write_holding_registers
+            if authorized is not None:
+                write = partial(write, authorized=authorized)
+            ems_result = await write(self.REG_REMOTE_EMS_ENABLE, [1])
             if not ems_result:
                 _LOGGER.error("Failed to enable Remote EMS for self-consumption")
                 return False
 
             # Set mode to maximum self-consumption
-            mode_result = await self._write_holding_registers(
-                self.REG_REMOTE_EMS_CONTROL_MODE, [self.REMOTE_EMS_MODE_SELF_CONSUMPTION]
+            mode_result = await write(
+                self.REG_REMOTE_EMS_CONTROL_MODE, [self.REMOTE_EMS_MODE_SELF_CONSUMPTION],
             )
             if not mode_result:
                 _LOGGER.error("Failed to set Remote EMS mode to self-consumption")

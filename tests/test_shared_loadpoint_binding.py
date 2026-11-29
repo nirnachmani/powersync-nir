@@ -6,7 +6,7 @@ import asyncio
 import importlib.util
 import sys
 import types
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -272,6 +272,20 @@ def test_shared_status_attributes_physical_charger_only_to_selected_profile():
     assert projected["loadpoints"][0]["vehicle_id"] == PROFILE_A_ID
     assert projected["loadpoints"][0]["vehicle_name"] == "GWM Tank 500"
     assert projected["loadpoints"][0]["soc"] == 92
+
+
+def test_existing_shared_soc_lookup_accepts_old_numeric_sensor_state():
+    entry = _entry(**_options(shared_loadpoint_profile_a_soc_entity="sensor.tank_soc"))
+    old = datetime.now(timezone.utc) - timedelta(hours=12)
+    hass = FakeHass("tank")
+    hass.states = SimpleNamespace(get=lambda entity_id: {
+        "sensor.connected_vehicle": SimpleNamespace(state="tank"),
+        "sensor.tank_soc": SimpleNamespace(state="38", last_updated=old, last_reported=old),
+    }.get(entity_id))
+
+    sample = shared_loadpoint.resolve_shared_profile_soc(hass, entry, PROFILE_A_ID)
+
+    assert sample is not None and sample.value == 38 and sample.timestamp == old
 
 
 def test_shared_status_capacity_belongs_to_selected_profile_not_old_charger_ev():

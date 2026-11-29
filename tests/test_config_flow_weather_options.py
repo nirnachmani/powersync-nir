@@ -512,11 +512,33 @@ def _save_ev_options(existing: dict[str, object], submitted: dict[str, object]) 
     )
     flow = SimpleNamespace(
         config_entry=SimpleNamespace(options=existing),
+        _get_option=lambda key, default=None: existing.get(key, default),
         _final_options={"earlier_options_step": "preserved"},
         _apply_legacy_data_key_removals=lambda: None,
         async_create_entry=lambda **kwargs: kwargs,
     )
     return namespace["_save_ev_options"](flow, submitted)["data"]
+
+
+def test_ev_opportunistic_mode_options_round_trip_and_keep_existing_on_partial_save():
+    values: dict[str, object] = {'price_level_timing': 'optimize_timing', 'solar_opportunistic_policy': 'economic',
+                                 'smart_solar_preference_cents': 7.5}
+    saved = _save_ev_options({}, values)
+    assert {key: saved[key] for key in values} == values
+    saved_again = _save_ev_options(saved, {'generic_charger_enabled': True})
+    assert {key: saved_again[key] for key in values} == values
+
+
+def test_evac_battery_boost_cutoff_is_opt_in_and_round_trips():
+    key = 'sigenergy_evac_battery_boost_cutoff_soc'
+    assert key not in _save_ev_options({}, {})
+    saved = _save_ev_options({}, {key: 40})
+    assert saved[key] == 40
+    assert _save_ev_options(saved, {})[key] == 40
+    assert _save_ev_options(saved, {key: -1})[key] == -1
+    for invalid in (None, True, -2, 100, float('nan'), '40'):
+        with pytest.raises(ValueError, match='Battery Boost cutoff'):
+            _save_ev_options(saved, {key: invalid})
 
 
 def test_ev_charging_save_round_trips_shared_profile_soc_entities():
@@ -644,6 +666,7 @@ def test_options_flow_price_cap_save_updates_store_and_runtime_without_entry_opt
         def __init__(self):
             self.values = {}
             self.replanned = []
+            self.adoption_requests = []
         def update_settings(self, profile_id, updates):
             self.values[profile_id] = updates["max_grid_price_cents"]
             return SimpleNamespace()
@@ -651,6 +674,9 @@ def test_options_flow_price_cap_save_updates_store_and_runtime_without_entry_opt
             return SimpleNamespace()
         async def _regenerate_plan(self, profile_id, settings, state):
             self.replanned.append(profile_id)
+        def request_shared_smart_replan(self, profile_id):
+            assert profile_id in self.replanned
+            self.adoption_requests.append(profile_id)
 
     store, executor = Store(), Executor()
     flow = SimpleNamespace(
@@ -673,6 +699,7 @@ def test_options_flow_price_cap_save_updates_store_and_runtime_without_entry_opt
     assert store._data["auto_schedule_settings"]["shared_ev_profile_b"]["max_grid_price_cents"] == 40.0
     assert executor.values == {"shared_ev_profile_a": 30.0}
     assert executor.replanned == ["shared_ev_profile_a"]
+    assert executor.adoption_requests == ["shared_ev_profile_a"]
     assert "shared_loadpoint_profile_a_max_grid_price_cents" not in result["options"]
 
     # A missing second store must not leave the first store partly updated.
@@ -919,6 +946,7 @@ def test_ev_charging_sigenergy_charger_fields_are_translated():
     sigenergy_keys = (
         "sigenergy_charger_enabled",
         "sigenergy_charger_type",
+        "sigenergy_evac_battery_boost_cutoff_soc",
         "sigenergy_charger_host",
         "sigenergy_charger_port",
         "sigenergy_charger_slave_id",

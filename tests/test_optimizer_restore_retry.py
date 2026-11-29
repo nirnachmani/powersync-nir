@@ -443,6 +443,27 @@ def test_calibration_holds_active_optimizer_force_without_hardware_refresh(opt_m
 
 # Adapted from upstream fbdd9f7: EV preserve transition coverage.
 
+def test_planned_no_discharge_cannot_establish_ev_hold_without_live_intent(opt_module):
+    async def run():
+        coordinator, intent, calls = _ev_preserve_refresh_coordinator(opt_module)
+        action = _self_consumption_action()
+        action.action = "no_discharge"
+        await coordinator._execute_optimizer_action(action)
+        assert calls == []
+        assert coordinator._last_executed_action == "self_consumption"
+
+        intent["active"] = True
+        await coordinator._execute_optimizer_action(action)
+        assert calls == ["hold"]
+        assert coordinator._last_executed_action == "no_discharge"
+
+        intent["active"] = False
+        await coordinator._execute_optimizer_action(action)
+        assert calls == ["hold", "restore"]
+        assert coordinator._last_executed_action == "self_consumption"
+
+    asyncio.run(run())
+
 def _ev_preserve_refresh_coordinator(opt_module, *, failure=False):
     """Exercise the real command routing with a fake FoxESS adapter."""
     calls = []

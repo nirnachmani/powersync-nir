@@ -17,14 +17,97 @@ available. This module carries the missing demand in two forms:
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from datetime import timezone
 import math
-from typing import Iterable, Sequence
+from typing import Iterable, Mapping, Sequence
 
 
 # Charging that is scheduled but unfinished is worth more than any realistic
 # import price, so the LP fills the car unless doing so is physically or
 # limit-infeasible. Expressed in $/kWh against import prices in the same unit.
 EV_SHORTFALL_PENALTY_PER_KWH = 100.0
+
+
+@dataclass(frozen=True)
+class EVOpportunisticValue:
+    """Per-car value in cents per metered AC kWh, indexed by stored SoC."""
+
+    shape: str = "fixed"
+    fixed_cents: float = 35.0
+    below_cutoff_cents: float = 35.0
+    cutoff_soc_percent: float = 50.0
+    decline_start_cents: float = 35.0
+    full_soc_cents: float = 0.0
+
+    @classmethod
+    def from_config(cls, values: object) -> EVOpportunisticValue:
+        if values is None:
+            return cls()
+        if not isinstance(values, Mapping):
+            raise ValueError("EV value must be an object")
+        shape = values.get("shape", "fixed")
+        if not isinstance(shape, str):
+            raise ValueError("Invalid EV value curve")
+        fields = {
+            "fixed_cents": 35.0, "below_cutoff_cents": 35.0,
+            "cutoff_soc_percent": 50.0, "decline_start_cents": 35.0,
+            "full_soc_cents": 0.0,
+        }
+        if set(values) - (fields.keys() | {"shape"}):
+            raise ValueError("Unknown EV value fields")
+        for key, default in fields.items():
+            value = values.get(key, default)
+            if isinstance(value, bool) or not isinstance(value, (float, int)):
+                raise ValueError(f"EV value field {key} must be numeric")
+            try:
+                fields[key] = float(value)
+            except OverflowError as err:
+                raise ValueError(f"EV value field {key} is out of range") from err
+        return cls(shape=shape, **fields)
+
+    def __post_init__(self) -> None:
+        if self.shape not in {"fixed", "linear", "logarithmic"}:
+            raise ValueError("Unknown EV value curve")
+        if not 0 <= self.cutoff_soc_percent < 100:
+            raise ValueError("EV value cutoff must be in [0, 100)")
+        if not all(math.isfinite(x) and x >= 0 for x in (
+            self.fixed_cents, self.below_cutoff_cents,
+            self.decline_start_cents, self.full_soc_cents,
+        )) or self.full_soc_cents > self.decline_start_cents:
+            raise ValueError("Invalid EV value or ascending decline")
+
+    def cents_per_ac_kwh(self, soc_percent: float) -> float:
+        if self.shape == "fixed":
+            return self.fixed_cents
+        cutoff = self.cutoff_soc_percent
+        if soc_percent < cutoff:
+            return self.below_cutoff_cents
+        x = (min(100.0, soc_percent) - cutoff) / (100.0 - cutoff)
+        decline = x if self.shape == "linear" else math.log1p(9.0 * x) / math.log(10.0)
+        return self.full_soc_cents + (self.decline_start_cents - self.full_soc_cents) * (1.0 - decline)
+
+    def bands(
+        self, *, capacity_kwh: float, starting_soc_percent: float,
+        target_soc_percent: float,
+    ) -> tuple[tuple[float, float], ...]:
+        """Bounded stored-energy bands with tariff units per metered AC kWh."""
+        start, end = starting_soc_percent, target_soc_percent
+        if (not math.isfinite(capacity_kwh) or capacity_kwh <= 0
+                or not 0 <= start < end <= 100):
+            return ()
+        # Each fading interval approximates the curve by its midpoint. Include
+        # the cutoff separately even if it falls between whole percentages.
+        boundaries = [start]
+        if self.shape != "fixed":
+            if start < self.cutoff_soc_percent < end:
+                boundaries.append(self.cutoff_soc_percent)
+            boundaries.extend(float(i) for i in range(1, 100)
+                              if max(start, self.cutoff_soc_percent) < i < end)
+        boundaries.append(end)
+        return tuple(
+            ((hi - lo) * capacity_kwh / 100, self.cents_per_ac_kwh((lo + hi) / 2) / 100)
+            for lo, hi in zip(boundaries, boundaries[1:])
+        )
 
 
 def _finite(value: object, default: float = 0.0) -> float:
@@ -78,12 +161,60 @@ class EVChargePlan:
     # Current-slot opportunity is distinct from the departure requirement.
     opportunity_power_kw: float = 0.0
     opportunity_min_power_kw: float = 0.0
+    # Economic-only envelope with no departure stage. Capacity is stored EV
+    # kWh; marginal value is per metered AC kWh, in tariff currency.
+    optional_capacity_kwh: float = 0.0
+    optional_value_per_ac_kwh: float = 0.0
+    # Ordered (stored kWh, tariff currency per metered AC kWh) segments.
+    opportunistic_value_bands: tuple[tuple[float, float], ...] = ()
+    # Live Price-Level Charge now intent, independent of forecast eligibility.
+    charge_now: bool = False
+    solar_priority_now: bool = False
+    solar_household_buffer_kw: tuple[float, ...] = ()
+    # Price-only opportunities with different recovery/ordinary cutoffs.
+    # -1: below recovery SoC at slot start; +1: at or above; 0: either.
+    recovery_threshold_kwh: float = 0.0
+    price_soc_gate: tuple[int, ...] = ()
+    # Physical headroom to full, in the same units as energy_needed_kwh.
+    physical_energy_cap_kwh: float | None = None
+    # Independently eligible forecast slots on a plan that also has a deadline.
+    opportunistic_slots: tuple[bool, ...] = ()
+    # Forecast-only Solar branch in an overlapping Price-Level slot.
+    # Policy: (start SoC, stop floor, household buffer kW, parallel, reserve kW).
+    solar_fallback_slots: tuple[bool, ...] = ()
+    solar_fallback_policy: tuple[float, float, float, bool, float] | None = None
+    solar_economic_alternative: bool = False
+    # In positive-price recovery-only forecast slots, usable Solar wins.
+    solar_priority_recovery_slots: tuple[bool, ...] = ()
+    # Provisional hold of an already-running Price rate in the next base slot.
+    price_continuation_kw: float = 0.0
+    # Smart Solar Preferred only; tariff currency per AC kWh allocated from PV.
+    smart_solar_preference_per_kwh: tuple[float, ...] = ()
+    # Extra Smart policy intervals, not part of the legacy fallback schedule.
+    smart_optimizer_only_slots: tuple[bool, ...] = ()
+    # Independent Smart policy for future slots also offered to Price/Solar.
+    # This is a branch of the same vehicle, not a second vehicle or deadline.
+    smart_overlap: EVChargePlan | None = None
+    forecast_opportunity_min_power_kw: float | None = None
+    # Slot-zero alternative: max/min kW, start/stop SoC, buffer, parallel, reserve.
+    current_economic_solar: tuple[float, float, float, float, float, bool, float] | None = None
+    # (slot, usable hours) for a departure inside a base slot. Rate limits
+    # are instantaneous and must not be scaled down to a slot average.
+    partial_departure_slot: tuple[int, float] | None = None
+
+    @property
+    def optional_only(self) -> bool:
+        return (self.optional_capacity_kwh > 1e-6
+                and self.energy_needed_kwh <= 1e-6
+                and not self.deadline_requirements)
 
     @property
     def staged_requirements(self) -> tuple[tuple[int, float], ...]:
         """Return the cumulative delivery stages, deriving the implicit one."""
         if self.deadline_requirements:
             return self.deadline_requirements
+        if self.optional_only:
+            return ()
         deadline = self.deadline_index
         if deadline < 0:
             return ((0, 0.0),) if self.opportunity_power_kw > 1e-6 else ()
@@ -93,7 +224,7 @@ class EVChargePlan:
     def active(self) -> bool:
         """Return whether this plan asks for any schedulable energy."""
         return (
-            (self.energy_needed_kwh > 1e-6
+            ((self.energy_needed_kwh > 1e-6 or self.optional_only)
              and any(power > 1e-6 for power in self.max_power_kw))
             or self.opportunity_power_kw > 1e-6
         )
@@ -160,6 +291,9 @@ def normalize_ev_charge_plan(
         stages.append((max(0, min(n_slots - 1, slot)), kwh))
     stages.sort(key=lambda stage: stage[0])
 
+    partial = plan.partial_departure_slot
+    if partial is not None and not (0 <= partial[0] < n_slots and _finite(partial[1]) > 0):
+        partial = None
     normalized = EVChargePlan(
         vehicle_id=str(plan.vehicle_id or "_default"),
         forecast_only=bool(getattr(plan, "forecast_only", False)),
@@ -182,10 +316,113 @@ def normalize_ev_charge_plan(
         window_source=tuple(sources),
         initially_charging=bool(plan.initially_charging),
         deadline_requirements=tuple(stages),
+        partial_departure_slot=partial,
         opportunity_power_kw=max(0.0, _finite(plan.opportunity_power_kw)),
         opportunity_min_power_kw=max(0.0, _finite(plan.opportunity_min_power_kw)),
+        optional_capacity_kwh=max(0.0, _finite(plan.optional_capacity_kwh)),
+        optional_value_per_ac_kwh=max(0.0, _finite(plan.optional_value_per_ac_kwh)),
+        opportunistic_value_bands=tuple(
+            (_finite(energy), max(0.0, _finite(value)))
+            for energy, value in plan.opportunistic_value_bands
+            if _finite(energy) > 1e-6
+        ),
+        charge_now=bool(plan.charge_now),
+        solar_priority_now=bool(plan.solar_priority_now),
+        solar_household_buffer_kw=_power_slots(plan.solar_household_buffer_kw),
+        recovery_threshold_kwh=max(0.0, _finite(plan.recovery_threshold_kwh)),
+        price_soc_gate=tuple(
+            value if type(value) is int and value in (-1, 1) else 0
+            for value in plan.price_soc_gate[:n_slots]
+        ),
+        physical_energy_cap_kwh=(None if plan.physical_energy_cap_kwh is None
+                                 else max(0.0, _finite(plan.physical_energy_cap_kwh))),
+        opportunistic_slots=(_bool_slots(plan.opportunistic_slots, False) if plan.opportunistic_slots else ()),
+        solar_fallback_slots=_bool_slots(plan.solar_fallback_slots, False) if plan.solar_fallback_slots else (),
+        solar_fallback_policy=plan.solar_fallback_policy,
+        solar_economic_alternative=bool(plan.solar_economic_alternative),
+        solar_priority_recovery_slots=(
+            _bool_slots(plan.solar_priority_recovery_slots, False) if plan.solar_priority_recovery_slots else ()
+        ),
+        price_continuation_kw=max(0.0, _finite(plan.price_continuation_kw)),
+        smart_solar_preference_per_kwh=_power_slots(plan.smart_solar_preference_per_kwh)
+        if plan.smart_solar_preference_per_kwh else (),
+        smart_optimizer_only_slots=_bool_slots(plan.smart_optimizer_only_slots, False)
+        if plan.smart_optimizer_only_slots else (),
+        smart_overlap=normalize_ev_charge_plan(
+            replace(plan.smart_overlap, smart_overlap=None), n_slots,
+        ) if plan.smart_overlap is not None else None,
+        forecast_opportunity_min_power_kw=(
+            max(0.0, _finite(plan.forecast_opportunity_min_power_kw))
+            if plan.forecast_opportunity_min_power_kw is not None else None
+        ),
+        current_economic_solar=plan.current_economic_solar,
     )
     return normalized if normalized.active else None
+
+
+_SLOT_POLICIES = (
+    ("max_power_kw", 0.0), ("allow_grid", False), ("allow_solar", False),
+    ("allow_battery", False), ("min_start_soc", 0.0), ("battery_floor_soc", 0.0),
+    ("stop_at_battery_floor", True), ("preserve_home_battery", False),
+    ("limit_grid_import", False), ("allow_min_start_solar_exception", False),
+    ("solar_battery_reserve_kw", 0.0), ("solar_household_buffer_kw", 0.0),
+    ("window_source", ""), ("price_soc_gate", 0),
+)
+
+
+def _select_slot_policies(primary, alternative, mask):
+    def choose(required, optional, default):
+        return tuple((optional[i] if i < len(optional) else default) if use_alternative
+                     else (required[i] if i < len(required) else default)
+                     for i, use_alternative in enumerate(mask))
+
+    return {name: choose(getattr(primary, name), getattr(alternative, name), default)
+            for name, default in _SLOT_POLICIES}
+
+
+def merge_deadline_opportunity(smart: EVChargePlan, opportunity: EVChargePlan) -> EVChargePlan:
+    """Share one physical envelope without letting forecasts authorize slot zero."""
+    n = len(smart.max_power_kw)
+    smart_plan = normalize_ev_charge_plan(smart, n)
+    projected = normalize_ev_charge_plan(opportunity, n)
+    if (smart_plan is None or smart_plan.energy_needed_kwh <= 1e-6
+            or not opportunity.optional_only or smart_plan.forecast_only
+            or opportunity.forecast_only or smart_plan.vehicle_id != opportunity.vehicle_id
+            or not smart_plan.staged_requirements):
+        return smart
+    if projected is None:
+        # A projection may carry valid economics/headroom without eligible
+        # future slots. Only a separate live request can give it slot zero.
+        projected = opportunity
+
+    slots = tuple(i > 0 and i < len(projected.max_power_kw) and projected.max_power_kw[i] > 1e-6
+                  for i in range(n))
+    overlap = tuple(enabled and power > 1e-6 for enabled, power in zip(slots, smart_plan.max_power_kw))
+    # Smart has already grossed up its requirement for charging losses.
+    # Put the projection's stored-energy fields into the Smart plan's units.
+    scale = smart_plan.charge_efficiency / projected.charge_efficiency
+
+    return replace(
+        smart_plan, deadline_requirements=smart_plan.staged_requirements,
+        opportunistic_slots=slots,
+        smart_overlap=replace(smart_plan, smart_overlap=None, max_power_kw=tuple(
+            power if shared else 0.0 for power, shared in zip(smart_plan.max_power_kw, overlap)
+        )) if any(overlap) else None,
+        forecast_opportunity_min_power_kw=projected.min_power_kw if any(slots) else None,
+        solar_fallback_slots=tuple(
+            enabled and i < len(projected.solar_fallback_slots) and projected.solar_fallback_slots[i]
+            for i, enabled in enumerate(slots)
+        ) if projected.solar_fallback_slots else (),
+        solar_fallback_policy=projected.solar_fallback_policy,
+        solar_economic_alternative=projected.solar_economic_alternative,
+        solar_priority_recovery_slots=projected.solar_priority_recovery_slots,
+        optional_capacity_kwh=projected.optional_capacity_kwh * scale,
+        optional_value_per_ac_kwh=projected.optional_value_per_ac_kwh,
+        opportunistic_value_bands=tuple((energy * scale, value)
+                                        for energy, value in projected.opportunistic_value_bands),
+        recovery_threshold_kwh=projected.recovery_threshold_kwh * scale,
+        **_select_slot_policies(smart_plan, projected, slots),
+    )
 
 
 def add_current_opportunity(
@@ -390,6 +627,8 @@ def ev_plan_from_demand(
     charger_power_kw: float,
     schedule_timestamps: Sequence,
     deadline=None,
+    horizon_end=None,
+    decision_time=None,
     available_from=None,
     charge_efficiency: float = 0.9,
     min_power_kw: float = 0.0,
@@ -407,6 +646,9 @@ def ev_plan_from_demand(
     window_source: Sequence[str] = (),
     initially_charging: bool = False,
     forecast_only: bool = False,
+    physical_energy_cap_kwh: float | None = None,
+    smart_solar_preference_per_kwh: Sequence[float] = (),
+    smart_optimizer_only_slots: Sequence[bool] = (),
 ) -> EVChargePlan | None:
     """Build one vehicle's LP demand from the EV planner's figures.
 
@@ -427,9 +669,42 @@ def ev_plan_from_demand(
     reference = schedule_timestamps[0]
     deadline = _match_awareness(deadline, reference)
     available_from = _match_awareness(available_from, reference)
+    horizon_end = _match_awareness(horizon_end, reference)
+    decision_time = _match_awareness(decision_time, reference)
+    def absolute(ts):
+        return ts.astimezone(timezone.utc) if ts is not None and ts.tzinfo else ts
+
+    deadline, available_from, horizon_end, decision_time = map(
+        absolute, (deadline, available_from, horizon_end, decision_time),
+    )
+    instants = [ts.astimezone(timezone.utc) if ts.tzinfo else ts for ts in schedule_timestamps]
+    requirements = ()
+    partial_departure_slot = None
+    if deadline is not None:
+        if decision_time is not None and deadline <= decision_time:
+            return None
+        last_usable_slot = max((i for i, ts in enumerate(instants) if ts < deadline), default=-1)
+        if last_usable_slot < 0:
+            return None
+        required_in_horizon = energy_kwh
+        if horizon_end is not None:
+            future_hours = max(0.0, (deadline - horizon_end).total_seconds() / 3600)
+            # Assume no post-horizon prices or PV. The charger rate is the
+            # physical upper bound on what could still be delivered later.
+            required_in_horizon -= future_hours * power_kw * _finite(charge_efficiency, 0.9)
+        if required_in_horizon <= 1e-6:
+            return None
+        requirements = ((last_usable_slot, required_in_horizon),)
+        end = instants[last_usable_slot + 1] if last_usable_slot + 1 < len(instants) else horizon_end
+        slot_start = instants[last_usable_slot]
+        usable_start = max(slot_start, decision_time) if decision_time is not None else slot_start
+        if end is not None and deadline <= end and (deadline < end or usable_start > slot_start):
+            # A rolling solve cannot deliver the elapsed part of the slot.
+            hours = (deadline - usable_start).total_seconds() / 3600
+            partial_departure_slot = (last_usable_slot, hours)
 
     powers: list[float] = []
-    for index, timestamp in enumerate(schedule_timestamps):
+    for index, timestamp in enumerate(instants):
         available = True
         if available_from is not None and timestamp < available_from:
             available = False
@@ -465,6 +740,11 @@ def ev_plan_from_demand(
             solar_battery_reserve_kw=tuple(solar_battery_reserve_kw),
             window_source=tuple(window_source),
             initially_charging=bool(initially_charging),
+            deadline_requirements=requirements,
+            partial_departure_slot=partial_departure_slot,
+            physical_energy_cap_kwh=physical_energy_cap_kwh,
+            smart_solar_preference_per_kwh=tuple(smart_solar_preference_per_kwh),
+            smart_optimizer_only_slots=tuple(smart_optimizer_only_slots),
         ),
         len(schedule_timestamps),
     )
@@ -488,6 +768,20 @@ def ev_charge_bounds_kw(
     return bounds
 
 
+def _legacy_smart_view(plan: EVChargePlan) -> EVChargePlan:
+    """Restore shortlisted Smart policies only, never a new forecast branch."""
+    if plan.smart_overlap is not None:
+        use_smart = tuple(power > 1e-6 for power in plan.smart_overlap.max_power_kw)
+        plan = replace(plan, smart_overlap=None, opportunistic_slots=tuple(
+            optional and not overlap for optional, overlap in zip(plan.opportunistic_slots, use_smart)
+        ), **_select_slot_policies(plan, plan.smart_overlap, use_smart))
+    if plan.smart_optimizer_only_slots:
+        plan = replace(plan, max_power_kw=tuple(
+            0.0 if extra else power for extra, power in zip(plan.smart_optimizer_only_slots, plan.max_power_kw)
+        ))
+    return plan
+
+
 def expected_ev_load_kw(
     plan,
     n_slots: int,
@@ -495,12 +789,11 @@ def expected_ev_load_kw(
 ) -> list[float]:
     """Return an as-soon-as-possible EV draw profile in kW per slot.
 
-    Used where the solver cannot co-optimize the car. Charging as early as the
-    window allows is the conservative assumption for a battery plan: it never
-    understates the import headroom the car will occupy while the battery is
-    trying to charge. Accepts one plan or a list of per-vehicle plans; a list
-    yields the sum of each vehicle's own ASAP profile, so no vehicle's draw is
-    projected through another vehicle's charger.
+    Used where the solver cannot co-optimize the car. Budget eligible demand
+    as early as possible without inventing subminimum power or allocating
+    energy beyond the target or physical headroom. For a list of plans,
+    sum each vehicle's own ASAP profile without projecting its draw through
+    another vehicle's charger.
     """
     profile = [0.0] * max(0, n_slots)
     plans = plan if isinstance(plan, (list, tuple)) else [plan]
@@ -508,18 +801,28 @@ def expected_ev_load_kw(
         normalized = normalize_ev_charge_plan(entry, n_slots)
         if normalized is None or dt_hours <= 0:
             continue
+        normalized = _legacy_smart_view(normalized)
         remaining_kwh = normalized.energy_needed_kwh
+        if normalized.physical_energy_cap_kwh is not None:
+            remaining_kwh = min(remaining_kwh, normalized.physical_energy_cap_kwh)
         for index in range(n_slots):
             if remaining_kwh <= 1e-9:
                 break
+            if normalized.opportunistic_slots and normalized.opportunistic_slots[index]:
+                continue
             available_kw = normalized.max_power_kw[index]
             if available_kw <= 1e-9:
                 continue
             # Grid-side kW needed to land ``remaining_kwh`` in the pack.
-            needed_kw = remaining_kwh / (dt_hours * normalized.charge_efficiency)
+            usable_hours = dt_hours
+            if (partial := normalized.partial_departure_slot) is not None and index == partial[0]:
+                usable_hours = min(usable_hours, partial[1])
+            needed_kw = remaining_kwh / (usable_hours * normalized.charge_efficiency)
             draw_kw = min(available_kw, needed_kw)
+            if draw_kw + 1e-9 < normalized.min_power_kw:
+                continue
             profile[index] += draw_kw
-            remaining_kwh -= draw_kw * dt_hours * normalized.charge_efficiency
+            remaining_kwh -= draw_kw * usable_hours * normalized.charge_efficiency
     return profile
 
 
@@ -547,11 +850,15 @@ def expected_ev_policy_profile(
         normalized = normalize_ev_charge_plan(entry, n_slots)
         if normalized is None:
             continue
+        normalized = _legacy_smart_view(normalized)
+        if not normalized.active:
+            continue
         profile = expected_ev_load_kw(normalized, n_slots, dt_hours)
         vehicles.append(
             {
                 "vehicle_id": normalized.vehicle_id,
                 "load_kw": profile,
+                "min_power_kw": normalized.min_power_kw,
                 "allow_grid": list(normalized.allow_grid),
                 "allow_solar": list(normalized.allow_solar),
                 "allow_battery": list(normalized.allow_battery),

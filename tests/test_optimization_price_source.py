@@ -2434,16 +2434,14 @@ def test_optional_second_pass_failure_keeps_previous_completed_schedule_price_pa
     planning = next(node.body for node in method.body if isinstance(node, ast.Try))
     boundaries = []
     for node in planning:
-        if isinstance(node, ast.If) and any(
-            isinstance(child, ast.BoolOp)
-            and isinstance(child.op, ast.Or)
-            and {value.id for value in child.values if isinstance(value, ast.Name)}
-            == {"reserve_changed", "used_reference_override"}
-            for child in ast.walk(node.test)
-        ):
+        if isinstance(node, ast.If) and "used_reference_override" in {
+            child.id for child in ast.walk(node.test) if isinstance(child, ast.Name)
+        }:
             # Keep the production guard and awaited solve. The injected
             # failure happens before overlays or plan publication can run.
-            boundaries.append(ast.If(test=node.test, body=[node.body[0]], orelse=[]))
+            rerun = next(child for child in node.body if isinstance(child, ast.Assign)
+                         and isinstance(child.value, ast.Await))
+            boundaries.append(ast.If(test=node.test, body=[rerun], orelse=[]))
         elif isinstance(node, ast.Assign) and any(
             isinstance(target, ast.Attribute) and target.attr in {
                 "_current_schedule", "_last_optimizer_result"
@@ -2461,7 +2459,7 @@ def test_optional_second_pass_failure_keeps_previous_completed_schedule_price_pa
     ) == 1
     function = ast.parse(
         "async def publish(self, result, _run_optimizer_once, import_prices, export_prices):\n"
-        "    reserve_changed = True\n"
+        "    staged_reserve = 0.45\n"
         "    used_reference_override = False\n"
     ).body[0]
     function.body.extend(boundaries)
@@ -2486,7 +2484,8 @@ def test_optional_second_pass_failure_keeps_previous_completed_schedule_price_pa
         new_origin, new_origin + timedelta(minutes=5)
     ]
 
-    async def fail_second_solve():
+    async def fail_second_solve(reserve_floor):
+        assert reserve_floor == 0.45
         await asyncio.sleep(0)
         assert coordinator._current_schedule is old_schedule
         assert coordinator._last_optimizer_result is old_result
@@ -2511,7 +2510,7 @@ def test_dynamic_to_static_failed_replan_keeps_dynamic_price_timestamp_pair(
     opt_module,
     monkeypatch,
 ):
-    static_origin = datetime(2026, 5, 3, 10, 0, tzinfo=timezone.utc)
+    static_origin = datetime(2026, 5, 3, 9, 55, tzinfo=timezone.utc)
     monkeypatch.setattr(
         opt_module.dt_util,
         "now",
@@ -2519,6 +2518,7 @@ def test_dynamic_to_static_failed_replan_keeps_dynamic_price_timestamp_pair(
     )
     coordinator = _coordinator_with_static_tou_provider(opt_module)
     dynamic_origin = static_origin - timedelta(minutes=5)
+    coordinator._tariff_schedule = _nested_free_tariff_schedule()
     dynamic_timestamps = [
         dynamic_origin + timedelta(minutes=5 * idx)
         for idx in range(12)
@@ -2526,7 +2526,13 @@ def test_dynamic_to_static_failed_replan_keeps_dynamic_price_timestamp_pair(
     dynamic_import_prices = [0.40] * 12
     dynamic_export_prices = [0.0] + [0.45] * 11
 
-    coordinator._optimizer = object()
+    coordinator._optimizer = SimpleNamespace(
+        update_config=lambda **_: None, apply_resolved_parameters=lambda _: None,
+    )
+    coordinator._battery_efficiency_topology_fingerprint = lambda _: "test"
+    coordinator._battery_efficiency_learner = SimpleNamespace(
+        ensure_topology=lambda _: False, resolved_parameters=lambda **_: None,
+    )
     coordinator._enabled = True
     coordinator._optimization_lock = asyncio.Lock()
     coordinator._battery_specs_source = "config"
@@ -2538,6 +2544,8 @@ def test_dynamic_to_static_failed_replan_keeps_dynamic_price_timestamp_pair(
     coordinator._last_import_prices = dynamic_import_prices
     coordinator._last_export_prices = dynamic_export_prices
     coordinator._pending_price_timestamps = None
+    cached_action = SimpleNamespace(timestamp=static_origin, power_w=2000.0)
+    prices_during_replan = []
 
     async def no_restart_restore_pending():
         return False
@@ -2546,6 +2554,9 @@ def test_dynamic_to_static_failed_replan_keeps_dynamic_price_timestamp_pair(
         assert coordinator._price_timestamps(12)[0] == static_origin
         assert coordinator._last_price_timestamps == dynamic_timestamps
         assert coordinator._last_export_prices == dynamic_export_prices
+        prices_during_replan.append(
+            coordinator._current_export_price_for_action(dynamic_export_prices, cached_action)
+        )
         raise RuntimeError("downstream forecast failure")
 
     coordinator._wait_for_restart_force_restore = no_restart_restore_pending
@@ -2557,6 +2568,60 @@ def test_dynamic_to_static_failed_replan_keeps_dynamic_price_timestamp_pair(
     assert coordinator._last_import_prices == dynamic_import_prices
     assert coordinator._last_export_prices == dynamic_export_prices
     assert coordinator._pending_price_timestamps is None
+    settlement = coordinator._last_settlement_import_prices
+    assert settlement[:2] == pytest.approx([0.31, 0.0])
+    assert (
+        prices_during_replan,
+        coordinator._current_import_price_for_action(settlement, cached_action),
+    ) == ([0.45], 0.31)
+    # The live free-import override must not use the next (free) price for
+    # this still-paid action merely because adoption kept the old slot grid.
+    assert not coordinator._current_import_price_is_free(cached_action)
+    next_action = SimpleNamespace(timestamp=static_origin + timedelta(minutes=5), power_w=2000.0)
+    assert coordinator._current_import_price_is_free(next_action)
+    coordinator._supports_target_charge_power = lambda: True
+    coordinator._live_site_import_charge_limit_w = lambda: 4000.0
+    coordinator._should_spread_import_schedule = lambda: False
+    assert coordinator._charge_command_power_w(cached_action) == 2000.0
+    assert coordinator._charge_command_power_w(next_action) == 4000.0
+
+
+@pytest.mark.parametrize('grouped', [True, False])
+def test_live_export_bonus_uses_its_own_grid_after_rejected_replan(opt_module, grouped):
+    coordinator = object.__new__(opt_module.OptimizationCoordinator)
+    coordinator._config = opt_module.OptimizationConfig(interval_minutes=5)
+    start = datetime(2026, 5, 3, 9, 55, tzinfo=timezone.utc)
+    next_slot = start + timedelta(minutes=5)
+    # Latest tariffs shifted one position, but the last solve wasn't adopted.
+    coordinator._last_price_timestamps = [start - timedelta(minutes=5), start, next_slot]
+    coordinator._pending_price_timestamps = None
+    coordinator._set_settlement_price_series([0.40, 0.40], [0.02, 0.03], [start, next_slot])
+    coordinator._last_export_bonus_timestamps = [start, next_slot]
+    coordinator._last_zerohero_bonus_prices = [0.0, 0.30]
+    coordinator._last_zerohero_bonus_cap_kwh = 1.0
+    coordinator._last_export_bonus_group_ids = [None, 'covered'] if grouped else None
+    coordinator._last_export_bonus_caps_by_group = {'covered': 1.0} if grouped else None
+    prices = coordinator._last_settlement_export_prices
+    actions = [SimpleNamespace(timestamp=when) for when in (start, next_slot)]
+    effective = coordinator._current_effective_export_price_for_action
+
+    assert [effective(prices, action) for action in actions] == pytest.approx([.02, .33])
+
+
+def test_new_base_tariff_cannot_reuse_old_export_bonus(opt_module):
+    coordinator = object.__new__(opt_module.OptimizationCoordinator)
+    coordinator._config = opt_module.OptimizationConfig(interval_minutes=5)
+    start = datetime(2026, 5, 3, 10, 0, tzinfo=timezone.utc)
+    coordinator._last_price_timestamps = [start]
+    coordinator._pending_price_timestamps = None
+    coordinator._last_export_bonus_timestamps = [start]
+    coordinator._last_zerohero_bonus_prices = [0.30]
+    coordinator._last_zerohero_bonus_cap_kwh = 1.0
+    coordinator._set_settlement_price_series([0.40], [0.04], [start])
+
+    assert coordinator._current_effective_export_price_for_action(
+        coordinator._last_settlement_export_prices, SimpleNamespace(timestamp=start),
+    ) == pytest.approx(.04)
 
 
 def test_flow_power_grid_charge_cap_uses_display_import_before_lp_decay(

@@ -71,6 +71,9 @@ def coordinator_data_to_ev_live_status(data: dict[str, Any]) -> dict[str, Any]:
         "ev_power_at_site_sample": _optional_kw_to_w(
             data.get("ev_power_at_site_sample")
         ),
+        "evac_power_at_site_sample": _optional_kw_to_w(data.get("evac_power_at_site_sample")),
+        "evac_site_observed_at": data.get("evac_site_observed_at"),
+        "evac_plant_observed_at": data.get("evac_plant_observed_at"),
         "home_load_basis": data.get("home_load_basis", "includes_ev"),
         "is_curtailed": bool(data.get("is_curtailed", False)) or native_zero_export,
         "native_zero_export": native_zero_export,
