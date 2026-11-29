@@ -5778,6 +5778,18 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def enable(self) -> bool:
         """Enable optimization and start the built-in optimizer."""
+        async with self._optimizer_lifecycle_lock():
+            if getattr(self, "_optimizer_shutdown_pending", False):
+                await self._stop_optimizer()
+            return await self._enable_optimizer()
+
+    def _optimizer_lifecycle_lock(self) -> asyncio.Lock:
+        lock = getattr(self, "_optimizer_lifecycle_mutex", None)
+        if lock is None:
+            lock = self._optimizer_lifecycle_mutex = asyncio.Lock()
+        return lock
+
+    async def _enable_optimizer(self) -> bool:
         if self._enabled:
             return True
 
@@ -5787,9 +5799,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # solve; otherwise the next optimizer session can inherit a stale
         # zero-discharge limit even though its first action is not IDLE.
         if getattr(self, "_idle_no_discharge_active", False):
-            if self._monitoring_mode_active():
+            if self._battery_restore_blocked():
                 _LOGGER.info(
-                    "Optimizer enable: monitoring mode active — retaining pending "
+                    "Optimizer enable: monitoring or external battery control active — retaining pending "
                     "IDLE no-discharge cleanup without hardware writes"
                 )
             elif not await self._restore_idle_no_discharge_mode(
@@ -6175,6 +6187,14 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def disable(self) -> None:
         """Disable optimization."""
+        async with self._optimizer_lifecycle_lock():
+            await self._stop_optimizer()
+
+    async def _stop_optimizer(self) -> None:
+        if self._enabled:
+            self._optimizer_shutdown_pending = True
+        self._enabled = False
+        self._lifecycle_generation = getattr(self, "_lifecycle_generation", 0) + 1
         self._stop_cost_tracking_listeners()
         # Drain this producer before restoration, so a queued EV transition
         # cannot race shutdown cleanup or reapply a hold after it completes.
@@ -6189,24 +6209,45 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 preserve_task.cancel()
             await asyncio.gather(preserve_task, return_exceptions=True)
         self._ev_preserve_refresh_task = None
+        for lock in (getattr(self, "_optimization_lock", None),
+                     getattr(self, "_execute_lock", None)):
+            if lock is not None:
+                async with lock:
+                    pass
+        pending_tasks = []
+        for attr in ("_polling_task", "_initial_opt_task", "_deferred_restore_task",
+                     "_settings_reoptimize_task", "_price_reoptimize_task"):
+            task = getattr(self, attr, None)
+            if task is not None and task is not asyncio.current_task() and not task.done():
+                task.cancel()
+                if isinstance(task, asyncio.Future):
+                    pending_tasks.append(task)
+            setattr(self, attr, None)
+        if pending_tasks:
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
+        self._current_schedule = None
+        self._last_optimizer_result = None
+        self._last_ev_charge_by_vehicle_w = None
+        self._last_ev_charge_schedule_updated = None
         if getattr(self, "_price_ev_preserve_write_in_progress", False):
             async with self._execute_lock:
                 pass  # Let the guarded write settle before restoring battery state.
         solar_export_hold = getattr(self, "_solar_export_hold", None)
         if solar_export_hold and solar_export_hold.active:
-            if not await solar_export_hold.clear("optimizer_disable"):
+            if not self._battery_restore_blocked() and not await solar_export_hold.clear("optimizer_disable"):
                 _LOGGER.error(
                     "Profit Max: solar-export hold restore failed during disable; "
                     "persisted cleanup will retry on startup"
                 )
-        if not self._enabled:
+        if not getattr(self, "_optimizer_shutdown_pending", False):
             # A previous disable may have left an unconfirmed EV hold restore.
             # The release helper retains its marker on failure and enforces
             # monitoring mode, so repeated disable can safely retry it.
-            await self._release_scheduled_ev_no_discharge_mode("optimizer disabled retry")
+            if not self._battery_restore_blocked():
+                await self._release_scheduled_ev_no_discharge_mode("optimizer disabled retry")
             return
 
-        monitoring_mode = self._monitoring_mode_active()
+        monitoring_mode = self._battery_restore_blocked()
         # Safety: restore any pending pre-IDLE backup_reserve before shutting
         # down. Gated on the pending reserve itself, not on
         # _last_executed_action == "idle" — Tesla's scheduled EV-preserve
@@ -6234,6 +6275,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # no-discharge path restores its own work mode via
         # _release_scheduled_ev_no_discharge_mode below, and widening this
         # gate would double-fire restore_work_mode_from_idle.
+        monitoring_mode = monitoring_mode or self._battery_restore_blocked()
         if not monitoring_mode and self._last_executed_action == "idle":
             if getattr(self, "_idle_no_discharge_active", False):
                 await self._restore_idle_no_discharge_mode("optimizer disable")
@@ -6263,6 +6305,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _LOGGER.info(
                 "Optimizer shutdown: monitoring mode active — skipping IDLE cleanup writes"
             )
+        monitoring_mode = monitoring_mode or self._battery_restore_blocked()
         if self._scheduled_ev_no_discharge_active or getattr(
             self, "_scheduled_ev_no_discharge_uncertain", False
         ):
@@ -6275,27 +6318,6 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._last_optimizer_self_consumption_reserve_target = None
         if not idle_work_mode_restore_failed:
             self._last_executed_action = None
-
-        # Cancel background tasks first so they can't run optimization
-        # after _enabled is set to False (e.g. polling loop waking from sleep)
-        self._enabled = False
-
-        if self._polling_task and not self._polling_task.done():
-            self._polling_task.cancel()
-            self._polling_task = None
-        if self._initial_opt_task and not self._initial_opt_task.done():
-            self._initial_opt_task.cancel()
-            self._initial_opt_task = None
-        if self._deferred_restore_task and not self._deferred_restore_task.done():
-            self._deferred_restore_task.cancel()
-            self._deferred_restore_task = None
-        if self._settings_reoptimize_task and not self._settings_reoptimize_task.done():
-            self._settings_reoptimize_task.cancel()
-            self._settings_reoptimize_task = None
-        price_reoptimize_task = getattr(self, "_price_reoptimize_task", None)
-        if price_reoptimize_task and not price_reoptimize_task.done():
-            price_reoptimize_task.cancel()
-            self._price_reoptimize_task = None
 
         history_unsub = getattr(self, "_historical_ev_listener_unsub", None)
         if history_unsub:
@@ -6311,16 +6333,33 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._octopus_gate_listener_unsub()
             self._octopus_gate_listener_unsub = None
 
+        executor_error = None
         try:
             if self._executor:
+                monitoring_mode = monitoring_mode or self._battery_restore_blocked()
                 if monitoring_mode:
                     _LOGGER.info(
                         "Optimizer shutdown: monitoring mode active — skipping executor restore writes"
                     )
-                await self._executor.stop(restore_normal=not monitoring_mode)
+                retry_restore = getattr(self, "_executor_restore_pending", False)
+                self._executor_restore_pending = not monitoring_mode
+                try:
+                    if retry_restore:
+                        restored = await self._executor.stop(
+                            restore_normal=not monitoring_mode, retry_restore=True
+                        )
+                    else:
+                        restored = await self._executor.stop(restore_normal=not monitoring_mode)
+                    self._executor_restore_pending = restored is False and not monitoring_mode
+                    if self._executor_restore_pending:
+                        executor_error = RuntimeError("optimizer_restore_pending")
+                except Exception as err:
+                    executor_error = err
 
             if self._ev_coordinator:
                 await self._ev_coordinator.stop()
+            if executor_error is not None:
+                raise executor_error
         finally:
             # Passive accounting survives failed or cancelled hardware cleanup.
             # Attempt both stores even when the first write fails.
@@ -6332,6 +6371,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     await provenance_store.async_save(self._battery_provenance_data_to_save())
 
         _LOGGER.info("Optimization disabled")
+        self._optimizer_shutdown_pending = False
+
+    def _battery_restore_blocked(self) -> bool:
+        if self._monitoring_mode_active():
+            return True
+        force = self._get_active_force_state()
+        return bool(force and force.get("active") and force.get("source") != "optimizer")
 
     async def _restore_idle_no_discharge_mode(self, context: str) -> bool:
         """Release a temporary IDLE discharge cap, preserving retry state."""
@@ -7395,6 +7441,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         if not self._optimizer or not self._enabled:
             return False
+        lifecycle_generation = getattr(self, "_lifecycle_generation", 0)
         if not self._energy_telemetry_ready():
             _LOGGER.info(
                 "Optimizer: battery telemetry is not ready — skipping this run"
@@ -7438,6 +7485,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 diagnostic_observer = None
                 diagnostic_recorder = None
         try:
+            if not self._enabled or lifecycle_generation != getattr(self, "_lifecycle_generation", 0):
+                return False
             self._pending_price_timestamps = None
             self._pending_amber_forecast_confidence = None
 
@@ -8708,6 +8757,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # solve without a fresh mode decision cannot replace the
                 # still-bounded joint battery/EV schedule during that gap.
                 return False
+            if not self._enabled or lifecycle_generation != getattr(self, "_lifecycle_generation", 0):
+                return False
             provenance = derive_solar_forecast_provenance(
                 raw_solar_forecast,
                 adjusted_solar_forecast,
@@ -9154,6 +9205,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._execute_lock = execute_lock
 
         async with execute_lock:
+            if not getattr(self, "_enabled", False):
+                return
             if (
                 action_name == getattr(self, "_last_executed_action", None)
                 and not (action_name == "solar_export" and getattr(getattr(self, "_solar_export_hold", None), "active", False))
@@ -13368,6 +13421,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # Brief pause for contactor to close
                 import asyncio
                 await asyncio.sleep(3)
+                if not getattr(self, "_enabled", True):
+                    return
 
             # Skip charge/export actions during suspected calibration
             from ..const import DOMAIN as _CAL_DOMAIN

@@ -210,6 +210,7 @@ def _publication_pipeline(*, rerun=True, rollover_prepared=None, rollover_result
                      cost_neutral_cap=None, cost_neutral_forecast_import_cost=None,
                      cost_neutral_fixed_cost_allowance=None, cost_neutral_plan=None,
                      solve_timestamp=None, historical_ev_generation=0, smart_availability_generation=0,
+                     lifecycle_generation=0,
                      rollover_prepared=rollover_prepared, rollover_results=rollover_results or {},
                      joint_selector=joint_selector, joint_forecast_settings=None,
                      manual_control_payload=None, external_ev_load_w=None,
@@ -267,6 +268,7 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
         adopted = []
         committed_prices = []
         subject = SimpleNamespace(
+            _enabled=True, _lifecycle_generation=0,
             _current_schedule=old_schedule, _last_optimizer_result=old_result,
             _last_published_optimizer_parameters=old_parameters,
             _last_battery_export_allowed_slots=[False, True],

@@ -562,3 +562,186 @@ def test_disable_retries_failed_sigenergy_ev_hold_restore(opt_module, marker):
         assert calls == ["restore", "restore"]
 
     asyncio.run(run())
+
+
+# Adapted from upstream PowerSync commit f8632fac.
+def test_disable_drains_a_cached_charge_transition_before_restoring(
+    opt_module, monkeypatch,
+):
+    """The HA refresh is independent of the tasks cancelled by disable()."""
+    from test_battery_export_allowed_slots import _FakeBattery, _execution_coordinator
+
+    async def run():
+        reconnecting = asyncio.Event()
+        contactor_settled = asyncio.Event()
+        original_sleep = asyncio.sleep
+
+        async def wait_for_contactor(delay):
+            if delay == 3:
+                reconnecting.set()
+                await contactor_settled.wait()
+            else:
+                await original_sleep(delay)
+
+        async def reconnect(**kwargs):
+            return True
+
+        battery = _FakeBattery()
+        coordinator = _execution_coordinator(opt_module, battery, soc=0.5)
+        shutdown_defaults = _disable_coordinator(opt_module)
+        for name, value in vars(shutdown_defaults).items():
+            if name not in vars(coordinator):
+                setattr(coordinator, name, value)
+        coordinator._enabled = True
+        coordinator._last_executed_action = "off_grid"
+        coordinator._execute_lock = asyncio.Lock()
+        coordinator._optimization_lock = asyncio.Lock()
+        action = SimpleNamespace(action="charge", power_w=5000, timestamp=opt_module.dt_util.now())
+        coordinator._get_current_action = lambda: action
+        coordinator._current_schedule = SimpleNamespace(actions=[action])
+
+        async def stop(restore_normal=True):
+            if restore_normal:
+                await battery.restore_normal()
+
+        coordinator._executor.stop = stop
+        monkeypatch.setitem(sys.modules, "power_sync.powerwall_local.curtailment_fallback",
+                            SimpleNamespace(get_fallback=lambda *_: SimpleNamespace(release=reconnect)))
+        monkeypatch.setattr(opt_module.asyncio, "sleep", wait_for_contactor)
+
+        refresh = asyncio.create_task(coordinator._execute_cached_current_action_if_changed())
+        await asyncio.wait_for(reconnecting.wait(), 1)
+        shutdown = asyncio.create_task(coordinator.disable())
+        await original_sleep(0)
+        try:
+            assert not coordinator.enabled
+            assert not shutdown.done()
+            assert battery.restore_normal_calls == 0
+        finally:
+            contactor_settled.set()
+            await asyncio.wait_for(asyncio.gather(refresh, shutdown), 1)
+        assert battery.force_charge_calls == []
+        assert battery.restore_normal_calls == 1
+        assert coordinator._last_executed_action is None
+        assert coordinator._current_schedule is None
+
+    asyncio.run(run())
+
+
+def test_enable_waits_for_shutdown_and_rejects_the_previous_sessions_queued_solve(opt_module):
+    async def run():
+        coordinator = _disable_coordinator(opt_module)
+        coordinator._optimizer = object()
+        coordinator._optimization_lock = asyncio.Lock()
+        coordinator._energy_telemetry_ready = lambda: True
+        waiting = asyncio.Event()
+        release_solve = asyncio.Event()
+        shutdown_saving = asyncio.Event()
+        release_save = asyncio.Event()
+        touched_planner = []
+
+        async def wait_for_startup():
+            waiting.set()
+            await release_solve.wait()
+            return True
+
+        async def finish_save(_):
+            shutdown_saving.set()
+            await release_save.wait()
+
+        async def enable():
+            assert coordinator._current_schedule is None
+            assert coordinator._last_optimizer_result is None
+            coordinator._enabled = True
+            return True
+
+        async def detect_specs():
+            touched_planner.append(True)
+
+        coordinator._current_schedule = object()
+        coordinator._last_optimizer_result = object()
+        coordinator._wait_for_deferred_enable_restore = wait_for_startup
+        coordinator._wait_for_restart_force_restore = _noop_async
+        coordinator._cost_store.async_save = finish_save
+        coordinator._enable_optimizer = enable
+        coordinator._battery_specs_source = "default"
+        coordinator._auto_detect_battery_specs = detect_specs
+        old_solve = asyncio.create_task(coordinator._run_optimization(force=True))
+        await asyncio.wait_for(waiting.wait(), 1)
+        stop = asyncio.create_task(coordinator.disable())
+        await asyncio.wait_for(shutdown_saving.wait(), 1)
+        start = asyncio.create_task(coordinator.enable())
+        await asyncio.sleep(0)
+        assert not start.done()
+        release_save.set()
+        await asyncio.wait_for(stop, 1)
+        assert await asyncio.wait_for(start, 1) is True
+        release_solve.set()
+        assert await asyncio.wait_for(old_solve, 1) is False
+        assert touched_planner == []
+
+    asyncio.run(run())
+
+
+def test_interrupted_shutdown_yields_battery_to_new_manual_owner_before_restore(opt_module):
+    async def run():
+        coordinator = _disable_coordinator(opt_module)
+        coordinator._optimization_lock = asyncio.Lock()
+        restores = []
+
+        async def stop_executor(*, restore_normal):
+            restores.append(restore_normal)
+            return True
+
+        coordinator._executor = SimpleNamespace(stop=stop_executor)
+        async with coordinator._optimization_lock:
+            shutdown = asyncio.create_task(coordinator.disable())
+            await asyncio.sleep(0)
+            assert coordinator._enabled is False
+            shutdown.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await shutdown
+        coordinator._get_active_force_state = lambda: {"active": True, "source": "user"}
+        coordinator._enable_optimizer = _noop_async
+        await coordinator.enable()
+        assert restores == [False]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("interruption", ["cancelled", "refused", "new_manual_owner"])
+def test_shutdown_retries_interrupted_executor_restore(opt_module, interruption):
+    async def run():
+        coordinator = _disable_coordinator(opt_module)
+        entered = asyncio.Event()
+        attempts = []
+        first = True
+
+        async def stop(*, restore_normal, retry_restore=False):
+            nonlocal first
+            attempts.append((restore_normal, retry_restore))
+            if first:
+                first = False
+                entered.set()
+                if interruption == "refused":
+                    return False
+                await asyncio.Event().wait()
+            return True
+
+        coordinator._executor = SimpleNamespace(stop=stop)
+        task = asyncio.create_task(coordinator.disable())
+        await asyncio.wait_for(entered.wait(), 1)
+        if interruption == "refused":
+            with pytest.raises(RuntimeError, match="optimizer_restore_pending"):
+                await task
+        else:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        if interruption == "new_manual_owner":
+            coordinator._get_active_force_state = lambda: {"active": True, "source": "user"}
+        coordinator._enable_optimizer = _noop_async
+        await coordinator.enable()
+        assert attempts == [(True, False), (interruption != "new_manual_owner", True)]
+
+    asyncio.run(run())
