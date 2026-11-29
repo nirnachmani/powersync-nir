@@ -71,8 +71,10 @@ def _assert_no_paywall_maintenance_policy(document: str) -> None:
     assert _has_nearby_terms(document, ("optimizer", "optimiser"), ("manual(?:ly)?",), ("hunk",))
     assert _has_nearby_terms(document, ("incompatible",), ("licensing",))
     assert _has_nearby_terms(document, ("source attribution",), ("noncommercial",))
-    assert "validate_local_architecture.py" in document
     assert "run_private_tests.sh" in document
+    # Current policy invokes the architecture validator through the required
+    # private gate rather than naming the nested command in both documents.
+    assert "validate_local_architecture.py" in _read("scripts/private-fork/run_private_tests.sh")
 
 
 def test_fork_repository_metadata_uses_restored_component_path_and_slug():
