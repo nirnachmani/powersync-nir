@@ -24236,6 +24236,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Handle EV integration toggle
         if "ev_integration" in settings:
             ev_enabled = settings["ev_integration"]
+            if ev_enabled != getattr(self, "_ev_integration_enabled", False):
+                self._historical_ev_generation = getattr(self, "_historical_ev_generation", 0) + 1
+                self._last_ev_charge_by_vehicle_w = None
+                self._last_ev_charge_schedule_updated = None
+                self._last_ev_source_by_vehicle_w = None
             self._ev_integration_enabled = ev_enabled
             if self._entry:
                 from ..const import CONF_OPTIMIZATION_EV_INTEGRATION

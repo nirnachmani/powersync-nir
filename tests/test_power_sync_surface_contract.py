@@ -170,7 +170,17 @@ def _price_projection_delta_is_allowlisted(actual: str) -> bool:
            '        if not settings.get("enabled", False):\n'
            '            return PriceLevelProjection.empty(n_intervals)\n'
            '        display_prices = list(')
-    return previous.count(old) == 1 and actual == previous.replace(old, new, 1)
+    toggle_old = ('            ev_enabled = settings["ev_integration"]\n'
+                  '            self._ev_integration_enabled = ev_enabled')
+    toggle_new = ('            ev_enabled = settings["ev_integration"]\n'
+                  '            if ev_enabled != getattr(self, "_ev_integration_enabled", False):\n'
+                  '                self._historical_ev_generation = getattr(self, "_historical_ev_generation", 0) + 1\n'
+                  '                self._last_ev_charge_by_vehicle_w = None\n'
+                  '                self._last_ev_charge_schedule_updated = None\n'
+                  '                self._last_ev_source_by_vehicle_w = None\n'
+                  '            self._ev_integration_enabled = ev_enabled')
+    return (previous.count(old) == 1 and previous.count(toggle_old) == 1
+            and actual == previous.replace(old, new, 1).replace(toggle_old, toggle_new, 1))
 
 
 def _expected_battery_optimizer_source() -> str:

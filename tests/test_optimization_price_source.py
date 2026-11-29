@@ -563,6 +563,23 @@ def test_planned_ev_load_settings_write_and_clear_without_ev_integration(opt_mod
     assert len(config_entries.updates) == 2
 
 
+def test_ev_integration_toggle_withdraws_allocations_and_invalidates_solve(opt_module):
+    coordinator = _planned_ev_load_coordinator(opt_module, [])
+    coordinator._entry = None
+    coordinator._ev_integration_enabled = True
+    coordinator._historical_ev_generation = 7
+    coordinator._last_ev_charge_by_vehicle_w = {'car': [1000]}
+    coordinator._last_ev_charge_schedule_updated = object()
+    coordinator._last_ev_source_by_vehicle_w = {'car': {}}
+    asyncio.run(coordinator.set_settings({'ev_integration': False}))
+    assert coordinator._historical_ev_generation == 8
+    assert coordinator._last_ev_charge_by_vehicle_w is None
+    assert coordinator._last_ev_charge_schedule_updated is None
+    assert coordinator._last_ev_source_by_vehicle_w is None
+    asyncio.run(coordinator.set_settings({'ev_integration': False}))
+    assert coordinator._historical_ev_generation == 8
+
+
 def test_load_entity_setting_updates_estimator_without_reload(opt_module):
     entry = _Entry(data={}, options={})
     config_entries = _ConfigEntries()
