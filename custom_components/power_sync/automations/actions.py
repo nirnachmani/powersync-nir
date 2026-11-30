@@ -9065,8 +9065,12 @@ async def _clear_ble_dynamic_session_if_unplugged(
         )
         return False
 
-    if plugged_in:
-        # Reset the debounce counter on any confirmed-plugged read.
+    continued = bool(not plugged_in and state is not None and _running_charger_confirms_availability(
+        hass, config_entry, vehicle_id, params, state, plug_unreadable=True,
+    ))
+    if plugged_in or continued:
+        # Fresh draw on this exact lease disproves a missing plug read, not
+        # an explicit disconnect. Do not let it accumulate unplug debounce.
         if isinstance(state, dict) and state.get("consecutive_unplugged"):
             state["consecutive_unplugged"] = 0
         return False
@@ -12569,6 +12573,50 @@ def _running_ev_gap_scope(hass, config_entry, physical, params, state) -> tuple 
             return None
         selection = (profile, changed)
     return (id(state), state.get("session_id"), state.get("_shared_pause_generation"), id(lease), owner_mode, selection)
+
+
+def _running_charger_confirms_availability(
+    hass, config_entry, physical, params, state, *, plug_unreadable=False,
+) -> bool:
+    """Read exact supported charger draw to retain an existing session only."""
+    from ..const import CONF_GENERIC_CHARGER_POWER_ENTITY, CONF_GENERIC_CHARGER_STATUS_ENTITY
+
+    if _dynamic_ev_state.get(config_entry.entry_id, {}).get(physical) is not state:
+        return False
+    scope = _running_ev_gap_scope(hass, config_entry, physical, params, state)
+    if scope is None:
+        return False
+    if physical == "generic_ev":
+        opts = {**config_entry.data, **config_entry.options}
+        status_id = opts.get(CONF_GENERIC_CHARGER_STATUS_ENTITY)
+        status = hass.states.get(status_id) if status_id else None
+        value = str(getattr(status, "state", "") or "").strip().lower()
+        if (value in {"off", "available", "disconnected", "not_plugged_in", "unplugged", "fault", "faulted"}
+                or (plug_unreadable and value not in {"", "unknown", "unavailable"})):
+            return False
+        power_id = opts.get(CONF_GENERIC_CHARGER_POWER_ENTITY)
+        sample = hass.states.get(power_id) if power_id else None
+        unit = str((getattr(sample, "attributes", {}) or {}).get("unit_of_measurement") or "").strip().lower()
+        if unit not in {"w", "kw"}:
+            return False
+        power_kw, valid_power = _power_state_kw_reading(sample)
+        observed_at = getattr(sample, "last_reported", None)
+    else:
+        entry_data = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {})
+        sample = entry_data.get("observed_sigenergy_charger_state")
+        if (getattr(sample, "charger_type", None) != "evac" or getattr(sample, "status", None) not in {"c1", "c2"}
+                or getattr(sample, "is_connected", None) is not True or getattr(sample, "is_charging", None) is not True):
+            return False
+        try:
+            power_kw = float(getattr(sample, "power_kw", None))
+        except (TypeError, ValueError, OverflowError):
+            return False
+        valid_power = math.isfinite(power_kw)
+        observed_at = entry_data.get("observed_sigenergy_charger_state_at")
+    selection = scope[-1]
+    return (valid_power and power_kw > _GENERIC_ACTIVE_POWER_EPSILON_KW
+            and is_current_ev_power_observation(observed_at)
+            and (selection is None or _datetime_is_after(observed_at, selection[1])))
 
 
 async def _dynamic_ev_update_surplus_impl(

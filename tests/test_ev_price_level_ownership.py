@@ -9756,6 +9756,65 @@ def test_smart_schedule_unknown_home_battery_preserves_only_allowed_charge(
 
 
 @pytest.mark.parametrize('backend, physical', [('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger')])
+@pytest.mark.parametrize('evidence', ['fresh', 'stale', 'disconnected', 'new-selector'])
+def test_dynamic_unreadable_plug_keeps_only_current_power_proven_owner(monkeypatch, backend, physical, evidence):
+    actions = importlib.import_module('power_sync.automations.actions')
+    ownership = importlib.import_module('power_sync.automations.ev_ownership')
+    now = datetime.now(timezone.utc)
+    observed_at = now - timedelta(minutes=10) if evidence in ('stale', 'new-selector') else now
+    hass = _FakeHass(states={'sensor.selected': 'a', 'binary_sensor.plug': 'unavailable', 'sensor.ev_kw': '1.4'})
+    entry = _FakeConfigEntry()
+    entry.options = {
+        f'{backend}_charger_enabled': True, 'sigenergy_charger_type': 'evac',
+        'generic_charger_status_entity': 'binary_sensor.plug', 'generic_charger_power_entity': 'sensor.ev_kw',
+        'shared_loadpoint_connected_vehicle_entity': 'sensor.selected',
+        'shared_loadpoint_profile_a_name': 'A', 'shared_loadpoint_profile_a_state': 'a',
+        'shared_loadpoint_profile_b_name': 'B', 'shared_loadpoint_profile_b_state': 'b',
+    }
+    selector, plug, power = (hass.states.get(entity) for entity in ('sensor.selected', 'binary_sensor.plug', 'sensor.ev_kw'))
+    assert selector is not None and plug is not None and power is not None
+    selector.last_changed = now if evidence == 'new-selector' else now - timedelta(minutes=20)
+    if evidence == 'new-selector':
+        observed_at = now - timedelta(seconds=1)
+    plug.state = 'off' if evidence == 'disconnected' else 'unavailable'
+    power.last_reported = observed_at
+    power.attributes = {'unit_of_measurement': 'kW'}
+    if backend == 'sigenergy':
+        disconnected = evidence == 'disconnected'
+        data: dict = hass.data['power_sync'][entry.entry_id]
+        data['observed_sigenergy_charger_state_at'] = observed_at
+        data['observed_sigenergy_charger_state'] = SimpleNamespace(
+            charger_type='evac', status='a1_a2' if disconnected else 'c2',
+            is_connected=not disconnected, is_charging=not disconnected, power_kw=0 if disconnected else 1.4,
+        )
+    profile = 'shared_ev_profile_a'
+    params = {'charger_type': backend, 'sigenergy_charger_type': 'evac', 'owner_mode': 'solar_surplus',
+              'vehicle_id': physical, 'active_logical_vehicle_id': profile, 'shared_loadpoint_binding': True}
+    state = {'params': params, 'active': True, 'charging_started': True, 'current_amps': 6,
+             'active_profile_id': profile, 'session_id': 'test-session'}
+    ownership.claim_ev_ownership(hass, entry, physical, owner_mode='solar_surplus',
+                                 extra={'active_profile_id': profile}, session_id='test-session')
+    monkeypatch.setitem(actions._dynamic_ev_state, entry.entry_id, {physical: state})
+    monkeypatch.setattr(ev_planner, 'is_ev_plugged_in', AsyncMock(return_value=False))
+    clear = AsyncMock()
+    monkeypatch.setattr(actions, '_action_stop_ev_charging_dynamic', clear)
+
+    async def scenario():
+        assert not await actions._clear_ble_dynamic_session_if_unplugged(hass, entry, physical, params, state)
+        released = await actions._clear_ble_dynamic_session_if_unplugged(hass, entry, physical, params, state)
+        assert released is (evidence != 'fresh')
+        if evidence == 'fresh':
+            clear.assert_not_awaited()
+            assert state.get('consecutive_unplugged', 0) == 0
+        else:
+            clear.assert_awaited_once()
+            call = clear.await_args
+            assert call is not None and call.args[2]['stop_charging'] is False
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('backend, physical', [('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger')])
 @pytest.mark.parametrize('gap, demand_cutoff', [('soc', False), ('price', False), ('price', True)])
 @pytest.mark.parametrize('shared', [False, True])
 def test_smart_running_data_gap_does_not_refresh_dispatch(monkeypatch, backend, physical, gap, demand_cutoff, shared):
