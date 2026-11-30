@@ -417,6 +417,15 @@ caller and port only the missing outcome; don't copy a second planning path.
   review the source delta and behavior before extending the exact protected
   lineage, never as a shortcut to make a failed gate pass.
 
+- Upstream `13cec1b9`: Cost Neutral settlement can reassign the unchanged
+  planned EV draw to spare solar only when the solved charging lanes permit
+  it. Retain the current grid-import limit and reject unverified source splits.
+  The fork already fences joint EV slots against export spreading and bridging;
+  no coordinator, standalone planner, Android, or physical command path changed.
+  A five-minute shared-EV projection retained 0.30 kWh of planned solar charging
+  instead of dropping the plan, at zero grid import. The installed Amber/Sigenergy
+  configuration uses the Cost goal, so this does not establish a live benefit.
+
 ## Directly coupled files
 
 - `custom_components/power_sync/automations/shared_loadpoint.py`

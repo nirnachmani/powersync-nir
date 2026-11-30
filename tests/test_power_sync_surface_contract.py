@@ -132,6 +132,21 @@ _UNIFIED_EV_DELTAS = {
 }
 
 
+# Upstream 13cec1b9: admit only the cost-neutral solar source settlement
+# adaptation, independently of the earlier unified-planner proof.
+_EV_SOLAR_SETTLEMENT_BASE = "91b055576aafee75d738cab3243a28281ce7921d"
+_EV_SOLAR_SETTLEMENT_DELTA = "017b7f25606953a3061b5e80214d9fcaed64e47173144da3012caaeefda3e9ea"
+
+
+def _ev_solar_settlement_diff_is_allowlisted(actual: str) -> bool:
+    previous = _git_show(_EV_SOLAR_SETTLEMENT_BASE, BATTERY_OPTIMIZER)
+    diff = "\n".join(difflib.unified_diff(
+        previous.splitlines(), actual.splitlines(), fromfile="pre_ev_solar_settlement",
+        tofile="ev_solar_settlement", lineterm="",
+    ))
+    return hashlib.sha256(diff.encode("utf-8")).hexdigest() == _EV_SOLAR_SETTLEMENT_DELTA
+
+
 def _unified_ev_diff_is_allowlisted(actual: str, path: Path) -> bool:
     previous = _git_show(_UNIFIED_EV_BASE, path)
     diff = "\n".join(difflib.unified_diff(
@@ -1104,7 +1119,10 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
             assert _solar_hold_diff_is_allowlisted(_git_show(_REVIEWED_CYCLE_BASE, BATTERY_OPTIMIZER), BATTERY_OPTIMIZER)
             assert _reviewed_cycle_diff_is_allowlisted(_git_show(_REVIEWED_MAINTENANCE_BASE, BATTERY_OPTIMIZER), BATTERY_OPTIMIZER)
             assert _reviewed_maintenance_diff_is_allowlisted(_git_show(_UNIFIED_EV_BASE, BATTERY_OPTIMIZER), BATTERY_OPTIMIZER)
-            assert _unified_ev_diff_is_allowlisted(actual, BATTERY_OPTIMIZER)
+            assert _unified_ev_diff_is_allowlisted(
+                _git_show(_EV_SOLAR_SETTLEMENT_BASE, BATTERY_OPTIMIZER), BATTERY_OPTIMIZER
+            )
+            assert _ev_solar_settlement_diff_is_allowlisted(actual)
         elif relative_path == OPTIMIZATION / "battery_efficiency.py":
             assert _git_show(_REVIEWED_CYCLE_BASE, relative_path) == expected
             assert _reviewed_cycle_diff_is_allowlisted(_git_show(_REVIEWED_MAINTENANCE_BASE, relative_path), relative_path)
@@ -1203,10 +1221,22 @@ def test_stepped_soc_allowlist_rejects_unreviewed_change():
 def test_unified_ev_allowlist_rejects_unreviewed_changes():
     for path in _UNIFIED_EV_DELTAS:
         source = (_git_show(_SHUTDOWN_BASE, path) if path == COORDINATOR
+                  else _git_show(_EV_SOLAR_SETTLEMENT_BASE, path) if path == BATTERY_OPTIMIZER
                   else _git_show(_EVSE_PLANNING_BASE, path) if path in _EVSE_PLANNING_PATHS
                   else (ROOT / path).read_text(encoding="utf-8"))
         assert _unified_ev_diff_is_allowlisted(source, path)
         assert not _unified_ev_diff_is_allowlisted(source + "\n# unreviewed change\n", path)
+
+
+def test_ev_solar_settlement_allowlist_rejects_unreviewed_changes():
+    source = (ROOT / BATTERY_OPTIMIZER).read_text(encoding="utf-8")
+    assert _ev_solar_settlement_diff_is_allowlisted(source)
+    for old, new in (
+        ("and not p_ev_allow_solar[vehicle][t]:", ":"),
+        ("grid_reallocation_allowed if within_import_limit else None", "grid_reallocation_allowed"),
+    ):
+        assert old in source
+        assert not _ev_solar_settlement_diff_is_allowlisted(source.replace(old, new, 1))
 
 
 def test_shutdown_allowlist_rejects_unreviewed_changes():
