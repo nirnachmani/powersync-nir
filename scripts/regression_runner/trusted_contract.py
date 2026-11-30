@@ -9,3 +9,6 @@ _SPEC.loader.exec_module(_MODULE)
 for _name in dir(_MODULE):
     if not _name.startswith("_"):
         globals()[_name] = getattr(_MODULE, _name)
+
+ContractError = _MODULE.ContractError
+STATE_FIELDS = _MODULE.STATE_FIELDS

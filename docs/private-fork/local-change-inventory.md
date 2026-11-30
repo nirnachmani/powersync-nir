@@ -500,6 +500,12 @@ caller and port only the missing outcome; don't copy a second planning path.
   and kept the intervening household period at zero import. The installed
   HiGHS path already kept that behavior; no coordinator change.
 
+- Upstream `60ef6b75`: local replay checks native self-consumption against
+  the applicable hardware floor and non-manual export against the optimizer
+  reserve. The exact trusted recorder's fixed state inventory does not freeze
+  solver-only methods; unknown or changed dynamic lookups still do. This is
+  offline comparison only and does not alter capture, HA control or Android.
+
 ## Directly coupled files
 
 - `custom_components/power_sync/automations/shared_loadpoint.py`
