@@ -45509,6 +45509,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 if new.fault == "network envelope reoptimization failed":
                     await _stop_guarded_network_export()
                     return
+                if old.mode == new.mode == "off":
+                    # Off snapshots do not constrain the optimizer.
+                    return
 
                 # The manager refreshes every 15 seconds even without entity
                 # events. Use that cadence to detect a post-write PCC
