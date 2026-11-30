@@ -1467,7 +1467,7 @@ class PsKvCard extends PsCardBase {
 const PS_SETTING_FIELDS = {
   auto_update_time: { label: 'Scheduled update time', type: 'time', help: 'Home Assistant local time. PowerSync may restart Home Assistant after installing an update.' },
   backup_reserve: { label: 'Manual export floor', unit: '%', min: 0, max: 100, ratio: true, help: 'Used when the recommended reserve is not applied.' },
-  daily_supply_charge: { label: 'Daily supply charge', min: 0, step: '0.01', help: 'Daily fixed charge in your tariff currency, rather than cents.' },
+  daily_supply_charge: { label: 'Daily supply charge', dailyCurrency: true, min: 0, step: 'any', help: 'Daily fixed charge in your tariff currency, not in cents. For example, enter 1.6662 for a charge of 1.6662 currency units per day.' },
   charge_by_time_target_soc: { label: 'Target charge level', unit: '%', min: 0, max: 100, ratio: true },
   charge_by_time_target_time: { label: 'Target time', type: 'time', help: 'Home Assistant local time.' },
   battery_capacity_wh: { label: 'Usable battery capacity', unit: 'Wh', min: 1 },
@@ -1579,7 +1579,13 @@ class PsSettingsDialog extends HTMLElement {
 
   _fieldHtml(key) {
     const f = PS_SETTING_FIELDS[key], value = this._values[key];
-    const unit = f.tariffUnit ? this._tariffUnit : f.unit;
+    // The tariff's native currency can differ from HA's configured display
+    // currency. Label the existing amount without converting it.
+    let unit = f.tariffUnit ? this._tariffUnit : f.unit;
+    if (f.dailyCurrency) {
+      const currency = psApiPeek('power_sync/optimization')?.currency;
+      unit = /^[A-Z]{3}$/.test(currency || '') ? `${currency}/day` : 'major currency units/day';
+    }
     const label = psEsc(f.label + (unit ? ` (${unit})` : ''));
     const help = f.help ? `<small>${psEsc(f.help)}</small>` : '';
     const attrs = `name="${key}" id="setting-${key}"`;

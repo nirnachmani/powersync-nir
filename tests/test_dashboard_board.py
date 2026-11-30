@@ -778,6 +778,28 @@ def test_settings_editor_patch_preserves_other_values_and_encodes_one_percent():
     assert out["grid"]["patch"] == {"max_grid_export_w": None, "allow_grid_charge": False}
 
 
+def test_cost_neutral_supply_charge_uses_tariff_currency_without_conversion():
+    out = _run_board(r"""
+  const dialog = new T.PsSettingsDialog();
+  dialog._hass = {config: {currency: 'GBP'}};
+  dialog._values = {daily_supply_charge: 1.23};
+  dialog._fields = ['daily_supply_charge'];
+  dialog.querySelector = () => ({value: '1.6662'});
+  T.psApiCache.set('power_sync/optimization', {data: {success: true, currency: 'AUD'}});
+  const tariff = dialog._fieldHtml('daily_supply_charge');
+  T.psApiCache.clear();
+  const unknown = dialog._fieldHtml('daily_supply_charge');
+  console.log(JSON.stringify({tariff, unknown, patch: dialog._changes().patch}));
+""")
+    assert "Daily supply charge (AUD/day)" in out["tariff"]
+    assert "major currency units/day" in out["unknown"]
+    assert 'step="any"' in out["tariff"]
+    assert out["patch"] == {"daily_supply_charge": 1.6662}
+    for path in (FRONTEND.parent / "strings.json", FRONTEND.parent / "translations/en.json"):
+        data = json.loads(path.read_text())
+        assert data["config"]["step"]["covau_manual_tariff"]["data"]["supply_c_per_day"].endswith("(c/day)")
+
+
 def test_optimizer_car_fields_hide_only_when_both_inventories_are_known_empty():
     out = _run_board(r"""
   (async () => {
