@@ -7398,8 +7398,9 @@ class AutoScheduleExecutor:
                 charger_capability=charger_capability,
             )
 
+        availability = _RunningAvailabilityCheck(self.hass, self.config_entry, vehicle_id, "smart_schedule")
         location = await get_ev_location(self.hass, self.config_entry, vehicle_vin)
-        if location not in ("home", "unknown"):
+        if location not in ("home", "unknown") and not availability.permits(location=location):
             # Vehicle is away - don't try to charge
             if state.is_charging:
                 # Stop any active charging session tracking
@@ -7417,7 +7418,7 @@ class AutoScheduleExecutor:
 
         # Check if vehicle is plugged in
         plugged_in = await is_ev_plugged_in(self.hass, self.config_entry, vehicle_vin)
-        if not plugged_in:
+        if not plugged_in and not availability.permits(plug_unreadable=True):
             if state.is_charging:
                 state.is_charging = False
             state.last_decision = "unplugged"
@@ -7875,7 +7876,7 @@ class AutoScheduleExecutor:
         )
         active_owner_mode = None
         switch_active_controller = False
-        data_hold = soc_hold is not None or price_hold is not None
+        data_hold = soc_hold is not None or price_hold is not None or availability.reason is not None
         if should_charge and (state.is_charging or battery_soc is None or data_hold):
             from .ev_ownership import get_active_ev_owner_mode
 
@@ -7893,11 +7894,13 @@ class AutoScheduleExecutor:
             current_runtime, current_scope = _running_policy_gap_scope(
                 self.hass, self.config_entry, vehicle_id, "smart_schedule",
             )
-            if (current_runtime is not gap_runtime or current_scope != gap_scope
+            if (availability.reason is not None and not availability.still_running()
+                    or ((soc_hold is not None or price_hold is not None)
+                        and (current_runtime is not gap_runtime or current_scope != gap_scope))
                     or self.get_execution_plan(vehicle_id, state) is not execution_plan):
                 return
             state.last_decision = "charging"
-            state.last_decision_reason = "; ".join(note for note in (soc_hold, price_hold) if note is not None)
+            state.last_decision_reason = "; ".join(note for note in (soc_hold, price_hold, availability.reason) if note)
             return  # No new authorization, plan, start, or source change from grace.
 
         # Record the post-policy decision and the operands actually consumed.
@@ -9933,6 +9936,53 @@ def _running_policy_gap_scope(hass, entry, vehicle_id, family):
         return None, None
     resolver = getattr(actions, "_running_ev_gap_scope", None)
     return runtime, resolver(hass, entry, physical, params, runtime) if resolver is not None else None
+
+
+class _RunningAvailabilityCheck:
+    """Execution-only evidence; never a plug or location result for planning."""
+
+    def __init__(self, hass, entry, vehicle_id, family):
+        self.hass, self.entry, self.vehicle_id, self.family = hass, entry, vehicle_id, family
+        self.runtime, self.scope = _running_policy_gap_scope(hass, entry, vehicle_id, family)
+        self.reason: str | None = None
+
+    def still_running(self):
+        runtime, scope = _running_policy_gap_scope(self.hass, self.entry, self.vehicle_id, self.family)
+        return self.scope is not None and runtime is self.runtime and scope == self.scope
+
+    def permits(self, *, location=None, plug_unreadable=False):
+        if (not plug_unreadable and location != "unavailable") or self.runtime is None or not self.still_running():
+            return False
+        from .actions import _running_charger_confirms_availability
+
+        params = self.runtime["params"]
+        if not _running_charger_confirms_availability(
+            self.hass, self.entry, params.get("vehicle_id"), params, self.runtime,
+            plug_unreadable=plug_unreadable,
+        ):
+            return False
+        missing = "Plug reading unavailable" if plug_unreadable else "Location unavailable"
+        self.reason = f"{missing}; continuing the verified running charge"
+        return True
+
+
+async def _coordinated_live_decision(executor, price, vehicle_id, family):
+    """Apply the usual policy before allowing continuation, not a new Start."""
+    hass, entry = getattr(executor, "hass", None), getattr(executor, "config_entry", None)
+    check = _RunningAvailabilityCheck(hass, entry, vehicle_id, family) if hass is not None and entry is not None else None
+    if check is None or check.scope is None or check.runtime is None:
+        return await executor.get_charging_decision(price), None
+    decision = await executor.get_charging_decision(price, _availability=check)
+    if check.reason is None:
+        return decision, None
+    if not check.still_running():
+        return None, None  # The awaited result belongs to a replaced session.
+    allowed, _reason, mode = decision
+    if not allowed:
+        return decision, None
+    if mode != check.runtime["params"].get("owner_mode"):
+        return (False, "Availability unavailable for changing charging mode", ""), None
+    return (False, check.reason, ""), check.reason
 
 
 def _policy_data_gap(runtime, key, scope, policy, *, missing, valid, label):
@@ -13284,7 +13334,9 @@ class PriceLevelChargingExecutor:
         return True
 
     @_observe_price_decision
-    async def get_charging_decision(self, current_price_cents: Optional[float]) -> Tuple[bool, str, str]:
+    async def get_charging_decision(
+        self, current_price_cents: Optional[float], *, _availability: _RunningAvailabilityCheck | None = None,
+    ) -> Tuple[bool, str, str]:
         """
         Get charging decision without taking action.
 
@@ -13318,14 +13370,14 @@ class PriceLevelChargingExecutor:
 
         # Check if vehicle is at home
         location = await get_ev_location(self.hass, self.config_entry)
-        if location not in ("home", "unknown"):
+        if location not in ("home", "unknown") and not (_availability and _availability.permits(location=location)):
             self._state.last_decision = "away"
             self._state.last_decision_reason = f"Vehicle not at home (location: {location})"
             return False, f"Vehicle not at home ({location})", ""
 
         # Check if vehicle is plugged in
         plugged_in = await is_ev_plugged_in(self.hass, self.config_entry)
-        if not plugged_in:
+        if not plugged_in and not (_availability and _availability.permits(plug_unreadable=True)):
             self._state.last_decision = "unplugged"
             self._state.last_decision_reason = "Vehicle not plugged in"
             return False, "Vehicle not plugged in", ""
@@ -13391,9 +13443,11 @@ class PriceLevelChargingExecutor:
             # default start/stop would be rejected by the shared command gate.
             await self.evaluate_all_vehicles(current_price_cents)
             return
-        decision = await self.get_charging_decision(current_price_cents)
+        decision, availability_hold = await _coordinated_live_decision(self, current_price_cents, None, "price_level")
+        if decision is None:
+            return
         should_charge, reason, mode = decision
-        hold = await _hold_coordinated_import_gap(self, None, "price_level", decision)
+        hold = availability_hold or await _hold_coordinated_import_gap(self, None, "price_level", decision)
         if hold is not None:
             self._state.last_decision = "charging"
             self._state.last_decision_reason = hold
@@ -13610,16 +13664,16 @@ class PriceLevelChargingExecutor:
                 if shared and not selected:
                     _LOGGER.info("Price-level charging: shared EV selector unresolved; not commanding EVAC")
                     return results
-                decision = await self.get_charging_decision(current_price_cents)
-                if shared and _selected_shared_coordinated_vehicle(
+                pseudo_vin = selected or "sigenergy_charger"
+                decision, availability_hold = await _coordinated_live_decision(self, current_price_cents, pseudo_vin, "price_level")
+                if decision is None or (shared and _selected_shared_coordinated_vehicle(
                     self.hass, self.config_entry,
-                )[1] != selected:
+                )[1] != selected):
                     _LOGGER.info("Price-level EVAC selector changed during decision; retrying next cycle")
                     return results
                 should_charge, reason, mode = decision
-                pseudo_vin = selected or "sigenergy_charger"
                 results[pseudo_vin] = decision
-                hold = await _hold_coordinated_import_gap(self, pseudo_vin, "price_level", decision)
+                hold = availability_hold or await _hold_coordinated_import_gap(self, pseudo_vin, "price_level", decision)
                 if shared and _selected_shared_coordinated_vehicle(self.hass, self.config_entry)[1] != selected:
                     return results
                 if hold is not None:
@@ -13700,16 +13754,16 @@ class PriceLevelChargingExecutor:
                 if shared and not selected:
                     _LOGGER.info("Price-level charging: shared EV selector unresolved; not commanding charger")
                     return results
-                decision = await self.get_charging_decision(current_price_cents)
-                if shared and _selected_shared_coordinated_vehicle(
+                pseudo_vin = selected or "generic_ev"
+                decision, availability_hold = await _coordinated_live_decision(self, current_price_cents, pseudo_vin, "price_level")
+                if decision is None or (shared and _selected_shared_coordinated_vehicle(
                     self.hass, self.config_entry,
-                )[1] != selected:
+                )[1] != selected):
                     _LOGGER.info("Price-level Generic selector changed during decision; retrying next cycle")
                     return results
                 should_charge, reason, mode = decision
-                pseudo_vin = selected or "generic_ev"
                 results[pseudo_vin] = decision
-                hold = await _hold_coordinated_import_gap(self, pseudo_vin, "price_level", decision)
+                hold = availability_hold or await _hold_coordinated_import_gap(self, pseudo_vin, "price_level", decision)
                 if shared and _selected_shared_coordinated_vehicle(self.hass, self.config_entry)[1] != selected:
                     return results
                 if hold is not None:
@@ -14040,7 +14094,7 @@ def _observe_scheduled_decision(function):
     """Observe the Scheduled Charging result without changing its policy."""
     from functools import wraps
     @wraps(function)
-    async def wrapped(self, current_price_cents):
+    async def wrapped(self, current_price_cents, **kwargs):
         observer = None
         settings = {}
         try:
@@ -14049,7 +14103,7 @@ def _observe_scheduled_decision(function):
                 settings = dict(self._get_settings())
         except Exception:
             observer = None
-        result = await function(self, current_price_cents)
+        result = await function(self, current_price_cents, **kwargs)
         try:
             if observer is not None:
                 reason = result[1]
@@ -14513,7 +14567,9 @@ class ScheduledChargingExecutor:
         return True
 
     @_observe_scheduled_decision
-    async def get_charging_decision(self, current_price_cents: Optional[float]) -> Tuple[bool, str, str]:
+    async def get_charging_decision(
+        self, current_price_cents: Optional[float], *, _availability: _RunningAvailabilityCheck | None = None,
+    ) -> Tuple[bool, str, str]:
         """
         Get charging decision without taking action.
 
@@ -14531,14 +14587,14 @@ class ScheduledChargingExecutor:
 
         # Check if vehicle is at home
         location = await get_ev_location(self.hass, self.config_entry)
-        if location not in ("home", "unknown"):
+        if location not in ("home", "unknown") and not (_availability and _availability.permits(location=location)):
             self._state.last_decision = "away"
             self._state.last_decision_reason = f"Vehicle not at home (location: {location})"
             return False, f"Vehicle not at home ({location})", ""
 
         # Check if vehicle is plugged in
         plugged_in = await is_ev_plugged_in(self.hass, self.config_entry)
-        if not plugged_in:
+        if not plugged_in and not (_availability and _availability.permits(plug_unreadable=True)):
             self._state.last_decision = "unplugged"
             self._state.last_decision_reason = "Vehicle not plugged in"
             return False, "Vehicle not plugged in", ""
@@ -14600,9 +14656,11 @@ class ScheduledChargingExecutor:
         For coordinated mode, use get_charging_decision() instead.
         """
         shared, selected = _selected_shared_coordinated_vehicle(self.hass, self.config_entry)
-        decision = await self.get_charging_decision(current_price_cents)
+        decision, availability_hold = await _coordinated_live_decision(self, current_price_cents, selected, "scheduled")
+        if decision is None:
+            return
         should_charge, reason, mode = decision
-        hold = await _hold_coordinated_import_gap(self, selected, "scheduled", decision)
+        hold = availability_hold or await _hold_coordinated_import_gap(self, selected, "scheduled", decision)
         if hold is not None:
             self._state.last_decision = "charging"
             self._state.last_decision_reason = hold
@@ -15004,11 +15062,16 @@ class EVChargingModeCoordinator:
             shared_before, selected_before = _selected_shared_coordinated_vehicle(
                 self.hass, self.config_entry,
             )
-            wants_charge, reason, _source = await scheduled_exec.get_charging_decision(current_price_cents)
-            scheduled_hold = None
-            if _selected_shared_coordinated_vehicle(self.hass, self.config_entry) == (shared_before, selected_before):
+            decision, scheduled_hold = await _coordinated_live_decision(
+                scheduled_exec, current_price_cents, selected_before, "scheduled",
+            )
+            if decision is None:
+                return
+            wants_charge, reason, _source = decision
+            if (scheduled_hold is None and _selected_shared_coordinated_vehicle(
+                    self.hass, self.config_entry) == (shared_before, selected_before)):
                 scheduled_hold = await _hold_coordinated_import_gap(
-                    scheduled_exec, selected_before, "scheduled", (wants_charge, reason, _source),
+                    scheduled_exec, selected_before, "scheduled", decision,
                 )
             try:
                 from .actions import _record_automated_shared_loadpoint_decision

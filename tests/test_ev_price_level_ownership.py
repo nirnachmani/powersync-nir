@@ -9815,6 +9815,112 @@ def test_dynamic_unreadable_plug_keeps_only_current_power_proven_owner(monkeypat
 
 
 @pytest.mark.parametrize('backend, physical', [('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger')])
+@pytest.mark.parametrize('mode', ['smart_schedule', 'scheduled', 'price_level_opportunity'])
+@pytest.mark.parametrize('missing', ['plug', 'location'])
+def test_owned_policy_availability_gap_is_not_charging_eligibility(monkeypatch, backend, physical, mode, missing):
+    actions = importlib.import_module('power_sync.automations.actions')
+    ownership = importlib.import_module('power_sync.automations.ev_ownership')
+    now = datetime(2026, 9, 17, 12, tzinfo=timezone.utc)
+    sample_at = datetime.now(timezone.utc)
+    monkeypatch.setattr(ev_planner.dt_util, 'now', lambda: now)
+    location = AsyncMock(return_value='unavailable' if missing == 'location' else 'home')
+    plugged = AsyncMock(return_value=missing != 'plug')
+    monkeypatch.setattr(ev_planner, 'get_ev_location', location)
+    monkeypatch.setattr(ev_planner, 'is_ev_plugged_in', plugged)
+    monkeypatch.setattr(ev_planner, 'discover_all_tesla_vehicles', AsyncMock(return_value=[]))
+    hass = _FakeHass(states={'sensor.selected': 'a', 'sensor.soc_a': '55', 'sensor.ev_kw': '1.4',
+                            'binary_sensor.plug': 'unavailable' if missing == 'plug' else 'on'})
+    entry = _FakeConfigEntry()
+    entry.options = {
+        f'{backend}_charger_enabled': True, 'sigenergy_charger_type': 'evac',
+        'generic_charger_status_entity': 'binary_sensor.plug', 'generic_charger_power_entity': 'sensor.ev_kw',
+        'shared_loadpoint_connected_vehicle_entity': 'sensor.selected',
+        'shared_loadpoint_profile_a_name': 'A', 'shared_loadpoint_profile_a_state': 'a',
+        'shared_loadpoint_profile_b_name': 'B', 'shared_loadpoint_profile_b_state': 'b',
+        'shared_loadpoint_profile_a_soc_entity': 'sensor.soc_a',
+    }
+    selector, power = hass.states.get('sensor.selected'), hass.states.get('sensor.ev_kw')
+    assert selector is not None and power is not None
+    selector.last_changed = sample_at - timedelta(minutes=1)
+    power.last_reported = sample_at
+    power.attributes = {'unit_of_measurement': 'kW'}
+    data: dict = hass.data['power_sync'][entry.entry_id]
+    data['observed_sigenergy_charger_state_at'] = sample_at
+    data['observed_sigenergy_charger_state'] = SimpleNamespace(
+        charger_type='evac', status='c2', is_connected=True, is_charging=True, power_kw=1.4,
+    )
+    data['automation_store']._data.update(
+        scheduled_charging={'enabled': True, 'start_time': '11:00', 'end_time': '13:00', 'max_price_cents': 15},
+        price_level_charging={'enabled': True, 'opportunity_price_cents': 10},
+    )
+    profile = 'shared_ev_profile_a'
+    params = {'charger_type': backend, 'sigenergy_charger_type': 'evac', 'owner_mode': mode,
+              'vehicle_id': physical, 'active_logical_vehicle_id': profile}
+    runtime = {'params': params, 'active': True, 'charging_started': True, 'current_amps': 6,
+               'active_profile_id': profile, 'session_id': 'running'}
+    ownership.claim_ev_ownership(hass, entry, physical, owner_mode=mode, extra={'active_profile_id': profile})
+    monkeypatch.setitem(actions._dynamic_ev_state, entry.entry_id, {physical: runtime})
+    publish = Mock()
+    monkeypatch.setattr(actions, 'record_smart_schedule_effective_authorization', publish)
+    if mode == 'smart_schedule':
+        planner = ev_planner.ChargingPlanner(hass, entry)
+        planner._get_solar_surplus_config = AsyncMock(return_value={})
+        executor = ev_planner.AutoScheduleExecutor(hass, entry, planner=planner)
+        executor._resolve_effective_charger_capability = AsyncMock(return_value=None)
+        executor._get_vehicle_soc = AsyncMock(return_value=55)
+        state = executor.get_state(profile)
+        state.current_plan = SimpleNamespace(windows=[SimpleNamespace(
+            start_time='2026-09-17T11:00:00', end_time='2026-09-17T13:00:00',
+            source='grid_offpeak', price_cents_kwh=5,
+        )], target_time=None)
+        state.last_plan_update = now.replace(tzinfo=None)
+        settings = ev_planner.AutoScheduleSettings(enabled=True, vehicle_id=profile, target_soc=80)
+        async def evaluate():
+            await executor._evaluate_vehicle(profile, settings, {'battery_soc': 80, 'solar_power': 0,
+                                             'load_power': 1000, 'grid_power': 1000}, 5)
+    elif mode == 'scheduled':
+        executor = ev_planner.ScheduledChargingExecutor(hass, entry)
+        state = executor._state
+        executor._active_shared_profile_id = profile
+        monkeypatch.setattr(ev_planner, 'get_scheduled_charging_executor', lambda: executor)
+        monkeypatch.setattr(ev_planner, 'get_price_level_executor', lambda: None)
+        coordinator = ev_planner.EVChargingModeCoordinator(hass, entry)
+        async def evaluate():
+            await coordinator.evaluate({}, 5)
+    else:
+        executor = ev_planner.PriceLevelChargingExecutor(hass, entry)
+        executor._get_home_battery_soc = AsyncMock(return_value=80)
+        executor._get_ev_soc = AsyncMock(return_value=55)
+        state = executor._get_or_create_vehicle_state(profile)
+        state.charging_mode = mode
+        async def evaluate():
+            results = await executor.evaluate_all_vehicles(5)
+            assert results[profile][0] is False
+    executor._start_charging = AsyncMock(return_value=False)
+    executor._stop_charging = AsyncMock(return_value=True)
+    executor.apply_preserve_home_battery = AsyncMock()
+    state.is_charging = True
+
+    async def scenario():
+        if mode != 'smart_schedule':
+            assert not (await executor.get_charging_decision(5))[0]
+        await evaluate()
+        assert state.is_charging and 'continuing the verified running charge' in state.last_decision_reason
+        executor._stop_charging.assert_not_awaited()
+        executor._start_charging.assert_not_awaited()
+        publish.assert_not_called()
+        location.return_value = 'not_home'
+        await evaluate()
+        if mode == 'smart_schedule':
+            assert not state.is_charging and state.last_decision == 'away'
+        else:
+            executor._stop_charging.assert_awaited_once()
+        executor._start_charging.assert_not_awaited()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('backend, physical', [('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger')])
 @pytest.mark.parametrize('gap, demand_cutoff', [('soc', False), ('price', False), ('price', True)])
 @pytest.mark.parametrize('shared', [False, True])
 def test_smart_running_data_gap_does_not_refresh_dispatch(monkeypatch, backend, physical, gap, demand_cutoff, shared):

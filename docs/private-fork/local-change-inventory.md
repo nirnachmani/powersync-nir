@@ -574,6 +574,13 @@ caller and port only the missing outcome; don't copy a second planning path.
   demand, availability, allocation, and stop guards still apply. Android
   request and response fields are unchanged.
 
+- Upstream `8bb9d8b3`: missing plug/location telemetry cannot cancel a
+  verified running Generic or EVAC session while fresh power at its exact
+  loadpoint confirms draw. Explicit disconnection, an actual away reading,
+  a selector change, or a stale sample does not get that exception.
+  It grants no planning eligibility or start permission, and does not relax
+  tariffs, demand windows, mode transitions, or physical stop verification.
+
 ## Directly coupled files
 
 - `custom_components/power_sync/automations/shared_loadpoint.py`

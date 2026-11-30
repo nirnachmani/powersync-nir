@@ -12580,11 +12580,15 @@ def _running_charger_confirms_availability(
 ) -> bool:
     """Read exact supported charger draw to retain an existing session only."""
     from ..const import CONF_GENERIC_CHARGER_POWER_ENTITY, CONF_GENERIC_CHARGER_STATUS_ENTITY
+    from .shared_loadpoint import canonical_shared_loadpoint_id
 
     if _dynamic_ev_state.get(config_entry.entry_id, {}).get(physical) is not state:
         return False
     scope = _running_ev_gap_scope(hass, config_entry, physical, params, state)
     if scope is None:
+        return False
+    selection = scope[-1]
+    if selection is not None and canonical_shared_loadpoint_id(config_entry, selection[0]) != physical:
         return False
     if physical == "generic_ev":
         opts = {**config_entry.data, **config_entry.options}
@@ -12613,7 +12617,6 @@ def _running_charger_confirms_availability(
             return False
         valid_power = math.isfinite(power_kw)
         observed_at = entry_data.get("observed_sigenergy_charger_state_at")
-    selection = scope[-1]
     return (valid_power and power_kw > _GENERIC_ACTIVE_POWER_EPSILON_KW
             and is_current_ev_power_observation(observed_at)
             and (selection is None or _datetime_is_after(observed_at, selection[1])))
