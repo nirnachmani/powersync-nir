@@ -20469,8 +20469,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         *,
         timestamp: datetime,
         capacity_wh: float,
+        passive: bool = False,
     ) -> None:
-        """Feed one normalized telemetry sample to the closed-cycle learner."""
+        """Feed one normalized sample, retaining solve-time stale rejection."""
         data = self._get_energy_data()
         if not isinstance(data, dict):
             return
@@ -20503,10 +20504,21 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if level_percent is not None and 0 <= level_percent <= 100
             else None
         )
+        battery_power = data.get("battery_power")
+        if passive:
+            # Provider notifications may contain interim data or be fired for
+            # an unrelated channel. Only valid paired acquisitions count here.
+            if not fresh or data.get("telemetry_ready") is False or measured_soc is None:
+                return
+            try:
+                if not math.isfinite(float(battery_power)):
+                    return
+            except (TypeError, ValueError, OverflowError):
+                return
         result = self._battery_efficiency_learner.observe(
             timestamp=observed_at.astimezone(timestamp.tzinfo) if fresh else timestamp,
             soc=measured_soc,
-            battery_power_kw=data.get("battery_power"),
+            battery_power_kw=battery_power,
             capacity_kwh=float(capacity_wh) / 1000.0,
             topology_fingerprint=(
                 self._battery_efficiency_topology_fingerprint(capacity_wh)
@@ -21139,6 +21151,19 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except Exception:
             # Accounting must not abort the provider's telemetry notification.
             _LOGGER.exception("Measured cost tracking failed for energy update")
+        if getattr(self, "_battery_efficiency_learner", None) is None:
+            return
+        try:
+            # Integrate between solves to catch short charge/discharge changes.
+            # The learner still deduplicates repeated acquisition timestamps;
+            # its existing CoalescingStore bounds incremental checkpoint writes.
+            self._observe_battery_efficiency(
+                timestamp=dt_util.now(),
+                capacity_wh=self._config.battery_capacity_wh,
+                passive=True,
+            )
+        except Exception:
+            _LOGGER.exception("Battery efficiency learning failed for energy update")
 
     def _track_actual_cost(self, *, force: bool = False) -> None:
         """Track actual electricity cost using real elapsed time.

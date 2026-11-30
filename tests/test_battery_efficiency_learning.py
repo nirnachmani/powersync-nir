@@ -552,3 +552,64 @@ def test_sign_reversal_uses_interval_energy_direction_and_return_prefix():
     charge, discharge = MODULE._integrate_directional_energy(-4,4,1)
     assert charge == pytest.approx(1)
     assert discharge == pytest.approx(1)
+
+
+def test_measured_energy_listener_learns_cycle_hidden_between_solves():
+    start = datetime(2026, 11, 21, 0, 30, tzinfo=timezone.utc)
+    on_update, observe = _coordinator_methods("_on_cost_energy_update", "_observe_battery_efficiency")
+    clock = SimpleNamespace(now=start)
+    on_update.__globals__["dt_util"] = SimpleNamespace(now=lambda: clock.now)
+    data: dict = {}
+    calls = []
+    learner = BatteryEfficiencyLearner()
+    coarse = BatteryEfficiencyLearner()
+    coordinator = SimpleNamespace(
+        _cost_tracking_stopping=False,
+        _track_actual_cost=lambda **kw: calls.append(kw),
+        _config=SimpleNamespace(battery_capacity_wh=27000),
+        _get_energy_data=lambda: data,
+        _battery_efficiency_learner=learner,
+        _battery_efficiency_topology_fingerprint=lambda _: "sigenergy-ac-27000",
+        _schedule_battery_efficiency_learning_save=lambda: None,
+        battery_efficiency_learning_enabled=True,
+    )
+    coordinator._observe_battery_efficiency = lambda **kw: observe(coordinator, **kw)
+    coarse_coordinator = SimpleNamespace(**{**vars(coordinator), "_battery_efficiency_learner": coarse})
+    soc = 0.50
+    for step in range(800):
+        minutes = step / 2
+        at = start + timedelta(seconds=30 * step)
+        power = -10.0 if 60.5 <= minutes < 64.5 else (3.3 if minutes < 120 else -5.0)
+        data.update(last_update=at, battery_level=soc * 100, battery_power=power)
+        clock.now = at
+        on_update(coordinator)
+        if step % 10 == 0:
+            observe(coordinator, timestamp=at, capacity_wh=27000)  # duplicate acquisition
+            observe(coarse_coordinator, timestamp=at, capacity_wh=27000)
+        if minutes > 120 and soc > 0.51:
+            break
+        if step == 20:
+            # Bad passive callbacks do not reset the open cycle.
+            for invalid in ({"last_update": at - timedelta(minutes=5)},
+                            {"telemetry_ready": False}, {"battery_power": math.nan},
+                            {"battery_level": None}, {"battery_power": None}):
+                old = data.copy()
+                data.update(invalid)
+                on_update(coordinator)
+                data.clear()
+                data.update(old)
+        soc += (-power * 0.9 if power < 0 else -power / 0.9) * (30 / 3600) / 27
+
+    assert calls and all(call == {"force": True} for call in calls)
+    assert coarse.rejections.get("power_soc_direction_mismatch", 0) >= 1
+    assert len(coarse.history) == 0
+    assert learner.rejections.get("power_soc_direction_mismatch", 0) == 0
+    assert learner.rejections.get("stale_telemetry", 0) == 0
+    assert len(learner.history) == 1
+    assert learner.history[0].round_trip_efficiency == pytest.approx(0.81, abs=0.01)
+
+    coordinator._cost_tracking_stopping = True
+    before = len(calls)
+    coordinator._observe_battery_efficiency = lambda **kw: pytest.fail("observation during teardown")
+    on_update(coordinator)
+    assert len(calls) == before

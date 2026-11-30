@@ -593,6 +593,13 @@ caller and port only the missing outcome; don't copy a second planning path.
   the full-horizon solver input. This does not create a second forecast or
   a dispatch permission from an estimated price.
 
+- Upstream `4367372a`: the existing energy-update listener feeds valid
+  paired SoC/power acquisitions to the closed-cycle learner between solves.
+  Passive gaps do not discard the cycle, while solve-time stale rejection,
+  acquisition deduplication, capacity/topology checks and the existing
+  coalesced checkpoint remain. A recorded cycle does not enable the learning
+  application toggle or revise an already adopted plan.
+
 ## Directly coupled files
 
 - `custom_components/power_sync/automations/shared_loadpoint.py`
