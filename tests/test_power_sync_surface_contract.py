@@ -206,6 +206,20 @@ def _profit_max_greedy_refill_diff_is_allowlisted(actual: str) -> bool:
     return hashlib.sha256(diff.encode("utf-8")).hexdigest() == _PROFIT_MAX_GREEDY_REFILL_DELTA
 
 
+# Upstream 980d19c1: protect more valuable house use until refill is available.
+_REFILL_HOME_PROTECTION_BASE = "8799697b72236f4d0d9659fc4230a70e3631f7be"
+_REFILL_HOME_PROTECTION_DELTA = "4e8c72e2856a419e880f429a4e1fe609c6c5a68f40f026f9a49bbadf033c8245"
+
+
+def _refill_home_protection_diff_is_allowlisted(actual: str) -> bool:
+    previous = _git_show(_REFILL_HOME_PROTECTION_BASE, BATTERY_OPTIMIZER)
+    diff = "\n".join(difflib.unified_diff(
+        previous.splitlines(), actual.splitlines(), fromfile="pre_refill_home_protection",
+        tofile="refill_home_protection", lineterm="",
+    ))
+    return hashlib.sha256(diff.encode("utf-8")).hexdigest() == _REFILL_HOME_PROTECTION_DELTA
+
+
 # Upstream a89ee59e: only the public adapter verification and shared ownership
 # fence, not the unsupported Sungrow endpoints or charge-limit operations.
 _SOLAR_HOLD_RECOVERY_BASE = "91b055576aafee75d738cab3243a28281ce7921d"
@@ -1208,7 +1222,10 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
             assert _profit_max_joint_refill_diff_is_allowlisted(
                 _git_show(_PROFIT_MAX_GREEDY_REFILL_BASE, BATTERY_OPTIMIZER)
             )
-            assert _profit_max_greedy_refill_diff_is_allowlisted(actual)
+            assert _profit_max_greedy_refill_diff_is_allowlisted(
+                _git_show(_REFILL_HOME_PROTECTION_BASE, BATTERY_OPTIMIZER)
+            )
+            assert _refill_home_protection_diff_is_allowlisted(actual)
         elif relative_path == OPTIMIZATION / "battery_efficiency.py":
             assert _git_show(_REVIEWED_CYCLE_BASE, relative_path) == expected
             assert _reviewed_cycle_diff_is_allowlisted(_git_show(_REVIEWED_MAINTENANCE_BASE, relative_path), relative_path)
@@ -1361,7 +1378,7 @@ def test_profit_max_joint_refill_allowlist_rejects_eligibility_and_budget_mutati
 
 
 def test_profit_max_greedy_refill_allowlist_rejects_permission_and_floor_mutations():
-    source = (ROOT / BATTERY_OPTIMIZER).read_text(encoding="utf-8")
+    source = _git_show(_REFILL_HOME_PROTECTION_BASE, BATTERY_OPTIMIZER)
     assert _profit_max_greedy_refill_diff_is_allowlisted(source)
     for old, new in (
         ("if profit_max_pair and (not refill_valid_slots[recharge_idx]", "if profit_max_pair and (False"),
@@ -1369,6 +1386,14 @@ def test_profit_max_greedy_refill_allowlist_rejects_permission_and_floor_mutatio
     ):
         assert source.count(old) == 1
         assert not _profit_max_greedy_refill_diff_is_allowlisted(source.replace(old, new, 1))
+
+
+def test_refill_home_protection_rejects_unreviewed_valuable_load_changes():
+    source = (ROOT / BATTERY_OPTIMIZER).read_text(encoding="utf-8")
+    assert _refill_home_protection_diff_is_allowlisted(source)
+    old = "remaining_output_kwh = min(remaining_output_kwh, home_margin_kwh)"
+    assert source.count(old) == 1
+    assert not _refill_home_protection_diff_is_allowlisted(source.replace(old, "pass", 1))
 
 
 def test_solar_hold_recovery_allowlist_rejects_ownership_mutation():

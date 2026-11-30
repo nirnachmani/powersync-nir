@@ -494,6 +494,11 @@ caller and port only the missing outcome; don't copy a second planning path.
   stale or blocked replacement still disallows export. Greedy has separate
   bounded fallback coverage; the installed coordinator still uses native
   fail-closed behavior rather than greedy when the LP cannot solve.
+- Upstream `980d19c1`: the greedy fallback now protects higher-value home
+  load before a later refill and counts only actually assigned replacement
+  energy. In the comparison it planned 0.18 kWh of export instead of 3.22 kWh
+  and kept the intervening household period at zero import. The installed
+  HiGHS path already kept that behavior; no coordinator change.
 
 ## Directly coupled files
 

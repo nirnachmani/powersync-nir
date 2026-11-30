@@ -9605,7 +9605,17 @@ class BatteryOptimizer:
                 continue
 
             remaining_output_kwh = max_paired_output_kwh
+            paired_output_kwh = 0.0
+            projected_path = _projected_soc_path(n) if profit_max_pair else ()
             for recharge_idx in range(t + 1, n):
+                before_refill = recharge_idx - 1
+                if (projected_path and import_prices[before_refill] > export_value
+                        and load[before_refill] > solar[before_refill]):
+                    # Protect the higher-value load before this refill arrives.
+                    home_margin_kwh = max(
+                        0.0, (projected_path[recharge_idx] - self_consumption_floor) * cap * eff,
+                    )
+                    remaining_output_kwh = min(remaining_output_kwh, home_margin_kwh)
                 if remaining_output_kwh <= 1e-9:
                     break
                 can_grid_refill = allow_grid_charge and grid_charge_allowed[recharge_idx]
@@ -9740,7 +9750,9 @@ class BatteryOptimizer:
                     if take_input_kwh <= 1e-9:
                         continue
                     added_input_kwh += take_input_kwh
-                    remaining_output_kwh -= take_input_kwh * eff * eff
+                    replaced_output_kwh = take_input_kwh * eff * eff
+                    remaining_output_kwh -= replaced_output_kwh
+                    paired_output_kwh += replaced_output_kwh
                     if uses_bonus:
                         bonus_charge_consumed_by_group[recharge_group] = (
                             bonus_charge_consumed_by_group.get(recharge_group, 0.0)
@@ -9768,7 +9780,6 @@ class BatteryOptimizer:
                         0.0,
                     )
 
-            paired_output_kwh = max_paired_output_kwh - remaining_output_kwh
             if paired_output_kwh <= 0.001:
                 continue
             actions[t] = (
