@@ -14,6 +14,8 @@ import math
 import statistics
 import time
 from contextvars import ContextVar
+from bisect import bisect_left, bisect_right
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, time as dt_time, timezone
 from typing import Optional, List, Dict, Any, Tuple, Iterator, Mapping, Sequence
@@ -334,14 +336,14 @@ def _parse_forecast_hour_local_naive(value: str) -> Optional[datetime]:
 
 
 def _forecast_hour_key(value: str) -> Optional[str]:
-    """Return a normalized hour key without collapsing repeated DST hours."""
+    """Join local hourly forecasts while distinguishing repeated DST hours."""
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        zone = getattr(dt_util.now(), "tzinfo", None) or parsed.tzinfo or timezone.utc
+        local = parsed.astimezone(zone) if parsed.tzinfo else parsed.replace(tzinfo=zone)
+        return local.replace(minute=0, second=0, microsecond=0).astimezone(timezone.utc).isoformat()
     except (TypeError, ValueError):
         return None
-    if parsed.tzinfo is not None:
-        parsed = parsed.astimezone(timezone.utc)
-    return parsed.replace(minute=0, second=0, microsecond=0).isoformat()
 
 
 def _forecast_window_display_bounds(
@@ -397,6 +399,38 @@ def _repeated_forecast_local_hours(values: List[str]) -> set[str]:
     }
 
 
+def _forecast_instant(value: str) -> datetime:
+    """Compare offset timestamps and legacy HA-local timestamps in UTC."""
+    parsed = datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        local_zone = getattr(dt_util.now(), "tzinfo", None) or timezone.utc
+        parsed = parsed.replace(tzinfo=local_zone)
+    return parsed.astimezone(timezone.utc)
+
+
+def _planning_now_utc(available_from: Optional[datetime]) -> datetime:
+    now = _ha_local_now_naive()
+    zone = getattr(dt_util.now(), "tzinfo", None) or timezone.utc
+    start = now.replace(tzinfo=zone).astimezone(timezone.utc)
+    return max(start, _forecast_instant(available_from.isoformat())) if available_from is not None else start
+
+
+def _covering_export_price(prices: Sequence["PriceForecast"], hour: str) -> Optional[float]:
+    """Find a tariff slot spanning a solar forecast's start across clock hours."""
+    try:
+        at = _forecast_instant(hour)
+    except (TypeError, ValueError):
+        return None
+    for i, price in enumerate(prices):
+        try:
+            start = _forecast_instant(price.hour)
+            if start <= at < _forecast_interval_end(prices, i, start):
+                return price.export_cents
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
 def _usable_forecast_window(
     hour_dt: datetime,
     now: datetime,
@@ -424,21 +458,65 @@ def _forecast_interval_end(
 ) -> datetime:
     """Return the end of a price interval without inflating EPEX slots."""
     price = price_forecast[index]
+    if price.end_time:
+        start = datetime.fromisoformat(price.hour)
+        end = datetime.fromisoformat(price.end_time)
+        if start.tzinfo is not None and end.tzinfo is not None:
+            duration = end.astimezone(timezone.utc) - start.astimezone(timezone.utc)
+        else:
+            duration = end - start
+        return start_dt + duration
     if price.period != "epex":
         return start_dt + timedelta(hours=1)
 
     for following in price_forecast[index + 1:]:
-        following_dt = _parse_forecast_hour_local_naive(following.hour)
+        if start_dt.tzinfo is not None:
+            try:
+                following_dt = _forecast_instant(following.hour)
+            except (TypeError, ValueError):
+                continue
+        else:
+            following_dt = _parse_forecast_hour_local_naive(following.hour)
         if following_dt is not None and following_dt > start_dt:
             return following_dt
 
     return start_dt + EPEX_FORECAST_INTERVAL
 
 
+def _bounded_price_interval(
+    prices: Sequence["PriceForecast"], index: int, now: datetime, departure: Optional[datetime],
+) -> Optional[tuple[datetime, datetime]]:
+    """Clip a tariff interval using elapsed instants, including DST folds."""
+    try:
+        start = _forecast_instant(prices[index].hour)
+        end = _forecast_interval_end(prices, index, start)
+        now_utc = _forecast_instant(now.isoformat())
+        end_limit = _forecast_instant(departure.isoformat()) if departure is not None else end
+    except (TypeError, ValueError):
+        return None
+    start = max(start, now_utc)
+    end = min(end, end_limit)
+    return (start, end) if start < end else None
+
+
+def _price_window_times(start: datetime, end: datetime, keep_offset: bool) -> tuple[str, str]:
+    """Display a selected elapsed-time interval in the site's local clock."""
+    if start.tzinfo is None:
+        return start.isoformat(), end.isoformat()
+    zone = getattr(dt_util.now(), "tzinfo", None) or timezone.utc
+    local = (start.astimezone(zone), end.astimezone(zone))
+    if keep_offset or any(
+        t.replace(fold=0).utcoffset() != t.replace(fold=1).utcoffset()
+        for t in local
+    ) or local[0].utcoffset() != local[1].utcoffset():
+        return local[0].isoformat(), local[1].isoformat()
+    return tuple(t.replace(tzinfo=None).isoformat() for t in local)
+
+
 def _forecast_interval_identity(price: "PriceForecast") -> str:
     """Keep EPEX intervals distinct while preserving hourly de-duplication."""
-    if price.period == "epex":
-        return f"epex:{price.hour}"
+    if price.period == "epex" or price.end_time:
+        return _forecast_instant(price.hour).isoformat()
     return _forecast_hour_key(price.hour) or price.hour
 
 
@@ -729,6 +807,23 @@ class PriceForecast:
     import_cents: float
     export_cents: float
     period: str  # 'offpeak', 'shoulder', 'peak'
+    end_time: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class _EVPowerReservations:
+    """Piecewise-constant simultaneous EV draw indexed by UTC instants."""
+    times: tuple[datetime, ...]
+    powers_kw: tuple[float, ...]
+
+    def __bool__(self) -> bool:
+        return bool(self.times)
+
+    def power_at(self, instant: datetime) -> float:
+        if instant.tzinfo is None:
+            instant = _forecast_instant(instant.isoformat())
+        index = bisect_right(self.times, instant) - 1
+        return self.powers_kw[index] if index >= 0 else 0.0
 
 
 @dataclass
@@ -3016,6 +3111,93 @@ class ChargingPlanner:
         return [(left, right, self._is_grid_charging_blocked_at(left))
                 for left, right in zip(points, points[1:])]
 
+    def _planning_price_intervals(self, prices, reservations, *, now=None, departure=None, minimum_hours=0.0):
+        """Split tariff intervals at local hours, demand and EV reservations."""
+        zone = getattr(dt_util.now(), "tzinfo", None) or timezone.utc
+        local_minutes = set(range(0, 1440, 60))
+        entry_data = getattr(getattr(self, "hass", None), "data", {}).get(DOMAIN, {})
+        demand = entry_data.get(getattr(getattr(self, "config_entry", None), "entry_id", None), {}).get("demand_charge_coordinator")
+        if demand is not None:
+            for name in ("start_time", "end_time"):
+                try:
+                    hour, minute = map(int, getattr(demand, name).split(":")[:2])
+                    if 0 <= hour < 24 and 0 <= minute < 60:
+                        local_minutes.add(hour * 60 + minute)
+                except (AttributeError, TypeError, ValueError):
+                    continue
+
+        cuts = set(reservations.times if isinstance(reservations, _EVPowerReservations) else ())
+        days = set()
+        source_intervals = []
+        for index, price in enumerate(prices):
+            try:
+                start = _forecast_instant(price.hour)
+                end = _forecast_interval_end(prices, index, start)
+            except (TypeError, ValueError):
+                continue
+            if now is not None:
+                bounds = _bounded_price_interval(prices, index, now, departure)
+                if bounds is None:
+                    continue
+                start, end = bounds
+                if price.period != "epex" and (end - start).total_seconds() < minimum_hours * 3600:
+                    continue
+            if end <= start:
+                continue
+            source_intervals.append((price, start, end))
+            local_start = start.astimezone(zone)
+            local_end = (end - timedelta(microseconds=1)).astimezone(zone)
+            day = local_start.date()
+            while day <= local_end.date():
+                if day not in days:
+                    days.add(day)
+                    for minute in local_minutes:
+                        wall = datetime.combine(day, dt_time(minute // 60, minute % 60))
+                        for fold in (0, 1):
+                            instant = wall.replace(tzinfo=zone, fold=fold).astimezone(timezone.utc)
+                            if instant.astimezone(zone).replace(tzinfo=None) == wall:
+                                cuts.add(instant)
+                day += timedelta(days=1)
+            if local_start.utcoffset() != local_end.utcoffset():
+                instant = start.replace(second=0, microsecond=0) + timedelta(minutes=1)
+                while instant < end:
+                    if instant.astimezone(zone).utcoffset() != local_start.utcoffset():
+                        cuts.add(instant)
+                        break
+                    instant += timedelta(minutes=1)
+
+        boundaries = sorted(cuts)
+        result = []
+        for price, start, end in source_intervals:
+            first = bisect_right(boundaries, start)
+            last = bisect_left(boundaries, end)
+            if first == last and now is None:
+                result.append(price)
+                continue
+            points = (start, *boundaries[first:last], end)
+            for left, right in zip(points, points[1:]):
+                result.append(replace(price, hour=left.isoformat(), end_time=right.isoformat()))
+        return result
+
+    def _solar_planning_intervals(self, forecast, following, reservations, now, departure):
+        """Use the hourly solar estimate without overlapping a subsequent estimate."""
+        try:
+            start = _forecast_instant(forecast.hour)
+        except (TypeError, ValueError):
+            return []
+        end = start + timedelta(hours=1)
+        if following is not None:
+            try:
+                next_start = _forecast_instant(following.hour)
+                if start < next_start < end:
+                    end = next_start
+            except (TypeError, ValueError):
+                pass
+        row = PriceForecast(start.isoformat(), 0.0, 0.0, "solar", end.isoformat())
+        return self._planning_price_intervals(
+            [row], reservations, now=now, departure=departure, minimum_hours=0.1,
+        )
+
     async def _get_battery_power_schedule(self, hours: int = 24) -> Dict[str, float]:
         """Get battery power usage per hour from optimizer schedule.
 
@@ -3141,6 +3323,7 @@ class ChargingPlanner:
         minimum_charging_power_kw: float = MIN_CHARGING_POWER_KW,
         charging_power_step_kw: Optional[float] = None,
         allow_grid_import: bool = True,
+        interval_start: Optional[datetime] = None,
     ) -> float:
         """Calculate available power for EV charging at a given hour.
 
@@ -3157,7 +3340,11 @@ class ChargingPlanner:
             Available power for EV in kW
         """
         battery_power = battery_power_schedule.get(hour, 0)
-        reserved_ev_power = (reserved_ev_power_schedule or {}).get(hour, 0)
+        reserved_ev_power = (
+            reserved_ev_power_schedule.power_at(interval_start or datetime.fromisoformat(hour))
+            if isinstance(reserved_ev_power_schedule, _EVPowerReservations)
+            else (reserved_ev_power_schedule or {}).get(hour, 0)
+        )
         grid_capacity_kw = self._get_grid_capacity_kw()
 
         if not allow_grid_import:
@@ -3447,14 +3634,7 @@ class ChargingPlanner:
         energy_allocated = 0
         total_confidence = 0
         battery_power_schedule = battery_power_schedule or {}
-        now = _ha_local_now_naive()
-        if available_from is not None:
-            now = max(now, _as_ha_local_naive(available_from))
-        target_time_local = (
-            _as_ha_local_naive(target_time)
-            if target_time is not None and target_time.tzinfo is not None
-            else target_time
-        )
+        planning_now = _planning_now_utc(available_from)
         policy = await self._get_solar_surplus_config()
         export_by_hour = {
             key: price.export_cents
@@ -3472,74 +3652,49 @@ class ChargingPlanner:
             diagnostic_rows[index]['solar_reason'] = 'insufficient_solar'
             if forecast.surplus_kw >= 1.0:  # Minimum 1kW to charge
                 export_value = export_by_hour.get(_forecast_hour_key(forecast.hour))
+                if export_value is None:
+                    export_value = _covering_export_price(price_forecast or [], forecast.hour)
                 if price_forecast is not None and not solar_surplus_price_allows_charging(
                     export_value,
                     policy,
                 ):
                     diagnostic_rows[index]['solar_reason'] = 'export_limit'
                     continue
-                hour_dt = _parse_forecast_hour_local_naive(forecast.hour)
-                if hour_dt is None:
-                    diagnostic_rows[index]['solar_reason'] = 'invalid_time'
-                    continue
-                usable_window = _usable_forecast_window(
-                    hour_dt,
-                    now,
-                    target_time_local,
+                index_in_forecast = index
+                following = (surplus_forecast[index_in_forecast + 1]
+                             if index_in_forecast + 1 < len(surplus_forecast) else None)
+                intervals = self._solar_planning_intervals(
+                    forecast, following, reserved_ev_power_schedule, planning_now, target_time,
                 )
-                if usable_window is None:
-                    diagnostic_rows[index]['solar_reason'] = 'outside_window'
-                    continue
-                end_dt, usable_fraction = usable_window
-                hour_key = hour_dt.replace(minute=0, second=0, microsecond=0).isoformat()
-
-                # Dynamic power sharing: calculate available power for EV.
-                # Solar-only plans reserve no unused grid-import headroom.
-                available_power = self._get_available_ev_power(
-                    hour_key,
-                    charger_power_kw,
-                    battery_power_schedule,
-                    solar_surplus_kw=forecast.surplus_kw,
-                    reserved_ev_power_schedule=reserved_ev_power_schedule,
-                    minimum_charging_power_kw=minimum_charging_power_kw,
-                    charging_power_step_kw=charging_power_step_kw,
-                    allow_grid_import=False,
-                )
-
-                if available_power < minimum_charging_power_kw:
-                    diagnostic_rows[index]['solar_reason'] = 'insufficient_power'
-                    continue
-
-                diagnostic_rows[index].update(solar_eligible=True, solar_reason='eligible',
-                                              solar_selected=True)
-                energy_this_hour = available_power * usable_fraction
-
-                # Don't over-allocate
-                energy_this_hour = min(energy_this_hour, energy_needed_kwh - energy_allocated)
-                planned_start = max(hour_dt, now)
-                planned_end = end_dt
-                if energy_this_hour + 1e-9 < available_power * usable_fraction:
-                    planned_end = planned_start + timedelta(
-                        hours=energy_this_hour / available_power
+                diagnostic_rows[index]['solar_reason'] = 'insufficient_power' if intervals else 'outside_window'
+                for interval in intervals:
+                    remaining = energy_needed_kwh - (energy_allocated)
+                    if remaining <= 0:
+                        break
+                    start = _forecast_instant(interval.hour)
+                    end = _forecast_instant(interval.end_time)
+                    hour_key = _as_ha_local_naive(start).replace(minute=0, second=0, microsecond=0).isoformat()
+                    available_power = self._get_available_ev_power(
+                        hour_key, charger_power_kw, battery_power_schedule,
+                        solar_surplus_kw=forecast.surplus_kw,
+                        reserved_ev_power_schedule=reserved_ev_power_schedule,
+                        minimum_charging_power_kw=minimum_charging_power_kw,
+                        charging_power_step_kw=charging_power_step_kw,
+                        allow_grid_import=False, interval_start=start,
                     )
-                display_start, display_end = _forecast_window_display_bounds(
-                    forecast.hour,
-                    planned_end,
-                    start_dt=planned_start,
-                )
-
-                windows.append(PlannedChargingWindow(
-                    start_time=display_start,
-                    end_time=display_end,
-                    source="solar_surplus",
-                    estimated_power_kw=available_power,
-                    estimated_energy_kwh=energy_this_hour,
-                    price_cents_kwh=float(export_value or 0),
-                    reason="solar_forecast",
-                ))
-
-                energy_allocated += energy_this_hour
-                total_confidence += forecast.confidence
+                    if available_power < minimum_charging_power_kw:
+                        continue
+                    diagnostic_rows[index].update(solar_eligible=True, solar_reason='eligible', solar_selected=True)
+                    energy = min(available_power * (end - start).total_seconds() / 3600, remaining)
+                    end = min(end, start + timedelta(hours=energy / available_power))
+                    display_start, display_end = _price_window_times(start, end, False)
+                    windows.append(PlannedChargingWindow(
+                        start_time=display_start, end_time=display_end, source="solar_surplus",
+                        estimated_power_kw=available_power, estimated_energy_kwh=energy,
+                        price_cents_kwh=float(export_value or 0), reason="solar_forecast",
+                    ))
+                    energy_allocated += energy
+                    total_confidence += forecast.confidence
 
         # Calculate averages
         avg_confidence = total_confidence / len(windows) if windows else 0
@@ -3586,14 +3741,7 @@ class ChargingPlanner:
         total_cost = 0
         total_confidence = 0
         battery_power_schedule = battery_power_schedule or {}
-        now = _ha_local_now_naive()
-        if available_from is not None:
-            now = max(now, _as_ha_local_naive(available_from))
-        target_time_local = (
-            _as_ha_local_naive(target_time)
-            if target_time is not None and target_time.tzinfo is not None
-            else target_time
-        )
+        planning_now = _planning_now_utc(available_from)
         repeated_price_hours = _repeated_forecast_local_hours(
             [price.hour for price in price_forecast]
         )
@@ -3629,69 +3777,46 @@ class ChargingPlanner:
             row['solar_reason'] = 'insufficient_solar'
             if forecast.surplus_kw >= 1.0:
                 export_value = export_by_hour.get(_forecast_hour_key(forecast.hour))
+                if export_value is None:
+                    export_value = _covering_export_price(price_forecast, forecast.hour)
                 if not solar_surplus_price_allows_charging(export_value, policy):
                     row['solar_reason'] = 'export_limit'
                     continue
-                hour_dt = _parse_forecast_hour_local_naive(forecast.hour)
-                if hour_dt is None:
-                    row['solar_reason'] = 'invalid_time'
-                    continue
-                usable_window = _usable_forecast_window(
-                    hour_dt,
-                    now,
-                    target_time_local,
+                index_in_forecast = rank - 1
+                following = (surplus_forecast[index_in_forecast + 1]
+                             if index_in_forecast + 1 < len(surplus_forecast) else None)
+                intervals = self._solar_planning_intervals(
+                    forecast, following, reserved_ev_power_schedule, planning_now, target_time,
                 )
-                if usable_window is None:
-                    row['solar_reason'] = 'outside_window'
-                    continue
-                end_dt, usable_fraction = usable_window
-                hour_key = hour_dt.replace(minute=0, second=0, microsecond=0).isoformat()
-
-                # Dynamic power sharing with battery
-                available_power = self._get_available_ev_power(
-                    hour_key,
-                    charger_power_kw,
-                    battery_power_schedule,
-                    solar_surplus_kw=forecast.surplus_kw,
-                    reserved_ev_power_schedule=reserved_ev_power_schedule,
-                    minimum_charging_power_kw=minimum_charging_power_kw,
-                    charging_power_step_kw=charging_power_step_kw,
-                    allow_grid_import=False,
-                )
-
-                if available_power < minimum_charging_power_kw:
-                    row['solar_reason'] = 'insufficient_power'
-                    continue
-
-                row.update(solar_eligible=True, solar_reason='eligible', solar_selected=True)
-                energy_this_hour = min(
-                    available_power * usable_fraction,
-                    energy_needed_kwh - solar_energy - grid_energy,
-                )
-                planned_start = max(hour_dt, now)
-                planned_end = end_dt
-                if energy_this_hour + 1e-9 < available_power * usable_fraction:
-                    planned_end = planned_start + timedelta(
-                        hours=energy_this_hour / available_power
+                row['solar_reason'] = 'insufficient_power' if intervals else 'outside_window'
+                for interval in intervals:
+                    remaining = energy_needed_kwh - (solar_energy + grid_energy)
+                    if remaining <= 0:
+                        break
+                    start = _forecast_instant(interval.hour)
+                    end = _forecast_instant(interval.end_time)
+                    hour_key = _as_ha_local_naive(start).replace(minute=0, second=0, microsecond=0).isoformat()
+                    available_power = self._get_available_ev_power(
+                        hour_key, charger_power_kw, battery_power_schedule,
+                        solar_surplus_kw=forecast.surplus_kw,
+                        reserved_ev_power_schedule=reserved_ev_power_schedule,
+                        minimum_charging_power_kw=minimum_charging_power_kw,
+                        charging_power_step_kw=charging_power_step_kw,
+                        allow_grid_import=False, interval_start=start,
                     )
-                display_start, display_end = _forecast_window_display_bounds(
-                    forecast.hour,
-                    planned_end,
-                    start_dt=planned_start,
-                )
-
-                windows.append(PlannedChargingWindow(
-                    start_time=display_start,
-                    end_time=display_end,
-                    source="solar_surplus",
-                    estimated_power_kw=available_power,
-                    estimated_energy_kwh=energy_this_hour,
-                    price_cents_kwh=float(export_value or 0),
-                    reason="solar_forecast",
-                ))
-
-                solar_energy += energy_this_hour
-                total_confidence += forecast.confidence
+                    if available_power < minimum_charging_power_kw:
+                        continue
+                    row.update(solar_eligible=True, solar_reason='eligible', solar_selected=True)
+                    energy = min(available_power * (end - start).total_seconds() / 3600, remaining)
+                    end = min(end, start + timedelta(hours=energy / available_power))
+                    display_start, display_end = _price_window_times(start, end, False)
+                    windows.append(PlannedChargingWindow(
+                        start_time=display_start, end_time=display_end, source="solar_surplus",
+                        estimated_power_kw=available_power, estimated_energy_kwh=energy,
+                        price_cents_kwh=float(export_value or 0), reason="solar_forecast",
+                    ))
+                    solar_energy += energy
+                    total_confidence += forecast.confidence
 
         # Second pass: fill with cheapest grid hours if needed
         # Sort by price (cheapest first) to prefer offpeak/cheap hours
@@ -3699,7 +3824,11 @@ class ChargingPlanner:
         remaining_energy = energy_needed_kwh - solar_energy
         if remaining_energy > 0 and price_forecast:
             # Sort all hours by price (cheapest first)
-            sorted_by_price = sorted(price_forecast, key=lambda p: p.import_cents)
+            intervals = self._planning_price_intervals(
+                price_forecast, reserved_ev_power_schedule, now=planning_now,
+                departure=target_time, minimum_hours=0.1,
+            )
+            sorted_by_price = sorted(intervals, key=lambda p: p.import_cents)
 
             for rank, price_data in enumerate(sorted_by_price, 1):
                 if grid_energy >= remaining_energy:
@@ -3707,33 +3836,21 @@ class ChargingPlanner:
 
                 row = diagnostic_by_hour.get(_forecast_hour_key(price_data.hour), {})
                 row['grid_rank'] = rank
-                # Check if this hour is already covered by solar
+                segment_start = _forecast_instant(price_data.hour)
+                segment_end = _forecast_instant(price_data.end_time)
+                # Never allocate grid over a selected solar interval.
                 already_covered = any(
-                    _forecast_hour_key(w.start_time)
-                    == _forecast_hour_key(price_data.hour)
+                    _forecast_instant(w.start_time) < segment_end
+                    and segment_start < _forecast_instant(w.end_time)
                     for w in windows
                 )
                 if already_covered:
                     row['grid_reason'] = 'solar_selected'
                     continue
 
-                hour_dt = _parse_forecast_hour_local_naive(price_data.hour)
-                if hour_dt is None:
-                    row['grid_reason'] = 'invalid_time'
-                    continue
-                usable_window = _usable_forecast_window(
-                    hour_dt,
-                    now,
-                    target_time_local,
-                )
-                if usable_window is None:
-                    row['grid_reason'] = 'outside_window'
-                    continue
-                end_dt, usable_fraction = usable_window
+                hour_dt = _as_ha_local_naive(segment_start)
                 hour_key = hour_dt.replace(minute=0, second=0, microsecond=0).isoformat()
-
-                segments = self._demand_window_segments(max(hour_dt, now), end_dt)
-                if not any(not blocked for _, _, blocked in segments):
+                if self._is_grid_charging_blocked_at(hour_dt):
                     row['grid_reason'] = 'demand_window'
                     continue
 
@@ -3760,57 +3877,45 @@ class ChargingPlanner:
                     reserved_ev_power_schedule=reserved_ev_power_schedule,
                     minimum_charging_power_kw=minimum_charging_power_kw,
                     charging_power_step_kw=charging_power_step_kw,
+                    interval_start=segment_start,
                 )
 
                 if available_power < minimum_charging_power_kw:
                     row['grid_reason'] = 'insufficient_power'
                     continue  # Not enough capacity, try next hour
 
-                for segment_start, segment_end, blocked in segments:
-                    if blocked or grid_energy >= remaining_energy:
-                        continue
-                    segment_hours = (segment_end - segment_start).total_seconds() / 3600
-                    row.update(grid_eligible=True, grid_reason='eligible', grid_selected=True)
-                    energy_this_hour = min(
-                        available_power * segment_hours,
-                        remaining_energy - grid_energy,
+                segment_hours = (segment_end - segment_start).total_seconds() / 3600
+                row.update(grid_eligible=True, grid_reason='eligible', grid_selected=True)
+                energy_this_hour = min(
+                    available_power * segment_hours,
+                    remaining_energy - grid_energy,
+                )
+                planned_start = segment_start
+                planned_end = segment_end
+                if energy_this_hour + 1e-9 < available_power * segment_hours:
+                    planned_end = planned_start + timedelta(
+                        hours=energy_this_hour / available_power
                     )
-                    planned_start = segment_start
-                    planned_end = segment_end
-                    if energy_this_hour + 1e-9 < available_power * segment_hours:
-                        planned_end = planned_start + timedelta(
-                            hours=energy_this_hour / available_power
-                        )
-                    display_start, display_end = _forecast_window_display_bounds(
-                        price_data.hour,
-                        planned_end,
-                        start_dt=planned_start,
-                        preserve_offset=(
-                            hour_dt.replace(
-                                minute=0,
-                                second=0,
-                                microsecond=0,
-                            ).isoformat()
-                            in repeated_price_hours
-                        ),
-                    )
+                display_start, display_end = _price_window_times(
+                    planned_start, planned_end, hour_key in repeated_price_hours,
+                )
 
-                    # Label source based on period type
-                    reason = "offpeak_rate" if price_data.period == "offpeak" else "cheap_rate"
+                # Label source based on period type
+                reason = "offpeak_rate" if price_data.period == "offpeak" else "cheap_rate"
 
-                    windows.append(PlannedChargingWindow(
-                        start_time=display_start,
-                        end_time=display_end,
-                        source=source,
-                        estimated_power_kw=available_power,
-                        estimated_energy_kwh=energy_this_hour,
-                        price_cents_kwh=price_data.import_cents,
-                        reason=reason,
-                    ))
+                windows.append(PlannedChargingWindow(
+                    start_time=display_start,
+                    end_time=display_end,
+                    source=source,
+                    estimated_power_kw=available_power,
+                    estimated_energy_kwh=energy_this_hour,
+                    price_cents_kwh=price_data.import_cents,
+                    reason=reason,
+                ))
 
-                    grid_energy += energy_this_hour
-                    total_cost += energy_this_hour * price_data.import_cents
-                    total_confidence += 0.9  # Grid is reliable
+                grid_energy += energy_this_hour
+                total_cost += energy_this_hour * price_data.import_cents
+                total_confidence += 0.9  # Grid is reliable
 
         # Sort windows by time
         windows.sort(key=lambda w: w.start_time)
@@ -3879,8 +3984,9 @@ class ChargingPlanner:
         - Battery charging at 5kW during cheap period -> EV charges at reduced rate
         """
         now = _ha_local_now_naive()
+        planning_now = _forecast_instant(now.isoformat())
         if available_from is not None:
-            now = max(now, _as_ha_local_naive(available_from))
+            planning_now = max(planning_now, _forecast_instant(available_from.isoformat()))
         battery_power_schedule = battery_power_schedule or {}
 
         # Convert target_time to naive local time for comparison
@@ -3911,56 +4017,23 @@ class ChargingPlanner:
         }
         solar_policy = await self._get_solar_surplus_config()
 
-        for i, price in enumerate(price_forecast):
-            try:
-                hour_dt = _parse_forecast_hour_local_naive(price.hour)
-                if hour_dt is None:
-                    continue
-            except Exception:
-                continue
-
-            # Skip if past departure time (compare naive local times)
-            if target_time_local and hour_dt >= target_time_local:
-                continue
-
-            # Skip if in the past
-            if hour_dt < now - timedelta(hours=1):
-                continue
-
-            # Bound each option by its real source interval.  EPEX prices are
-            # optimizer slots (normally five minutes), not hourly estimates.
-            hour_end = _forecast_interval_end(price_forecast, i, hour_dt)
-            if target_time_local and hour_end > target_time_local:
-                hour_end = target_time_local
-            interval_hours = max(
-                0.0,
-                (hour_end - hour_dt).total_seconds() / 3600,
-            )
-            usable_fraction = (
-                hour_end - max(hour_dt, now)
-            ).total_seconds() / 3600
-            usable_fraction = max(0.0, min(interval_hours, usable_fraction))
-            minimum_usable_fraction = 0.0 if price.period == "epex" else 0.1
-            if usable_fraction <= minimum_usable_fraction:
-                continue
+        intervals = self._planning_price_intervals(
+            price_forecast, reserved_ev_power_schedule, now=planning_now,
+            departure=target_time, minimum_hours=0.1,
+        )
+        for price in intervals:
+            start = _forecast_instant(price.hour)
+            hour_end = _forecast_instant(price.end_time)
+            hour_dt = _as_ha_local_naive(start)
+            usable_fraction = (hour_end - start).total_seconds() / 3600
 
             # Check for solar surplus at this hour
             surplus = surplus_by_hour.get(_forecast_hour_key(price.hour))
             solar_available = surplus.surplus_kw if surplus is not None else 0
-            display_start, display_end = _forecast_window_display_bounds(
-                price.hour,
-                hour_end,
-                start_dt=max(hour_dt, now),
-                preserve_offset=(
-                    hour_dt.replace(
-                        minute=0,
-                        second=0,
-                        microsecond=0,
-                    ).isoformat()
-                    in repeated_price_hours
-                ),
-            )
-            option_identity = _forecast_interval_identity(price)
+            hour_key = hour_dt.replace(minute=0, second=0, microsecond=0).isoformat()
+            preserve_offset = hour_key in repeated_price_hours
+            display_start, display_end = _price_window_times(start, hour_end, preserve_offset)
+            option_identity = (start, hour_end)
 
             # Solar surplus is free
             solar_hour = hour_dt.replace(minute=0, second=0, microsecond=0).isoformat()
@@ -3970,7 +4043,7 @@ class ChargingPlanner:
                 reserved_ev_power_schedule=reserved_ev_power_schedule,
                 minimum_charging_power_kw=minimum_charging_power_kw,
                 charging_power_step_kw=charging_power_step_kw,
-                allow_grid_import=False,
+                allow_grid_import=False, interval_start=start,
             )
             solar_allowed = solar_power > 0 and solar_surplus_price_allows_charging(
                 price.export_cents,
@@ -3979,8 +4052,8 @@ class ChargingPlanner:
             if solar_allowed:
                 charging_options.append({
                     "hour": display_start,
-                    "hour_dt": hour_dt,
-                    "bounded_start": max(hour_dt, now),
+                    "hour_dt": start,
+                    "bounded_start": start,
                     "bounded_end": hour_end,
                     "forecast_hour": price.hour,
                     "preserve_offset": (hour_dt.replace(minute=0, second=0, microsecond=0).isoformat() in repeated_price_hours),
@@ -4010,7 +4083,7 @@ class ChargingPlanner:
                 solar_surplus_kw=solar_available,
                 reserved_ev_power_schedule=reserved_ev_power_schedule,
                 minimum_charging_power_kw=minimum_charging_power_kw,
-                charging_power_step_kw=charging_power_step_kw,
+                charging_power_step_kw=charging_power_step_kw, interval_start=start,
             )
 
             # When grid is free (0c) or negative, use full charger power - don't reduce for solar
@@ -4025,7 +4098,7 @@ class ChargingPlanner:
 
             # Skip grid hours that fall inside a demand-charge peak window unless
             # the user has opted into grid charging during demand windows.
-            grid_blocked = all(blocked for _, _, blocked in self._demand_window_segments(max(hour_dt, now), hour_end))
+            grid_blocked = self._is_grid_charging_blocked_at(hour_dt)
             grid_source = f"grid_{price.period}"
             price_allowed = is_smart_schedule_grid_price_allowed(
                 source=grid_source,
@@ -4053,8 +4126,8 @@ class ChargingPlanner:
             ):  # At least 0.5kW from grid
                 charging_options.append({
                     "hour": display_start,
-                    "hour_dt": hour_dt,
-                    "bounded_start": max(hour_dt, now),
+                    "hour_dt": start,
+                    "bounded_start": start,
                     "bounded_end": hour_end,
                     "forecast_hour": price.hour,
                     "preserve_offset": (
@@ -4075,29 +4148,6 @@ class ChargingPlanner:
                     "confidence": 0.95,
                     "usable_fraction": usable_fraction,
                 })
-
-        # Split both sources identically so a grid segment and its competing
-        # solar segment cannot be allocated twice, while solar remains allowed
-        # throughout a demand peak.
-        split_options = []
-        for option in charging_options:
-            for segment_start, segment_end, blocked in self._demand_window_segments(
-                option["bounded_start"], option["bounded_end"]
-            ):
-                if blocked and option["source"].startswith("grid"):
-                    continue
-                segment = option.copy()
-                segment["identity"] = (option["identity"], segment_start, segment_end)
-                segment["hour_dt"] = segment_start
-                segment["bounded_start"] = segment_start
-                segment["bounded_end"] = segment_end
-                segment["usable_fraction"] = (segment_end - segment_start).total_seconds() / 3600
-                segment["hour"], segment["end_time"] = _forecast_window_display_bounds(
-                    option["forecast_hour"], segment_end, start_dt=segment_start,
-                    preserve_offset=option["preserve_offset"],
-                )
-                split_options.append(segment)
-        charging_options = split_options
 
         # Log available options
         if charging_options:
@@ -4199,15 +4249,12 @@ class ChargingPlanner:
             start_time = option["hour"]
             end_time = option["end_time"]
             if energy_this_hour + 1e-9 < option["power_kw"] * usable:
-                bounded_start = option.get("bounded_start", max(hour_dt, now))
+                bounded_start = option["bounded_start"]
                 bounded_end = bounded_start + timedelta(
                     hours=energy_this_hour / option["power_kw"]
                 )
-                start_time, end_time = _forecast_window_display_bounds(
-                    option.get("forecast_hour", option["hour"]),
-                    bounded_end,
-                    start_dt=bounded_start,
-                    preserve_offset=bool(option.get("preserve_offset", False)),
+                start_time, end_time = _price_window_times(
+                    bounded_start, bounded_end, option["preserve_offset"],
                 )
 
             windows.append(PlannedChargingWindow(
@@ -4341,8 +4388,9 @@ class ChargingPlanner:
         # Calculate minimum hours needed (0.85 efficiency: AC-DC losses, ramp-up, thermal)
         hours_needed = energy_needed_kwh / (charger_power_kw * 0.85)
         now = _ha_local_now_naive()
+        planning_now = _forecast_instant(now.isoformat())
         if available_from is not None:
-            now = max(now, _as_ha_local_naive(available_from))
+            planning_now = max(planning_now, _forecast_instant(available_from.isoformat()))
 
         # Convert target_time to naive local time for comparison
         # Price forecast hours are stored as naive local time strings
@@ -4352,7 +4400,7 @@ class ChargingPlanner:
 
         # Exact hours available until departure — no padding
         import math
-        hours_available = max(1, math.ceil((target_time_local - now).total_seconds() / 3600))
+        hours_available = max(1, math.ceil((_forecast_instant(target_time.isoformat()) - planning_now).total_seconds() / 3600))
 
         if hours_needed > hours_available:
             # Can't meet target even charging continuously
@@ -4378,9 +4426,12 @@ class ChargingPlanner:
         repeated_price_hours = _repeated_forecast_local_hours(
             [price.hour for price in price_forecast]
         )
+        intervals = self._planning_price_intervals(
+            price_forecast, reserved_ev_power_schedule, now=planning_now, departure=target_time,
+        )
         combined = [
             (surplus_by_hour.get(_forecast_hour_key(price.hour)), price)
-            for price in price_forecast
+            for price in intervals
         ]
         diagnostic_rows = [{'hour': price.hour, 'solar_reason': 'not_considered',
                             'grid_reason': 'not_considered', 'solar_selected': False,
@@ -4394,28 +4445,9 @@ class ChargingPlanner:
                 break
 
             row = diagnostic_by_hour.get(_forecast_hour_key(price.hour), {})
-            hour_dt = _parse_forecast_hour_local_naive(price.hour)
-            if hour_dt is None:
-                row['grid_reason'] = 'invalid_time'
-                continue
-
-            if target_time_local and hour_dt >= target_time_local:
-                row['grid_reason'] = 'outside_window'
-                continue  # Skip hours that start at or after deadline
-
-            # Bound this candidate by the planning instant and departure.
-            bounded_start = max(hour_dt, now)
-            bounded_end = hour_dt + timedelta(hours=1)
-            if target_time_local and bounded_end > target_time_local:
-                bounded_end = target_time_local
-            usable_hours = (
-                bounded_end - bounded_start
-            ).total_seconds() / 3600
-            usable_hours = max(0.0, min(1.0, usable_hours))
-            if usable_hours <= 0:
-                row['grid_reason'] = 'outside_window'
-                continue
-
+            segment_start = _forecast_instant(price.hour)
+            segment_end = _forecast_instant(price.end_time)
+            hour_dt = _as_ha_local_naive(segment_start)
             # Deadline demand may displace battery charging, but never another EV.
             hour_key = hour_dt.replace(minute=0, second=0, microsecond=0).isoformat()
             surplus_kw = surplus.surplus_kw if surplus is not None else 0.0
@@ -4423,6 +4455,7 @@ class ChargingPlanner:
                 'reserved_ev_power_schedule': reserved_ev_power_schedule,
                 'minimum_charging_power_kw': minimum_charging_power_kw,
                 'charging_power_step_kw': charging_power_step_kw,
+                'interval_start': segment_start,
             }
             window_power_kw = self._get_available_ev_power(
                 hour_key, charger_power_kw, {}, solar_surplus_kw=surplus_kw,
@@ -4447,61 +4480,47 @@ class ChargingPlanner:
                 row.update(grid_eligible=True, grid_reason='eligible',
                            grid_rank=rank)
 
-            segments = self._demand_window_segments(bounded_start, bounded_end)
-            for segment_start, segment_end, blocked in reversed(segments):
-                if energy_allocated >= energy_needed_kwh:
-                    break
-                if blocked and source != "solar_surplus":
-                    row['grid_reason'] = 'demand_window'
-                    continue
-                segment_hours = (segment_end - segment_start).total_seconds() / 3600
-                available_kwh = window_power_kw * segment_hours
-                remaining_kwh = energy_needed_kwh - energy_allocated
-                energy_this_hour = min(available_kwh, remaining_kwh)
-                if energy_this_hour <= 0:
-                    row['solar_reason' if source == 'solar_surplus' else 'grid_reason'] = 'insufficient_power'
-                    continue
+            if source != "solar_surplus" and self._is_grid_charging_blocked_at(hour_dt):
+                row['grid_reason'] = 'demand_window'
+                continue
+            segment_hours = (segment_end - segment_start).total_seconds() / 3600
+            available_kwh = window_power_kw * segment_hours
+            remaining_kwh = energy_needed_kwh - energy_allocated
+            energy_this_hour = min(available_kwh, remaining_kwh)
+            if energy_this_hour <= 0:
+                row['solar_reason' if source == 'solar_surplus' else 'grid_reason'] = 'insufficient_power'
+                continue
 
-                row['solar_selected' if source == 'solar_surplus' else 'grid_selected'] = True
+            row['solar_selected' if source == 'solar_surplus' else 'grid_selected'] = True
 
-                if energy_this_hour + 1e-9 < available_kwh:
-                    planned_start = segment_end - timedelta(
-                        hours=energy_this_hour / window_power_kw
-                    )
-                    planned_start = max(planned_start, segment_start)
-                else:
-                    planned_start = segment_start
-
-                display_start, display_end = _forecast_window_display_bounds(
-                    price.hour,
-                    segment_end,
-                    start_dt=planned_start,
-                    preserve_offset=(
-                        hour_dt.replace(
-                            minute=0,
-                            second=0,
-                            microsecond=0,
-                        ).isoformat()
-                        in repeated_price_hours
-                    ),
+            if energy_this_hour + 1e-9 < available_kwh:
+                planned_start = segment_end - timedelta(
+                    hours=energy_this_hour / window_power_kw
                 )
+                planned_start = max(planned_start, segment_start)
+            else:
+                planned_start = segment_start
 
-                windows.append(PlannedChargingWindow(
-                    start_time=display_start,
-                    end_time=display_end,
-                    source=source,
-                    estimated_power_kw=window_power_kw,
-                    estimated_energy_kwh=energy_this_hour,
-                    price_cents_kwh=cost,
-                    reason="target_deadline",
-                ))
+            display_start, display_end = _price_window_times(
+                planned_start, segment_end, hour_key in repeated_price_hours,
+            )
 
-                energy_allocated += energy_this_hour
-                if source == "solar_surplus":
-                    solar_energy += energy_this_hour
-                else:
-                    grid_energy += energy_this_hour
-                total_cost += energy_this_hour * cost
+            windows.append(PlannedChargingWindow(
+                start_time=display_start,
+                end_time=display_end,
+                source=source,
+                estimated_power_kw=window_power_kw,
+                estimated_energy_kwh=energy_this_hour,
+                price_cents_kwh=cost,
+                reason="target_deadline",
+            ))
+
+            energy_allocated += energy_this_hour
+            if source == "solar_surplus":
+                solar_energy += energy_this_hour
+            else:
+                grid_energy += energy_this_hour
+            total_cost += energy_this_hour * cost
 
         # Candidates are traversed backwards from the deadline. Reverse the
         # selected list rather than sorting ISO strings, which misorders the
@@ -7799,9 +7818,9 @@ class AutoScheduleExecutor:
     def _other_planned_ev_power_schedule(
         self,
         vehicle_id: str,
-    ) -> Dict[str, float]:
-        """Return hourly site capacity already reserved by other EV plans."""
-        reserved: Dict[str, float] = {}
+    ) -> _EVPowerReservations:
+        """Sum other cars' simultaneous reservations over their actual windows."""
+        events: dict[datetime, list[tuple[str, float, int]]] = {}
         from .shared_loadpoint import is_retired_shared_vehicle_id
         for other_id, other_state in self._state.items():
             if vehicle_ids_match(vehicle_id, other_id):
@@ -7824,26 +7843,35 @@ class AutoScheduleExecutor:
 
             for window in other_plan.windows:
                 try:
-                    start = datetime.fromisoformat(window.start_time)
-                    end = datetime.fromisoformat(window.end_time)
+                    start = _forecast_instant(window.start_time)
+                    end = _forecast_instant(window.end_time)
                     power_kw = float(window.estimated_power_kw)
                 except (TypeError, ValueError):
                     continue
                 if not math.isfinite(power_kw) or power_kw <= 0:
                     continue
-                if start.tzinfo is not None:
-                    start = _as_ha_local_naive(start)
-                if end.tzinfo is not None:
-                    end = _as_ha_local_naive(end)
                 if end <= start:
                     continue
+                events.setdefault(start, []).append((other_id, power_kw, 1))
+                events.setdefault(end, []).append((other_id, power_kw, -1))
 
-                hour = start.replace(minute=0, second=0, microsecond=0)
-                while hour < end:
-                    key = hour.isoformat()
-                    reserved[key] = reserved.get(key, 0.0) + power_kw
-                    hour += timedelta(hours=1)
-        return reserved
+        active: dict[str, Counter[float]] = {}
+        times = []
+        powers = []
+        for instant, changes in sorted(events.items()):
+            for other_id, power_kw, delta in changes:
+                counts = active.setdefault(other_id, Counter())
+                counts[power_kw] += delta
+                if counts[power_kw] == 0:
+                    del counts[power_kw]
+                if not counts:
+                    del active[other_id]
+            # Even overlapping legacy windows describe one physical car.
+            total = sum(max(counts) for counts in active.values())
+            if not powers or abs(total - powers[-1]) > 1e-9:
+                times.append(instant)
+                powers.append(total)
+        return _EVPowerReservations(tuple(times), tuple(powers))
 
     async def _regenerate_plan(
         self,

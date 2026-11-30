@@ -104,10 +104,6 @@ _ha_event.async_track_point_in_time = lambda *args, **kwargs: (lambda: None)
 # The fixture under test converts UTC -> a fixed local offset of +10h
 # (e.g. Australia/Sydney, AEST) to make the bug's rotation observable.
 LOCAL_OFFSET = timedelta(hours=10)
-_ha_dt.now = lambda *args, **kwargs: datetime.now(timezone.utc) + LOCAL_OFFSET
-_ha_dt.utcnow = lambda *args, **kwargs: datetime.now(timezone.utc)
-_ha_dt.as_local = lambda value: value + LOCAL_OFFSET
-_ha_dt.DEFAULT_TIME_ZONE = timezone(LOCAL_OFFSET)
 
 _ha_recorder.get_instance = lambda hass: getattr(hass, "_fake_recorder", None)
 _ha_recorder_history.get_significant_states = object()  # never actually called by the fake recorder
@@ -158,6 +154,7 @@ def _pin_local_offset_clock():
         now=lambda *args, **kwargs: datetime.now(timezone.utc) + LOCAL_OFFSET,
         utcnow=lambda *args, **kwargs: datetime.now(timezone.utc),
         as_local=lambda value: value + LOCAL_OFFSET,
+        DEFAULT_TIME_ZONE=timezone(LOCAL_OFFSET),
     ):
         yield
 

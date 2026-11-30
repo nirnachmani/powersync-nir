@@ -10859,3 +10859,99 @@ def test_solar_preferred_uses_free_grid_if_battery_leaves_no_ev_surplus(
         VIN, settings, state, source, force_max_rate=False
     )
     assert state.last_decision == "started"
+
+
+def test_forecast_hour_key_uses_site_hour_in_half_hour_timezone(monkeypatch):
+    zone = ZoneInfo("Australia/Adelaide")
+    monkeypatch.setattr(ev_planner.dt_util, "now", lambda: datetime(2026, 9, 17, tzinfo=zone))
+    assert ev_planner._forecast_hour_key("2026-09-17T10:00:00+09:30") == (
+        ev_planner._forecast_hour_key("2026-09-17T10:45:00+09:30")
+    )
+    assert ev_planner._forecast_hour_key("2026-09-17T10:00:00") == (
+        ev_planner._forecast_hour_key("2026-09-17T10:45:00+09:30")
+    )
+
+
+def test_price_interval_clips_by_instant_across_dst_fold(monkeypatch):
+    zone = ZoneInfo("America/New_York")
+    start = datetime(2026, 11, 1, 1, 40, tzinfo=zone, fold=0)
+    instant = start.astimezone(timezone.utc)
+    monkeypatch.setattr(ev_planner.dt_util, "now", lambda: start)
+    prices = [ev_planner.PriceForecast(start.isoformat(), 20, 0, "forecast",
+              (instant + timedelta(minutes=60)).astimezone(zone).isoformat())]
+    now = (instant + timedelta(minutes=10)).astimezone(zone)
+    departure = (instant + timedelta(minutes=40)).astimezone(zone)
+    assert ev_planner._bounded_price_interval(prices, 0, now, departure) == (
+        instant + timedelta(minutes=10), instant + timedelta(minutes=40))
+
+
+@pytest.mark.parametrize("month, day, minute", [(9, 17, 0), (11, 1, 40)])
+def test_price_intervals_split_at_reservations_and_dst(monkeypatch, month, day, minute):
+    zone = ZoneInfo("America/New_York")
+    start = datetime(2026, month, day, 1, minute, tzinfo=zone, fold=0).astimezone(timezone.utc)
+    monkeypatch.setattr(ev_planner.dt_util, "now", lambda: start.astimezone(zone))
+    planner = ev_planner.ChargingPlanner(_FakeHass(), _FakeConfigEntry(), grid_capacity_kw=6)
+    reservations = ev_planner._EVPowerReservations(
+        (start + timedelta(minutes=10), start + timedelta(minutes=30)), (3.0, 0.0)
+    )
+    end = start + timedelta(minutes=60)
+    prices = [ev_planner.PriceForecast(start.isoformat(), 20, 0, "forecast", end.isoformat())]
+    result = planner._planning_price_intervals(prices, reservations)
+    boundaries = {start, end, *reservations.times}
+    if month == 11:
+        boundaries.add(start + timedelta(minutes=20))  # local fall-back
+    ordered = sorted(boundaries)
+    assert [(datetime.fromisoformat(p.hour), datetime.fromisoformat(p.end_time)) for p in result] == list(zip(ordered, ordered[1:]))
+
+
+@pytest.mark.parametrize("strategy", ["cost_optimized", "solar_preferred", "time_critical", "solar_only"])
+@pytest.mark.parametrize("other_simultaneous_kw", [0.0, 2.0])
+@pytest.mark.parametrize("month, day, minute", [(9, 17, 0), (11, 1, 40)])
+def test_planning_shares_only_concurrent_ev_window_power(
+    monkeypatch, strategy, other_simultaneous_kw, month, day, minute,
+):
+    eastern = ZoneInfo("America/New_York")
+    start = datetime(2026, month, day, 1, minute, tzinfo=eastern, fold=0)
+    utc_start = start.astimezone(timezone.utc)
+    monkeypatch.setattr(ev_planner.dt_util, "now", lambda: start)
+    monkeypatch.setattr(ev_planner.dt_util, "as_local", lambda value: value.astimezone(eastern), raising=False)
+    planner = ev_planner.ChargingPlanner(_FakeHass(), _FakeConfigEntry(), grid_capacity_kw=6.0)
+    executor = ev_planner.AutoScheduleExecutor(planner.hass, planner.config_entry, planner)
+    def stamp(minutes):
+        return (utc_start + timedelta(minutes=minutes)).astimezone(eastern).isoformat()
+    def reserve(vehicle, windows):
+        executor._settings[vehicle] = SimpleNamespace(enabled=True)
+        selected = [SimpleNamespace(start_time=stamp(a), end_time=stamp(b), estimated_power_kw=power)
+                    for a, b, power in windows]
+        executor._state[vehicle] = SimpleNamespace(last_decision="charging", current_plan=SimpleNamespace(windows=selected))
+
+    # Equal adjacent 3 kW windows from one car, then a disjoint later window.
+    # A duplicate overlapping record for the same physical car also cannot add a second draw.
+    reserve("car-a", [(0, 15, 3), (15, 30, 3), (25, 31, 2), (45, 55, 3)])
+    if other_simultaneous_kw:
+        reserve("car-c", [(10, 20, other_simultaneous_kw)])
+    reservations = executor._other_planned_ev_power_schedule("car-b")
+    expected = [6.0 - (3 if minute < 30 or 45 <= minute < 55 else 2 if minute == 30 else 0)
+                - (other_simultaneous_kw if 10 <= minute < 20 else 0) for minute in range(60)]
+    # Reservation boundaries fall inside one tariff interval, including across DST.
+    prices = [ev_planner.PriceForecast(stamp(0), 20.0, 0.0, "forecast", stamp(60))]
+    surplus = [ev_planner.SurplusForecast(stamp(minute), 6, 0, 6, 1) for minute in (0, 20)]
+    plan = asyncio.run(getattr(planner, "_plan_" + strategy)(
+        vehicle_id="car-b", current_soc=20, target_soc=80,
+        target_time=datetime.fromisoformat(stamp(60)), energy_needed_kwh=10.0,
+        charger_power_kw=6.0, price_forecast=prices, minimum_charging_power_kw=1.0,
+        surplus_forecast=surplus if strategy == "solar_only" else [],
+        reserved_ev_power_schedule=reservations,
+    ))
+
+    def instant(value):
+        parsed = datetime.fromisoformat(value)
+        return (parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=eastern)).astimezone(timezone.utc)
+
+    draws = []
+    for minute in range(60):
+        at = utc_start + timedelta(minutes=minute, seconds=30)
+        draws.append(sum(w.estimated_power_kw for w in plan.windows
+                         if instant(w.start_time) <= at < instant(w.end_time)))
+    assert draws == pytest.approx(expected)
+    assert plan.estimated_grid_kwh + plan.estimated_solar_kwh == pytest.approx(sum(expected) / 60)

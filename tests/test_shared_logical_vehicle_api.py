@@ -6,6 +6,8 @@ import asyncio
 import importlib
 from types import SimpleNamespace
 
+import pytest
+
 from test_ev_vehicle_status import _Hass, _State, _power_sync_module
 
 
@@ -769,10 +771,11 @@ def test_parked_plan_cannot_reserve_capacity_for_selected_profile():
     reserved = planner.AutoScheduleExecutor._other_planned_ev_power_schedule(
         fake, "shared_ev_profile_a",
     )
-    assert reserved == {}
+    assert not reserved
     fake.config_entry = SimpleNamespace(data={}, options={})
     legacy = planner.AutoScheduleExecutor._other_planned_ev_power_schedule(fake, "other_ev")
-    assert legacy == {"2026-10-25T02:00:00": 7.2}
+    assert legacy.power_at(planner.datetime(2026, 10, 25, 2, 30)) == pytest.approx(7.2)
+    assert legacy.power_at(planner.datetime(2026, 10, 25, 3)) == 0
 
 
 def test_boost_request_requires_selected_logical_ev_before_any_actions(monkeypatch):
