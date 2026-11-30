@@ -1,5 +1,7 @@
 """Test resume admission separately from scheduler success and release completion."""
 import runpy
+import json
+import sys
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'scripts/private-fork/maintainer_catchup_monitor.py'
@@ -72,13 +74,13 @@ def test_only_live_evidenced_blocker_stops_retry():
 def test_locked_admission_rejects_snapshot_drift_without_creating_job(tmp_path, monkeypatch):
     p = tmp_path / 'profile'
     (p / 'state').mkdir(parents=True)
-    for path in (p / 'scripts/maintainer_progress.py', p / 'skills/powersync-private-updates/SKILL.md'):
+    for path in (p / 'scripts/maintainer_progress.py', p / 'scripts/maintainer_completion.py', p / 'skills/powersync-private-updates/SKILL.md'):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b'installed')
     remote_main = policy('remote_main')
     g = remote_main.__globals__
     digest = g['digest']
-    cfg = {'progress_sha256': digest(b'installed'), 'skill_sha256': digest(b'installed'),
+    cfg = {'progress_sha256': digest(b'installed'), 'completion_sha256': digest(b'installed'), 'skill_sha256': digest(b'installed'),
            'monitor_sha256': digest(SCRIPT.read_bytes()), 'name': 'test', 'version': 'v2.12.1895'}
     d = {'busy': False, 'restart_used': False, 'attempts': 0, 'progress_bucket': 1,
          'run': {'finished_at': 'now'}, 'head': SHA, 'report': {},
@@ -87,3 +89,40 @@ def test_locked_admission_rejects_snapshot_drift_without_creating_job(tmp_path, 
     monkeypatch.setitem(g, 'snapshot', lambda *_: ({**d, 'progress_bucket': 2}, {}, 'cycle-'))
     monkeypatch.setitem(g, 'git', lambda *_: (_ for _ in ()).throw(AssertionError('admission must stop before Git or cron')))
     assert remote_main(cfg, 'queue', g['signature'](d))['queued'] is False
+
+
+def test_partial_branch_push_is_not_a_completed_release(monkeypatch):
+    check = policy('latest_matches')
+    tag = 'v2.12.1895-nir.1'
+
+    def read(args, **_):
+        if args[:2] == ['gh', 'api']:
+            return json.dumps({'tag_name': tag, 'draft': False, 'prerelease': False})
+        if args[:2] == ['git', 'ls-remote']:
+            return (f'{SHA}\trefs/tags/{tag}\n{SHA}\trefs/heads/main\n'
+                    f'{TARGET}\trefs/heads/feature/shared-logical-evs\n')
+        raise AssertionError(args)
+
+    monkeypatch.setattr(check.__globals__['subprocess'], 'check_output', read)
+    assert not check(tag, SHA)
+
+
+def test_failed_release_readback_only_notifies_on_first_stall(tmp_path, monkeypatch, capsys):
+    main = policy('main')
+    g = main.__globals__
+    (tmp_path / '.hermes/cron').mkdir(parents=True)
+    config = tmp_path / 'probe.json'
+    config.write_text(json.dumps({'name': 'probe', 'version': 'v2.12.1895'}))
+    data = {'attempts': 2, 'head': SHA, 'ledger': {'remaining': 0},
+            'report': {'release_tag': 'v2.12.1895-nir.1'}}
+    monkeypatch.setitem(g, 'HOME', tmp_path)
+    monkeypatch.setitem(g, 'decide', lambda *_: 'verify_release')
+    monkeypatch.setitem(g, 'remote', lambda *_: data)
+    monkeypatch.setitem(g, 'latest_matches', lambda *_: False)
+    monkeypatch.setattr(sys, 'argv', ['probe', '--config', str(config)])
+    main()
+    assert 'stalled' in capsys.readouterr().out
+    main()
+    assert capsys.readouterr().out == ''
+    log = tmp_path / '.hermes/cron/probe.jsonl'
+    assert [json.loads(line)['action'] for line in log.read_text().splitlines()] == ['stalled', 'stalled']

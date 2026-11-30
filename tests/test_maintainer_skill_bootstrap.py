@@ -59,7 +59,7 @@ def test_installer_copies_skill_only_to_explicit_maintainer_profile(tmp_path):
     installed_skill = maintainer_profile / "skills/powersync-private-updates/SKILL.md"
     assert completed.returncode == 0, completed.stderr
     assert installed_skill.read_text(encoding="utf-8") == SOURCE_SKILL.read_text(encoding="utf-8")
-    for helper in ("maintainer_progress.py", "maintainer_catchup_monitor.py"):
+    for helper in ("maintainer_progress.py", "maintainer_catchup_monitor.py", "maintainer_completion.py"):
         assert (maintainer_profile / "scripts" / helper).read_bytes() == (INSTALLER.parent / helper).read_bytes()
     assert not (maintainer_profile / "cron").exists()
 
