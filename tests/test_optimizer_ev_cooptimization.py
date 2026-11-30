@@ -1694,7 +1694,7 @@ def build_ev_charge_plan():
         shared_loadpoint,
         "canonical_shared_loadpoint_id",
         lambda _entry, vehicle_id, _charger_type=None: (
-            "generic_ev"
+            holder.get("physical", "generic_ev")
             if vehicle_id in ("shared_ev_profile_a", "shared_ev_profile_b")
             else None
         ),
@@ -1804,6 +1804,54 @@ def test_a_stored_departure_time_still_reaches_the_solver(
     assert plan.energy_needed_kwh == pytest.approx(13.75)
     assert max(plan.max_power_kw) == pytest.approx(11.04, abs=0.01)
     assert warnings == []
+
+
+@pytest.mark.parametrize('physical', ['generic_ev', 'sigenergy_charger'])
+def test_shared_resolved_evse_limits_reach_optimizer_and_overlay(
+    build_ev_charge_plan, physical,
+):
+    import ast
+
+    method, holder, warnings = build_ev_charge_plan
+    holder['physical'] = physical
+    holder['selected_profile'] = 'shared_ev_profile_a'
+    executor = _ev_executor(None)
+    holder['executor'] = executor
+    settings = executor._settings.pop('veh-1')
+    settings.max_charge_amps = 32
+    settings.phases = 3  # stale configured phases: physical EVSE resolved one
+    settings.voltage = 230
+    executor._settings['shared_ev_profile_a'] = settings
+    state = executor._state.pop('veh-1')
+    executor._state['shared_ev_profile_a'] = state
+    executor._sync_charger_params_from_vehicle_configs = lambda *_: None
+    plan = state.current_plan
+    plan.charging_power_step_kw = .23
+    plan.charger_power_kw = 3.68  # physical cap below configured 32 A
+    plan.windows = [types.SimpleNamespace(
+        start_time=_NOW.isoformat(), end_time=(_NOW + timedelta(hours=2)).isoformat(),
+        source='grid_cheap', estimated_power_kw=20., price_cents_kwh=10.,
+    )]
+    timestamps = _solve_timestamps()
+    coordinator = types.SimpleNamespace(config_entry=_ENTRY, hass=types.SimpleNamespace(),
+        _ev_integration_enabled=True, _config=types.SimpleNamespace(interval_minutes=30),
+        _price_timestamps=lambda n: timestamps[:n])
+    plans = method(coordinator, timestamps)
+    assert warnings == []
+    assert len(plans) == 1
+    assert max(plans[0].max_power_kw) == pytest.approx(3.68)
+    assert plans[0].min_power_kw == pytest.approx(1.38)
+
+    source = (COMPONENT_ROOT / 'optimization' / 'coordinator.py').read_text()
+    node = next(n for n in ast.walk(ast.parse(source))
+                if isinstance(n, ast.FunctionDef) and n.name == '_get_ev_planned_load_components')
+    wrapped = 'def _outer():\n' + '\n'.join('    ' + line for line in
+        ast.get_source_segment(source, node).splitlines()) + '\n    return _get_ev_planned_load_components\n'
+    namespace = method.__globals__
+    namespace['datetime'] = datetime
+    exec(compile(wrapped, '<overlay-probe>', 'exec'), namespace)
+    overlay = namespace['_outer']()(coordinator, 4)
+    assert overlay['shared_ev_profile_a'] == pytest.approx([3680.] * 4)
 
 
 def test_a_naive_deadline_bounds_the_window_like_an_aware_one(

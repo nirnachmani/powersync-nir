@@ -10001,7 +10001,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             from ..const import DOMAIN
             from ..solar_surplus_config import get_stored_solar_surplus_config
-            from .ev_load_plan import ev_plan_from_demand
+            from .ev_load_plan import ev_plan_from_demand, smart_schedule_charger_limits_kw
             from .price_level_projection import CHARGING_EFFICIENCY, FULL_EV_SOC
 
             executor = get_auto_schedule_executor()
@@ -10110,11 +10110,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if deadline is not None and deadline <= now:
                     continue
 
-                charger_power_kw = (
-                    float(getattr(settings, "max_charge_amps", 0) or 0)
-                    * float(getattr(settings, "voltage", 240) or 240)
-                    * int(getattr(settings, "phases", 1) or 1)
-                    / 1000.0
+                charger_power_kw, min_power_kw = smart_schedule_charger_limits_kw(
+                    settings, charging_plan
                 )
 
                 # ChargingPlan.energy_needed_kwh is already AC-side energy:
@@ -10576,12 +10573,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         horizon_end=horizon_end,
                         decision_time=now,
                         charge_efficiency=charge_efficiency,
-                        min_power_kw=(
-                            float(getattr(settings, "min_charge_amps", 0) or 0)
-                            * float(getattr(settings, "voltage", 240) or 240)
-                            * int(getattr(settings, "phases", 1) or 1)
-                            / 1000.0
-                        ),
+                        min_power_kw=min_power_kw,
                         max_power_by_slot_kw=power_by_slot,
                         allow_grid=allow_grid,
                         allow_solar=allow_solar,
@@ -19457,6 +19449,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             get_auto_schedule_executor,
             is_smart_schedule_grid_price_allowed,
         )
+        from .ev_load_plan import smart_schedule_charger_limits_kw
 
         executor = get_auto_schedule_executor()
         if not executor:
@@ -19483,7 +19476,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         for vehicle_id, state in states.items():
             if binding and vehicle_id in (PROFILE_A_ID, PROFILE_B_ID, physical) and vehicle_id != selected:
                 continue
-            configured_power_w = None
+            plan = ((getattr(self, "_historical_ev_plans", {}) or {}).get(vehicle_id)
+                    if getattr(self, "_use_historical_ev_data", False) else None) or state.current_plan
+            if not plan or not plan.windows:
+                continue
             try:
                 settings = getattr(executor, "_settings", {}).get(vehicle_id)
                 if settings is None or not bool(getattr(settings, "enabled", False)):
@@ -19492,19 +19488,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     vehicle_id,
                     settings,
                 )
-                configured_power_w = (
-                    float(settings.max_charge_amps)
-                    * float(settings.voltage)
-                    * float(settings.phases)
-                )
+                max_power_kw, _ = smart_schedule_charger_limits_kw(settings, plan)
+                configured_power_w = max_power_kw * 1000
+                if configured_power_w <= 0:
+                    continue
             except Exception:
                 # Fail closed: a plan with missing or invalid settings must not
                 # become household demand in the battery optimiser.
-                continue
-
-            plan = ((getattr(self, "_historical_ev_plans", {}) or {}).get(vehicle_id)
-                    if getattr(self, "_use_historical_ev_data", False) else None) or state.current_plan
-            if not plan or not plan.windows:
                 continue
 
             vehicle_load = ev_load_by_vehicle.setdefault(

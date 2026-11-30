@@ -28,6 +28,21 @@ from typing import Iterable, Mapping, Sequence
 EV_SHORTFALL_PENALTY_PER_KWH = 100.0
 
 
+def smart_schedule_charger_limits_kw(settings, plan) -> tuple[float, float]:
+    """Return charger limits using the resolved physical EVSE phase count."""
+    step_kw = getattr(plan, "charging_power_step_kw", None)
+    if step_kw is None:
+        step_kw = (
+            float(getattr(settings, "voltage", 240) or 240)
+            * int(getattr(settings, "phases", 1) or 1) / 1000.0
+        )
+    configured_kw = float(getattr(settings, "max_charge_amps", 0) or 0) * step_kw
+    physical_kw = getattr(plan, "charger_power_kw", None)
+    maximum_kw = min(configured_kw, physical_kw) if physical_kw is not None else configured_kw
+    minimum_kw = float(getattr(settings, "min_charge_amps", 0) or 0) * step_kw
+    return maximum_kw, minimum_kw
+
+
 @dataclass(frozen=True)
 class EVOpportunisticValue:
     """Per-car value in cents per metered AC kWh, indexed by stored SoC."""

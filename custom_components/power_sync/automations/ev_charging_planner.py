@@ -772,6 +772,7 @@ class ChargingPlan:
     # Planning inputs; never serialized to the app or used as live authority.
     available_from: Optional[datetime] = field(default=None, init=False)
     charger_power_kw: Optional[float] = field(default=None, init=False)
+    charging_power_step_kw: Optional[float] = field(default=None, init=False)
 
     def to_dict(self) -> dict:
         """Convert to dictionary for API response."""
@@ -3337,6 +3338,7 @@ class ChargingPlanner:
         plan.max_grid_price_cents = max_grid_price_cents
         plan.available_from = available_from
         plan.charger_power_kw = charger_power_kw
+        plan.charging_power_step_kw = charging_power_step_kw
         try:
             observer = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id, {}).get('decision_diagnostics')
             if observer is not None:
