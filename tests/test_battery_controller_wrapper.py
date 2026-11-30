@@ -101,6 +101,38 @@ class _FailingServices(_Services):
         raise RuntimeError("SolarEdge command was not confirmed")
 
 
+def test_sigenergy_refusal_retains_only_safe_recent_status(monkeypatch):
+    module, restore = _load_controller_module()
+    try:
+        monotonic = [100.0]
+        monkeypatch.setattr(module, "time", SimpleNamespace(
+            time=lambda: 1_700_000_000.0, monotonic=lambda: monotonic[0],
+        ))
+
+        class Refused(_Services):
+            async def async_call(self, *_args, **_kwargs):
+                raise RuntimeError("Sigenergy force discharge hardware refresh was not confirmed: PRIVATE_DETAIL")
+
+        controller = module.BatteryControllerWrapper(SimpleNamespace(services=Refused()), "sigenergy")
+        assert asyncio.run(controller.force_discharge(30, 5000)) is False
+        failure = controller.recent_command_failure()
+        assert failure == {"command": "force_discharge", "reason": "command_failed", "at": 1_700_000_000.0}
+        failure["reason"] = "mutated"
+        assert controller.recent_command_failure()["reason"] == "command_failed"
+        monotonic[0] += 901
+        assert controller.recent_command_failure() is None
+        assert asyncio.run(controller.force_charge(30, 2500)) is False
+        assert controller.recent_command_failure()["command"] == "force_charge"
+        controller.hass.services = _Services()
+        assert asyncio.run(controller.force_discharge(30, 2500)) is True
+        assert controller.recent_command_failure()["command"] == "force_charge"
+        assert asyncio.run(controller.force_charge(30, 2500)) is True
+        assert controller.recent_command_failure() is None
+        assert controller.hass.services.return_response_requests == [False, False]
+    finally:
+        restore()
+
+
 def test_tesla_force_charge_uses_native_service_response():
     module, restore = _load_controller_module()
     try:

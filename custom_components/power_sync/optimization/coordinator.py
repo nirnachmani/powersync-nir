@@ -9422,6 +9422,39 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
         return max(1.0, (next_boundary - now).total_seconds())
 
+    def _planned_command_failure(
+        self, action: Any, effective: str,
+    ) -> dict[str, Any] | None:
+        """Project a matching service refusal, not plan intent or other errors."""
+        commands = {
+            "charge": "force_charge", "export": "force_discharge",
+            "discharge": "force_discharge",
+        }
+        command = commands.get(action.action)
+        battery = getattr(getattr(self, "_executor", None), "battery_controller", None)
+        read = getattr(battery, "recent_command_failure", None)
+        if not command or commands.get(effective) == command or not callable(read):
+            return None
+        failure = read()
+        if not isinstance(failure, dict) or failure.get("command") != command:
+            return None
+        at = failure.get("at")
+        if (
+            not isinstance(at, (int, float))
+            or not action.timestamp.timestamp() <= at <= dt_util.now().timestamp()
+        ):
+            return None
+        network_block = failure.get("reason") == "network_envelope"
+        return {
+            "command": command,
+            "reason": "network_envelope" if network_block else "command_failed",
+            "message": (
+                "Blocked by the network export limit." if network_block
+                else "Battery command was not confirmed."
+            ),
+            "at": datetime.fromtimestamp(at, timezone.utc).isoformat(),
+        }
+
     def _get_current_action(self) -> Any | None:
         """Get the current scheduled action based on time."""
         if not self._current_schedule or not self._current_schedule.actions:
@@ -22967,6 +23000,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "planned_current_power_w": planned_current_power_w,
             "effective_current_action": effective_current_action,
             "effective_current_action_detail": effective_current_action_detail,
+            "command_failure": (
+                self._planned_command_failure(ca, effective_current_action)
+                if ca is not None and self._enabled and not monitoring_mode
+                and optimization_status not in ("stale", "degraded")
+                and not (force_state.get("active") and force_state.get("source") != "optimizer")
+                else None
+            ),
             "actual_battery_power_w": actual_battery_power_w,
             "current_action_end_time": current_action_end_time,
             "next_action": next_action,

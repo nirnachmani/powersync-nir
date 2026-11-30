@@ -21,6 +21,7 @@ from ..const import TESLA_LOCAL_CONTROL_MAX_AGE_SECONDS
 _LOGGER = logging.getLogger(__name__)
 
 TESLA_SITE_INFO_MAX_AGE_SECONDS = 900
+_COMMAND_FAILURE_MAX_AGE_SECONDS = 900
 
 
 class ReserveTrust(enum.Enum):
@@ -86,6 +87,30 @@ class BatteryControllerWrapper:
         """
         self.hass = hass
         self.battery_system = battery_system
+        self._command_failure: tuple[str, str, float, float] | None = None
+
+    def _record_force_result(self, command: str, error: Exception | None = None) -> None:
+        if error is None:
+            if self._command_failure and self._command_failure[0] == command:
+                self._command_failure = None
+            return
+        # Store only stable codes, never an exception or its potentially
+        # sensitive device information.
+        reason = (
+            "network_envelope"
+            if str(error) == "Optimizer force discharge blocked by network envelope"
+            else "command_failed"
+        )
+        self._command_failure = command, reason, time.time(), time.monotonic()
+
+    def recent_command_failure(self) -> dict[str, Any] | None:
+        failure = self._command_failure
+        if failure is None:
+            return None
+        command, reason, at, recorded = failure
+        if not 0 <= time.monotonic() - recorded <= _COMMAND_FAILURE_MAX_AGE_SECONDS:
+            return None
+        return {"command": command, "reason": reason, "at": at}
 
     async def force_charge(self, duration_minutes: int = 60, power_w: float = 5000, _extend_hardware: bool = False) -> bool:
         """
@@ -129,10 +154,13 @@ class BatteryControllerWrapper:
                     service_data,
                     blocking=True,
                 )
+                self._record_force_result("force_charge")
             return True
 
         except Exception as e:
             _LOGGER.error(f"Force charge failed: {e}", exc_info=True)
+            if self.battery_system != "tesla":
+                self._record_force_result("force_charge", e)
             return False
 
     async def force_discharge(
@@ -192,10 +220,13 @@ class BatteryControllerWrapper:
                     blocking=True,
                     return_response=False,
                 )
+                self._record_force_result("force_discharge")
             return True
 
         except Exception as e:
             _LOGGER.error(f"Force discharge failed: {e}", exc_info=True)
+            if self.battery_system != "tesla":
+                self._record_force_result("force_discharge", e)
             return False
 
     async def restore_normal(self, *, force_restore: bool = False) -> bool:

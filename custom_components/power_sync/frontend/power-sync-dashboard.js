@@ -2643,7 +2643,9 @@ class PsPlanCard extends PsCardBase {
   _signature() {
     const data = psApiPeek('power_sync/optimization');
     const mode = psState(this._hass, this.ents.mode);
-    return `${data?.last_optimization || ''}|${data?.monitoring_mode}|${data?.enabled}|${data?.current_action || ''}|${data?.effective_current_action || ''}|${psBatteryEfficiencySummary(data?.battery_efficiency_learning)}|${this._histAt}|${psState(this._hass, this.ents.soc)?.state}|${mode?.state}|${mode?.attributes?.command_status}|${mode?.attributes?.remaining_minutes}|${mode?.attributes?.control_source}`;
+    const failure = data?.command_failure;
+    const live = ['optimizer', 'monitoring', 'profitMax', 'costNeutral'].map(key => psSwitchOn(this._hass, this.ents[key])).join('|');
+    return `${live}|${data?.last_optimization || ''}|${data?.monitoring_mode}|${data?.enabled}|${data?.current_action || ''}|${data?.effective_current_action || ''}|${failure?.command}:${failure?.reason}|${psBatteryEfficiencySummary(data?.battery_efficiency_learning)}|${this._histAt}|${psState(this._hass, this.ents.soc)?.state}|${mode?.state}|${mode?.attributes?.command_status}|${mode?.attributes?.remaining_minutes}|${mode?.attributes?.control_source}`;
   }
 
   _loadHistory() {
@@ -2755,9 +2757,14 @@ class PsPlanCard extends PsCardBase {
       : curKey ? `${curKey === 'self' ? 'Self-consumption' : PS_ACT[curKey][0]}${nowRunEnd ? ` until ${psWhen(hass, nowRunEnd)}` : ''}` : '';
     const floor = psPercent(data.reserve_visibility?.active_software_floor_percent);
     const actChip = key => (key === 'charge' ? 'gr' : key === 'export' ? 'rd' : key === 'self' ? 'pu' : '');
+    const refusal = !monitoring && enabled ? data.command_failure : null;
+    const refusalLabel = refusal?.command === 'force_discharge' ? 'Export blocked'
+      : refusal?.command === 'force_charge' ? 'Charge blocked' : '';
+    const refusalText = refusal?.reason === 'network_envelope' ? 'Network export limit' : 'Command not confirmed';
     const chips = [
       `<span class="chip ${monitoring ? 'cy' : enabled ? 'gr' : ''}"><span>Optimiser</span><b>${monitoring ? 'Monitoring only' : enabled ? psEsc(psOptimizerGoal(hass, en, data).title) : 'Off'}</b></span>`,
       controlText ? `<span class="chip ${control ? 'am' : actChip(curKey)}"><span>${monitoring && !control ? 'Planned now' : 'Current control'}</span><b>${psEsc(controlText)}</b></span>` : '',
+      refusalLabel ? `<span class="chip am"><span>${refusalLabel}</span><b>${refusalText}</b></span>` : '',
       nextChange ? `<span class="chip ${actChip(nextChange.key)}"><span>${monitoring ? 'Next planned' : 'Next control'}</span><b>${psEsc(PS_ACT[nextChange.key][0])} ${psEsc(psWhen(hass, nextChange.t))}</b></span>` : '',
       data.last_optimization ? `<span class="chip"><span>Optimized</span><b class="num">${psEsc(psTime(hass, data.last_optimization))}</b></span>` : '',
       Number.isFinite(floor) && floor > 0 ? `<span class="chip"><span>Export floor</span><b class="num">${Math.round(floor)}%</b></span>` : '',

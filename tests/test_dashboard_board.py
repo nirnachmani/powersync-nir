@@ -1421,16 +1421,22 @@ def test_plan_labels_monitoring_as_planned_on_native_and_classic_cards():
   card.querySelector = () => ({ addEventListener() {} });
   card._render();
   const monitor = card.innerHTML;
+  const initialSignature = card._signature();
   state.state = 'off';
+  const changedSignature = card._signature();
   data.monitoring_mode = true;
+  data.command_failure = {command: 'force_discharge', reason: 'network_envelope', message: 'PRIVATE_DETAIL'};
   card._render();
-  console.log(JSON.stringify({monitor, active: card.innerHTML}));
+  console.log(JSON.stringify({monitor, active: card.innerHTML, rerenders: initialSignature !== changedSignature}));
 """)
     assert "<span>Optimiser</span><b>Monitoring only</b>" in native["monitor"]
     assert "<span>Planned now</span><b>Export" in native["monitor"]
     assert "<span>Next planned</span>" in native["monitor"]
     assert "<span>Current control</span>" not in native["monitor"]
     assert "<span>Current control</span><b>Charge" in native["active"]
+    assert native["rerenders"]
+    assert "<span>Export blocked</span><b>Network export limit</b>" in native["active"]
+    assert "PRIVATE_DETAIL" not in native["active"]
 
     classic = _run(
         "const fs = require('node:fs'); const vm = require('node:vm');"

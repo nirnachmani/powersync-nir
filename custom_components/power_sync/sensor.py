@@ -1465,6 +1465,7 @@ OPTIMIZER_ACTION_SENSORS: tuple[PowerSyncSensorEntityDescription, ...] = (
             "planned_power_w": data.get("planned_current_power_w"),
             "effective_action": data.get("effective_current_action"),
             "effective_action_detail": data.get("effective_current_action_detail"),
+            "command_failure": data.get("command_failure"),
             "actual_battery_power_w": data.get("actual_battery_power_w"),
             "status": data.get("status"),
             "until": data.get("current_action_end_time"),

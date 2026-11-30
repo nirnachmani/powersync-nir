@@ -444,3 +444,31 @@ def test_api_includes_filtered_decision_and_preserves_accepted_current_action(op
     coordinator._entry.options["monitoring_mode"] = False
     coordinator._last_update_time = NOW - timedelta(minutes=16)
     assert coordinator.get_api_data()["export_reserve_decision"] is None
+
+
+def test_status_exposes_refusal_only_for_current_unapplied_command(opt_module, clock):
+    coordinator, battery, actions, _ = _controller(opt_module, slots=2)
+    _prepare_api(opt_module, coordinator)
+    coordinator.battery_system = "sigenergy"
+    coordinator._last_executed_action = "self_consumption"
+    coordinator._is_in_demand_window_at = lambda _: False
+    failure = {"command": "force_discharge", "reason": "command_failed", "at": NOW.timestamp()}
+    setattr(battery, "recent_command_failure", lambda: {**failure, "message": "PRIVATE_DETAIL"})
+
+    status = coordinator.get_api_data()
+    assert status["planned_current_action"] == "export"
+    assert status["effective_current_action"] == "self_consumption"
+    assert status["command_failure"] == {
+        "command": "force_discharge", "reason": "command_failed",
+        "message": "Battery command was not confirmed.", "at": NOW.isoformat(),
+    }
+    coordinator._entry.options["monitoring_mode"] = True
+    assert coordinator.get_api_data()["command_failure"] is None
+    coordinator._entry.options["monitoring_mode"] = False
+    failure["command"] = "force_charge"
+    assert coordinator.get_api_data()["command_failure"] is None
+    failure["command"] = "force_discharge"
+    coordinator._set_optimizer_force_state("discharge", 5, 5000)
+    assert coordinator.get_api_data()["command_failure"] is None
+    clock.now += timedelta(minutes=5)
+    assert coordinator.get_api_data()["command_failure"] is None

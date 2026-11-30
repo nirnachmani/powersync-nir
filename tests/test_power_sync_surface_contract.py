@@ -327,6 +327,31 @@ def _custom_tariff_cost_diff_is_allowlisted(actual: str) -> bool:
     return hashlib.sha256(diff.encode("utf-8")).hexdigest() == _CUSTOM_TARIFF_COST_DELTA
 
 
+# Upstream f58764d2: project sanitized, current-slot service refusals only.
+_COMMAND_FAILURE_BASE = "70ec49c03f8a42fa6d0d6468b6860c1215be6484"
+_COMMAND_FAILURE_DELTA = "26ba620471873c48db087daeb440e348f98730dbabc59e8a1fbb458d5e6078ec"
+
+
+def _command_failure_diff_is_allowlisted(actual: str) -> bool:
+    previous = _git_show(_COMMAND_FAILURE_BASE, COORDINATOR)
+    diff = "\n".join(difflib.unified_diff(
+        previous.splitlines(), actual.splitlines(), fromfile="pre_command_failure",
+        tofile="command_failure", lineterm="",
+    ))
+    return hashlib.sha256(diff.encode("utf-8")).hexdigest() == _COMMAND_FAILURE_DELTA
+
+
+_BATTERY_FAILURE_DELTA = "3ea2754648dde148af536591e385eaf66b6d61ab9248d41c4388a63178096df4"
+
+
+def _battery_failure_diff_is_allowlisted(actual: str, expected: str) -> bool:
+    diff = "\n".join(difflib.unified_diff(
+        expected.splitlines(), actual.splitlines(), fromfile="pre_battery_failure",
+        tofile="battery_failure", lineterm="",
+    ))
+    return hashlib.sha256(diff.encode("utf-8")).hexdigest() == _BATTERY_FAILURE_DELTA
+
+
 # Upstream 2489da3e: count only tariff-day credit in the below-reserve screen.
 _RESERVE_CREDIT_BASE = "8011af946aede43211ab47a8fc84cbbc2b7e6092"
 _RESERVE_CREDIT_DELTA = "ef0525877b1ba57dda5502d07685f0cd81bf3a667f1f7c3a124e844b06267fcf"
@@ -1331,7 +1356,8 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
             assert _optional_replan_recovery_diff_is_allowlisted(
                 _git_show(_CUSTOM_TARIFF_COST_BASE, COORDINATOR), COORDINATOR,
             )
-            assert _custom_tariff_cost_diff_is_allowlisted(actual)
+            assert _custom_tariff_cost_diff_is_allowlisted(_git_show(_COMMAND_FAILURE_BASE, COORDINATOR))
+            assert _command_failure_diff_is_allowlisted(actual)
         elif relative_path == BATTERY_OPTIMIZER:
             # Preserve proof that e3c17217 itself contains only the earlier,
             # reviewed solar-refill and reachable-deadline changes before
@@ -1444,6 +1470,8 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
         elif relative_path == OPTIMIZATION / "executor.py":
             assert _git_show(_SHUTDOWN_BASE, relative_path) == expected
             assert _shutdown_diff_is_allowlisted(actual, relative_path)
+        elif relative_path == OPTIMIZATION / "battery_controller.py":
+            assert _battery_failure_diff_is_allowlisted(actual, expected)
         else:
             assert actual == expected
 
@@ -1623,7 +1651,7 @@ def test_optional_replan_recovery_rejects_unreviewed_executability_changes():
         if path == BATTERY_OPTIMIZER:
             continuity = _premium_refill_diff_is_allowlisted
         else:
-            continuity = _custom_tariff_cost_diff_is_allowlisted
+            continuity = _command_failure_diff_is_allowlisted
         assert continuity(source)
         assert source.count(old) == 1
         assert not continuity(source.replace(old, new, 1))
@@ -1668,11 +1696,35 @@ def test_premium_refill_allowlist_rejects_uncredited_or_future_refill():
 
 
 def test_custom_tariff_cost_allowlist_rejects_first_rate_mutation():
-    source = (ROOT / COORDINATOR).read_text(encoding="utf-8")
+    source = _git_show(_COMMAND_FAILURE_BASE, COORDINATOR)
     assert _custom_tariff_cost_diff_is_allowlisted(source)
     old = "self._current_import_price_for_action(settlement_import, now)"
     assert source.count(old) == 1
     assert not _custom_tariff_cost_diff_is_allowlisted(source.replace(old, "settlement_import[0]", 1))
+
+
+def test_command_failure_allowlist_rejects_raw_error_and_out_of_slot_failure():
+    source = (ROOT / COORDINATOR).read_text(encoding="utf-8")
+    assert _command_failure_diff_is_allowlisted(source)
+    for old, new in (
+        ('else "Battery command was not confirmed."', 'else failure.get("message")'),
+        ("action.timestamp.timestamp() <= at <= dt_util.now().timestamp()", "True"),
+    ):
+        assert source.count(old) == 1
+        assert not _command_failure_diff_is_allowlisted(source.replace(old, new, 1))
+
+
+def test_battery_failure_allowlist_rejects_acceptance_and_raw_error_mutations():
+    path = OPTIMIZATION / "battery_controller.py"
+    source, expected = (ROOT / path).read_text(encoding="utf-8"), _git_show(BASELINE_COMMIT, path)
+    assert _battery_failure_diff_is_allowlisted(source, expected)
+    for old, new in (
+        ('self._record_force_result("force_charge", e)\n            return False',
+         'self._record_force_result("force_charge", e)\n            return True'),
+        ("command, reason, time.time(), time.monotonic()", "command, str(error), time.time(), time.monotonic()"),
+    ):
+        assert source.count(old) == 1
+        assert not _battery_failure_diff_is_allowlisted(source.replace(old, new, 1), expected)
 
 
 def test_solar_hold_recovery_allowlist_rejects_ownership_mutation():
