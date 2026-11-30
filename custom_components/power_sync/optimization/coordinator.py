@@ -19740,7 +19740,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if executor is None or n_intervals <= 0:
             return PriceLevelProjection.empty(max(0, n_intervals))
         settings = executor._get_settings()
-        if not settings.get("enabled", False):
+        entry = getattr(self, "config_entry", None)
+        entry_data = getattr(self, "hass", None)
+        entry_data = (entry_data.data.get(DOMAIN, {}).get(entry.entry_id, {})
+                      if entry is not None and entry_data is not None else {})
+        solar_enabled = bool(get_stored_solar_surplus_config(entry_data).get("enabled", False))
+        if not settings.get("enabled", False) and not solar_enabled:
             return PriceLevelProjection.empty(n_intervals)
         display_prices = list(
             getattr(self, "_last_display_import_prices", None) or []

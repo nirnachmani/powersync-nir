@@ -1348,6 +1348,7 @@ def test_predeparture_opportunity_is_selected_without_smart_deadline_pressure(
     merge = _extract_coordinator_method('_merge_shared_opportunity')
     adopt = _extract_coordinator_method('_adopt_solved_ev_series')
     monkeypatch.setitem(build.__globals__, 'build_price_level_projection', projection_module.build_price_level_projection)
+    monkeypatch.setitem(build.__globals__, 'PriceLevelProjection', projection_module.PriceLevelProjection)
     now = datetime(2026, 8, 21, tzinfo=timezone.utc)
     monkeypatch.setattr(_ha_dt, 'now', lambda: now)
     timestamps = [now + timedelta(hours=i) for i in range(4)]
