@@ -1309,8 +1309,8 @@ def test_solar_preferred_excludes_past_and_post_deadline_windows(monkeypatch):
         "2026-07-17T11:00:00",
         "2026-07-17T13:00:00",
     ]
-    assert plan.estimated_solar_kwh == pytest.approx(7.36)
-    assert plan.estimated_grid_kwh == pytest.approx(0.64)
+    assert plan.estimated_solar_kwh == pytest.approx(3.0)
+    assert plan.estimated_grid_kwh == pytest.approx(5.0)
     assert plan.can_meet_target is True
 
 
@@ -1425,6 +1425,27 @@ def test_time_critical_reserved_solar_uses_only_permitted_grid(monkeypatch, dema
         assert len(plan.windows) == 1
         assert plan.windows[0].source == 'grid_peak'
         assert plan.windows[0].estimated_power_kw <= 7.36
+
+
+def test_solar_preferred_does_not_label_grid_headroom_as_solar(monkeypatch):
+    local_tz = timezone(timedelta(hours=10))
+    monkeypatch.setattr(ev_planner.dt_util, 'now', lambda: datetime(2026, 7, 16, 18, tzinfo=local_tz))
+    monkeypatch.setattr(ev_planner.dt_util, 'as_local', lambda value: value.astimezone(local_tz), raising=False)
+    planner = ev_planner.ChargingPlanner(_FakeHass(), _FakeConfigEntry(), grid_capacity_kw=10)
+    hour = '2026-07-16T18:00:00'
+    plan = asyncio.run(planner._plan_solar_preferred(
+        vehicle_id=VIN, current_soc=60, target_soc=70,
+        target_time=datetime(2026, 7, 16, 19, tzinfo=local_tz), energy_needed_kwh=5,
+        charger_power_kw=7.36,
+        surplus_forecast=[ev_planner.SurplusForecast(hour=hour, solar_kw=2, load_kw=0,
+                                                    surplus_kw=2, confidence=.8)],
+        price_forecast=[ev_planner.PriceForecast(hour=hour, import_cents=40,
+                                                export_cents=0, period='peak')],
+        max_grid_price_cents=10, minimum_charging_power_kw=1.4,
+    ))
+    assert plan.estimated_solar_kwh == pytest.approx(2)
+    assert plan.estimated_grid_kwh == 0
+    assert plan.windows[0].estimated_power_kw == pytest.approx(2)
 
 
 def test_cost_optimized_values_solar_at_foregone_export_price(monkeypatch):

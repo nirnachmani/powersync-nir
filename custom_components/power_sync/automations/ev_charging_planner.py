@@ -3621,6 +3621,7 @@ class ChargingPlanner:
                     reserved_ev_power_schedule=reserved_ev_power_schedule,
                     minimum_charging_power_kw=minimum_charging_power_kw,
                     charging_power_step_kw=charging_power_step_kw,
+                    allow_grid_import=False,
                 )
 
                 if available_power < minimum_charging_power_kw:
