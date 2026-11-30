@@ -645,6 +645,45 @@ def test_rolled_optimizer_window_does_not_preempt_a_live_request_without_smart_i
     assert plan.opportunity_power_kw == (0. if smart_intent else 4.)
 
 
+@pytest.mark.parametrize('mode,decision', [
+    ('manual_solar_surplus', 'external'), ('smart_schedule_solar_surplus', 'charging'),
+])
+def test_smart_schedule_reports_timed_solar_owner_on_shared_loadpoint(monkeypatch, mode, decision):
+    from unittest.mock import AsyncMock
+    from test_shared_loadpoint_action_guard import _Hass, _Entry
+
+    now = datetime(2026, 8, 21, 0, 5, tzinfo=timezone.utc)
+    monkeypatch.setattr(ev_planner.dt_util, 'now', lambda: now)
+    monkeypatch.setattr(ev_planner, 'get_ev_location', AsyncMock(return_value='home'))
+    monkeypatch.setattr(ev_planner, 'is_ev_plugged_in', AsyncMock(return_value=True))
+    hass, entry = _Hass(profile_a_soc='40'), _Entry()
+    hass.states.get('sensor.connected_vehicle').last_changed = now
+    profile = 'shared_ev_profile_a'
+    lease = {'owner': 'powersync', 'owner_mode': mode, 'active_profile_id': profile}
+    entry_data = hass.data['power_sync'][entry.entry_id]
+    entry_data['ev_ownership'] = {'generic_ev': lease}
+    planner = ev_planner.ChargingPlanner(hass, entry)
+    monkeypatch.setattr(planner, 'should_charge_now', AsyncMock(return_value=(True, 'Planned solar window', 'solar_surplus')))
+    monkeypatch.setattr(planner, '_get_solar_surplus_config', AsyncMock(return_value={}))
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, planner)
+    monkeypatch.setattr(executor, '_get_vehicle_soc', AsyncMock(return_value=40))
+    monkeypatch.setattr(executor, '_resolve_effective_charger_capability', AsyncMock(return_value=None))
+    executor._start_charging = AsyncMock()
+    executor._stop_charging = AsyncMock()
+    settings = ev_planner.AutoScheduleSettings(enabled=True, vehicle_id=profile, target_soc=55)
+    state = executor.get_state(profile)
+    state.current_plan = SimpleNamespace(windows=[])
+    state.last_plan_update = ev_planner._ha_local_now_naive()
+    state.is_charging = True
+    asyncio.run(executor._evaluate_vehicle(profile, settings,
+        {'battery_soc': 95, 'solar_power': 11000, 'load_power': 1000, 'grid_power': -1000}, 8.))
+    executor._start_charging.assert_not_awaited()
+    executor._stop_charging.assert_not_awaited()
+    assert state.is_charging and state.last_decision == decision
+    assert state.last_decision_reason == ('A timed Solar Surplus session controls charging' if decision == 'external' else 'Planned solar window')
+    assert entry_data['ev_ownership']['generic_ev'] is lease
+
+
 @pytest.mark.parametrize('scenario', ['wait', 'price', 'blocked'])
 def test_adopted_smart_wait_does_not_become_optimizer_policy_denial(monkeypatch, scenario):
     from dataclasses import replace
