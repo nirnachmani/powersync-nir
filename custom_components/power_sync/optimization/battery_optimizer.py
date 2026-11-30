@@ -3370,16 +3370,16 @@ class BatteryOptimizer:
                         return result
                     if last_result is not None:
                         if (
-                            disable_idle
-                            and not self.allow_greedy_fallback
+                            not self.allow_greedy_fallback
                             and result.lp_stats.get("status") == int(highspy.HighsModelStatus.kInfeasible)
                             and iteration + 1 < MODE_PROJECTION_MAX_ITERATIONS
                             and deadline_slot is not None
                             and 0 < deadline_slot <= len(last_result.schedule.actions)
                             and not self._schedule_meets_effective_deadline(last_result.schedule, last_result.lp_stats)
                         ):
-                            # Retry only the Charge By Time row at the SOC the
-                            # projected No Idle commands can actually reach.
+                            # Native self-use can lower the executable deadline
+                            # SOC even when Disable Idle is off. Retry only the
+                            # Charge By Time row at the projected reachable SOC.
                             requested_deadline_target = last_result.lp_stats["pre_window_effective_target"]
                             projected_deadline_soc_limit = max(
                                 0.0, last_result.schedule.actions[deadline_slot - 1].soc

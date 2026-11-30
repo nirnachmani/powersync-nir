@@ -288,6 +288,31 @@ def _optional_replan_recovery_diff_is_allowlisted(actual: str, path: Path) -> bo
     return hashlib.sha256(diff.encode("utf-8")).hexdigest() == _OPTIONAL_REPLAN_RECOVERY_DELTAS[path]
 
 
+def _deadline_without_no_idle_diff_is_allowlisted(actual: str) -> bool:
+    # Upstream 866a33da changes only eligibility for the already-reviewed retry.
+    changes = (
+        (
+            '                            not self.allow_greedy_fallback\n'
+            '                            and result.lp_stats.get("status") == int(highspy.HighsModelStatus.kInfeasible)',
+            '                            disable_idle\n'
+            '                            and not self.allow_greedy_fallback\n'
+            '                            and result.lp_stats.get("status") == int(highspy.HighsModelStatus.kInfeasible)',
+        ),
+        (
+            '                            # Native self-use can lower the executable deadline\n'
+            '                            # SOC even when Disable Idle is off. Retry only the\n'
+            '                            # Charge By Time row at the projected reachable SOC.',
+            '                            # Retry only the Charge By Time row at the SOC the\n'
+            '                            # projected No Idle commands can actually reach.',
+        ),
+    )
+    for candidate, previous in changes:
+        if actual.count(candidate) != 1:
+            return False
+        actual = actual.replace(candidate, previous, 1)
+    return _optional_replan_recovery_diff_is_allowlisted(actual, BATTERY_OPTIMIZER)
+
+
 # Upstream a89ee59e: only the public adapter verification and shared ownership
 # fence, not the unsupported Sungrow endpoints or charge-limit operations.
 _SOLAR_HOLD_RECOVERY_BASE = "91b055576aafee75d738cab3243a28281ce7921d"
@@ -1320,7 +1345,7 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
             assert _economic_mode_revision_diff_is_allowlisted(
                 _git_show(_OPTIONAL_REPLAN_RECOVERY_BASE, BATTERY_OPTIMIZER), BATTERY_OPTIMIZER,
             )
-            assert _optional_replan_recovery_diff_is_allowlisted(actual, BATTERY_OPTIMIZER)
+            assert _deadline_without_no_idle_diff_is_allowlisted(actual)
         elif relative_path == OPTIMIZATION / "battery_efficiency.py":
             assert _git_show(_REVIEWED_CYCLE_BASE, relative_path) == expected
             assert _reviewed_cycle_diff_is_allowlisted(_git_show(_REVIEWED_MAINTENANCE_BASE, relative_path), relative_path)
@@ -1533,9 +1558,21 @@ def test_optional_replan_recovery_rejects_unreviewed_executability_changes():
         (BATTERY_OPTIMIZER, 'or reconciled.solver_used != "highs"', "or False"),
     ):
         source = (ROOT / path).read_text(encoding="utf-8")
-        assert _optional_replan_recovery_diff_is_allowlisted(source, path)
+        if path == BATTERY_OPTIMIZER:
+            continuity = _deadline_without_no_idle_diff_is_allowlisted
+        else:
+            continuity = lambda text: _optional_replan_recovery_diff_is_allowlisted(text, path)
+        assert continuity(source)
         assert source.count(old) == 1
-        assert not _optional_replan_recovery_diff_is_allowlisted(source.replace(old, new, 1), path)
+        assert not continuity(source.replace(old, new, 1))
+
+
+def test_deadline_without_no_idle_rejects_unreviewed_retry_mutation():
+    source = (ROOT / BATTERY_OPTIMIZER).read_text(encoding="utf-8")
+    assert _deadline_without_no_idle_diff_is_allowlisted(source)
+    old = 'and result.lp_stats.get("status") == int(highspy.HighsModelStatus.kInfeasible)'
+    assert source.count(old) == 1
+    assert not _deadline_without_no_idle_diff_is_allowlisted(source.replace(old, "and True", 1))
 
 
 def test_solar_hold_recovery_allowlist_rejects_ownership_mutation():
