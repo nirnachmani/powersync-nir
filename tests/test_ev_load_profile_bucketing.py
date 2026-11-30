@@ -2206,6 +2206,7 @@ def test_return_answer_shapes_one_forecast_without_adopting_an_away_ev(monkeypat
         assert a not in coordinator._pending_smart_plan_refs
         assert overlay(coordinator, len(times)) == {}
         assert coordinator._ev_return_status[a]['source'] == 'no_return_evidence'
+        assert coordinator._ev_return_status[a]['entry_id'] == entry.entry_id
         assert b not in coordinator._ev_return_status
 
         coordinator._use_historical_ev_data = True

@@ -19428,6 +19428,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._ev_away_demand, self._ev_return_status = await collect_away_demand(
                 self.hass, entry, executor, getattr(self, "_historical_ev_plans", {}), now,
             )
+            for status in self._ev_return_status.values():
+                status["entry_id"] = entry.entry_id
             self._restore_local_ev_return_questions(entry, runtime, now)
         except Exception:
             _LOGGER.debug("EV return forecast unavailable; keeping existing demand assumptions")
