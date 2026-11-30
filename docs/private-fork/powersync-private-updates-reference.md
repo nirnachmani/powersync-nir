@@ -144,6 +144,12 @@ are handled before dependent fixes.
 Avoid the ambiguous shorthand `upstream/main`: a similarly named
 `origin/upstream/main` ref can resolve to stale history.
 
+For large mixed commits, use the installed `maintainer_progress.py` with the
+exact pinned target and current ledger item. Resume the saved next action and
+record each verified behavior on a committed candidate revision. A note, dirty
+edit or repeated test is not new progress. Keep test evidence local. Only the
+ledger records a terminal disposition; release verification is separate.
+
 ## End-of-cycle report
 
 At the end of every update cycle, include in **both the detailed report and

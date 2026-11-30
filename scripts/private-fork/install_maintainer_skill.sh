@@ -30,7 +30,13 @@ if [[ ! -f $source_skill ]]; then
   exit 66
 fi
 
+for helper in maintainer_progress.py maintainer_catchup_monitor.py; do
+  [[ -f "$script_dir/$helper" ]] || { printf 'Missing maintainer helper: %s\n' "$helper" >&2; exit 66; }
+done
+
 destination_dir="$profile_home/skills/powersync-private-updates"
 mkdir -p -- "$destination_dir"
 cp -- "$source_skill" "$destination_dir/SKILL.md"
+mkdir -p -- "$profile_home/scripts"
+install -m 700 -- "$script_dir/maintainer_progress.py" "$script_dir/maintainer_catchup_monitor.py" "$profile_home/scripts/"
 printf 'Installed powersync-private-updates into %s\n' "$destination_dir" >&2

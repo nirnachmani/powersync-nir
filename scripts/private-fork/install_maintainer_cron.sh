@@ -105,6 +105,8 @@ Use the enforced schema-versioned ledger at $ledger_state; do not run maintainer
 Write reports only to $report_json and $report_markdown. The email body must include the complete per-update Markdown table and explain a blocker in plain language. Send through the configured Resend tool using the approved email defaults; record delivery failure if not sent. After the pinned target is exhausted and required gates pass, publish the approved GitHub release as specified by the skill. Publication is not Home Assistant deployment. Never deploy, restart Home Assistant, alter its .storage, operate a charger, or import optimiser licensing code.
 
 Before any final response, reread ledger next against the pinned SHA and follow the installed skill's Before ending an execution section. Record each finished outcome immediately and continue the next actionable step, including final gates and publication after the ledger is exhausted. A scheduler success or partial candidate is not completion. Save the structured outcome or evidenced blocker; leave retry admission to the operator or authorized supervisor. Do not send an interim email.
+
+Mixed-commit progress: Use the installed maintainer_progress.py at the exact pinned target. Resume its saved next action and reuse valid evidence. Save each independently verified planned behavior and its exact next action as you go. A handoff note alone is not retry credit. The ledger remains the only final disposition record; finalization is separate.
 EOF
 )
 
