@@ -2166,6 +2166,7 @@ class PowerSyncOptimizationPlan extends HTMLElement {
       exportReserveDecision: this._currentExportReserveDecision(),
       forceCharge: this._entityStateSignature(this._config?.forceChargeEntity, ['windows']),
       forceDischarge: this._entityStateSignature(this._config?.forceDischargeEntity, ['windows']),
+      monitoring: this._entityStateSignature(this._config?.monitoringEntity),
     });
   }
 
@@ -2861,11 +2862,16 @@ class PowerSyncOptimizationPlan extends HTMLElement {
   _renderChips(model, priceMeta) {
     const data = model.raw || {};
     const chips = [];
-    const status = data.monitoring_mode ? 'Monitoring' : data.enabled === false ? 'Disabled' : data.status || 'Active';
-    chips.push(['Mode', this._title(status)]);
-    chips.push(['Now', this._actionLabel(data.current_action_detail || data.current_action || 'idle')]);
+    const live = this._hass?.states?.[this._config?.monitoringEntity]?.state;
+    const monitoring = live === 'on' || (live !== 'off' && data.monitoring_mode);
+    const status = monitoring ? 'Monitoring only' : data.enabled === false ? 'Off' : this._title(data.status || 'On');
+    chips.push(['Optimiser', status]);
+    const current = monitoring
+      ? data.planned_current_action_detail || data.planned_current_action || data.current_action
+      : data.current_action_detail || data.current_action;
+    chips.push([monitoring ? 'Planned now' : 'Now', this._actionLabel(current || 'idle')]);
     if (data.next_action && data.next_action_time) {
-      chips.push(['Next', `${this._actionLabel(data.next_action_detail || data.next_action)} ${this._formatPlanTime(data.next_action_time)}`]);
+      chips.push([monitoring ? 'Next planned' : 'Next', `${this._actionLabel(data.next_action_detail || data.next_action)} ${this._formatPlanTime(data.next_action_time)}`]);
     }
     if (data.last_optimization) {
       chips.push(['Optimized', this._formatTime(data.last_optimization)]);
@@ -8655,8 +8661,9 @@ class PowerSyncStrategy {
 
     // --- Left Column: Optimizer Status (requires button-card) ---
     if (hasButton && hasE('optimization_status')) {
-      left.push(_optimizerStatus(e));
-      center.push(_optimizationPlan(e));
+      const monitoring = findEntity('switch', 'monitoring_mode');
+      left.push(_optimizerStatus(e, false, false, monitoring));
+      center.push(_optimizationPlan(e, monitoring));
       center.push(_aiPlanExplanation());
     }
 
@@ -9046,11 +9053,13 @@ function _boardCards(ctx) {
 
   if (hasOptimizer) {
     add({
-      key: 'plan', title: 'Optimizer plan', size: 'wide', native: 'ps-plan-card', refresh: true,
+      key: 'plan', title: 'Optimiser plan', size: 'wide', native: 'ps-plan-card', refresh: true,
       meta: 'Last 12 hours measured, then the next 24 hours planned',
       config: { entities: {
         soc: se('battery_level'), battery: se('battery_power'), grid: se('grid_power'),
-        mode: se('battery_mode'),
+        mode: se('battery_mode'), monitoring: reg('switch', 'monitoring_mode'),
+        optimizer: reg('switch', 'optimization_enabled'), profitMax: reg('switch', 'profit_max_mode'),
+        costNeutral: reg('switch', 'cost_neutral'),
         importPrice: se('current_import_price'), exportPrice: se('current_export_price'),
       } },
     });
@@ -9239,10 +9248,11 @@ function _priceMeta(hass, entityId) {
 
 // ─── Section Builders ────────────────────────────────────────
 
-function _optimizationPlan(e) {
+function _optimizationPlan(e, monitoringEntity) {
   return {
     type: 'custom:power-sync-optimization-plan',
     optimizationPath: 'power_sync/optimization',
+    ...(monitoringEntity ? { monitoringEntity } : {}),
     statusEntity: e('optimization_status'),
     forceChargeEntity: e('optimization_force_charge_windows'),
     forceDischargeEntity: e('optimization_force_discharge_windows'),
@@ -9958,7 +9968,7 @@ function _powerwallStatus(e, hasE) {
   return { type: 'vertical-stack', cards };
 }
 
-function _optimizerStatus(e, showForceChargeWindows = false, showForceDischargeWindows = false) {
+function _optimizerStatus(e, showForceChargeWindows = false, showForceDischargeWindows = false, monitoringEntity = null) {
   const statusEntity = e('optimization_status');
   const nextEntity = e('optimization_next_action');
   const forceChargeWindowsEntity = e('optimization_force_charge_windows');
@@ -9966,10 +9976,11 @@ function _optimizerStatus(e, showForceChargeWindows = false, showForceDischargeW
   const cards = [{
     type: 'custom:button-card',
     entity: statusEntity,
-    name: 'Optimizer',
+    name: 'Optimiser',
     show_icon: true,
     show_name: true,
     show_label: true,
+    ...(monitoringEntity ? { triggers_update: [statusEntity, nextEntity, monitoringEntity] } : {}),
     label: `[[[
       const current = states['${statusEntity}'];
       const next = states['${nextEntity}'];
@@ -9982,6 +9993,7 @@ function _optimizerStatus(e, showForceChargeWindows = false, showForceDischargeW
         : Math.round(powerW) + ' W';
       let line1 = action.charAt(0).toUpperCase() + action.slice(1);
       if (powerW) line1 += ' @ ' + powerStr;
+      if (states[${JSON.stringify(monitoringEntity)}]?.state === 'on') line1 = 'Monitoring only — plan: ' + line1;
       if (current.attributes?.idle_hold_active) {
         const holdPct = Number(current.attributes?.idle_hold_reserve_percent);
         const holdText = Number.isFinite(holdPct)

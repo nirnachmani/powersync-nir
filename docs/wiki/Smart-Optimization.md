@@ -98,6 +98,18 @@ and usage limits.
 Turns the PowerSync LP scheduler on or off. When disabled, PowerSync keeps the
 saved Smart Optimization settings but does not own battery dispatch.
 
+On the dashboard, **Optimiser settings** puts Smart Optimization and
+**Monitoring only** above a single battery goal: Standard, Profit Max, or Cost
+Neutral. The goal uses the existing switches, and Charge By Time works with
+any goal. The card shows known Profit Max solar-export constraints and Cost
+Neutral progress. When monitoring is on, plan cards label upcoming actions as
+planned rather than executed; the Right now card still shows measured battery
+flow. Use HACS to install PowerSync Nir updates.
+
+Inactive car inputs in the Smart Optimization dialog are hidden only when both
+inventories confirm no vehicle and no charger. Saved active inputs remain
+editable.
+
 ### Minimum discharge level
 
 The software boundary for intentional battery-to-grid export. Natural

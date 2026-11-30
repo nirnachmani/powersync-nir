@@ -2112,8 +2112,8 @@ class PsNowCard extends PsCardBase {
     const mode = modeState?.state || 'normal';
     const control = psBatteryControl(modeState);
     const remaining = Number(modeState?.attributes?.remaining_minutes);
-    const monitoring = data ? !!data.monitoring_mode : psState(hass, en.monitoring)?.state === 'on';
-    const enabled = data ? !!data.enabled : psState(hass, en.optimizer)?.state === 'on';
+    const monitoring = psSwitchOn(hass, en.monitoring) ?? !!data?.monitoring_mode;
+    const enabled = psSwitchOn(hass, en.optimizer) ?? !!data?.enabled;
     const { rows } = psSchedule(data);
     const now = Date.now();
 
@@ -2123,11 +2123,11 @@ class PsNowCard extends PsCardBase {
       pill = `<span class="pill ${control?.pill || 'override'}">${psEsc(control?.label || 'Battery control active')}</span>`;
       modeText = Number.isFinite(remaining) ? `Current command: ${psDuration(remaining)} remaining` : 'Current battery command';
     } else if (monitoring) {
-      pill = '<span class="pill mon">Monitoring</span>';
-      modeText = 'The optimizer is planning but not controlling the battery';
+      pill = '<span class="pill mon">Monitoring only</span>';
+      modeText = 'The optimiser sends no battery commands in this mode';
     } else if (enabled) {
-      pill = '<span class="pill on">Optimizing</span>';
-      modeText = 'The optimizer is controlling the battery';
+      pill = '<span class="pill on">Optimiser on</span>';
+      modeText = 'Battery control is enabled';
     } else if (data || en.optimizer) {
       pill = '<span class="pill off">Optimizer off</span>';
       modeText = 'The battery follows its own settings';
@@ -2736,10 +2736,15 @@ class PsPlanCard extends PsCardBase {
     const m = this._model = this._buildModel(data);
     const now = Date.now();
     const unit = psMinorUnit(hass);
-    const curKey = psActionKey(data.effective_current_action || data.current_action);
+    const en = this.ents;
+    const monitoring = psSwitchOn(hass, en.monitoring) ?? !!data.monitoring_mode;
+    const enabled = psSwitchOn(hass, en.optimizer) ?? !!data.enabled;
+    const curKey = psActionKey(monitoring
+      ? data.planned_current_action || data.current_action
+      : data.effective_current_action || data.current_action);
     const nextChange = psNextChange(data, curKey, now);
     const nowRunEnd = psPlannedRunEnd(m.plan, m.interval, curKey, now);
-    const modeState = psState(hass, this.ents.mode);
+    const modeState = psState(hass, en.mode);
     const control = psBatteryControl(modeState);
     const status = modeState?.attributes?.command_status;
     const remaining = Number(modeState?.attributes?.remaining_minutes);
@@ -2751,9 +2756,9 @@ class PsPlanCard extends PsCardBase {
     const floor = psPercent(data.reserve_visibility?.active_software_floor_percent);
     const actChip = key => (key === 'charge' ? 'gr' : key === 'export' ? 'rd' : key === 'self' ? 'pu' : '');
     const chips = [
-      `<span class="chip ${data.monitoring_mode ? 'cy' : data.enabled ? 'gr' : ''}"><span>Mode</span><b>${data.monitoring_mode ? 'Monitoring' : data.enabled ? 'Optimizing' : 'Off'}</b></span>`,
-      controlText ? `<span class="chip ${control ? 'am' : actChip(curKey)}"><span>Current control</span><b>${psEsc(controlText)}</b></span>` : '',
-      nextChange ? `<span class="chip ${actChip(nextChange.key)}"><span>Next control</span><b>${psEsc(PS_ACT[nextChange.key][0])} ${psEsc(psWhen(hass, nextChange.t))}</b></span>` : '',
+      `<span class="chip ${monitoring ? 'cy' : enabled ? 'gr' : ''}"><span>Optimiser</span><b>${monitoring ? 'Monitoring only' : enabled ? psEsc(psOptimizerGoal(hass, en, data).title) : 'Off'}</b></span>`,
+      controlText ? `<span class="chip ${control ? 'am' : actChip(curKey)}"><span>${monitoring && !control ? 'Planned now' : 'Current control'}</span><b>${psEsc(controlText)}</b></span>` : '',
+      nextChange ? `<span class="chip ${actChip(nextChange.key)}"><span>${monitoring ? 'Next planned' : 'Next control'}</span><b>${psEsc(PS_ACT[nextChange.key][0])} ${psEsc(psWhen(hass, nextChange.t))}</b></span>` : '',
       data.last_optimization ? `<span class="chip"><span>Optimized</span><b class="num">${psEsc(psTime(hass, data.last_optimization))}</b></span>` : '',
       Number.isFinite(floor) && floor > 0 ? `<span class="chip"><span>Export floor</span><b class="num">${Math.round(floor)}%</b></span>` : '',
       Number.isFinite(Number(data.predicted_cost)) ? `<span class="chip"><span>Cost today</span><b class="num">${psEsc(psMoney(hass, data.predicted_cost))}</b></span>` : '',

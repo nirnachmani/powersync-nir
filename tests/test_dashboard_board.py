@@ -1406,6 +1406,63 @@ def test_plan_separates_solar_charge_from_paid_grid_share_with_private_site_expo
     assert "10.0 c avg" in windows[2]
 
 
+def test_plan_labels_monitoring_as_planned_on_native_and_classic_cards():
+    native = _run_board(r"""
+  const state = {state: 'on'};
+  const data = {enabled: true, monitoring_mode: false, current_action: 'charge',
+    planned_current_action: 'export', next_action: 'charge',
+    schedule: {timestamps: [new Date().toISOString()], soc: [0.55], charge_w: [0]}};
+  data.next_action_time = new Date(Date.now() + 900000).toISOString();
+  const card = new T.PsPlanCard();
+  card._hass = {states: {'switch.monitor': state}, locale: {time_format: '24'}, config: {currency: 'AUD'}};
+  card._config = {entities: {monitoring: 'switch.monitor'}};
+  card._api = () => data;
+  card._loadHistory = () => {};
+  card.querySelector = () => ({ addEventListener() {} });
+  card._render();
+  const monitor = card.innerHTML;
+  state.state = 'off';
+  data.monitoring_mode = true;
+  card._render();
+  console.log(JSON.stringify({monitor, active: card.innerHTML}));
+""")
+    assert "<span>Optimiser</span><b>Monitoring only</b>" in native["monitor"]
+    assert "<span>Planned now</span><b>Export" in native["monitor"]
+    assert "<span>Next planned</span>" in native["monitor"]
+    assert "<span>Current control</span>" not in native["monitor"]
+    assert "<span>Current control</span><b>Charge" in native["active"]
+
+    classic = _run(
+        "const fs = require('node:fs'); const vm = require('node:vm');"
+        + BROWSER_STUBS
+        + f"const strategy = {json.dumps(str(STRATEGY_PATH))};"
+        + r"""
+  vm.createContext(context);
+  vm.runInContext(fs.readFileSync(strategy, 'utf8'), context);
+  const build = vm.runInContext('_optimizerStatus', context);
+  const status = build(key => 'sensor.' + key, false, false, 'switch.monitor').cards[0];
+  const states = {'switch.monitor': {state: 'on'}, 'sensor.optimization_status': {state: 'charge', attributes: {power_w: 3000}}};
+  const label = new Function('states', status.label.slice(3, -3));
+  const monitoring = label(states);
+  states['switch.monitor'].state = 'off';
+  const active = label(states);
+  states['switch.monitor'].state = 'on';
+  const Card = vm.runInContext('PowerSyncOptimizationPlan', context);
+  const card = new Card();
+  card._config = {monitoringEntity: 'switch.monitor'};
+  card._hass = {states};
+  const chips = card._renderChips({raw: {enabled: true, monitoring_mode: false,
+    current_action: 'charge', planned_current_action: 'export'}}, {});
+  console.log(JSON.stringify({monitoring, active, triggers: status.triggers_update || [], chips}));
+"""
+    )
+    assert classic["monitoring"] == "Monitoring only — plan: Charge @ 3.0 kW"
+    assert classic["active"] == "Charge @ 3.0 kW"
+    assert "switch.monitor" in classic["triggers"]
+    assert "<span>Optimiser:</span><span>Monitoring only</span>" in classic["chips"]
+    assert "<span>Planned now:</span><span>Exporting</span>" in classic["chips"]
+
+
 def test_plan_missing_source_and_value_arrays_keep_legacy_meaning():
     out = _run_board(r"""
   const t = Date.now();
