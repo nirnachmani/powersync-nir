@@ -48,6 +48,8 @@ _HISTORICAL_EV_MODULES = {
 }
 _EV_RETURN_MODULE = OPTIMIZATION / "ev_return.py"
 _EV_RETURN_SHA256 = "49d007a81a52e9bd2cc29eacb01c51480c4846b112383af2b2d8490f20d3fec0"
+_EV_RETURN_PROMPT_MODULE = OPTIMIZATION / "ev_return_prompt.py"
+_EV_RETURN_PROMPT_SHA256 = "2aca21d303e05d515ccac9c49da77937de3b4a359d8e898f9a51ef33df689b63"
 _EV_RETURN_PROJECTION = OPTIMIZATION / "price_level_projection.py"
 _EV_RETURN_BASE = "f478b9954f8d7a8a12dcb7dc6ed5365aa653c85c"
 _EV_RETURN_PROJECTION_DELTA = "3e1a4aff66df8856bdabc6ab17431d0bcf6df6fa7c446e5148d35b096082f052"
@@ -366,6 +368,7 @@ _COORDINATOR_FOLLOWUP_DELTAS = (
     ("c05ff2947056d088df4495139238ae364130ab41", "426bb0a0a204988ecef0b31e4d51519befd5b7f7f10b9a70c4703d3e9a311903"),
     ("272e612cb75fb3101d91a4dab5e8bd2dc9fa6ebf", "98ae0a343da1edc3177cb826d4a4d29c8d6503175822bcb88e6fa1e8370cffa5"),
     ("f478b9954f8d7a8a12dcb7dc6ed5365aa653c85c", "17ad12e0aa72c8c7005c1b03e52a019e8ffad8fe1b0e627c94ae07d1dfe48b03"),
+    ("8b16a61210366e54abbcff4f9ca2533502428762", "8105d5a2ed3161fd77649447fb8b45cfedac9c9e26c3c23b4f61ea8a0e93cb84"),
 )
 
 
@@ -1318,6 +1321,7 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
         and path.relative_to(ROOT) != _BOUNDED_ACCOUNTING_STORE_MODULE
         and path.relative_to(ROOT) not in _HISTORICAL_EV_MODULES
         and path.relative_to(ROOT) != _EV_RETURN_MODULE
+        and path.relative_to(ROOT) != _EV_RETURN_PROMPT_MODULE
         and path.relative_to(ROOT) not in _SOLAR_SITE_MODULES
         and path.relative_to(ROOT) != _PLANNING_RUN_MODULE
     )
@@ -1337,6 +1341,7 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
     for module, digest in _HISTORICAL_EV_MODULES.items():
         assert hashlib.sha256((ROOT / module).read_bytes()).hexdigest() == digest
     assert hashlib.sha256((ROOT / _EV_RETURN_MODULE).read_bytes()).hexdigest() == _EV_RETURN_SHA256
+    assert hashlib.sha256((ROOT / _EV_RETURN_PROMPT_MODULE).read_bytes()).hexdigest() == _EV_RETURN_PROMPT_SHA256
     for module, digest in _SOLAR_SITE_MODULES.items():
         assert hashlib.sha256((ROOT / module).read_bytes()).hexdigest() == digest
     assert hashlib.sha256((ROOT / OPTIMIZATION / "solar_site_model_data.json").read_bytes()).hexdigest() == _SOLAR_SITE_MODEL_DATA_SHA256
@@ -1802,6 +1807,7 @@ def test_coordinator_followups_reject_mutated_smart_solar_or_tariff_authority():
         ("pv / 1000, house / 1000, solar_surplus_config,", "pv / 1000, 0.0, solar_surplus_config,"),
         ("priced_mask[pos] = True", "priced_mask[:] = [True] * len(priced_mask)"),
         ("forecast_only=forecast_only,", "forecast_only=False,"),
+        ("ev_return_previews[vehicle_id] = intent", "plans.append(intent)"),
     ):
         assert old in source
         assert not _coordinator_followups_are_allowlisted(source.replace(old, new, 1))

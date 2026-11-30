@@ -489,6 +489,16 @@ caller and port only the missing outcome; don't copy a second planning path.
   as an executable EV plan, cannot reserve the other logical profile, and
   does not touch external overlays or hardware. No new Android command route.
 
+- Upstream `6cc3e9f9`: estimate the value of answering a return question
+  using one optional local counterfactual on the same site's tariffs and
+  limits, after applying the adopted plan. The offline 2.4 kWh demand case
+  had a 1.80 currency-unit effect beyond the cheapest charging energy and
+  generated a question only while the tracker still read away. Rules reject
+  synthetic tariffs and skip when other inputs cannot be held constant.
+  Questions are local advisory data for Home Assistant, not Expo pushes;
+  the installed Android route fixture does not establish support for the
+  new action category. No data is sent to a notification provider.
+
 - Upstream `2710a118`: the standalone Solar fallback leaves an unshared
   Generic or EVAC charger to an enabled Smart Schedule while its live
   charge decision is fresh, even between Start retries. This does not

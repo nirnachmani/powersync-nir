@@ -2198,7 +2198,11 @@ def test_return_answer_shapes_one_forecast_without_adopting_an_away_ev(monkeypat
         assert baseline.vehicle_id == a and not baseline.forecast_only
         assert baseline.max_power_kw[0] == 2.4
         await refresh(coordinator)
-        assert not charge_plan(coordinator, times)
+        previews, diagnostics = {}, {}
+        assert not charge_plan(coordinator, times, ev_return_previews=previews, policy_diagnostics_out=diagnostics)
+        assert not diagnostics and set(previews) == {a}
+        assert previews[a].forecast_only and previews[a].max_power_kw[0] == 2.4
+        assert a not in coordinator._pending_smart_plan_refs
         assert overlay(coordinator, len(times)) == {}
         assert coordinator._ev_return_status[a]['source'] == 'no_return_evidence'
         assert b not in coordinator._ev_return_status
@@ -2254,6 +2258,75 @@ def test_return_answer_shapes_one_forecast_without_adopting_an_away_ev(monkeypat
         hass.services.async_call.assert_not_awaited()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('stale', ['none', 'became_home', 'answer_changed', 'unpriced', 'disabled'])
+def test_ev_return_question_compares_a_real_solve_without_dispatch(monkeypatch, stale):
+    from unittest.mock import AsyncMock
+    from test_ev_price_level_ownership import _FakeHass, _FakeConfigEntry
+
+    battery = importlib.import_module('power_sync.optimization.battery_optimizer')
+    load_plan = importlib.import_module('power_sync.optimization.ev_load_plan')
+    now = datetime(2026, 11, 20, 19, tzinfo=timezone.utc)
+    monkeypatch.setattr(_ha_dt, 'now', lambda: now)
+    monkeypatch.setattr(_ha_dt, 'DEFAULT_TIME_ZONE', timezone.utc, raising=False)
+    times = [now + timedelta(hours=i) for i in range(4)]
+    key = 'generic_ev'
+    hass = _FakeHass(states={'device_tracker.car': 'work', 'sensor.car_soc': '50'})
+    hass.entity_registry.entities = {
+        name: SimpleNamespace(entity_id=name, device_id='car') for name in ('device_tracker.car', 'sensor.car_soc')
+    }
+    entry = _FakeConfigEntry()
+    entry.options = {'generic_charger_enabled': True, 'generic_charger_soc_entity': 'sensor.car_soc'}
+    entry_data = hass.data['power_sync'][entry.entry_id]
+    entry_data['automation_store']._data['vehicle_charging_configs'] = [
+        {'vehicle_id': key, 'return_prompt_threshold': 0 if stale == 'disabled' else 1}
+    ]
+    plan = load_plan.EVChargePlan(
+        vehicle_id=key, max_power_kw=(0., 2.4, 0., 0.), energy_needed_kwh=2.4, charge_efficiency=1.,
+        allow_grid=(False,) * 4, allow_battery=(True,) * 4, forecast_only=True,
+    )
+    buy, sell = [.05, .5, .5, .5], [0., .8, 0., 0.]
+    optimizer = battery.BatteryOptimizer(capacity_wh=4000, max_charge_w=3000, max_discharge_w=3000,
+                                         backup_reserve=.05, interval_minutes=60, horizon_hours=4)
+
+    def compare(plans):
+        return optimizer.optimize(
+            import_prices=buy, export_prices=sell, solar_forecast=[0] * 4, load_forecast=[0] * 4,
+            current_soc=.95, schedule_timestamps=times, ev_plan=plans,
+            allow_grid_charge=False, allow_battery_export=[True] * 4,
+        )
+
+    baseline = compare([])
+    status = {'away': True, 'source': 'no_return_evidence'}
+    coordinator = SimpleNamespace(
+        hass=hass, _entry=entry, _enabled=True, _config=SimpleNamespace(interval_minutes=60),
+        _ev_return_status={key: status}, _last_optimizer_result=baseline,
+        _last_priced_import_mask=[True, stale != 'unpriced', True, True], _last_display_export_prices=sell,
+    )
+
+    async def alternative(*, ev_plan_override):
+        assert ev_plan_override == [plan]
+        tracker = hass.states.get('device_tracker.car')
+        assert tracker is not None
+        if stale == 'became_home':
+            tracker.state = 'home'
+        if stale == 'answer_changed':
+            coordinator._smart_availability_generation = 1
+        return compare(ev_plan_override)
+
+    solve = AsyncMock(side_effect=alternative)
+    prompt = _extract_coordinator_method('_update_local_ev_return_question')
+    asyncio.run(prompt(coordinator, baseline, solve, [], {key: plan}, times, buy, sell, 0))
+    assert coordinator._last_optimizer_result is baseline
+    hass.services.async_call.assert_not_awaited()
+    if stale == 'none':
+        assert status['question_value'] == pytest.approx(1.80)
+        assert status['question_window'][0] == times[1].isoformat()
+        assert [choice['id'] for choice in status['question_options']] == ['before', 'after', 'not_tonight']
+    else:
+        assert 'question_at' not in status
+    assert solve.await_count == (0 if stale == 'disabled' else 1)
 
 
 @pytest.mark.parametrize('opportunity_value,weekday_cap', [(None, None), (.05, None), (.35, None), (None, 10.0)])

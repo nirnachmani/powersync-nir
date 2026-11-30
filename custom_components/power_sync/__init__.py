@@ -17741,6 +17741,10 @@ class VehicleChargingConfigView(HomeAssistantView):
                 # A logical EV owns its own capacity. Older writes may have
                 # incorrectly persisted a charger fallback on its record.
                 data.pop("charger_fallback_battery_capacity_kwh", None)
+            if "return_prompt_threshold" in data:
+                from .optimization.ev_return_prompt import normalize_threshold
+
+                data["return_prompt_threshold"] = normalize_threshold(data["return_prompt_threshold"])
             capacity_changed = "battery_capacity_kwh" in data
             if "battery_capacity_kwh" in data:
                 try:
