@@ -214,15 +214,16 @@ def test_return_action_uses_exact_vehicle_and_committed_entry_store(actions, mon
     from datetime import datetime, timedelta
     from importlib import import_module
     from zoneinfo import ZoneInfo
-    from test_ev_price_level_ownership import ev_planner
 
+    import_module("test_ev_price_level_ownership")  # Install the package stubs if run alone.
+    dt = import_module("homeassistant.util").dt
     module = import_module("power_sync.optimization.ev_return")
     lock = import_module("power_sync.automations.ev_store_lock")
     monkeypatch.setitem(actions.async_set_ev_return.__globals__, "run_ev_store_transaction", lock.run_ev_store_transaction)
     zone = ZoneInfo("Australia/Adelaide")
     now = datetime(2026, 11, 20, 19, tzinfo=zone)
-    monkeypatch.setattr(ev_planner.dt_util, "now", lambda: now)
-    monkeypatch.setattr(ev_planner.dt_util, "DEFAULT_TIME_ZONE", zone, raising=False)
+    monkeypatch.setattr(dt, "now", lambda: now, raising=False)
+    monkeypatch.setattr(dt, "DEFAULT_TIME_ZONE", zone, raising=False)
     hass, entry, _, data = runtime()
     profile = "shared_ev_profile_a"
     store = SimpleNamespace(async_load=AsyncMock(return_value={}), async_save=AsyncMock())
@@ -284,8 +285,8 @@ def test_default_not_home_expiry_uses_next_eligible_local_morning(hour, minute, 
     from datetime import datetime, timedelta
     from importlib import import_module
     from zoneinfo import ZoneInfo
-    from test_ev_price_level_ownership import ev_planner  # Load the integration package stubs.
 
+    import_module("test_ev_price_level_ownership")
     module = import_module("power_sync.optimization.ev_return")
     zone = ZoneInfo("Australia/Adelaide")
     now = datetime(2026, 10, 3, hour, minute, tzinfo=zone)
