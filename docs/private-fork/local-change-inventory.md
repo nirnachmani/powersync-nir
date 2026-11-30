@@ -359,6 +359,12 @@ canonical identity and ownership checks; they are not API payload bypasses.
   agreed durable-recovery design. Local tests cannot establish live inverter
   behavior; HA deployment and physical validation remain separate.
 
+- Upstream `a89ee59e`: the shared Profit Max charge-hold controller retains its
+  saved restore plan while cleanup is pending and rejects replacement by a
+  different owner. Verification rejects a mismatched adapter plan. This does
+  not change Sigenergy export-limit ownership, the legacy Sigenergy restore,
+  charger commands, or Android routes. Sungrow register changes were excluded.
+
 ## HACS-only update surface
 
 - HACS owns the fork's install-capable update entity and download action. The

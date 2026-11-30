@@ -335,6 +335,8 @@ class SolarExportChargeHoldAdapter:
 
     async def verify_charge_hold(self, plan: dict[str, Any]) -> bool:
         """Verify all targets from current provider state."""
+        if not self._plan_matches(plan):
+            return False
         current = await self._read_targets()
         if len(current) != len(plan.get("targets", [])):
             return False
@@ -389,6 +391,8 @@ class SolarExportChargeHoldAdapter:
         """Verify the captured normal value after compensation."""
         if plan.get("legacy_sigenergy"):
             return True  # The v2.12.1058 exit method includes exact readback.
+        if not self._plan_matches(plan):
+            return False
         current = await self._read_targets()
         expected = plan.get("targets", [])
         if len(current) != len(expected):
@@ -576,10 +580,11 @@ class SolarExportHoldController:
 
     async def apply(self, owner_id: str, plan_generation: str) -> bool:
         """Apply a hold idempotently and persist ownership around hardware I/O."""
-        if (
-            self._state.get("phase") == "active"
-            and self._state.get("owner_id") == owner_id
-        ):
+        if self.active:
+            # A cached action must not overwrite the saved baseline while
+            # the original owner still has an active or unresolved hold.
+            if self._state.get("phase") != "active" or self._state.get("owner_id") != owner_id:
+                return False
             try:
                 verified = await self._adapter.verify_charge_hold(
                     self._state.get("plan") or {}

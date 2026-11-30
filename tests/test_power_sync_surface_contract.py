@@ -18,6 +18,7 @@ OPTIMIZATION = Path("custom_components/power_sync/optimization")
 COORDINATOR = OPTIMIZATION / "coordinator.py"
 LOAD_ESTIMATOR = OPTIMIZATION / "load_estimator.py"
 BATTERY_OPTIMIZER = OPTIMIZATION / "battery_optimizer.py"
+SOLAR_EXPORT = OPTIMIZATION / "solar_export.py"
 # These separately approved plan-explanation modules do not contain optimizer
 # control code and therefore do not belong to this baseline corpus.
 EXPLANATION_ONLY_MODULES = {
@@ -145,6 +146,21 @@ def _ev_solar_settlement_diff_is_allowlisted(actual: str) -> bool:
         tofile="ev_solar_settlement", lineterm="",
     ))
     return hashlib.sha256(diff.encode("utf-8")).hexdigest() == _EV_SOLAR_SETTLEMENT_DELTA
+
+
+# Upstream a89ee59e: only the public adapter verification and shared ownership
+# fence, not the unsupported Sungrow endpoints or charge-limit operations.
+_SOLAR_HOLD_RECOVERY_BASE = "91b055576aafee75d738cab3243a28281ce7921d"
+_SOLAR_HOLD_RECOVERY_DELTA = "c8cca528c8337b9f2b996b2806255acf975e008874e0d27f7335d48c16ea53cf"
+
+
+def _solar_hold_recovery_diff_is_allowlisted(actual: str) -> bool:
+    previous = _git_show(_SOLAR_HOLD_RECOVERY_BASE, SOLAR_EXPORT)
+    diff = "\n".join(difflib.unified_diff(
+        previous.splitlines(), actual.splitlines(), fromfile="pre_solar_hold_recovery",
+        tofile="solar_hold_recovery", lineterm="",
+    ))
+    return hashlib.sha256(diff.encode("utf-8")).hexdigest() == _SOLAR_HOLD_RECOVERY_DELTA
 
 
 def _unified_ev_diff_is_allowlisted(actual: str, path: Path) -> bool:
@@ -1138,14 +1154,16 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
                     assert _unified_ev_diff_is_allowlisted(actual, relative_path)
             else:
                 assert _historical_ev_diff_is_allowlisted(actual, relative_path)
-        elif relative_path == OPTIMIZATION / "solar_export.py":
+        elif relative_path == SOLAR_EXPORT:
+            previous = _git_show(_SOLAR_HOLD_RECOVERY_BASE, SOLAR_EXPORT)
             diff = "\n".join(difflib.unified_diff(
-                expected.splitlines(), actual.splitlines(),
+                expected.splitlines(), previous.splitlines(),
                 fromfile="baseline", tofile="solar_export", lineterm="",
             ))
             assert hashlib.sha256(diff.encode("utf-8")).hexdigest() == (
                 "284d3b4c0e64ff83d66965f0901750d4503e3c4b707719bd83ae0b94f91d21d7"
             )
+            assert _solar_hold_recovery_diff_is_allowlisted(actual)
         elif relative_path == COST_NEUTRAL:
             assert _final_solar_credit_diff_is_allowlisted(actual)
         elif relative_path == LOAD_ESTIMATOR:
@@ -1237,6 +1255,14 @@ def test_ev_solar_settlement_allowlist_rejects_unreviewed_changes():
     ):
         assert old in source
         assert not _ev_solar_settlement_diff_is_allowlisted(source.replace(old, new, 1))
+
+
+def test_solar_hold_recovery_allowlist_rejects_ownership_mutation():
+    source = (ROOT / SOLAR_EXPORT).read_text(encoding="utf-8")
+    assert _solar_hold_recovery_diff_is_allowlisted(source)
+    owner_check = ' or self._state.get("owner_id") != owner_id'
+    assert owner_check in source
+    assert not _solar_hold_recovery_diff_is_allowlisted(source.replace(owner_check, "", 1))
 
 
 def test_shutdown_allowlist_rejects_unreviewed_changes():

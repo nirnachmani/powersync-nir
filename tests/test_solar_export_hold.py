@@ -223,6 +223,52 @@ def test_failed_clear_still_restores_normal_and_retains_retry_state():
     assert controller.status["phase"] == "clear_pending"
 
 
+def test_cached_solar_action_cannot_replace_a_pending_restore_plan():
+    store = _Store()
+    adapter = _Adapter(clear=False, restore=False)
+    controller = SolarExportHoldController(store, adapter)
+    assert asyncio.run(controller.apply("entry", "first-slot"))
+    assert not asyncio.run(controller.clear("transition"))
+    pending = controller.status
+
+    assert not asyncio.run(controller.apply("entry", "cached-slot"))
+    assert controller.status == store.data == pending
+    assert adapter.entered == ["entry"]
+
+    adapter.clear_result = adapter.restore_result = True
+    assert asyncio.run(controller.clear("retry"))
+    assert asyncio.run(controller.apply("entry", "new-slot"))
+    assert adapter.entered == ["entry", "entry"]
+
+
+def test_new_owner_cannot_replace_a_verified_active_hold():
+    store = _Store()
+    adapter = _Adapter()
+    controller = SolarExportHoldController(store, adapter)
+    assert asyncio.run(controller.apply("entry", "first-slot"))
+    active = controller.status
+
+    assert not asyncio.run(controller.apply("other-entry", "new-slot"))
+    assert controller.status == store.data == active
+    assert adapter.entered == ["entry"]
+
+
+def test_sigenergy_does_not_verify_a_different_adapter_plan():
+    class Controller:
+        async def __aenter__(self):
+            raise AssertionError("foreign adapter plan must not read the device")
+
+        async def __aexit__(self, *args):
+            pass
+
+    adapter = _MODULE.SolarExportChargeHoldAdapter(
+        "sigenergy", SimpleNamespace(_controller=Controller()),
+    )
+    plan = {"adapter": "other", "schema_version": 1, "targets": [{"id": "ess", "value": 5.0}]}
+    assert not asyncio.run(adapter.verify_charge_hold(plan))
+    assert not asyncio.run(adapter.verify_charge_hold_cleared(plan))
+
+
 def test_dashboard_prefers_additive_solar_export_details():
     dashboard = (
         Path(__file__).resolve().parent.parent
