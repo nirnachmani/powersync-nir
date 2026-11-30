@@ -767,6 +767,27 @@ def _flow_power_custom_export_schema(
     return vol.Schema(fields)
 
 
+def _flatten_owned_sections(user_input, fields_by_section):
+    """Keep flat inputs compatible and lift only fields owned by a section."""
+    flat = {key: value for key, value in user_input.items() if key not in fields_by_section}
+    for name, fields in fields_by_section.items():
+        values = user_input.get(name)
+        if isinstance(values, dict):
+            flat.update({key: value for key, value in values.items() if key in fields})
+    return flat
+
+
+def _group_owned_sections(schema_fields, fields_by_section, expanded):
+    """Group known fields while keeping the rest of the existing form visible."""
+    placed = set().union(*fields_by_section.values())
+    grouped = {marker: value for marker, value in schema_fields.items() if marker.schema not in placed}
+    for name, fields in fields_by_section.items():
+        group = {marker: value for marker, value in schema_fields.items() if marker.schema in fields}
+        if group:
+            grouped[vol.Required(name)] = section(vol.Schema(group), {"collapsed": name not in expanded})
+    return grouped
+
+
 def _battery_goal_selector() -> SelectSelector:
     return SelectSelector(SelectSelectorConfig(
         options=BATTERY_GOAL_OPTIONS,
@@ -16175,8 +16196,23 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         """Step for EV Charging and OCPP configuration."""
+        groups = {
+            "generic_charger": {
+                CONF_GENERIC_CHARGER_ENABLED, CONF_GENERIC_CHARGER_SWITCH_ENTITY,
+                CONF_GENERIC_CHARGER_AMPS_ENTITY, CONF_GENERIC_CHARGER_STATUS_ENTITY,
+                CONF_GENERIC_CHARGER_PRIORITISE_PRICE_LEVEL_EV, CONF_GENERIC_CHARGER_POWER_ENTITY,
+                CONF_GENERIC_CHARGER_SOC_ENTITY, CONF_GENERIC_CHARGER_SOC_ENTITY_2,
+                CONF_GENERIC_CHARGER_BATTERY_CAPACITY_KWH,
+            },
+            "sigenergy_charger": {
+                CONF_SIGENERGY_CHARGER_ENABLED, CONF_SIGENERGY_CHARGER_TYPE,
+                CONF_SIGENERGY_CHARGER_HOST, CONF_SIGENERGY_CHARGER_PORT, CONF_SIGENERGY_CHARGER_SLAVE_ID,
+                "sigenergy_evac_battery_boost_cutoff_soc",
+            },
+        }
         errors: dict[str, str] = {}
         if user_input is not None:
+            user_input = _flatten_owned_sections(user_input, groups)
             try:
                 vehicle_mapping = parse_tesla_ble_vehicle_mapping(
                     user_input.get(CONF_TESLA_BLE_VEHICLE_MAPPING)
@@ -16356,7 +16392,7 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                     if current_generic_switch_entity
                     else None
                 ),
-            ): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT)),
+            ): EntitySelector(EntitySelectorConfig()),
             vol.Optional(
                 CONF_GENERIC_CHARGER_AMPS_ENTITY,
                 description=(
@@ -16364,7 +16400,7 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                     if current_generic_amps_entity
                     else None
                 ),
-            ): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT)),
+            ): EntitySelector(EntitySelectorConfig(domain=["number", "input_number"])),
             vol.Optional(
                 CONF_GENERIC_CHARGER_STATUS_ENTITY,
                 description=(
@@ -16372,7 +16408,7 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                     if current_generic_status_entity
                     else None
                 ),
-            ): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT)),
+            ): EntitySelector(EntitySelectorConfig()),
             vol.Optional(
                 CONF_GENERIC_CHARGER_PRIORITISE_PRICE_LEVEL_EV,
                 default=self._get_option(CONF_GENERIC_CHARGER_PRIORITISE_PRICE_LEVEL_EV, False),
@@ -16384,7 +16420,7 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                     if current_generic_power_entity
                     else None
                 ),
-            ): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT)),
+            ): EntitySelector(EntitySelectorConfig()),
             vol.Optional(
                 CONF_GENERIC_CHARGER_SOC_ENTITY,
                 description=(
@@ -16392,7 +16428,7 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                     if current_generic_soc_entity
                     else None
                 ),
-            ): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT)),
+            ): EntitySelector(EntitySelectorConfig()),
             vol.Optional(
                 CONF_GENERIC_CHARGER_SOC_ENTITY_2,
                 description=(
@@ -16400,7 +16436,7 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                     if current_generic_soc_entity_2
                     else None
                 ),
-            ): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT)),
+            ): EntitySelector(EntitySelectorConfig()),
             vol.Optional(
                 CONF_GENERIC_CHARGER_BATTERY_CAPACITY_KWH,
                 description=(
@@ -16567,9 +16603,17 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                 )
             }
 
+        submitted = user_input or {}
+        expanded = {
+            name for name, enabled in (
+                ("generic_charger", CONF_GENERIC_CHARGER_ENABLED),
+                ("sigenergy_charger", CONF_SIGENERGY_CHARGER_ENABLED),
+            )
+            if submitted.get(enabled, self._get_option(enabled, False)) or groups[name].intersection(errors)
+        }
         return self.async_show_form(
             step_id="ev_charging",
-            data_schema=vol.Schema(schema_dict),
+            data_schema=vol.Schema(_group_owned_sections(schema_dict, groups, expanded)),
             errors=errors,
         )
 

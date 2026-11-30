@@ -2721,6 +2721,49 @@
       "ev_charging": {
         "title": "EV charging settings",
         "description": "Update your EV charger configuration. Changes take effect immediately.",
+        "sections": {
+          "generic_charger": {
+            "name": "Generic charger",
+            "data": {
+              "generic_charger_enabled": "Enable generic charger",
+              "generic_charger_switch_entity": "Charger switch entity",
+              "generic_charger_amps_entity": "Charger amps entity",
+              "generic_charger_status_entity": "Connector status sensor",
+              "generic_charger_prioritise_price_level_ev": "Prioritise switch-only charging in Price Level",
+              "generic_charger_power_entity": "EV charging power sensor",
+              "generic_charger_soc_entity": "EV battery SoC sensor",
+              "generic_charger_soc_entity_2": "Fallback EV battery SoC sensor",
+              "generic_charger_battery_capacity_kwh": "Usable EV battery capacity"
+            },
+            "data_description": {
+              "generic_charger_switch_entity": "Required switch that starts or stops charging.",
+              "generic_charger_amps_entity": "Optional number or input number for charge current in amps.",
+              "generic_charger_status_entity": "Optional plug status. Leave blank to skip plug detection.",
+              "generic_charger_prioritise_price_level_ev": "With grid charging allowed and phase load management off, let the inverter manage battery charging while the switch-only EV runs. Import headroom and the EV plan still apply.",
+              "generic_charger_power_entity": "Optional measured EV charging power in W or kW.",
+              "generic_charger_soc_entity": "Optional EV battery state of charge in percent.",
+              "generic_charger_soc_entity_2": "Used only if the primary SoC reading is unavailable or invalid.",
+              "generic_charger_battery_capacity_kwh": "Usable capacity for the anonymous EV. Leave blank to use the 60 kWh estimate. Logical EVs have independent capacity settings."
+            }
+          },
+          "sigenergy_charger": {
+            "name": "Sigenergy charger",
+            "data": {
+              "sigenergy_charger_enabled": "Enable Sigenergy EV charger",
+              "sigenergy_charger_type": "Sigenergy charger type",
+              "sigenergy_charger_host": "Sigenergy charger Modbus host",
+              "sigenergy_charger_port": "Sigenergy charger Modbus port",
+              "sigenergy_charger_slave_id": "Sigenergy charger slave ID",
+              "sigenergy_evac_battery_boost_cutoff_soc": "EVAC Battery Boost cutoff (Smart Schedule)"
+            },
+            "data_description": {
+              "sigenergy_charger_host": "Defaults to the inverter Modbus host when blank.",
+              "sigenergy_charger_port": "Modbus TCP port. Default: 502.",
+              "sigenergy_charger_slave_id": "Modbus slave ID of the device exposing the EV charger registers.",
+              "sigenergy_evac_battery_boost_cutoff_soc": "Requires a shared Sigenergy EVAC and native site metering. Leave at -1 unless Fast Charging and Battery Boost are enabled in mySigen. Match the mySigen home battery cutoff. An eligible Smart Schedule may try a minimum-current start, but Sigenergy chooses the supply and may briefly import grid power."
+            }
+          }
+        },
         "data": {
           "price_level_timing": "Price-Level timing",
           "solar_opportunistic_policy": "Solar Surplus charging policy",
