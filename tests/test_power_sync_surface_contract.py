@@ -234,6 +234,25 @@ def _no_idle_deadline_recovery_diff_is_allowlisted(actual: str) -> bool:
     return hashlib.sha256(diff.encode("utf-8")).hexdigest() == _NO_IDLE_DEADLINE_RECOVERY_DELTA
 
 
+# Upstream e7f7850b: bound only the optional Cost Neutral preference.
+_COST_NEUTRAL_PREFERENCE_BASE = "12c333f20639ec57a19b8261ac96ce8c90a86605"
+_COST_NEUTRAL_PREFERENCE_DELTAS = {
+    BATTERY_OPTIMIZER: "85b1bb8dabb86a4476b87c6e1ef47d271542da16a1dc4c52fcc3cd9b0a2fbf43",
+    COORDINATOR: "2ce85bd6d283828357945f2fb352338c261ce1c8358649add0660ba3ddfbb8d7",
+}
+_PLANNING_RUN_MODULE = OPTIMIZATION / "planning_run.py"
+_PLANNING_RUN_SHA256 = "5f827d2e3549afc88407225634367d8b2f0e3f45b225431aced79f85e3192b82"
+
+
+def _cost_neutral_preference_diff_is_allowlisted(actual: str, path: Path) -> bool:
+    previous = _git_show(_COST_NEUTRAL_PREFERENCE_BASE, path)
+    diff = "\n".join(difflib.unified_diff(
+        previous.splitlines(), actual.splitlines(), fromfile="pre_cost_neutral_preference_budget",
+        tofile="cost_neutral_preference_budget", lineterm="",
+    ))
+    return hashlib.sha256(diff.encode("utf-8")).hexdigest() == _COST_NEUTRAL_PREFERENCE_DELTAS[path]
+
+
 # Upstream a89ee59e: only the public adapter verification and shared ownership
 # fence, not the unsupported Sungrow endpoints or charge-limit operations.
 _SOLAR_HOLD_RECOVERY_BASE = "91b055576aafee75d738cab3243a28281ce7921d"
@@ -1103,9 +1122,11 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
         and path.relative_to(ROOT) != _BOUNDED_ACCOUNTING_STORE_MODULE
         and path.relative_to(ROOT) not in _HISTORICAL_EV_MODULES
         and path.relative_to(ROOT) not in _SOLAR_SITE_MODULES
+        and path.relative_to(ROOT) != _PLANNING_RUN_MODULE
     )
 
     assert restored_files == baseline_files
+    assert hashlib.sha256((ROOT / _PLANNING_RUN_MODULE).read_bytes()).hexdigest() == _PLANNING_RUN_SHA256
     assert hashlib.sha256(
         (ROOT / _AMBER_FORECAST_CONFIDENCE_MODULE).read_bytes()
     ).hexdigest() == _AMBER_FORECAST_CONFIDENCE_SHA256
@@ -1178,7 +1199,10 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
             assert _unified_ev_diff_is_allowlisted(_git_show(_SHUTDOWN_BASE, COORDINATOR), COORDINATOR)
             assert _shutdown_diff_is_allowlisted(_git_show(_PRICE_PROJECTION_BASE, COORDINATOR), COORDINATOR)
             assert _price_projection_delta_is_allowlisted(_git_show(_EVSE_PLANNING_BASE, COORDINATOR))
-            assert _evse_planning_delta_is_allowlisted(actual, COORDINATOR)
+            assert _evse_planning_delta_is_allowlisted(
+                _git_show(_COST_NEUTRAL_PREFERENCE_BASE, COORDINATOR), COORDINATOR
+            )
+            assert _cost_neutral_preference_diff_is_allowlisted(actual, COORDINATOR)
         elif relative_path == BATTERY_OPTIMIZER:
             # Preserve proof that e3c17217 itself contains only the earlier,
             # reviewed solar-refill and reachable-deadline changes before
@@ -1242,7 +1266,10 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
             assert _refill_home_protection_diff_is_allowlisted(
                 _git_show(_NO_IDLE_DEADLINE_RECOVERY_BASE, BATTERY_OPTIMIZER)
             )
-            assert _no_idle_deadline_recovery_diff_is_allowlisted(actual)
+            assert _no_idle_deadline_recovery_diff_is_allowlisted(
+                _git_show(_COST_NEUTRAL_PREFERENCE_BASE, BATTERY_OPTIMIZER)
+            )
+            assert _cost_neutral_preference_diff_is_allowlisted(actual, BATTERY_OPTIMIZER)
         elif relative_path == OPTIMIZATION / "battery_efficiency.py":
             assert _git_show(_REVIEWED_CYCLE_BASE, relative_path) == expected
             assert _reviewed_cycle_diff_is_allowlisted(_git_show(_REVIEWED_MAINTENANCE_BASE, relative_path), relative_path)
@@ -1414,7 +1441,7 @@ def test_refill_home_protection_rejects_unreviewed_valuable_load_changes():
 
 
 def test_no_idle_deadline_recovery_rejects_unreviewed_revalidation_changes():
-    source = (ROOT / BATTERY_OPTIMIZER).read_text(encoding="utf-8")
+    source = _git_show(_COST_NEUTRAL_PREFERENCE_BASE, BATTERY_OPTIMIZER)
     assert _no_idle_deadline_recovery_diff_is_allowlisted(source)
     for old, new in (
         ('and result.lp_stats.get("status") == int(highspy.HighsModelStatus.kInfeasible)', "and True"),
@@ -1423,6 +1450,17 @@ def test_no_idle_deadline_recovery_rejects_unreviewed_revalidation_changes():
     ):
         assert source.count(old) == 1
         assert not _no_idle_deadline_recovery_diff_is_allowlisted(source.replace(old, new, 1))
+
+
+def test_cost_neutral_preference_budget_rejects_unreviewed_scope_changes():
+    for path, old, new in (
+        (BATTERY_OPTIMIZER, "if cost_neutral_free_charge_tiebreak and work is not None", "if work is not None"),
+        (COORDINATOR, "planning_run.solve,\n                            self._optimizer.optimize,", "self._optimizer.optimize,"),
+    ):
+        source = (ROOT / path).read_text(encoding="utf-8")
+        assert _cost_neutral_preference_diff_is_allowlisted(source, path)
+        assert source.count(old) == 1
+        assert not _cost_neutral_preference_diff_is_allowlisted(source.replace(old, new, 1), path)
 
 
 def test_solar_hold_recovery_allowlist_rejects_ownership_mutation():
@@ -1446,10 +1484,11 @@ def test_price_projection_allowlist_rejects_unreviewed_changes():
     assert _price_projection_delta_is_allowlisted(source)
     assert not _price_projection_delta_is_allowlisted(source + "\n# unreviewed change\n")
     for path in _EVSE_PLANNING_PATHS:
-        current = (ROOT / path).read_text(encoding="utf-8")
+        current = (_git_show(_COST_NEUTRAL_PREFERENCE_BASE, path) if path == COORDINATOR
+                   else (ROOT / path).read_text(encoding="utf-8"))
         assert _evse_planning_delta_is_allowlisted(current, path)
         assert not _evse_planning_delta_is_allowlisted(current + "\n# unreviewed change\n", path)
-    coordinator = (ROOT / COORDINATOR).read_text(encoding="utf-8")
+    coordinator = _git_show(_COST_NEUTRAL_PREFERENCE_BASE, COORDINATOR)
     assert not _evse_planning_delta_is_allowlisted(
         coordinator.replace('and not solar_enabled:', ':', 1), COORDINATOR)
     assert not _evse_planning_delta_is_allowlisted(

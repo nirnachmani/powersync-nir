@@ -7469,7 +7469,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 _LOGGER.debug("Optimization already in progress — skipping concurrent request")
                 return False
             _LOGGER.debug("Optimization in progress — queuing forced re-optimization")
+        from .planning_run import OptimizationRun
+
         await self._optimization_lock.acquire()
+        planning_run = OptimizationRun()
         regression_recorder = getattr(self, "_regression_recorder", None)
         diagnostic_recorder = None
         diagnostic_observer = None
@@ -8236,6 +8239,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 try:
                     async def solve_with_plan(plan):
                         return await self.hass.async_add_executor_job(
+                            planning_run.solve,
                             self._optimizer.optimize,
                             import_prices,
                             export_prices,

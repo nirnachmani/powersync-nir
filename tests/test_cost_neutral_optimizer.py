@@ -508,6 +508,101 @@ def test_optional_tiebreak_failure_keeps_primary_plan(optimizer_module, monkeypa
         assert result.lp_stats["charging_tiebreak_solver"]["error"] == "RuntimeError"
 
 
+def test_free_preference_budget_bounds_joint_cost_neutral_replans(optimizer_module, monkeypatch):
+    module = optimizer_module
+    solve = module._solve_lp_highs
+    clock = 0.0
+    preferences = []
+    primary_limits = []
+
+    def observe(*args, **kwargs):
+        nonlocal clock
+        if kwargs.get("solve_role") == "tiebreak":
+            preferences.append(kwargs["time_limit"])
+            clock += kwargs["time_limit"] + 0.25
+            return module._HighsResult(None, False, "Time limit reached", 13, None)
+        if kwargs.get("solve_role") == "primary":
+            primary_limits.append(kwargs.get("time_limit", args[5] if len(args) > 5 else None))
+        return solve(*args, **kwargs)
+
+    fake_time = types.SimpleNamespace(monotonic=lambda: clock)
+    monkeypatch.setattr(module, "time", fake_time)
+    monkeypatch.setattr(module, "_solve_lp_highs", observe)
+    run_type = getattr(module, "OptimizationRun", None)
+    run = run_type() if run_type else None
+    if run:
+        monkeypatch.setattr(sys.modules[run_type.__module__], "time", fake_time)
+    ev = module.EVChargePlan(
+        vehicle_id="shared_ev_profile_a", max_power_kw=(0., 1., 0., 0.),
+        energy_needed_kwh=1., charge_efficiency=1., allow_solar=(False,) * 4,
+        allow_grid=(False, True, False, False), allow_battery=(False,) * 4,
+        min_power_kw=0.5,
+    )
+    kwargs = dict(
+        import_prices=[0.31, 0.31, 0.0, 0.0], export_prices=[0.0] * 4,
+        solar_forecast=[0.0] * 4, load_forecast=[0.5] * 4, current_soc=0.2,
+        allow_battery_export=False, disable_idle=True,
+        schedule_timestamps=_timestamps(4), cost_neutral_earnings_cap=0.2,
+        cost_neutral_slots=[True] * 4, ev_plan=ev,
+    )
+    result = None
+    for _ in range(5):
+        optimize = _optimizer(module).optimize
+        result = run.solve(optimize, **kwargs) if run else optimize(**kwargs)
+        assert result.solver_used == "highs" and result.feasible
+        assert result.ev_charge_by_vehicle_w["shared_ev_profile_a"] == pytest.approx([0, 1000, 0, 0], abs=1)
+        assert all(action.action != "idle" for action in result.schedule.actions)
+    assert preferences == pytest.approx([3.0, 3.0, 3.0, 2.25])
+    assert all(limit == module.LP_SOLVER_TIME_LIMIT_SECONDS for limit in primary_limits)
+    assert result is not None
+    stats = result.lp_stats["cycle"]["cost_neutral_free_preference"]
+    assert stats["attempts"] == 4 and stats["skips"] > 0
+    assert stats["elapsed_s"] == pytest.approx(12.25)
+
+
+@pytest.mark.parametrize("warm_start_seconds", [2.75, 3.25])
+def test_rejected_free_preference_start_cannot_reset_deadline(
+    optimizer_module, monkeypatch, warm_start_seconds,
+):
+    module = optimizer_module
+    constructor = module.highspy.Highs
+    clock = 0.0
+    native_allowances = []
+
+    class RejectStart:
+        def __init__(self):
+            self.native = constructor()
+
+        def __getattr__(self, name):
+            return getattr(self.native, name)
+
+        def setSolution(self, solution):
+            nonlocal clock
+            clock += warm_start_seconds
+            raise RuntimeError("unsupported start")
+
+        def run(self):
+            native_allowances.append(self.native.getOptionValue("time_limit")[1])
+            return self.native.run()
+
+    fake_time = types.SimpleNamespace(monotonic=lambda: clock)
+    monkeypatch.setattr(module, "time", fake_time)
+    monkeypatch.setattr(sys.modules[module.OptimizationRun.__module__], "time", fake_time)
+    monkeypatch.setattr(module.highspy, "Highs", RejectStart)
+    work = module.OptimizationRun()
+    with work.free_preference(30.0) as limit:
+        result = module._solve_lp_highs(
+            [1.0], module._LpMatrix((0, 1)), [], module._LpMatrix((0, 1)), [],
+            [(1.0, 2.0)], limit, initial_solution=[1.0], solve_role="tiebreak",
+        )
+    assert work.preference_elapsed_s == pytest.approx(warm_start_seconds)
+    if warm_start_seconds < limit:
+        assert result.success
+        assert native_allowances == pytest.approx([limit - warm_start_seconds])
+    else:
+        assert not result.success and native_allowances == []
+
+
 def test_economic_tiebreak_row_is_independent_of_primary_model(optimizer_module):
     module = optimizer_module
     primary = module._LpMatrix((1, 2))
