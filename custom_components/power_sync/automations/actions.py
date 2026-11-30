@@ -1737,9 +1737,12 @@ def _solar_surplus_target_soc(hass, config_entry, vehicle_id, params) -> int | N
     return read_target(vehicle_id) if read_target is not None else None
 
 
+_SOLAR_TARGET_SOC_UNAVAILABLE = "EV battery level unavailable for Solar Surplus ceiling"
+
+
 def _solar_target_reason_for_soc(soc: float | None, target: int) -> str | None:
     if soc is None or not math.isfinite(soc) or not 0 <= soc <= 100:
-        return f"EV battery level unavailable for Solar Surplus ceiling {target:g}%"
+        return f"{_SOLAR_TARGET_SOC_UNAVAILABLE} {target:g}%"
     if soc >= target:
         return f"EV {soc:g}% reached Solar Surplus ceiling {target:g}%"
     return None
@@ -12524,6 +12527,39 @@ async def _dynamic_ev_update_surplus(
             state.pop('_solar_opportunity_cycle', None)
 
 
+def _running_ev_gap_scope(hass, config_entry, physical, params, state) -> tuple | None:
+    """Identify a running Generic/EVAC lease, not authority to command it."""
+    from .ev_ownership import get_ev_ownership
+    from .shared_loadpoint import binding_for_entry, resolve_active_shared_profile
+
+    charger = params.get("charger_type")
+    if (charger, physical) not in {("generic", "generic_ev"), ("sigenergy", "sigenergy_charger")}:
+        return None
+    if charger == "sigenergy" and params.get("sigenergy_charger_type") != "evac":
+        return None
+    if (not state.get("active") or not state.get("charging_started") or state.get("current_amps", 0) <= 0
+            or state.get("paused") or state.get("external_manual_override") or state.get("external_generic_session")
+            or state.get("pending_stop") or state.get("handoff_settling") or state.get("stop_outcome")):
+        return None
+    owner_mode = params.get("owner_mode") or params.get("dynamic_mode")
+    lease_id, lease = get_ev_ownership(hass, config_entry, physical)
+    if (lease_id != physical or lease is None or lease.get("owner") != "powersync"
+            or lease.get("owner_mode") != owner_mode or lease.get("stop_settling")):
+        return None
+    binding = binding_for_entry(config_entry)
+    selection = None
+    if binding is not None:
+        profile = params.get("active_logical_vehicle_id")
+        if (not profile or resolve_active_shared_profile(hass, config_entry) != profile
+                or state.get("active_profile_id") != profile or lease.get("active_profile_id") != profile):
+            return None
+        changed = getattr(hass.states.get(binding.connected_vehicle_entity), "last_changed", None)
+        if changed is None:
+            return None
+        selection = (profile, changed)
+    return (id(state), state.get("session_id"), state.get("_shared_pause_generation"), id(lease), owner_mode, selection)
+
+
 async def _dynamic_ev_update_surplus_impl(
     hass: HomeAssistant,
     config_entry: ConfigEntry,
@@ -12624,7 +12660,8 @@ async def _dynamic_ev_update_surplus_impl(
         return
 
     profile = params.get("active_logical_vehicle_id") or params.get("logical_vehicle_id") or vehicle_id
-    has_solar_target = _solar_surplus_target_soc(hass, config_entry, profile, params) is not None
+    solar_target = _solar_surplus_target_soc(hass, config_entry, profile, params)
+    has_solar_target = solar_target is not None
     full_soc_reason = await _dynamic_ev_full_soc_reason(
         hass,
         config_entry,
@@ -12633,6 +12670,19 @@ async def _dynamic_ev_update_surplus_impl(
     )
     if _session_was_replaced("charge-limit check"):
         return
+    from .stale_data import continuation_minutes
+
+    gaps = state.setdefault("_live_data_gaps", {})
+    gap_reason = None
+    missing_soc = bool(full_soc_reason and full_soc_reason.startswith(_SOLAR_TARGET_SOC_UNAVAILABLE))
+    gap_scope = _running_ev_gap_scope(hass, config_entry, vehicle_id, params, state) if has_solar_target else None
+    minutes = continuation_minutes(
+        gaps, "ev_soc", scope=(*gap_scope, solar_target) if gap_scope and (not full_soc_reason or missing_soc) else None,
+        missing=missing_soc,
+    )
+    if minutes is not None:
+        gap_reason = f"{_SOLAR_TARGET_SOC_UNAVAILABLE}; continuing for up to {minutes} min while it returns"
+        full_soc_reason = None
     if full_soc_reason:
         stop_params = {"vehicle_id": vehicle_id, "stop_charging": True, "stop_reason": "already full"}
         if has_solar_target:
@@ -13197,12 +13247,23 @@ async def _dynamic_ev_update_surplus_impl(
     deadline_override = bool(
         params.get("solar_export_price_deadline_override", False)
     )
-    if not _shared_solar_uses_joint_plan(hass, config_entry, vehicle_id, params) and not solar_surplus_price_allows_charging(
+    joint_solar = _shared_solar_uses_joint_plan(hass, config_entry, vehicle_id, params)
+    export_allowed = solar_surplus_price_allows_charging(
         export_price_cents,
         params,
         deadline_override=deadline_override,
-    ):
-        limit = get_solar_surplus_max_export_price_cents(params)
+    )
+    limit = get_solar_surplus_max_export_price_cents(params)
+    price_gap_scope = _running_ev_gap_scope(hass, config_entry, vehicle_id, params, state) if not joint_solar else None
+    minutes = continuation_minutes(
+        gaps, "export_price",
+        scope=(*price_gap_scope, limit) if price_gap_scope and (export_allowed or export_price_cents is None) else None,
+        missing=export_price_cents is None,
+    )
+    if minutes is not None and not export_allowed:
+        reason = f"Export price unavailable; continuing for up to {minutes} min while it returns"
+        gap_reason = f"{gap_reason}; {reason}" if gap_reason else reason
+    if not joint_solar and not export_allowed and minutes is None:
         solar_w = live_status.get("solar_power")
         if (isinstance(solar_w, (int, float)) and not isinstance(solar_w, bool)
                 and math.isfinite(solar_w) and 0 <= solar_w < 50):
@@ -13235,6 +13296,11 @@ async def _dynamic_ev_update_surplus_impl(
             if success:
                 state["current_amps"] = 0
                 state["target_amps"] = 0
+        return
+
+    if gap_reason is not None and state.get("stop_outcome"):
+        if state["stop_outcome"].get("battery_floor"):
+            await _request_battery_floor_stop()
         return
 
     if battery_soc is None:
@@ -13547,7 +13613,7 @@ async def _dynamic_ev_update_surplus_impl(
              (datetime.now() - low_since).total_seconds() < float(params.get("stop_delay_minutes", 5)) * 60)
     )
     competing_fresh = False
-    if (battery_soc is not None and params.get("owner_mode") == "solar_surplus"
+    if (gap_reason is None and battery_soc is not None and params.get("owner_mode") == "solar_surplus"
             and params.get("shared_loadpoint_binding")
             and (available_amps >= min_amps or within_stop_delay)):
         from .shared_loadpoint import binding_for_entry, resolve_active_shared_profile
@@ -13651,7 +13717,7 @@ async def _dynamic_ev_update_surplus_impl(
                 return
             if headroom.lease is not lease or headroom.phase == "closing":
                 return  # Wait for a post-closure sample before another command.
-        elif (battery_soc is not None and not lease and optimizer_ceiling_amps != 0
+        elif (gap_reason is None and battery_soc is not None and not lease and optimizer_ceiling_amps != 0
               and executable_available_amps < effective_current_amps + 1
               and (effective_current_amps == 0 or current_vehicle_power_available)
               and effective_current_amps < max_amps):
@@ -13681,7 +13747,7 @@ async def _dynamic_ev_update_surplus_impl(
         not get_stored_solar_surplus_config(entry_data).get("enabled", False)
         and headroom.lease is None and not headroom.saved.get("pending")
     )
-    if battery_soc is not None and legacy_probe_allowed and optimizer_ceiling_amps != 0:
+    if gap_reason is None and battery_soc is not None and legacy_probe_allowed and optimizer_ceiling_amps != 0:
         from ..solar_ev_headroom import idle_load_probe
 
         def _schedule_load_probe(record, seconds):
@@ -13767,7 +13833,10 @@ async def _dynamic_ev_update_surplus_impl(
         state["low_surplus_start"] = None
         state.pop("stop_outcome", None)
 
-        if effective_current_amps == 0:
+        if effective_current_amps == 0 and gap_reason is not None:
+            state["high_surplus_start"] = None
+            new_amps = 0
+        elif effective_current_amps == 0:
             # Track how long we've had surplus before starting
             high_surplus_start = state.get("high_surplus_start")
             if high_surplus_start is None and params.get('_opportunity_generation'):
@@ -13893,6 +13962,11 @@ async def _dynamic_ev_update_surplus_impl(
         else:
             state["high_surplus_start"] = None
 
+    if gap_reason is not None:
+        # Grace can keep the physical rate, never submit a positive write.
+        # If the live/adopted budget requires shedding, use the normal Stop.
+        new_amps = effective_current_amps if new_amps >= effective_current_amps else 0
+
     # Record the resolved inputs without changing the rate or stop policy.
     try:
         observer = hass.data.get('power_sync', {}).get(entry_id, {}).get('decision_diagnostics')
@@ -13931,6 +14005,8 @@ async def _dynamic_ev_update_surplus_impl(
     )
     if load_probe_amps is not None:
         state["reason"] = "Bounded solar availability trial; " + state["reason"]
+    if gap_reason is not None and new_amps > 0:
+        state["reason"] = gap_reason
 
     # Update charging session with current power reading
     if effective_current_amps > 0 and not _session_energy_tracked_by_charger_poll(params):

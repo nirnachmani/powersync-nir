@@ -80,6 +80,75 @@ def test_unknown_home_battery_only_defers_new_solar_charge(rig, monkeypatch, bac
         assert rig.runtime['paused_reason'] == 'Waiting for the home battery level (currently unknown)'
 
 
+@pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
+@pytest.mark.parametrize('gap', ['export_price', 'ev_soc'])
+@pytest.mark.parametrize('adopted_zero', [False, True])
+def test_solar_continuation_gap_never_dispatches_positive_and_expires(rig, monkeypatch, backend, gap, adopted_zero):
+    from importlib import import_module
+
+    stale_data = import_module('power_sync.automations.stale_data')
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(stale_data, 'monotonic', lambda: clock.now)
+    monkeypatch.setattr(actions.dt_util, 'now', lambda: datetime.now(timezone.utc), raising=False)
+    physical = 'generic_ev' if backend == 'generic' else 'sigenergy_charger'
+    if backend == 'sigenergy':
+        rig.entry.options = {**rig.entry.options, 'generic_charger_enabled': False,
+            'sigenergy_charger_enabled': True, 'sigenergy_charger_type': 'evac',
+            'sigenergy_charger_host': 'charger.invalid'}
+        ownership.release_ev_ownership(rig.hass, rig.entry, 'generic_ev', command='stop', success=True)
+        ownership.claim_ev_ownership(rig.hass, rig.entry, physical, owner_mode='solar_surplus',
+                                     extra={'active_profile_id': 'shared_ev_profile_a'})
+        actions._dynamic_ev_state[rig.entry.entry_id] = {physical: rig.runtime}
+        monkeypatch.setattr(actions, '_read_sigenergy_charger_power_kw', AsyncMock(return_value=1.4))
+    rig.hass.states.get('sensor.connected_vehicle').last_changed = datetime.now(timezone.utc)
+    rig.runtime['params'].update(charger_type=backend, vehicle_id=physical, max_export_price_cents=10)
+    rig.live.update(battery_soc=85, solar_power=5200, grid_power=-3500, load_power=1700)
+    data = rig.hass.data['power_sync'][rig.entry.entry_id]
+    data['auto_schedule_executor'] = SimpleNamespace(enabled_target_soc=lambda _: 80)
+    read = AsyncMock(return_value=None)
+    monkeypatch.setattr(actions, '_dynamic_ev_full_soc_reason', read)
+    price = SimpleNamespace(value=3)
+    monkeypatch.setattr(actions, '_get_current_ev_export_price', lambda *_: price.value)
+    monkeypatch.setattr(actions, '_optimizer_planned_ev_charge_kw', lambda *_: 1.44)
+    write = AsyncMock(return_value=True)
+    stop = AsyncMock(return_value=True)
+    monkeypatch.setattr(actions, '_set_vehicle_amps', write)
+    monkeypatch.setattr(actions, '_action_stop_ev_charging_dynamic', stop)
+
+    async def tick():
+        await actions._dynamic_ev_update_surplus(rig.hass, rig.entry, rig.entry.entry_id, physical)
+
+    async def scenario():
+        await tick()
+        if gap == 'export_price':
+            price.value = None
+        else:
+            read.return_value = 'EV battery level unavailable for Solar Surplus ceiling 80%'
+        monkeypatch.setattr(actions, '_optimizer_planned_ev_charge_kw', lambda *_: 3.6)
+        await tick()
+        stop.assert_not_awaited()
+        write.assert_not_awaited()
+        assert '15 min' in rig.runtime['reason']
+        if adopted_zero:
+            monkeypatch.setattr(actions, '_optimizer_planned_ev_charge_kw', lambda *_: 0)
+            await tick()
+            assert [call.args[3] for call in write.await_args_list] == [0]
+            return
+        clock.now += stale_data.STALE_DATA_GRACE_SECONDS
+        await tick()
+        if gap == 'export_price':
+            assert [call.args[3] for call in write.await_args_list] == [0]
+            assert rig.runtime['paused_by_export_price']
+        else:
+            stop.assert_awaited_once()
+            assert stop.await_args is not None
+            assert stop.await_args.args[2]['_expected_solar_stop_lease'] is ownership.get_ev_ownership(
+                rig.hass, rig.entry, physical,
+            )[1]
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize('restart', [False, True])
 @pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
 def test_headroom_shared_stop_records_receipt_and_releases_after_observation(rig, monkeypatch, backend, restart):
