@@ -183,6 +183,17 @@ def _price_projection_delta_is_allowlisted(actual: str) -> bool:
             and actual == previous.replace(old, new, 1).replace(toggle_old, toggle_new, 1))
 
 
+# Reviewed resolved physical EVSE limits and solar-only projection correction.
+# Keep the previous guards checked independently at the predecessor.
+_EVSE_PLANNING_BASE = "43434ca6da6f2825813650ad3a3260ad0b2b0224"
+_EVSE_PLANNING_SOURCE = "d601894f"
+_EVSE_PLANNING_PATHS = (COORDINATOR, OPTIMIZATION / "ev_load_plan.py")
+
+
+def _evse_planning_delta_is_allowlisted(actual: str, path: Path) -> bool:
+    return path in _EVSE_PLANNING_PATHS and actual == _git_show(_EVSE_PLANNING_SOURCE, path)
+
+
 def _expected_battery_optimizer_source() -> str:
     """Return the immutable baseline plus this reviewed solar-only hunk."""
     baseline = _git_show(BASELINE_COMMIT, BATTERY_OPTIMIZER)
@@ -1033,7 +1044,8 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
             assert _reviewed_maintenance_diff_is_allowlisted(_git_show(_UNIFIED_EV_BASE, COORDINATOR), COORDINATOR)
             assert _unified_ev_diff_is_allowlisted(_git_show(_SHUTDOWN_BASE, COORDINATOR), COORDINATOR)
             assert _shutdown_diff_is_allowlisted(_git_show(_PRICE_PROJECTION_BASE, COORDINATOR), COORDINATOR)
-            assert _price_projection_delta_is_allowlisted(actual)
+            assert _price_projection_delta_is_allowlisted(_git_show(_EVSE_PLANNING_BASE, COORDINATOR))
+            assert _evse_planning_delta_is_allowlisted(actual, COORDINATOR)
         elif relative_path == BATTERY_OPTIMIZER:
             # Preserve proof that e3c17217 itself contains only the earlier,
             # reviewed solar-refill and reachable-deadline changes before
@@ -1085,7 +1097,11 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
             assert _git_show(_HISTORICAL_EV_PREDECESSOR, relative_path) == expected
             if relative_path in _UNIFIED_EV_DELTAS:
                 assert _historical_ev_diff_is_allowlisted(_git_show(_UNIFIED_EV_BASE, relative_path), relative_path)
-                assert _unified_ev_diff_is_allowlisted(actual, relative_path)
+                if relative_path in _EVSE_PLANNING_PATHS:
+                    assert _unified_ev_diff_is_allowlisted(_git_show(_EVSE_PLANNING_BASE, relative_path), relative_path)
+                    assert _evse_planning_delta_is_allowlisted(actual, relative_path)
+                else:
+                    assert _unified_ev_diff_is_allowlisted(actual, relative_path)
             else:
                 assert _historical_ev_diff_is_allowlisted(actual, relative_path)
         elif relative_path == OPTIMIZATION / "solar_export.py":
@@ -1171,6 +1187,7 @@ def test_stepped_soc_allowlist_rejects_unreviewed_change():
 def test_unified_ev_allowlist_rejects_unreviewed_changes():
     for path in _UNIFIED_EV_DELTAS:
         source = (_git_show(_SHUTDOWN_BASE, path) if path == COORDINATOR
+                  else _git_show(_EVSE_PLANNING_BASE, path) if path in _EVSE_PLANNING_PATHS
                   else (ROOT / path).read_text(encoding="utf-8"))
         assert _unified_ev_diff_is_allowlisted(source, path)
         assert not _unified_ev_diff_is_allowlisted(source + "\n# unreviewed change\n", path)
@@ -1185,9 +1202,19 @@ def test_shutdown_allowlist_rejects_unreviewed_changes():
 
 
 def test_price_projection_allowlist_rejects_unreviewed_changes():
-    source = (ROOT / COORDINATOR).read_text(encoding="utf-8")
+    source = _git_show(_EVSE_PLANNING_BASE, COORDINATOR)
     assert _price_projection_delta_is_allowlisted(source)
     assert not _price_projection_delta_is_allowlisted(source + "\n# unreviewed change\n")
+    for path in _EVSE_PLANNING_PATHS:
+        current = (ROOT / path).read_text(encoding="utf-8")
+        assert _evse_planning_delta_is_allowlisted(current, path)
+        assert not _evse_planning_delta_is_allowlisted(current + "\n# unreviewed change\n", path)
+    coordinator = (ROOT / COORDINATOR).read_text(encoding="utf-8")
+    assert not _evse_planning_delta_is_allowlisted(
+        coordinator.replace('and not solar_enabled:', ':', 1), COORDINATOR)
+    ev_plan = (ROOT / _EVSE_PLANNING_PATHS[1]).read_text(encoding="utf-8")
+    assert not _evse_planning_delta_is_allowlisted(
+        ev_plan.replace('min(configured_kw, physical_kw)', 'configured_kw', 1), _EVSE_PLANNING_PATHS[1])
 
 
 def test_amber_optimizer_allowlist_rejects_an_unreviewed_coordinator_change():
