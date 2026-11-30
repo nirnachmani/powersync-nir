@@ -2559,6 +2559,7 @@ class BatteryOptimizer:
         cost_neutral_day_ids: list[str | None] | None = None,
         ev_plan: EVChargePlan | list[EVChargePlan] | None = None,
         refine_smart_slots: bool = False,
+        cost_neutral_current_day: str | None = None,
     ) -> list[_LpPeriod]:
         """Aggregate base 5-minute slots into internal LP periods."""
         near_slots = int(LP_NEAR_HORIZON_HOURS * 60 / self.interval_minutes)
@@ -2612,11 +2613,13 @@ class BatteryOptimizer:
         idx = 0
 
         while idx < n:
-            # Cost Neutral is settled against the executable action, not an
-            # averaged parent period.  Keep those slots at base resolution so
-            # native solar charging can fill the battery chronologically and
-            # a later cap/restore decision cannot be spread across children.
-            if cost_neutral_slots[idx]:
+            # Settle today's executable actions at base resolution. Future
+            # days will be re-planned before execution; the existing split
+            # logic still preserves quota, permission and deadline boundaries.
+            if cost_neutral_slots[idx] and (
+                cost_neutral_current_day is None
+                or cost_neutral_day_ids[idx] == cost_neutral_current_day
+            ):
                 width = 1
             elif idx < near_slots:
                 width = 1
@@ -3868,6 +3871,9 @@ class BatteryOptimizer:
             cost_neutral_day_ids,
             ev_plan=ev_plan,
             refine_smart_slots=refine_smart_slots,
+            cost_neutral_current_day=(
+                cost_neutral_plan.current_day if cost_neutral_plan is not None else None
+            ),
         )
         p_n = len(periods)
         p_price_valid_slots = [

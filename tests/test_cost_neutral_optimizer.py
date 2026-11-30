@@ -599,6 +599,41 @@ def test_export_slot_preference_shares_the_existing_cycle_budget(optimizer_modul
     assert run.preference_stats()["skips"] > 0
 
 
+def test_only_current_cost_neutral_settlement_day_needs_base_periods(optimizer_module):
+    module = optimizer_module
+    optimizer = module.BatteryOptimizer(interval_minutes=5, horizon_hours=48)
+    n, midnight, next_midnight = 576, 156, 444
+    day_ids = ["today"] * midnight + ["tomorrow"] * (next_midnight - midnight) + ["later"] * (n - next_midnight)
+    quota_change, blackout, ev_start, ev_end, deadline = 197, 239, 313, 329, 385
+    optimizer.pre_window_slot = deadline
+    optimizer.set_quota_bonus_groups(
+        import_group_ids=["early"] * quota_change + ["late"] * (n - quota_change),
+        import_caps_by_group={"early": 8, "late": 12},
+        export_group_ids=None, export_caps_by_group=None,
+    )
+    ev_window = tuple(ev_start <= t < ev_end for t in range(n))
+    ev = module.EVChargePlan(
+        vehicle_id="shared_ev_profile_a", max_power_kw=tuple(1.0 if ok else 0.0 for ok in ev_window),
+        energy_needed_kwh=1.0, charge_efficiency=1.0, allow_grid=ev_window,
+        allow_solar=(False,) * n, allow_battery=(False,) * n, min_power_kw=0.5,
+    )
+    inputs = dict(
+        import_prices=[0.25] * n, export_prices=[0.08] * n,
+        solar=[0.0] * n, load=[0.7] * n,
+        allow_battery_export=[True] * n, block_battery_charge=[False] * n,
+        grid_charge_allowed=[t < blackout for t in range(n)],
+        cost_neutral_slots=[True] * n, cost_neutral_day_ids=day_ids,
+        ev_plan=module.normalize_ev_charge_plan(ev, n),
+    )
+    assert len(optimizer._build_lp_periods(n, **inputs)) == n  # No explicit current day: legacy semantics.
+    periods = optimizer._build_lp_periods(n, cost_neutral_current_day="today", **inputs)
+    assert all(p.slot_count == 1 for p in periods if p.start < midnight)
+    assert max(p.slot_count for p in periods if p.start >= midnight) > 1
+    assert len(periods) < 260
+    assert all(len(set(day_ids[p.start:p.end])) == 1 for p in periods)
+    assert {p.end for p in periods} >= {midnight, next_midnight, quota_change, blackout, ev_start, ev_end, deadline}
+
+
 @pytest.mark.parametrize("warm_start_seconds", [2.75, 3.25])
 def test_rejected_free_preference_start_cannot_reset_deadline(
     optimizer_module, monkeypatch, warm_start_seconds,
