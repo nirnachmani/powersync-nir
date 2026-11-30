@@ -5205,6 +5205,12 @@ const EV_PANEL_PATHS = {
   boost: 'power_sync/ev/boost',
 };
 
+const EV_MANUAL_SOURCE_HELP = {
+  solar_only: 'Uses spare solar instead of buying grid power for the car.',
+  limited_grid_solar: 'Uses solar and limited grid power within the site import limit.',
+  full_grid_solar: 'Requests charging now, using grid power as needed within site and charger limits.',
+};
+
 class PowerSyncEVPanel extends HTMLElement {
   constructor() {
     super();
@@ -6282,11 +6288,12 @@ class PowerSyncEVPanel extends HTMLElement {
             </select>
           </div>
         </div>
-        <div class="segment" role="group" aria-label="EV charging source policy">
+        <div class="segment" role="group" aria-label="Power source for manual Start" aria-describedby="ev-source-help">
           ${this._policyButton('solar_only', 'Solar Only')}
           ${this._policyButton('limited_grid_solar', 'Limited Grid + Solar')}
           ${this._policyButton('full_grid_solar', 'Full Grid + Solar')}
         </div>
+        <div class="smart-meta" id="ev-source-help">${this._escHtml(EV_MANUAL_SOURCE_HELP[this._policy] || '')}</div>
         <div class="commands">
           <button class="command primary" data-action="start" ${canStart ? '' : 'disabled'}>
             <ha-icon icon="mdi:play"></ha-icon><span>Start</span>
@@ -6298,18 +6305,26 @@ class PowerSyncEVPanel extends HTMLElement {
             <ha-icon icon="mdi:flash"></ha-icon><span>Boost</span>
           </button>
         </div>
+        <div class="smart-meta">Start requests the selected source for ${this._escHtml(this._durationMinutes)} minutes. Boost requests full-rate charging for that duration, using grid power if needed. Stop requests an end to charging. Vehicle selection, site and charger checks still apply.</div>
       </div>
     `;
   }
 
   _policyButton(policy, label) {
     const active = this._policy === policy ? 'active' : '';
-    return `<button class="${active}" data-policy="${policy}" ${this._savingKey ? 'disabled' : ''}>${this._escHtml(label)}</button>`;
+    return `<button class="${active}" data-policy="${policy}" aria-pressed="${this._policy === policy}" ${this._savingKey ? 'disabled' : ''}>${this._escHtml(label)}</button>`;
+  }
+
+  _priceUnit(direction = 'import') {
+    const entityId = direction === 'export' ? this._config?.exportPriceEntity : this._config?.importPriceEntity;
+    return _priceMeta(this._hass, entityId).minorPriceUnit;
   }
 
   _modeSectionsHtml() {
     if (!this._data) return '';
     const expanded = this._modesExpanded;
+    const importUnit = this._priceUnit();
+    const exportUnit = this._priceUnit('export');
     return `
       <button class="modes-toggle" data-action="toggle-modes" aria-expanded="${expanded ? 'true' : 'false'}" aria-controls="ev-mode-grid" title="${expanded ? 'Collapse' : 'Expand'} EV charging modes">
         <span class="modes-toggle-label">Modes</span>
@@ -6323,13 +6338,14 @@ class PowerSyncEVPanel extends HTMLElement {
           'mdi:solar-power',
           this._data.solarConfig,
           [
-            { key: 'enabled', label: 'Enabled', type: 'checkbox' },
-            { key: 'household_buffer_kw', label: 'Buffer kW', type: 'number', step: 'any' },
-            { key: 'max_export_price_cents', label: 'Max Export c/kWh', type: 'number', step: 'any' },
-            { key: 'home_battery_minimum', label: 'Home SOC %', type: 'number', step: '1' },
-            { key: 'sustained_surplus_minutes', label: 'Start Delay', type: 'number', step: '1' },
-            { key: 'stop_delay_minutes', label: 'Stop Delay', type: 'number', step: '1' },
+            { key: 'enabled', label: 'Charge automatically from spare solar', type: 'checkbox' },
+            { key: 'household_buffer_kw', label: 'Household buffer', unit: 'kW', type: 'number', step: 'any', min: 0, max: 5 },
+            { key: 'max_export_price_cents', label: 'Skip when export credit is above', unit: exportUnit, type: 'number', step: 'any', min: 0, max: 200 },
+            { key: 'home_battery_minimum', label: 'Home battery at least', unit: '%', type: 'number', step: '1', min: 0, max: 100 },
+            { key: 'sustained_surplus_minutes', label: 'Start after surplus lasts', unit: 'min', type: 'number', step: '1', min: 1, max: 30 },
+            { key: 'stop_delay_minutes', label: 'Stop after surplus ends for', unit: 'min', type: 'number', step: '1', min: 1, max: 30 },
           ],
+          'Solar Surplus compares the export credit, not the grid import price.',
         )}
         ${this._modeCard(
           'price',
@@ -6337,10 +6353,13 @@ class PowerSyncEVPanel extends HTMLElement {
           'mdi:cash-clock',
           this._data.priceSettings,
           [
-            { key: 'enabled', label: 'Enabled', type: 'checkbox' },
-            { key: 'recovery_soc', label: 'Recovery SOC %', type: 'number', step: '1' },
-            { key: 'recovery_price_cents', label: 'Recovery c/kWh', type: 'number', step: 'any' },
-            { key: 'opportunity_price_cents', label: 'Opportunity c/kWh', type: 'number', step: 'any' },
+            { key: 'enabled', label: 'Charge when the grid price is low', type: 'checkbox' },
+            { key: 'recovery_soc', label: 'Recovery: car below', unit: '%', type: 'number', step: '1', min: 0, max: 100 },
+            { key: 'recovery_price_cents', label: 'Recovery grid price at or below', unit: importUnit, type: 'number', step: 'any' },
+            { key: 'opportunity_price_cents', label: 'Opportunity grid price at or below', unit: importUnit, type: 'number', step: 'any' },
+            { key: 'home_battery_minimum', label: 'Home battery at least', unit: '%', type: 'number', step: '1', min: 0, max: 100 },
+            { key: 'preserve_home_battery', label: 'Keep home battery for the house', type: 'checkbox' },
+            { key: 'no_grid_import', label: 'Use solar and home battery instead of importing for the car', type: 'checkbox' },
           ],
           'Upcoming eligible windows appear in the 24-hour optimiser plan. They are projections only; the live controller rechecks price, SOC, location, plug state, ownership, and safety before charging.',
         )}
@@ -6350,10 +6369,12 @@ class PowerSyncEVPanel extends HTMLElement {
           'mdi:calendar-clock',
           this._data.scheduledSettings,
           [
-            { key: 'enabled', label: 'Enabled', type: 'checkbox' },
-            { key: 'start_time', label: 'Start', type: 'time' },
-            { key: 'end_time', label: 'End', type: 'time' },
-            { key: 'max_price_cents', label: 'Max c/kWh', type: 'number', step: 'any' },
+            { key: 'enabled', label: 'Charge in a fixed daily window', type: 'checkbox' },
+            { key: 'start_time', label: 'Window start (HA local time)', type: 'time' },
+            { key: 'end_time', label: 'Window end (HA local time)', type: 'time' },
+            { key: 'max_price_cents', label: 'Maximum grid price', unit: importUnit, type: 'number', step: 'any' },
+            { key: 'preserve_home_battery', label: 'Keep home battery for the house', type: 'checkbox' },
+            { key: 'no_grid_import', label: 'Use solar and home battery instead of importing for the car', type: 'checkbox' },
           ],
         )}
         ${this._evValueSettings()}
@@ -6432,6 +6453,7 @@ class PowerSyncEVPanel extends HTMLElement {
   }
 
   _fieldHtml(kind, settings, field) {
+    if (!Object.hasOwn(settings, field.key) && field.key !== 'enabled') return '';
     const value = settings[field.key];
     const dataKey = `${kind}:${field.key}`;
     if (field.type === 'checkbox') {
@@ -6444,10 +6466,12 @@ class PowerSyncEVPanel extends HTMLElement {
     }
     const inputType = field.type || 'text';
     const step = field.step ? ` step="${this._escAttr(field.step)}"` : '';
+    const bounds = (field.min == null ? '' : ` min="${field.min}"`) + (field.max == null ? '' : ` max="${field.max}"`);
+    const label = `${field.label}${field.unit ? ` (${field.unit})` : ''}`;
     return `
       <div class="field">
-        <label for="${this._escAttr(dataKey)}">${this._escHtml(field.label)}</label>
-        <input id="${this._escAttr(dataKey)}" type="${inputType}" data-setting="${this._escAttr(dataKey)}" value="${this._escAttr(value ?? '')}"${step}>
+        <label for="${this._escAttr(dataKey)}">${this._escHtml(label)}</label>
+        <input id="${this._escAttr(dataKey)}" type="${inputType}" data-setting="${this._escAttr(dataKey)}" value="${this._escAttr(value ?? '')}"${bounds}${step}>
       </div>
     `;
   }
@@ -6805,6 +6829,10 @@ class PowerSyncEVPanel extends HTMLElement {
         patch[draft.field] = value;
       }
       const latest = (await request('GET', path))[member];
+      const effective = { ...latest, ...patch };
+      if (effective.preserve_home_battery === true && effective.no_grid_import === true) {
+        throw new Error('Choose either keeping the home battery for the house or using it for the car, not both.');
+      }
       for (const [, draft] of drafts) {
         if (!Object.hasOwn(latest || {}, draft.field) || !Object.hasOwn(draft.opened || {}, draft.field) || !Object.hasOwn(patch, draft.field)) {
           throw new Error('These settings are unavailable. Refresh before editing.');

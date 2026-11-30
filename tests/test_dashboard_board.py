@@ -770,6 +770,54 @@ def test_settings_editor_patch_preserves_other_values_and_encodes_one_percent():
     assert out["grid"]["patch"] == {"max_grid_export_w": None, "allow_grid_charge": False}
 
 
+def test_ev_panel_mode_controls_distinguish_tariffs_and_protection_choices():
+    result = _run(
+        "const fs = require('node:fs'); const vm = require('node:vm');"
+        + BROWSER_STUBS
+        + f"const strategy = {json.dumps(str(STRATEGY_PATH))};"
+        + r"""
+        const assert = require('node:assert/strict');
+        vm.createContext(context);
+        vm.runInContext(fs.readFileSync(strategy, 'utf8'), context);
+        const Panel = vm.runInContext('PowerSyncEVPanel', context), panel = new Panel();
+        const settings = {enabled: false, recovery_price_cents: 20, preserve_home_battery: true, no_grid_import: false};
+        panel._config = {importPriceEntity: 'sensor.import', exportPriceEntity: 'sensor.export'};
+        panel._data = {solarConfig: {enabled: false, max_export_price_cents: 12}, priceSettings: settings,
+          scheduledSettings: {enabled: false, preserve_home_battery: false}};
+        const writes = [];
+        panel._hass = {states: {'sensor.import': {attributes: {minor_price_unit: 'import units/kWh'}},
+          'sensor.export': {attributes: {minor_price_unit: 'export units/kWh'}}},
+          callApi: async (method, _path, payload) => {
+            if (method === 'POST') writes.push(payload);
+            return {success: true, settings};
+          }};
+        panel._scheduleRender = () => {};
+        const input = {type: 'checkbox', dataset: {setting: 'price:no_grid_import'}, checked: false,
+          addEventListener(name, fn) {this[name] = fn;}};
+        panel.shadowRoot.querySelectorAll = () => [input];
+        (async () => {
+          const html = panel._modeSectionsHtml();
+          assert.match(html, /Skip when export credit is above \(export units\/kWh\)/);
+          assert.match(html, /Recovery grid price at or below \(import units\/kWh\)/);
+          assert.match(html, /data-setting="price:no_grid_import"/);
+          assert.doesNotMatch(html, /data-setting="scheduled:no_grid_import"/);
+          panel._dashboardSettingsAvailable = () => true;
+          const board = panel._modeSectionsHtml();
+          assert.match(board, /configure-solar/);
+          assert.doesNotMatch(board, /data-setting="solar:max_export_price_cents"/);
+          const lp = {loadpoint_id: 'shared_ev_profile_a', connected: true};
+          assert.match(panel._controlsHtml([lp], lp, true, false), /Boost requests full-rate charging/);
+          panel._bindSettingDrafts(); input.checked = true; input.input();
+          assert.equal(await panel._saveMode('price'), false);
+          assert.deepEqual(writes, []);
+          assert.match(panel._notice.message, /not both/);
+          console.log(JSON.stringify({ok: true}));
+        })().catch(err => {console.error(err); process.exit(1);});
+        """
+    )
+    assert result == {"ok": True}
+
+
 def test_ev_panel_only_reports_acknowledged_commands():
     result = _run(
         "const fs = require('node:fs'); const vm = require('node:vm');"
@@ -1065,7 +1113,7 @@ def test_solar_configuration_stays_in_existing_ev_mode_without_changing_session_
   const Panel = vm.runInContext('PowerSyncEVPanel', context);
   const panel = new Panel();
   panel.getRootNode = () => ({ host: { localName: 'power-sync-board' } });
-  panel._data = { solarConfig: { enabled: false }, priceSettings: {}, scheduledSettings: {}, autoStatus: { settings: {} } };
+  panel._data = { solarConfig: { enabled: false, household_buffer_kw: 0.5 }, priceSettings: {}, scheduledSettings: {}, autoStatus: { settings: {} } };
   const dashboard = panel._modeSectionsHtml();
   let event;
   panel.dispatchEvent = value => { event = value; };
