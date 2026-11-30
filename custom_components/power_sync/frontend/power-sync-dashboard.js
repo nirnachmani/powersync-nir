@@ -2603,7 +2603,9 @@ class PsPlanCard extends PsCardBase {
       Number.isFinite(floor) && floor > 0 ? `<span class="chip"><span>Export floor</span><b class="num">${Math.round(floor)}%</b></span>` : '',
       Number.isFinite(Number(data.predicted_cost)) ? `<span class="chip"><span>Cost today</span><b class="num">${psEsc(psMoney(hass, data.predicted_cost))}</b></span>` : '',
       Number.isFinite(Number(data.predicted_savings)) && Number(data.predicted_savings) > 0 ? `<span class="chip gr"><span>Saved today</span><b class="num">${psEsc(psMoney(hass, data.predicted_savings))}</b></span>` : '',
-      data.is_stale || data.optimization_status === 'stale' ? '<span class="chip am"><span>Plan</span><b>Out of date</b></span>'
+      data.status_message === 'Optimizer plan queued' ? '<span class="chip cy"><span>Plan</span><b>Queued</b></span>'
+        : data.status_message === 'Optimizer is calculating a plan' ? '<span class="chip cy"><span>Plan</span><b>Calculating</b></span>'
+        : data.is_stale || data.optimization_status === 'stale' ? '<span class="chip am"><span>Plan</span><b>Out of date</b></span>'
         : data.optimization_status === 'degraded' ? '<span class="chip am"><span>Plan</span><b>Optimizer degraded</b></span>' : '',
     ].join('');
 

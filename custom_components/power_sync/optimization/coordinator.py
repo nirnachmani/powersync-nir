@@ -879,13 +879,19 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             f"power_sync.battery_efficiency_learning.{entry_id}",
             atomic_writes=True,
         )
+        from .planning_run import optimizer_dispatch_is_current
+
+        def hold_plan_is_current():
+            return optimizer_dispatch_is_current(self)
+
         self._solar_export_hold = SolarExportHoldController(
             Store(
                 hass,
                 SOLAR_EXPORT_HOLD_STORE_VERSION,
                 f"power_sync.solar_export_hold.{entry_id}",
             ),
-            resolve_solar_export_adapter(battery_system, energy_coordinator),
+            resolve_solar_export_adapter(battery_system, energy_coordinator, before_apply=hold_plan_is_current),
+            before_apply=hold_plan_is_current,
         )
         self._external_energy_ledger_store = Store(
             hass,
@@ -978,6 +984,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._deferred_restore_task: asyncio.Task | None = None
         self._settings_reoptimize_task: asyncio.Task | None = None
         self._settings_reoptimize_requested = False
+        self._economic_mode_revision = 0
+        self._economic_replan_pending = False
+        self._active_optimization_run = None
+        self._planning_started_at: datetime | None = None
         # Price-triggered re-optimization spawned by _on_price_update. Must be
         # tracked and cancelled on disable() like the other background tasks —
         # otherwise a price-triggered LP solve in flight during disable() can
@@ -1343,7 +1353,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         solar/grid charge. Backends without such a primitive fall back to their
         existing IDLE hold behavior.
         """
+        from .planning_run import require_current_dispatch
+
         soc, _ = await self._get_battery_state()
+        require_current_dispatch(self)
         soc_pct = int(soc * 100)
         configured_idle_floor = int(self._config.backup_reserve * 100)
 
@@ -1838,8 +1851,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._config.profit_max_enabled = enabled
         if cost_neutral_changed:
             self._config.cost_neutral_enabled = False
-        if self._optimizer:
-            self._optimizer.terminal_weight = self._profit_max_terminal_weight()
+        self._invalidate_economic_plan()
         if self._load_estimator:
             self._load_estimator.invalidate_cache()
         _LOGGER.info("Profit Maximisation mode %s", "ENABLED" if enabled else "DISABLED")
@@ -1878,8 +1890,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._config.cost_neutral_enabled = enabled
         if profit_changed:
             self._config.profit_max_enabled = False
-            if self._optimizer:
-                self._optimizer.terminal_weight = self._profit_max_terminal_weight()
+        self._invalidate_economic_plan()
         if self._load_estimator:
             self._load_estimator.invalidate_cache()
         _LOGGER.info("Cost Neutral mode %s", "ENABLED" if enabled else "DISABLED")
@@ -2081,6 +2092,27 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self._run_optimization()
         return changed
 
+    def _invalidate_economic_plan(self) -> None:
+        """Supersede the allocation, not any live hardware owner or stop fence."""
+        self._economic_mode_revision = getattr(self, "_economic_mode_revision", 0) + 1
+        if run := getattr(self, "_active_optimization_run", None):
+            run.superseded.set()
+        self._current_schedule = None
+        self._last_optimizer_result = None
+        self._last_update_time = None
+        self._last_published_optimizer_parameters = None
+        self._last_ev_charge_by_vehicle_w = None
+        self._last_ev_source_by_vehicle_w = None
+        self._last_ev_charge_schedule_updated = None
+        self._last_ev_optimizer_policy = None
+        self._adopted_shared_opportunity = None
+        self._adopted_shared_price_continuation = None
+        self._adopted_smart_handover = {}
+        self.__dict__.pop("_cost_neutral_status", None)
+        if getattr(self, "_enabled", False):
+            self._economic_replan_pending = True
+            self._schedule_settings_reoptimization()
+
     async def _run_settings_reoptimization(self) -> None:
         """Run settings-triggered optimizer refreshes after the API response."""
         try:
@@ -2090,6 +2122,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._settings_reoptimize_requested = False
                 await self._run_optimization(force=True)
         finally:
+            self._economic_replan_pending = False
             self._settings_reoptimize_task = None
 
     def _schedule_settings_reoptimization(self) -> None:
@@ -6195,6 +6228,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._optimizer_shutdown_pending = True
         self._enabled = False
         self._lifecycle_generation = getattr(self, "_lifecycle_generation", 0) + 1
+        self._economic_replan_pending = False
+        if run := getattr(self, "_active_optimization_run", None):
+            run.superseded.set()
         self._stop_cost_tracking_listeners()
         # Drain this producer before restoration, so a queued EV transition
         # cannot race shutdown cleanup or reapply a hold after it completes.
@@ -7441,6 +7477,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         if not self._optimizer or not self._enabled:
             return False
+        if not force and getattr(self, "_economic_replan_pending", False):
+            return False
         lifecycle_generation = getattr(self, "_lifecycle_generation", 0)
         if not self._energy_telemetry_ready():
             _LOGGER.info(
@@ -7469,7 +7507,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 _LOGGER.debug("Optimization already in progress — skipping concurrent request")
                 return False
             _LOGGER.debug("Optimization in progress — queuing forced re-optimization")
-        from .planning_run import OptimizationRun
+        from .planning_run import OptimizationRun, OptimizerPlanSuperseded
 
         await self._optimization_lock.acquire()
         planning_run = OptimizationRun()
@@ -7490,6 +7528,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             if not self._enabled or lifecycle_generation != getattr(self, "_lifecycle_generation", 0):
                 return False
+            self._active_optimization_run = planning_run
+            if asyncio.current_task() is getattr(self, "_settings_reoptimize_task", None):
+                self._settings_reoptimize_requested = False
+                self._economic_replan_pending = False
+            self._planning_started_at = dt_util.now()
+            self._optimizer.terminal_weight = self._profit_max_terminal_weight()
             self._pending_price_timestamps = None
             self._pending_amber_forecast_confidence = None
 
@@ -8147,7 +8191,6 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     current_soc=soc,
                 )
             )
-            self._cost_neutral_status = cost_neutral_status
             current_cost_neutral_day = (
                 cost_neutral_plan.current_day
                 if cost_neutral_plan is not None
@@ -8234,11 +8277,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 solar_export_slots: list[bool] | None = None,
                 grid_charge_slots: list[bool] | None = None,
             ) -> OptimizerResult:
+                planning_run.check_current()
                 if reserve_floor is not None:
                     self._optimizer.update_config(backup_reserve=reserve_floor)
                 try:
                     async def solve_with_plan(plan):
-                        return await self.hass.async_add_executor_job(
+                        return await planning_run.await_worker(self.hass.async_add_executor_job(
                             planning_run.solve,
                             self._optimizer.optimize,
                             import_prices,
@@ -8288,7 +8332,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 else 0.0
                             ),
                             [price < 0 for price in import_prices] if limits_w is not None else None,
-                        )
+                        ))
                     if rollover_prepared is None:
                         return await solve_with_plan(ev_charge_plan)
                     result, winner = await self._solve_shared_solar_rollover(
@@ -8763,6 +8807,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return False
             if not self._enabled or lifecycle_generation != getattr(self, "_lifecycle_generation", 0):
                 return False
+            planning_run.check_current()
             provenance = derive_solar_forecast_provenance(
                 raw_solar_forecast,
                 adjusted_solar_forecast,
@@ -8780,6 +8825,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._current_schedule = result.schedule
             self._last_diagnostic_plan_trace_id = getattr(self, '_decision_diagnostic_trace_id', None)
             self._last_optimizer_result = result
+            self._cost_neutral_status = cost_neutral_status
+            self._planning_started_at = None
             self._last_published_optimizer_parameters = resolved_parameters
             # Runtime commitments use the accepted masks and timeline, not the
             # current candidate's forecasts. Live stop guards still run.
@@ -8812,6 +8859,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 except Exception:
                     pass
             await self._commit_external_energy_plan(external_allocation, external_ledger)
+            planning_run.check_current()
             if _LOGGER.isEnabledFor(logging.DEBUG):
                 solve_debug_record = self._optimizer_solve_debug_record(
                     solve_timestamp=solve_timestamp,
@@ -9016,10 +9064,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             return True
 
+        except OptimizerPlanSuperseded:
+            return False
         except Exception as e:
             _LOGGER.error("Optimization failed: %s", e, exc_info=True)
             return False
         finally:
+            if getattr(self, "_active_optimization_run", None) is planning_run:
+                self._active_optimization_run = None
+                self._planning_started_at = None
             if regression_recorder is not None:
                 try:
                     regression_recorder.finish_cycle("aborted")
@@ -9044,6 +9097,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         execution_trigger: str | None = None,
     ) -> None:
         """Execute a solved action and publish its effective hardware status."""
+        revision = getattr(self, "_economic_mode_revision", 0)
         try:
             if current_action and self._executor and self._enabled:
                 # Serialise against _execute_cached_current_action_if_changed
@@ -9055,10 +9109,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # it here cannot deadlock — _execute_cached_current_action_if_changed
                 # never acquires _optimization_lock.
                 async with self._execute_lock:
-                    await self._execute_optimizer_action(
-                        current_action,
-                        execution_trigger=execution_trigger,
-                    )
+                    if revision == getattr(self, "_economic_mode_revision", 0):
+                        await self._execute_optimizer_action(
+                            current_action,
+                            execution_trigger=execution_trigger,
+                        )
         finally:
             # Publish after the execution attempt so effective-action metadata
             # includes the hardware target just accepted. The finally preserves
@@ -9157,6 +9212,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
         if not getattr(self, "_executor", None):
             return
+        revision = getattr(self, "_economic_mode_revision", 0)
 
         optimization_lock = getattr(self, "_optimization_lock", None)
         if optimization_lock is not None and optimization_lock.locked():
@@ -9209,7 +9265,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._execute_lock = execute_lock
 
         async with execute_lock:
-            if not getattr(self, "_enabled", False):
+            if (not getattr(self, "_enabled", False)
+                    or revision != getattr(self, "_economic_mode_revision", 0)):
                 return
             if (
                 action_name == getattr(self, "_last_executed_action", None)
@@ -11663,9 +11720,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         guard = self._network_export_guard()
         applied_w = 0.0
+        from .planning_run import require_current_dispatch
 
         async def _writer(power_w: float) -> bool:
             nonlocal applied_w
+            require_current_dispatch(self)
             applied_w = max(0.0, float(power_w))
             writer_kwargs = dict(command_kwargs)
             if (
@@ -12374,9 +12433,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         execution_trigger: str | None = None,
     ) -> None:
         """Observe the existing action handler, including its early returns."""
+        from .planning_run import OptimizerDispatchSuperseded, optimizer_dispatch_scope
+
         outcome = 'returned'
         try:
-            return await self._execute_optimizer_action_impl(action, execution_trigger=execution_trigger)
+            with optimizer_dispatch_scope(self):
+                return await self._execute_optimizer_action_impl(action, execution_trigger=execution_trigger)
+        except OptimizerDispatchSuperseded:
+            outcome = 'superseded'
+            return
         except BaseException:
             outcome = 'exception'
             raise
@@ -12398,6 +12463,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         execution_trigger: str | None = None,
     ) -> None:
         """Execute an optimizer action on the battery."""
+        from .planning_run import require_current_dispatch
+
         try:
             observer = self.hass.data.get('power_sync', {}).get(self.entry_id, {}).get('decision_diagnostics')
             if observer is not None:
@@ -13088,6 +13155,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             # service falls through to the full tariff uploader
                             # so the TOU force window is rolled forward too.
                             if force_type == "charge":
+                                require_current_dispatch(self)
                                 refresh_result = await battery.force_charge(
                                     duration_minutes=extend_mins,
                                     power_w=force_power_w,
@@ -13837,6 +13905,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             "(%d min before demand window)",
                             charge_duration, mins_to_demand,
                         )
+                        require_current_dispatch(self)
                         force_result = await battery.force_charge(
                             duration_minutes=charge_duration,
                             power_w=charge_power_w,
@@ -13859,6 +13928,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             charge_power_w, charge_duration,
                         )
                     else:
+                        require_current_dispatch(self)
                         force_result = await battery.force_charge(
                             duration_minutes=charge_duration,
                             power_w=charge_power_w,
@@ -13890,11 +13960,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         if isinstance(timestamp, datetime)
                         else str(timestamp or "current")
                     )
+                    require_current_dispatch(self)
                     applied = await solar_export_hold.apply(
                         self.entry_id,
                         generation,
                     )
                     if not applied:
+                        require_current_dispatch(self)
                         _LOGGER.error(
                             "Profit Max: solar-export hold failed verification; "
                             "restoring ordinary self-consumption"
@@ -14040,6 +14112,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             discharge_duration,
                         )
             elif effective_action == "no_discharge":
+                require_current_dispatch(self)
                 if await self._set_scheduled_ev_no_discharge_mode(
                     battery,
                     getattr(action, "action", "scheduled_ev_preserve"),
@@ -22054,7 +22127,6 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 grid_charge_soc_cap=self._config.grid_charge_soc_cap,
                 horizon_hours=self._config.horizon_hours,
             )
-            self._optimizer.terminal_weight = self._profit_max_terminal_weight()
         if (
             "backup_reserve" in kwargs
             and self.energy_coordinator
@@ -22329,7 +22401,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def force_reoptimize(self) -> Any:
         """Force immediate re-optimization."""
+        revision = getattr(self, "_economic_mode_revision", 0)
         await self._run_optimization(force=True)
+        if revision != getattr(self, "_economic_mode_revision", 0):
+            pending = getattr(self, "_settings_reoptimize_task", None)
+            if pending is not None and pending is not asyncio.current_task():
+                await asyncio.shield(pending)
         return self._current_schedule
 
     @staticmethod
@@ -22598,6 +22675,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         else:
             status_message = "Optimizer not initialized"
             optimization_status = "not_available"
+        queued = self._enabled and bool(getattr(self, "_economic_replan_pending", False))
+        calculating = self._enabled and getattr(self, "_planning_started_at", None) is not None
+        if queued:
+            status_message = "Optimizer plan queued"
+        elif calculating:
+            status_message = "Optimizer is calculating a plan"
 
         # Get current action info
         default_action = (
@@ -22625,6 +22708,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             effective_current_action = "self_consumption"
             current_action = effective_current_action
             current_power_w = actual_battery_power_w
+        elif (queued or calculating) and force_type in ("charge", "discharge"):
+            effective_current_action = force_type
+            current_action = force_type
 
         if self._current_schedule and self._current_schedule.actions:
             ca = self._get_current_action()
@@ -23972,7 +24058,6 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             changed = self.set_profit_max_mode(new_val)
             if changed:
                 response["changes"].append(f"profit_max_enabled: {settings['profit_max_enabled']}")
-                rerun_after_settings = True
 
         if "cost_neutral_enabled" in settings:
             new_val = bool(settings["cost_neutral_enabled"])
@@ -23981,7 +24066,6 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 response["changes"].append(
                     f"cost_neutral_enabled: {settings['cost_neutral_enabled']}"
                 )
-                rerun_after_settings = True
 
         if "daily_supply_charge" in settings:
             daily_supply_charge = settings["daily_supply_charge"]

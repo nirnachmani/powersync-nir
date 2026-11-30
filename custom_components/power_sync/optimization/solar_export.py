@@ -86,13 +86,18 @@ def _cloud_setting_value(payload: Any) -> float | None:
     return None
 
 
+class _HoldWriteSuperseded(Exception):
+    """The Sigenergy hold lost plan authority before its single write."""
+
+
 class SolarExportChargeHoldAdapter:
     """Resolve and execute an exact provider-specific charge-only primitive."""
 
-    def __init__(self, battery_system: str, coordinator: Any) -> None:
+    def __init__(self, battery_system: str, coordinator: Any, *, before_apply=None) -> None:
         self.system = str(battery_system or "").lower()
         self.coordinator = coordinator
         self.key = self._adapter_key()
+        self._before_apply = before_apply
 
     def _adapter_key(self) -> str | None:
         if self.coordinator is None:
@@ -328,6 +333,8 @@ class SolarExportChargeHoldAdapter:
         for target in plan.get("targets", []):
             try:
                 results.append(bool(await self._write_target(target, hold=True)))
+            except _HoldWriteSuperseded:
+                raise
             except Exception:
                 _LOGGER.exception("Profit Max: charge-hold apply failed for %s", target.get("id"))
                 results.append(False)
@@ -499,6 +506,8 @@ class SolarExportChargeHoldAdapter:
                     if state.get("sigenergy_export_limit_owner") == "dc_zero" or _finite_positive(limit) is None:
                         _LOGGER.info("Profit Max: refusing charge hold with zero or unavailable live export limit")
                         return False
+                    if self._before_apply is not None and not self._before_apply():
+                        raise _HoldWriteSuperseded
                 return bool(await self.coordinator._controller.set_charge_rate_limit(float(value)))
         if self.system == "sungrow":
             if hasattr(self.coordinator, "_coord1"):
@@ -529,9 +538,10 @@ class SolarExportChargeHoldAdapter:
 class SolarExportHoldController:
     """Own and recover the temporary zero-charge hardware limit."""
 
-    def __init__(self, store: Any, adapter: SolarExportChargeHoldAdapter) -> None:
+    def __init__(self, store: Any, adapter: SolarExportChargeHoldAdapter, *, before_apply=None) -> None:
         self._store = store
         self._adapter = adapter
+        self._before_apply = before_apply
         self._state: dict[str, Any] = {}
 
     @property
@@ -606,11 +616,14 @@ class SolarExportHoldController:
             await self._restore_without_plan()
             self._state = {"last_error": str(err), "phase": "idle"}
             return False
+        if self._before_apply is not None and not self._before_apply():
+            return False
         if plan is None:
             await self._restore_without_plan()
             self._state = {"last_error": "preparation_unavailable", "phase": "idle"}
             return False
 
+        old_state = self._state
         self._state = {
             "schema_version": 2,
             "phase": "apply_pending",
@@ -621,9 +634,20 @@ class SolarExportHoldController:
             "plan": plan,
         }
         await self._store.async_save(self._state)
+        if self._before_apply is not None and not self._before_apply():
+            # No hardware write occurred. Drop the pending intent without
+            # touching the inverter or its independent export-limit owner.
+            await self._store.async_save(old_state)
+            self._state = old_state
+            return False
         try:
             applied = bool(await self._adapter.apply_charge_hold(plan))
             verified = applied and bool(await self._adapter.verify_charge_hold(plan))
+        except _HoldWriteSuperseded:
+            # The Sigenergy single-target adapter raises only before its write.
+            await self._store.async_save(old_state)
+            self._state = old_state
+            return False
         except Exception as err:
             verified = False
             self._state["last_error"] = str(err)
@@ -689,7 +713,7 @@ class SolarExportHoldController:
 
 
 def resolve_solar_export_adapter(
-    battery_system: str, coordinator: Any
+    battery_system: str, coordinator: Any, *, before_apply=None,
 ) -> SolarExportChargeHoldAdapter:
     """Resolve one explicit adapter identity for the configured control plane."""
-    return SolarExportChargeHoldAdapter(battery_system, coordinator)
+    return SolarExportChargeHoldAdapter(battery_system, coordinator, before_apply=before_apply)

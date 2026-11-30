@@ -166,6 +166,45 @@ def test_real_sigenergy_hold_lifecycle_compensates_when_export_closes_before_wri
     assert not hold.active and store.data == {}
 
 
+@pytest.mark.parametrize("interruption", ["persist", "export_limit"])
+def test_sigenergy_supersession_removes_unwritten_intent_without_restoring(interruption):
+    current = True
+
+    class Device:
+        writes = []
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        async def get_charge_rate_limit_kw(self): return 5.0
+        async def get_grid_export_limit_kw(self):
+            nonlocal current
+            if interruption == "export_limit":
+                current = False
+            return 5.0
+        async def set_charge_rate_limit(self, value):
+            self.writes.append(value)
+            return True
+
+    class Store(_Store):
+        async def async_save(self, value):
+            nonlocal current
+            await super().async_save(value)
+            if interruption == "persist" and value.get("phase") == "apply_pending":
+                current = False
+
+    device = Device()
+    store = Store()
+    check = lambda: current
+    adapter = _MODULE.resolve_solar_export_adapter(
+        "sigenergy", SimpleNamespace(_controller=device, data={"export_limit_kw": 5.0}),
+        before_apply=check,
+    )
+    hold = SolarExportHoldController(store, adapter, before_apply=check)
+    assert not asyncio.run(hold.apply("entry", "old"))
+    assert store.saved[0]["phase"] == "apply_pending"
+    assert not device.writes
+    assert not hold.active and store.data == {}
+
+
 def test_apply_is_idempotent_and_clear_removes_persisted_owner():
     store = _Store()
     adapter = _Adapter()

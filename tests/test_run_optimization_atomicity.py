@@ -210,7 +210,8 @@ def _publication_pipeline(*, rerun=True, rollover_prepared=None, rollover_result
                      cost_neutral_cap=None, cost_neutral_forecast_import_cost=None,
                      cost_neutral_fixed_cost_allowance=None, cost_neutral_plan=None,
                      solve_timestamp=None, historical_ev_generation=0, smart_availability_generation=0,
-                     lifecycle_generation=0,
+                     lifecycle_generation=0, cost_neutral_status={},
+                     planning_run=SimpleNamespace(check_current=lambda: None),
                      rollover_prepared=rollover_prepared, rollover_results=rollover_results or {},
                      joint_selector=joint_selector, joint_forecast_settings=None,
                      manual_control_payload=None, external_ev_load_w=None,
@@ -248,6 +249,7 @@ def _publication_pipeline(*, rerun=True, rollover_prepared=None, rollover_result
     (False, "joint_forecast_price_disabled"), (True, "joint_forecast_solar_changed"),
     (True, "joint_forecast_vehicle_value_changed"),
     (False, "joint_forecast_timing_changed"), (False, "joint_forecast_unrelated_setting"),
+    (True, "economic_mode_superseded"),
 ])
 def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_stage, monkeypatch):
     """A refresh during either await must keep the previously committed plan."""
@@ -428,10 +430,18 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
                 final.degraded = True
             return final
 
+        superseded = False
+
+        def check_current():
+            if superseded:
+                raise RuntimeError("economic mode superseded")
+
         async def external(result, **kwargs):
-            nonlocal now
+            nonlocal now, superseded
             await asyncio.sleep(0)
             assert_previous_plan()
+            if failure_stage == 'economic_mode_superseded':
+                superseded = True
             if failure_stage == "external":
                 raise RuntimeError("external plan failed")
             if failure_stage == "smart_change":
@@ -521,6 +531,7 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
         publish = _publication_pipeline(rerun=rerun, rollover_prepared=rollover, package=package,
             joint_selector=joint_selector,
             solve_inputs={'schedule_timestamps': [slot_start, slot_end],
+                          'planning_run': SimpleNamespace(check_current=check_current),
                           'battery_export_allowed': [True, False],
                           'priority_export_slots': [True, False],
                           'profit_max_solar_export_slots': [False, True],

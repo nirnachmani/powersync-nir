@@ -2863,6 +2863,92 @@ def test_current_action_execution_failure_still_publishes_new_plan(opt_module):
     assert published == [{"planned_current_power_w": 8347}]
 
 
+def test_economic_mode_change_discards_a_solved_action_waiting_for_dispatch(opt_module):
+    async def run():
+        coordinator = object.__new__(opt_module.OptimizationCoordinator)
+        coordinator._enabled = True
+        coordinator._config = opt_module.OptimizationConfig()
+        coordinator._optimizer = SimpleNamespace(terminal_weight=0.8)
+        coordinator._executor = object()
+        coordinator._entry = None
+        coordinator._load_estimator = None
+        coordinator.hass = None
+        coordinator.entry_id = "entry-1"
+        action = SimpleNamespace(action="export", power_w=4000)
+        coordinator._current_schedule = SimpleNamespace(actions=[action])
+        coordinator._last_optimizer_result = object()
+        coordinator._last_ev_charge_by_vehicle_w = {"shared_ev_profile_a": [1000.0]}
+        coordinator._last_ev_source_by_vehicle_w = {"shared_ev_profile_a": {"grid": [1000.0]}}
+        coordinator._execute_lock = asyncio.Lock()
+        scheduled = []
+        writes = []
+        published = []
+        coordinator._schedule_settings_reoptimization = lambda: scheduled.append(True)
+        coordinator.get_api_data = lambda: {"has_plan": coordinator._current_schedule is not None}
+        coordinator.async_set_updated_data = published.append
+
+        async def write(*args, **kwargs):
+            writes.append(args)
+
+        coordinator._execute_optimizer_action = write
+        async with coordinator._execute_lock:
+            dispatch = asyncio.create_task(coordinator._execute_current_action_and_publish(action))
+            await asyncio.sleep(0)
+            assert not dispatch.done()
+            assert coordinator.set_profit_max_mode(True)
+            assert coordinator.set_cost_neutral_enabled(True)
+            assert not coordinator.set_cost_neutral_enabled(True)
+        await asyncio.wait_for(dispatch, 1)
+        assert writes == []
+        assert coordinator._optimizer.terminal_weight == 0.8
+        assert coordinator._last_optimizer_result is None
+        assert coordinator._last_ev_charge_by_vehicle_w is None
+        assert coordinator._last_ev_source_by_vehicle_w is None
+        assert coordinator.cost_neutral_enabled and not coordinator.profit_max_mode
+        assert scheduled == [True, True]
+        assert published == [{"has_plan": False}]
+
+    asyncio.run(run())
+
+
+def test_economic_mode_change_during_export_limit_read_blocks_the_writer(opt_module):
+    async def run():
+        coordinator = object.__new__(opt_module.OptimizationCoordinator)
+        coordinator.battery_system = "sigenergy"
+        coordinator._economic_mode_revision = 1
+        entered = asyncio.Event()
+        resume = asyncio.Event()
+        writes = []
+
+        async def guard_write(request, writer):
+            entered.set()
+            await resume.wait()
+            return await writer(request)
+
+        async def write(**kwargs):
+            writes.append(kwargs)
+            return True
+
+        coordinator._sigenergy_zero_export_curtailment_active = lambda: False
+        coordinator._network_export_guard = lambda: SimpleNamespace(async_guard_write=guard_write)
+        battery = SimpleNamespace(force_discharge=write)
+
+        async def execute(*args, **kwargs):
+            await coordinator._force_discharge_through_export_guard(battery, 3000)
+
+        coordinator._execute_optimizer_action_impl = execute
+        old_dispatch = asyncio.create_task(coordinator._execute_optimizer_action(object()))
+        await asyncio.wait_for(entered.wait(), 1)
+        coordinator._economic_mode_revision += 1
+        resume.set()
+        await asyncio.wait_for(old_dispatch, 1)
+        assert writes == []
+        await coordinator._execute_optimizer_action(object())
+        assert writes == [{"power_w": 3000}]
+
+    asyncio.run(run())
+
+
 def test_flow_power_aemo_price_source_is_provider_gated():
     tree = ast.parse((COMPONENT_ROOT / "__init__.py").read_text())
     assignments = [

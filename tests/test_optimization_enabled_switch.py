@@ -128,8 +128,11 @@ def test_optimizer_mode_switches_reoptimize_after_change():
     assert "async def _reoptimize_if_enabled(coordinator: Any, changed: bool) -> None:" in switch_source
     assert 'and bool(getattr(coordinator, "enabled", False))' in switch_source
     assert "await coordinator.force_reoptimize()" in switch_source
-    assert "changed = self._coordinator.set_profit_max_mode(True)" in switch_source
-    assert "changed = self._coordinator.set_profit_max_mode(False)" in switch_source
+    for setter in ("set_profit_max_mode", "set_cost_neutral_enabled"):
+        for state in (True, False):
+            assert f"self._coordinator.{setter}({state})" in switch_source
+            assert f"changed = self._coordinator.{setter}({state})" not in switch_source
+    assert coordinator_source.count("self._invalidate_economic_plan()") == 2
     assert "changed = self._coordinator.set_charge_by_time_enabled(True)" in switch_source
     assert "changed = self._coordinator.set_charge_by_time_enabled(False)" in switch_source
     assert "changed = self._coordinator.set_disable_idle_enabled(True)" in switch_source

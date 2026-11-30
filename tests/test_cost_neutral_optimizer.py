@@ -603,6 +603,65 @@ def test_rejected_free_preference_start_cannot_reset_deadline(
         assert not result.success and native_allowances == []
 
 
+def test_superseding_primary_solve_stops_before_optional_preference(optimizer_module, monkeypatch):
+    from threading import Event
+
+    module = optimizer_module
+    solve = module._solve_lp_highs
+    work = module.OptimizationRun()
+    stop = getattr(work, "superseded", Event())
+    calls = []
+
+    def supersede(*args, **kwargs):
+        calls.append(kwargs.get("solve_role", "primary"))
+        result = solve(*args, **kwargs)
+        stop.set()
+        return result
+
+    monkeypatch.setattr(module, "_solve_lp_highs", supersede)
+    with pytest.raises(getattr(module, "OptimizerPlanSuperseded", RuntimeError)):
+        work.solve(_optimizer(module).optimize,
+            import_prices=[0.31, 0.31, 0.0, 0.0], export_prices=[0.0] * 4,
+            solar_forecast=[0.0] * 4, load_forecast=[0.5] * 4,
+            current_soc=0.2, allow_battery_export=False,
+            schedule_timestamps=_timestamps(4), cost_neutral_earnings_cap=0.2,
+            cost_neutral_slots=[True] * 4,
+        )
+    assert calls == ["primary"]
+
+
+def test_cancelled_caller_does_not_release_optimizer_before_worker_finishes(optimizer_module):
+    import asyncio
+
+    async def run():
+        work = optimizer_module.OptimizationRun()
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        lock = asyncio.Lock()
+        async def worker():
+            entered.set()
+            await release.wait()
+        async def owner():
+            async with lock:
+                await work.await_worker(worker())
+
+        caller = asyncio.create_task(owner())
+        await asyncio.wait_for(entered.wait(), 1)
+        try:
+            for _ in range(2):
+                caller.cancel()
+                await asyncio.sleep(0)
+                assert work.superseded.is_set()
+                assert lock.locked() and not caller.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(caller, 1)
+        assert not lock.locked()
+
+    asyncio.run(run())
+
+
 def test_economic_tiebreak_row_is_independent_of_primary_model(optimizer_module):
     module = optimizer_module
     primary = module._LpMatrix((1, 2))

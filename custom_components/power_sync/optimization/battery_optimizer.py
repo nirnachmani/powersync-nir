@@ -43,7 +43,9 @@ from .ev_load_plan import (
     expected_ev_policy_profile,
     normalize_ev_charge_plan,
 )
-from .planning_run import FREE_PREFERENCE_DEADLINE, OPTIMIZATION_RUN, OptimizationRun
+from .planning_run import (
+    FREE_PREFERENCE_DEADLINE, OPTIMIZATION_RUN, OptimizationRun, OptimizerPlanSuperseded,
+)
 from .schedule_reader import ScheduleAction, OptimizationSchedule
 
 _LOGGER = logging.getLogger(__name__)
@@ -566,7 +568,9 @@ def _record_optimizer_cycle(method):
         work_token = OPTIMIZATION_RUN.set(work)
         started = time.monotonic()
         try:
+            work.check_current()
             result = method(self, *args, **kwargs)
+            work.check_current()
             cycle = {key: trace[key] for key in ("chains", "passes", "solves")}
             cycle["stages"] = trace.get("stages", {})
             cycle.update({
@@ -617,6 +621,8 @@ def _record_lp_chain(method):
 def _record_lp_pass(method):
     @wraps(method)
     def run(self, *args, **kwargs):
+        if work := OPTIMIZATION_RUN.get():
+            work.check_current()
         trace = _SOLVER_CYCLE.get()
         if trace is None:
             return method(self, *args, **kwargs)
@@ -793,6 +799,9 @@ def _solve_lp_highs(
     *, solve_role="primary", initial_solution=None,
 ):
     """Solve the complete model, accepting feasible limited incumbents too."""
+    work = OPTIMIZATION_RUN.get()
+    if work is not None:
+        work.check_current()
     deadline = FREE_PREFERENCE_DEADLINE.get()
     integers = set(integer_indices or ())
     stats = {"role": solve_role, "integer_columns": len(integers),
@@ -869,10 +878,14 @@ def _solve_lp_highs(
                 return _HighsResult(None, False, "Preference time expired", None, None, stats)
             time_limit = min(time_limit, remaining)
             _check_highs_status(h.setOptionValue("time_limit", float(time_limit)))
+        if work is not None:
+            work.check_current()
         try:
             _check_highs_status(h.run())
         finally:
             stats["native_time_s"] = time.monotonic() - native_started
+        if work is not None:
+            work.check_current()
         model_status = h.getModelStatus()
         message = h.modelStatusToString(model_status)
         info = h.getInfo()
@@ -1906,6 +1919,8 @@ class BatteryOptimizer:
                     ):
                         result = _native_fallback(result.lp_stats)
                     return _finish(result)
+                except OptimizerPlanSuperseded:
+                    raise
                 except Exception as e:
                     _LOGGER.error("Battery optimizer solver failed: %s", e)
                     fallback_details = {
@@ -7439,6 +7454,8 @@ class BatteryOptimizer:
                             initial_solution=result.x,
                         )
                         charging_tiebreak_stats = dict(getattr(preferred, "stats", {}))
+                    except OptimizerPlanSuperseded:
+                        raise
                     except Exception as error:
                         charging_tiebreak_stats = {"error": type(error).__name__}
                         _LOGGER.warning("Optimizer preference failed; using the primary plan: %s", error)

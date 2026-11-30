@@ -253,6 +253,25 @@ def _cost_neutral_preference_diff_is_allowlisted(actual: str, path: Path) -> boo
     return hashlib.sha256(diff.encode("utf-8")).hexdigest() == _COST_NEUTRAL_PREFERENCE_DELTAS[path]
 
 
+# Upstream e7f7850b: reject superseded solves and unissued commands without licensing.
+_ECONOMIC_MODE_REVISION_BASE = "7e98643ed8e4de6bbe4d0e89133289900a17f953"
+_ECONOMIC_MODE_REVISION_DELTAS = {
+    BATTERY_OPTIMIZER: "855394bf9648f60acf138fed2484cbc1f75e522a93a93fc996b31ec8a4dcabd0",
+    COORDINATOR: "78ca4eb332b04a53a8c3ccc23cf5b385431d35ae16d678ed1e74dbeacc074041",
+    _PLANNING_RUN_MODULE: "9fe275657e1c07cd329b6855bf08de7704095cfda5bcd3083f0f758412882a0b",
+    SOLAR_EXPORT: "37a767ab34c3694db970873f9d05859a1fe27b1b9aa1948eb4ceb6be0a9e5d1a",
+}
+
+
+def _economic_mode_revision_diff_is_allowlisted(actual: str, path: Path) -> bool:
+    previous = _git_show(_ECONOMIC_MODE_REVISION_BASE, path)
+    diff = "\n".join(difflib.unified_diff(
+        previous.splitlines(), actual.splitlines(), fromfile="pre_economic_mode_revision",
+        tofile="economic_mode_revision", lineterm="",
+    ))
+    return hashlib.sha256(diff.encode("utf-8")).hexdigest() == _ECONOMIC_MODE_REVISION_DELTAS[path]
+
+
 # Upstream a89ee59e: only the public adapter verification and shared ownership
 # fence, not the unsupported Sungrow endpoints or charge-limit operations.
 _SOLAR_HOLD_RECOVERY_BASE = "91b055576aafee75d738cab3243a28281ce7921d"
@@ -1126,7 +1145,11 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
     )
 
     assert restored_files == baseline_files
-    assert hashlib.sha256((ROOT / _PLANNING_RUN_MODULE).read_bytes()).hexdigest() == _PLANNING_RUN_SHA256
+    previous_run_module = _git("show", f"{_ECONOMIC_MODE_REVISION_BASE}:{_PLANNING_RUN_MODULE.as_posix()}")
+    assert hashlib.sha256(previous_run_module.encode("utf-8")).hexdigest() == _PLANNING_RUN_SHA256
+    assert _economic_mode_revision_diff_is_allowlisted(
+        (ROOT / _PLANNING_RUN_MODULE).read_text(encoding="utf-8"), _PLANNING_RUN_MODULE,
+    )
     assert hashlib.sha256(
         (ROOT / _AMBER_FORECAST_CONFIDENCE_MODULE).read_bytes()
     ).hexdigest() == _AMBER_FORECAST_CONFIDENCE_SHA256
@@ -1202,7 +1225,10 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
             assert _evse_planning_delta_is_allowlisted(
                 _git_show(_COST_NEUTRAL_PREFERENCE_BASE, COORDINATOR), COORDINATOR
             )
-            assert _cost_neutral_preference_diff_is_allowlisted(actual, COORDINATOR)
+            assert _cost_neutral_preference_diff_is_allowlisted(
+                _git_show(_ECONOMIC_MODE_REVISION_BASE, COORDINATOR), COORDINATOR,
+            )
+            assert _economic_mode_revision_diff_is_allowlisted(actual, COORDINATOR)
         elif relative_path == BATTERY_OPTIMIZER:
             # Preserve proof that e3c17217 itself contains only the earlier,
             # reviewed solar-refill and reachable-deadline changes before
@@ -1269,7 +1295,10 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
             assert _no_idle_deadline_recovery_diff_is_allowlisted(
                 _git_show(_COST_NEUTRAL_PREFERENCE_BASE, BATTERY_OPTIMIZER)
             )
-            assert _cost_neutral_preference_diff_is_allowlisted(actual, BATTERY_OPTIMIZER)
+            assert _cost_neutral_preference_diff_is_allowlisted(
+                _git_show(_ECONOMIC_MODE_REVISION_BASE, BATTERY_OPTIMIZER), BATTERY_OPTIMIZER,
+            )
+            assert _economic_mode_revision_diff_is_allowlisted(actual, BATTERY_OPTIMIZER)
         elif relative_path == OPTIMIZATION / "battery_efficiency.py":
             assert _git_show(_REVIEWED_CYCLE_BASE, relative_path) == expected
             assert _reviewed_cycle_diff_is_allowlisted(_git_show(_REVIEWED_MAINTENANCE_BASE, relative_path), relative_path)
@@ -1294,7 +1323,8 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
             assert hashlib.sha256(diff.encode("utf-8")).hexdigest() == (
                 "284d3b4c0e64ff83d66965f0901750d4503e3c4b707719bd83ae0b94f91d21d7"
             )
-            assert _solar_hold_recovery_diff_is_allowlisted(actual)
+            assert _solar_hold_recovery_diff_is_allowlisted(_git_show(_ECONOMIC_MODE_REVISION_BASE, SOLAR_EXPORT))
+            assert _economic_mode_revision_diff_is_allowlisted(actual, SOLAR_EXPORT)
         elif relative_path == COST_NEUTRAL:
             assert _final_solar_credit_diff_is_allowlisted(actual)
         elif relative_path == LOAD_ESTIMATOR:
@@ -1457,14 +1487,26 @@ def test_cost_neutral_preference_budget_rejects_unreviewed_scope_changes():
         (BATTERY_OPTIMIZER, "if cost_neutral_free_charge_tiebreak and work is not None", "if work is not None"),
         (COORDINATOR, "planning_run.solve,\n                            self._optimizer.optimize,", "self._optimizer.optimize,"),
     ):
-        source = (ROOT / path).read_text(encoding="utf-8")
+        source = _git_show(_ECONOMIC_MODE_REVISION_BASE, path)
         assert _cost_neutral_preference_diff_is_allowlisted(source, path)
         assert source.count(old) == 1
         assert not _cost_neutral_preference_diff_is_allowlisted(source.replace(old, new, 1), path)
 
 
+def test_economic_mode_revision_rejects_unreviewed_adoption_or_write_changes():
+    for path, old, new in (
+        (COORDINATOR, "planning_run.check_current()\n            provenance =", "provenance ="),
+        (SOLAR_EXPORT, "raise _HoldWriteSuperseded\n                return", "pass\n                return"),
+        (_PLANNING_RUN_MODULE, "result = await asyncio.shield(worker)", "result = await worker"),
+    ):
+        source = (ROOT / path).read_text(encoding="utf-8")
+        assert _economic_mode_revision_diff_is_allowlisted(source, path)
+        assert source.count(old) == 1
+        assert not _economic_mode_revision_diff_is_allowlisted(source.replace(old, new, 1), path)
+
+
 def test_solar_hold_recovery_allowlist_rejects_ownership_mutation():
-    source = (ROOT / SOLAR_EXPORT).read_text(encoding="utf-8")
+    source = _git_show(_ECONOMIC_MODE_REVISION_BASE, SOLAR_EXPORT)
     assert _solar_hold_recovery_diff_is_allowlisted(source)
     owner_check = ' or self._state.get("owner_id") != owner_id'
     assert owner_check in source

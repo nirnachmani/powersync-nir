@@ -512,6 +512,13 @@ caller and port only the missing outcome; don't copy a second planning path.
   constraints; an unsuccessful retry still returns the native hold, without a
   new EV allocation. The saved target is unchanged and the miss is reported.
 
+- Upstream `e7f7850b`: the optional Cost Neutral free-charge preference has
+  a three-second allowance per attempt and 12 seconds shared across the cycle;
+  primary solves and the joint EV allocation keep their original gates. A mode
+  change supersedes the old solve and unissued commands, coalesces a replan,
+  and retains live device ownership and recovery. The dashboard uses the
+  existing optimizer status message; Android fields and licensing are unchanged.
+
 ## Directly coupled files
 
 - `custom_components/power_sync/automations/shared_loadpoint.py`
