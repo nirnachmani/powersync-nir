@@ -7833,11 +7833,22 @@ class AutoScheduleExecutor:
     ) -> _EVPowerReservations:
         """Sum other cars' simultaneous reservations over their actual windows."""
         events: dict[datetime, list[tuple[str, float, int]]] = {}
-        from .shared_loadpoint import is_retired_shared_vehicle_id
+        from .shared_loadpoint import (
+            canonical_shared_loadpoint_id,
+            is_retired_shared_vehicle_id,
+        )
+
+        shared_loadpoint = canonical_shared_loadpoint_id(self.config_entry, vehicle_id)
         for other_id, other_state in self._state.items():
             if vehicle_ids_match(vehicle_id, other_id):
                 continue
             if self.config_entry and is_retired_shared_vehicle_id(self.config_entry, other_id):
+                continue
+            # A settings POST can plan before selector reconciliation. A sibling's
+            # retained draft is not concurrent demand on the same physical outlet.
+            if shared_loadpoint is not None and shared_loadpoint == canonical_shared_loadpoint_id(
+                self.config_entry, other_id
+            ):
                 continue
             other_settings = self._settings.get(other_id)
             if other_settings is None or not other_settings.enabled:

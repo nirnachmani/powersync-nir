@@ -621,6 +621,84 @@ def test_smart_settings_post_distinguishes_pending_draft_and_adopted_plan(monkey
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("backend", ["generic", "evac"])
+@pytest.mark.parametrize("independent_ev_kw", [0, 2.30], ids=["one-loadpoint", "different-loadpoint"])
+def test_smart_settings_post_does_not_reserve_the_same_loadpoint_twice(
+    monkeypatch, backend, independent_ev_kw,
+):
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import AsyncMock, Mock
+
+    power_sync = _power_sync_module()
+    smart = importlib.import_module("power_sync.automations.ev_charging_planner")
+    entry = _shared_entry(backend=backend)
+    now = datetime(2026, 8, 21, tzinfo=timezone.utc)
+    next_hour = now + timedelta(hours=1)
+    selector = _State("select.connected_ev", "tesla")
+    store = SimpleNamespace(async_save=AsyncMock())
+    coordinator = SimpleNamespace(
+        _enabled=True, _config=SimpleNamespace(max_grid_import_w=5980),
+        _schedule_settings_reoptimization=Mock(),
+    )
+    hass = _Hass(
+        [selector, _State("sensor.tank_soc", "40"), _State("sensor.tesla_soc", "45")],
+        entry_data={"store": store, "optimization_coordinator": coordinator},
+        config_entries=[entry],
+    )
+    planner = smart.ChargingPlanner(hass, entry)
+    monkeypatch.setattr(smart.dt_util, "now", lambda: now)
+    monkeypatch.setattr(power_sync.web, "json_response", lambda body, **_kwargs: body)
+    monkeypatch.setattr(planner.surplus_forecaster, "forecast_surplus", AsyncMock(return_value=[]))
+    monkeypatch.setattr(planner.price_forecaster, "get_price_forecast", AsyncMock(return_value=[
+        smart.PriceForecast(now.isoformat(), 10, 0, "offpeak", next_hour.isoformat()),
+    ]))
+    executor = smart.AutoScheduleExecutor(hass, entry, planner)
+    monkeypatch.setattr(smart, "get_auto_schedule_executor", lambda: executor)
+    view = power_sync.AutoScheduleSettingsView(hass, entry)
+    profile_a, profile_b = "shared_ev_profile_a", "shared_ev_profile_b"
+
+    async def update(profile):
+        async def json():
+            return {
+                "vehicle_id": profile, "enabled": True, "target_soc": 80,
+                "departure_times": {str(now.weekday()): "01:00"},
+                "priority": "cost_optimized", "min_charge_amps": 6,
+                "max_charge_amps": 26, "voltage": 230, "phases": 1,
+                "charger_type": "generic" if backend == "generic" else "sigenergy",
+            }
+        response = await view.post(SimpleNamespace(json=json))
+        assert response["success"] and response["plan_source"] == "draft", response
+        return response["plan"]
+
+    async def scenario():
+        plan_b = await update(profile_b)
+        assert [window["estimated_power_kw"] for window in plan_b["planned_windows"]] == pytest.approx([5.98])
+        state_b = executor.get_state(profile_b)
+        draft_b = state_b.current_plan
+        selector.state = "tank"  # Neither the executor nor the queued solve has reconciled B yet.
+        if independent_ev_kw:
+            other = "independent_ev"
+            executor.get_settings(other).enabled = True
+            executor.get_state(other).current_plan = smart.ChargingPlan(
+                other, 40, 80, next_hour.isoformat(), 10, windows=[
+                    smart.PlannedChargingWindow(
+                        now.isoformat(), next_hour.isoformat(), "grid_offpeak",
+                        independent_ev_kw, independent_ev_kw, 10, "offpeak_rate",
+                    ),
+                ],
+            )
+
+        plan_a = await update(profile_a)
+        assert [window["estimated_power_kw"] for window in plan_a["planned_windows"]] == pytest.approx([
+            5.98 - independent_ev_kw,
+        ])
+        assert state_b.current_plan is draft_b
+        assert executor.get_settings(profile_b).enabled
+        assert coordinator._schedule_settings_reoptimization.call_count == 2
+
+    asyncio.run(scenario())
+
+
 def test_shared_smart_toggle_invalidates_adopted_plan_before_save(monkeypatch):
     from datetime import datetime, timezone
     from unittest.mock import AsyncMock, Mock
