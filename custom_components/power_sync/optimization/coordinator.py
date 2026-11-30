@@ -23519,6 +23519,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Add schedule data if available
         if self._current_schedule:
             api_response = self._current_schedule.to_api_response()
+            # Label each slot by the planned command, not by modelled watts.
+            # This is not a report of a hardware write or its acknowledgement.
+            api_response["action"] = [
+                self._effective_runtime_action(action.action, action.timestamp)
+                for action in self._current_schedule.actions
+            ]
             # Add grid import/export from LP result
             if self._last_optimizer_result:
                 grid_import_w, grid_export_w = self._display_grid_arrays_from_schedule(

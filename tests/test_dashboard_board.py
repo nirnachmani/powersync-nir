@@ -1491,6 +1491,22 @@ def test_plan_labels_monitoring_as_planned_on_native_and_classic_cards():
     assert "<span>Planned now:</span><span>Exporting</span>" in classic["chips"]
 
 
+def test_plan_strip_prefers_effective_command_over_power():
+    result = _run_board(r"""
+  const timestamps = Array.from({length: 6}, (_, i) => new Date(Date.now() + i * 300000).toISOString());
+  const legacy = {
+    timestamps, charge_w: [0, 3000, 0, 4500, 0, 4000], discharge_w: [0, 0, 0, 0, 3500, 0],
+    battery_consume_w: [0, 0, 0, 0, 0, 0], battery_export_w: [0, 0, 0, 0, 3500, 0],
+    grid_import_w: [0, 0, 0, 4500, 0, null],
+  };
+  const action = ['self_consumption', 'self_consumption', 'idle', 'charge', 'discharge', null];
+  const labels = schedule => T.psSchedule({schedule}).rows.map(row => row.act);
+  console.log(JSON.stringify({effective: labels({...legacy, action}), legacy: labels(legacy), partial: labels({...legacy, action: action.slice(1)})}));
+""")
+    assert result["effective"] == ["self", "solar", "hold", "charge", "export", "charge"]
+    assert result["legacy"] == result["partial"] == ["hold", "solar", "hold", "charge", "export", "charge"]
+
+
 def test_plan_missing_source_and_value_arrays_keep_legacy_meaning():
     out = _run_board(r"""
   const t = Date.now();

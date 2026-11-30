@@ -806,6 +806,8 @@ function psSchedule(data) {
   const soc = arr('soc'), charge = arr('charge_w'), discharge = arr('discharge_w');
   const consume = arr('battery_consume_w'), exportW = arr('battery_export_w'), ev = arr('ev_charging_w');
   const imp = arr('import_price'), exp = arr('export_price'), gridImport = arr('grid_import_w');
+  const actions = arr('action');
+  const hasActions = actions.length === ts.length;
   const numeric = v => v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v)) ? Number(v) : NaN;
   const detailed = consume.length === ts.length && exportW.length === ts.length;
   const rows = [];
@@ -820,8 +822,13 @@ function psSchedule(data) {
     // source data must keep the generic label rather than imply free solar.
     const gi = numeric(gridImport[i]);
     const gridChargeKw = Number.isFinite(gi) ? Math.min(c, Math.max(0, gi)) / 1000 : NaN;
+    const chargeAct = gridChargeKw <= 1e-9 ? 'solar' : 'charge';
     let act = 'hold';
-    if (c > 50) act = gridChargeKw <= 1e-9 ? 'solar' : 'charge';
+    if (hasActions && typeof actions[i] === 'string' && actions[i]) {
+      act = /discharge/i.test(actions[i]) ? 'export' : psActionKey(actions[i]);
+      if (act === 'charge' && c > 50) act = chargeAct;
+      else if (act === 'self' && c > 50 && gridChargeKw <= 1e-9) act = 'solar';
+    } else if (c > 50) act = chargeAct;
     else if (ex > 50) act = 'export';
     else if (co > 50 || d > 50) act = 'self';
     rows.push({

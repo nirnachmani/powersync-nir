@@ -434,6 +434,7 @@ def test_api_includes_filtered_decision_and_preserves_accepted_current_action(op
 
     assert data["planned_current_action"] == "export"
     assert data["current_action"] == "discharge"
+    assert data["schedule"]["action"][0] == "export"  # Planned, not a command receipt.
     assert data["export_reserve_decision"]["control_outcome"] == "restore_unconfirmed"
     assert data["export_reserve_decision"]["plan_snapshot_id"] == data["schedule"]["plan_snapshot_id"]
     assert coordinator._export_reserve_decision is stored
