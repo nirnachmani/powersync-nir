@@ -7469,8 +7469,8 @@ class AutoScheduleExecutor:
         if effective_consume_level > 0 and battery_soc <= effective_consume_level:
             if effective_stop_at_floor:
                 reason = (
-                    f"Battery {battery_soc:.0f}% at consume floor {effective_consume_level}% — "
-                    f"EV charging stopped (stop at floor enabled)"
+                    f"Battery {battery_soc:.0f}% at consume floor "
+                    f"{effective_consume_level}% (stop at floor enabled)"
                 )
                 if state.is_charging or _matching_shared_mode_owner(
                     self.hass, self.config_entry, vehicle_id, "smart_schedule"

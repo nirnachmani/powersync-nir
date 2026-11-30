@@ -6836,7 +6836,10 @@ def test_auto_schedule_external_stop_requires_specific_tesla_loadpoint(
     fake_actions._action_stop_ev_charging_dynamic.assert_not_awaited()
 
 
-def test_auto_schedule_battery_floor_reconciles_external_charging(monkeypatch):
+@pytest.mark.parametrize("managed,stop_result,decision", [
+    (False, False, "waiting"), (True, False, "charging"), (True, True, "stopped"),
+])
+def test_auto_schedule_battery_floor_reconciles_external_charging(monkeypatch, managed, stop_result, decision):
     now = datetime(2026, 7, 31, 10, 0, tzinfo=timezone(timedelta(hours=10)))
 
     async def at_home(*args, **kwargs):
@@ -6858,6 +6861,7 @@ def test_auto_schedule_battery_floor_reconciles_external_charging(monkeypatch):
         _FakeConfigEntry(),
         planner=SimpleNamespace(),
     )
+    executor._stop_charging = AsyncMock(return_value=stop_result)
     executor._stop_external_charging_if_needed = AsyncMock(return_value=False)
     settings = ev_planner.AutoScheduleSettings(
         enabled=True,
@@ -6867,6 +6871,7 @@ def test_auto_schedule_battery_floor_reconciles_external_charging(monkeypatch):
         stop_at_battery_floor=True,
     )
     state = ev_planner.AutoScheduleState(vehicle_id=VIN)
+    state.is_charging = managed
     state.current_plan = SimpleNamespace(windows=[])
     state.last_plan_update = ev_planner._ha_local_now_naive()
     executor._settings[VIN] = settings
@@ -6886,12 +6891,19 @@ def test_auto_schedule_battery_floor_reconciles_external_charging(monkeypatch):
         )
     )
 
-    executor._stop_external_charging_if_needed.assert_awaited_once()
-    assert state.last_decision == "waiting"
-    assert state.last_decision_reason == (
-        "Battery 24% at consume floor 25% — "
-        "EV charging stopped (stop at floor enabled)"
-    )
+    reason = "Battery 24% at consume floor 25% (stop at floor enabled)"
+    if managed:
+        executor._stop_charging.assert_awaited_once()
+        executor._stop_external_charging_if_needed.assert_not_awaited()
+    else:
+        executor._stop_charging.assert_not_awaited()
+        executor._stop_external_charging_if_needed.assert_awaited_once()
+    assert state.last_decision == decision
+    if managed and not stop_result:
+        assert state.is_charging
+        assert state.last_decision_reason == reason + "; stop unconfirmed, retry scheduled"
+    else:
+        assert state.last_decision_reason == reason
 
 
 def test_auto_schedule_owned_stop_suppression_is_per_vehicle(
