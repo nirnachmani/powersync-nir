@@ -784,7 +784,8 @@ def test_ev_panel_smart_policy_edits_exact_logical_vehicle_and_weekday():
         const copy = x => JSON.parse(JSON.stringify(x));
         let saved = {vehicle_id: a, display_name: 'A', priority: 'solar_only', max_grid_price_cents: 35,
           departure_times: {'1': '06:00'}, departure_max_grid_price_cents: {'0': 25, '1': 0},
-          departure_priorities: {'1': 'time_critical'}, departure_preserve_home_battery: {}, settings_precondition_supported: true};
+          departure_priorities: {'1': 'time_critical'}, preserve_home_battery: false, consume_battery_level: 0,
+          departure_preserve_home_battery: {}, departure_consume_battery_level: {}, settings_precondition_supported: true};
         const sibling = {vehicle_id: b, display_name: 'B', max_grid_price_cents: 25, settings_precondition_supported: true};
         const writes = [];
         panel._data = {status: {shared_loadpoint_active: true, shared_loadpoint_id: 'generic_ev'},
@@ -834,10 +835,27 @@ def test_ev_panel_smart_policy_edits_exact_logical_vehicle_and_weekday():
           const success = panel._smartPolicyHtml(a, saved, 'A');
           assert.match(success, /role="status"[^>]*data-policy-feedback>Charging rules saved for A/);
           assert.doesNotMatch(panel._smartPolicyHtml(b, sibling, 'B'), /data-policy-feedback/);
+          panel._data.autoSettings[a] = copy(saved);
+          defaultPrice.value = '0'; preserve.value = 'false';
+          panel._bindSettingDrafts();
           defaultPrice.edit('12'); saved.settings_precondition_supported = false;
           assert.equal(await panel._saveSmartPolicy(a, panel._smartSettings(a), 'A'), false);
           assert.equal(writes.length, 1);
           assert.match(panel._smartPolicyHtml(a, saved, 'A'), /role="alert"[^>]*data-policy-feedback>Update PowerSync/);
+          // The conflict can be inherited from the latest default, not the
+          // saved values displayed when the operator opened the editor.
+          saved.settings_precondition_supported = true;
+          saved.consume_battery_level = 30;
+          preserve.edit('true');
+          assert.equal(await panel._saveSmartPolicy(a, panel._smartSettings(a), 'A'), false);
+          assert.equal(writes.length, 1);
+          assert.match(panel._notice.message, /Thursday/);
+          // Unrelated price changes must not become impossible on a profile
+          // with a legacy conflict already stored on another day.
+          preserve.edit('false'); saved.departure_preserve_home_battery['0'] = true;
+          assert.equal(await panel._saveSmartPolicy(a, panel._smartSettings(a), 'A'), true);
+          assert.equal(writes[1].max_grid_price_cents, 12);
+          assert.equal(saved.departure_preserve_home_battery['0'], true);
           console.log(JSON.stringify({ok: true}));
         })().catch(err => {console.error(err); process.exit(1);});
         """

@@ -7089,6 +7089,23 @@ class PowerSyncEVPanel extends HTMLElement {
     return ['enabled', 'stop_at_battery_floor', 'limit_grid_import', 'preserve_home_battery'].includes(field) && typeof value === 'boolean';
   }
 
+  _validateSmartBatteryPatch(current, patch) {
+    const preserve = 'preserve_home_battery';
+    const floor = 'consume_battery_level';
+    const [preserveMap] = EV_SMART_RULES[preserve];
+    const [floorMap] = EV_SMART_RULES[floor];
+    if (![preserve, floor, preserveMap, floorMap].some(key => Object.hasOwn(patch, key))) return;
+    const after = {...current, ...patch};
+    const pair = (row, day) => [row[preserveMap]?.[day] ?? row[preserve], Number(row[floorMap]?.[day] ?? row[floor])];
+    for (const [day, name] of EV_WEEKDAYS.entries()) {
+      const [wasPreserved, oldFloor] = pair(current, day);
+      const [willPreserve, newFloor] = pair(after, day);
+      if (willPreserve === true && newFloor > 0 && (wasPreserved !== willPreserve || oldFloor !== newFloor)) {
+        throw new Error(`On ${name}, keep the home battery for the house or allow the car to use it. Change the conflicting weekday or vehicle default.`);
+      }
+    }
+  }
+
   async _writeSmartSettings(vehicleId, opened, changes, { toggle = false, message = 'Smart Schedule settings saved', drafts = [], requireGuard = false, policyVehicle } = {}) {
     return this._settingsWrite(`smart:${vehicleId}`, message, async request => {
       const path = EV_PANEL_PATHS.autoSettings;
@@ -7124,6 +7141,7 @@ class PowerSyncEVPanel extends HTMLElement {
         }
       }
       if (!Object.keys(patch).length) return current;
+      if (requireGuard) this._validateSmartBatteryPatch(current, patch);
       const payload = { vehicle_id: vehicleId, ...patch };
       // Weekday maps replace the saved map, so guard the entire source of the merge.
       const expected = Object.fromEntries(Object.keys(patch).map(key => [key, current[key]]));
