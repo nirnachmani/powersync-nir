@@ -3784,6 +3784,28 @@ def test_smart_optimization_setup_and_sectioned_options_labels_match():
         assert config_step["data_description"] == options_step["data_description"]
 
 
+def test_supported_setup_failures_and_amber_site_have_english_text():
+    source = CONFIG_FLOW_PATH.read_text()
+    choices = {
+        "config": {"error": {"no_site_selected", "invalid_connection_profile", "battery_integration_missing_telemetry"}},
+        "options": {
+            "error": {"invalid_display_currency", "invalid_site", "invalid_time", "modbus_host_required", "no_token_provided"},
+            "abort": {"monitoring_cleanup_failed"},
+        },
+    }
+    for path in (STRINGS_PATH, TRANSLATIONS_PATH):
+        translations = json.loads(path.read_text())
+        for scope, groups in choices.items():
+            for group, keys in groups.items():
+                for key in keys:
+                    assert f'"{key}"' in source
+                    assert translations[scope][group][key].strip()
+        amber = translations["options"]["step"]["amber_options"]
+        assert amber["data"]["amber_site_id"] == "Amber site"
+        assert "prices" in amber["data_description"]["amber_site_id"]
+        assert "Amber" in translations["options"]["error"]["invalid_site"]
+
+
 def test_smart_optimization_sections_have_local_labels_and_descriptions():
     for path in (STRINGS_PATH, TRANSLATIONS_PATH):
         data = json.loads(path.read_text())

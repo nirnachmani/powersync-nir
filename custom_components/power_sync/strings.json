@@ -1169,6 +1169,9 @@
       "tesla_force_discharge_prices_invalid": "Enter finite Tesla force-discharge prices from $0 to $99/kWh, with the sell price higher than the buy price.",
       "invalid_flow_power_plan": "Choose a Flow Power plan and a region supported by that plan.",
       "invalid_display_currency": "Select Automatic, AUD, EUR, GBP, NZD, or SEK.",
+      "invalid_connection_profile": "Select a connection method supported by this battery system.",
+      "battery_integration_missing_telemetry": "The selected integration does not currently expose all required battery SOC, battery power, grid power, solar power, and home load sensors.",
+      "no_site_selected": "Select an Amber site to continue.",
       "season_required": "Add at least one tariff season.",
       "season_name_invalid": "Each tariff season needs a unique, non-empty name.",
       "season_month_invalid": "Choose valid start and end months for the tariff season.",
@@ -1272,6 +1275,11 @@
       "season_month_gap": "Tariff seasons must cover all 12 months before continuing.",
       "cannot_connect": "Cannot reach the provider portal. Check your internet connection and that Home Assistant has outbound HTTPS access.",
       "invalid_ai_summary_settings": "Check the AI provider and model settings. Clear the saved provider key or enter a replacement, not both.",
+      "invalid_display_currency": "Select Automatic, AUD, EUR, GBP, NZD, or SEK.",
+      "invalid_site": "Select an Amber site available to the API token.",
+      "invalid_time": "Enter a valid 24-hour time in HH:MM format.",
+      "modbus_host_required": "Enter the local IP address of your inverter or gateway.",
+      "no_token_provided": "Paste an API token in the field above.",
       "invalid_grid_charge_blackout_windows": "Enter one or more valid HH:MM blackout ranges with different start and end times.",
       "alphaess_cloud_required": "AlphaESS Cloud monitoring requires both an App ID and App Secret.",
       "goodwe_entity_prefix_required": "Enter the GoodWe Experimental entity prefix, for example goodwe.",
@@ -2199,6 +2207,7 @@
         "data_description": {
           "inverter_entity_prefix": "Prefix used by GoodWe Experimental entities. For sensor.goodwe_pv_power, enter goodwe.",
           "update_amber_token": "Paste a new Amber API token to rotate it. Leave blank to keep your current token.",
+          "amber_site_id": "Choose the Amber site that should supply electricity prices for this installation.",
           "auto_sync_enabled": "When enabled, PowerSync uploads a new TOU tariff schedule to your battery every 5 minutes based on current Amber prices.",
           "amber_forecast_type": "Predicted is balanced. Low assumes cheaper prices (more aggressive charging). High assumes expensive prices (more conservative).",
           "battery_curtailment_enabled": "Stop battery export when earnings fall below the configured threshold (negative earnings by default). This controls the battery/Tesla path only; supported DC solar curtailment has its own opt-in.",
@@ -2970,6 +2979,7 @@
     },
     "abort": {
       "solar_production_restore_pending": "The saved PV production setting could not be restored. Settings were not changed. Check device availability and retry.",
+      "monitoring_cleanup_failed": "PowerSync could not safely release battery control. Monitoring Mode was not enabled. Check the logs and try again.",
       "sigenergy_curtailment_restore_failed": "Could not restore the Sigenergy grid export limit before disabling DC curtailment. Settings were not changed; check device availability and retry."
     }
   },
