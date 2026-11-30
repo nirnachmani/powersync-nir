@@ -2511,6 +2511,10 @@ class PriceForecaster:
                 price = float(raw_price)
                 if not math.isfinite(price):
                     price = None
+                elif channel == "feedIn":
+                    # Amber reports cost to the customer; Smart Schedule
+                    # compares export earnings as the solar opportunity cost.
+                    price = -price
             except (KeyError, TypeError, ValueError, OverflowError):
                 price = None
             intervals[channel].add((start, end, price))

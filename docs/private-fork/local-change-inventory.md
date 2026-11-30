@@ -24,6 +24,10 @@ current repository only; it is not a deployment or upstream-update procedure.
   portion; insufficient or conflicting channel coverage uses the existing
   30c import / 8c export estimates. Preserve Amber's one-second start-boundary
   convention and the distinction between actual interval data and estimates.
+- Upstream `85e79be2`: convert raw Amber feed-in cost to earnings before
+  weighting, so the Smart Schedule solar opportunity cost and export cap
+  compare the same signed tariff. This does not change Flow Power, the
+  unified optimizer's tariff feed or the live write guards.
 - This is an EV Smart Schedule projection only: do not overwrite it with the
   upstream first-price UTC-hour grouping. Preserve the shared Amber feed, Flow
   Power behavior, hourly plan/API format, runtime price ceiling and physical

@@ -812,7 +812,7 @@ def test_amber_explicit_bounds_preserve_gaps_overlaps_and_invalid_durations(monk
     entry = _FakeConfigEntry()
     entry.data = {"amber_api_token": "token"}
     result = asyncio.run(ev_planner.PriceForecaster(hass, entry).get_price_forecast(1))
-    assert (result[0].import_cents, result[0].export_cents) == (expected, -2)
+    assert (result[0].import_cents, result[0].export_cents) == (expected, 2)
 
 
 def test_amber_forecast_weighted_real_intervals(monkeypatch):
@@ -829,7 +829,7 @@ def test_amber_forecast_weighted_real_intervals(monkeypatch):
     entry = _FakeConfigEntry()
     entry.data = {"amber_api_token": "token"}
     forecast = asyncio.run(ev_planner.PriceForecaster(hass, entry).get_price_forecast(2))
-    assert [(p.hour, p.import_cents, p.export_cents) for p in forecast] == [("2026-07-03T01:00:00", 35, -4)]
+    assert [(p.hour, p.import_cents, p.export_cents) for p in forecast] == [("2026-07-03T01:00:00", 35, 4)]
 
 
 @pytest.mark.parametrize(
@@ -857,7 +857,7 @@ def test_amber_weighted_coverage_and_duplicates(monkeypatch, caplog, rows, expec
     entry = _FakeConfigEntry()
     entry.data = {"amber_api_token": "token"}
     result = asyncio.run(ev_planner.PriceForecaster(hass, entry).get_price_forecast(1))
-    assert (result[0].import_cents, result[0].export_cents) == (expected, -2)
+    assert (result[0].import_cents, result[0].export_cents) == (expected, 2)
     if expected == 30:
         assert "using 30c default" in caplog.text
 
@@ -1192,6 +1192,42 @@ def test_amber_weighted_forecast_drives_cost_optimized_plan(monkeypatch):
     assert plan.windows
     assert all(window.start_time.startswith("2026-07-03T02:") for window in plan.windows)
     assert all(window.price_cents_kwh == 10 for window in plan.windows)
+
+
+@pytest.mark.parametrize('raw_cheap_export, expected_earnings', [(-2.5, 2.5), (2.5, -2.5)])
+def test_amber_weighted_earnings_rank_the_actual_smart_solar_preview(monkeypatch, raw_cheap_export, expected_earnings):
+    adelaide = ZoneInfo('Australia/Adelaide')
+    now = datetime(2026, 11, 25, 13, tzinfo=adelaide)
+    monkeypatch.setattr(ev_planner.dt_util, 'now', lambda: now)
+    monkeypatch.setattr(ev_planner.dt_util, 'as_local', lambda value: value.astimezone(adelaide), raising=False)
+    hass, entry = _FakeHass(), _FakeConfigEntry()
+    entry.data = {'amber_api_token': 'test-token'}
+    rows = []
+    for start, raw in ((now + timedelta(hours=1), raw_cheap_export), (now + timedelta(hours=2), -9.5)):
+        end = (start + timedelta(hours=1)).isoformat()
+        rows.extend([
+            {'startTime': start.isoformat(), 'endTime': end, 'perKwh': 30},
+            {'startTime': start.isoformat(), 'endTime': end, 'channelType': 'feedIn', 'perKwh': raw},
+        ])
+    data = hass.data['power_sync']['entry-1']
+    data['amber_coordinator'] = SimpleNamespace(data={'forecast': rows})
+    data['automation_store']._data['solar_surplus_config'] = {'max_export_price_cents': 15}
+    planner = ev_planner.ChargingPlanner(hass, entry)
+    planner.surplus_forecaster.forecast_surplus = AsyncMock(return_value=[
+        ev_planner.SurplusForecast('2026-11-25T14:00:00', 4, 1, 3, .9),
+        ev_planner.SurplusForecast('2026-11-25T15:00:00', 4, 1, 3, .9),
+    ])
+    plan = asyncio.run(planner.plan_charging(
+        vehicle_id='shared_ev_profile_a', current_soc=50, target_soc=55,
+        target_time=now + timedelta(hours=4),
+        resolved_capacity=ev_capacity.resolve_ev_battery_capacity(manual_capacity_kwh=20),
+        charger_power_kw=2.3, priority=ev_planner.ChargingPriority.COST_OPTIMIZED,
+        max_grid_price_cents=25,
+    ))
+    assert plan.can_meet_target and plan.estimated_solar_kwh == pytest.approx(plan.energy_needed_kwh)
+    assert [(w.start_time, w.source, w.price_cents_kwh) for w in plan.windows] == [
+        ('2026-11-25T14:00:00', 'solar_surplus', expected_earnings),
+    ]
 
 
 def test_amber_forecast_utc_start_times_normalize_to_ha_local(monkeypatch):
@@ -11538,7 +11574,7 @@ def _adelaide_executor_plan(monkeypatch, now, departure, priority, *, amber_rate
                  duration=30, channelType=channel, perKwh=price)
             for start, buy, sell in amber_rates
             for minute in (30, 60)
-            for channel, price in (("general", buy), ("feedIn", sell))
+            for channel, price in (("general", buy), ("feedIn", -sell))
         ]
         entry_data["amber_coordinator"] = SimpleNamespace(data={"forecast": rows})
     planner = ev_planner.ChargingPlanner(hass, entry, grid_capacity_kw=6)
