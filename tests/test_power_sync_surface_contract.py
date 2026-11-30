@@ -341,6 +341,30 @@ def _command_failure_diff_is_allowlisted(actual: str) -> bool:
     return hashlib.sha256(diff.encode("utf-8")).hexdigest() == _COMMAND_FAILURE_DELTA
 
 
+# Exact coordinator lineage after the sanitized command-failure projection:
+# stepped discharge provenance, synthetic tariff tail, passive efficiency
+# observations, then the configured Smart forecast solar margin.
+_COORDINATOR_FOLLOWUP_DELTAS = (
+    ("97fbaa03659fee96f2f45ecb8093643738e0ab16", "650dde554e76b9d51c0980a7645f7df98cfce264cdff0405e720a2caeec67d3a"),
+    ("c66e21b1bc82555642a42e79a47cb742e0845712", "b4e67e1dcf0967eee9cdfb19d6b97fb8d732f991b9d0489692b7a83612398b14"),
+    ("c05ff2947056d088df4495139238ae364130ab41", "426bb0a0a204988ecef0b31e4d51519befd5b7f7f10b9a70c4703d3e9a311903"),
+    ("272e612cb75fb3101d91a4dab5e8bd2dc9fa6ebf", "98ae0a343da1edc3177cb826d4a4d29c8d6503175822bcb88e6fa1e8370cffa5"),
+)
+
+
+def _coordinator_followups_are_allowlisted(actual: str) -> bool:
+    sources = [_git_show(revision, COORDINATOR) for revision, _ in _COORDINATOR_FOLLOWUP_DELTAS]
+    if not _command_failure_diff_is_allowlisted(sources[0]):
+        return False
+    for (_, digest), previous, current in zip(_COORDINATOR_FOLLOWUP_DELTAS, sources, [*sources[1:], actual]):
+        diff = "\n".join(difflib.unified_diff(
+            previous.splitlines(), current.splitlines(), fromfile="before", tofile="after", lineterm="",
+        ))
+        if hashlib.sha256(diff.encode("utf-8")).hexdigest() != digest:
+            return False
+    return True
+
+
 _BATTERY_FAILURE_DELTA = "3ea2754648dde148af536591e385eaf66b6d61ab9248d41c4388a63178096df4"
 
 
@@ -1371,7 +1395,7 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
                 _git_show(_CUSTOM_TARIFF_COST_BASE, COORDINATOR), COORDINATOR,
             )
             assert _custom_tariff_cost_diff_is_allowlisted(_git_show(_COMMAND_FAILURE_BASE, COORDINATOR))
-            assert _command_failure_diff_is_allowlisted(actual)
+            assert _coordinator_followups_are_allowlisted(actual)
         elif relative_path == BATTERY_OPTIMIZER:
             # Preserve proof that e3c17217 itself contains only the earlier,
             # reviewed solar-refill and reachable-deadline changes before
@@ -1666,7 +1690,7 @@ def test_optional_replan_recovery_rejects_unreviewed_executability_changes():
         if path == BATTERY_OPTIMIZER:
             continuity = _cost_neutral_timing_diff_is_allowlisted
         else:
-            continuity = _command_failure_diff_is_allowlisted
+            continuity = _coordinator_followups_are_allowlisted
         assert continuity(source)
         assert source.count(old) == 1
         assert not continuity(source.replace(old, new, 1))
@@ -1730,7 +1754,7 @@ def test_custom_tariff_cost_allowlist_rejects_first_rate_mutation():
 
 
 def test_command_failure_allowlist_rejects_raw_error_and_out_of_slot_failure():
-    source = (ROOT / COORDINATOR).read_text(encoding="utf-8")
+    source = _git_show(_COORDINATOR_FOLLOWUP_DELTAS[0][0], COORDINATOR)
     assert _command_failure_diff_is_allowlisted(source)
     for old, new in (
         ('else "Battery command was not confirmed."', 'else failure.get("message")'),
@@ -1738,6 +1762,17 @@ def test_command_failure_allowlist_rejects_raw_error_and_out_of_slot_failure():
     ):
         assert source.count(old) == 1
         assert not _command_failure_diff_is_allowlisted(source.replace(old, new, 1))
+
+
+def test_coordinator_followups_reject_mutated_smart_solar_or_tariff_authority():
+    source = (ROOT / COORDINATOR).read_text(encoding="utf-8")
+    assert _coordinator_followups_are_allowlisted(source)
+    for old, new in (
+        ("pv / 1000, house / 1000, solar_surplus_config,", "pv / 1000, 0.0, solar_surplus_config,"),
+        ("priced_mask[pos] = True", "priced_mask[:] = [True] * len(priced_mask)"),
+    ):
+        assert old in source
+        assert not _coordinator_followups_are_allowlisted(source.replace(old, new, 1))
 
 
 def test_battery_failure_allowlist_rejects_acceptance_and_raw_error_mutations():

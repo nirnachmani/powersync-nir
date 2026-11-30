@@ -10145,7 +10145,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 resolve_active_shared_profile,
             )
             from ..const import DOMAIN
-            from ..solar_surplus_config import get_stored_solar_surplus_config
+            from ..solar_surplus_config import (
+                forecast_ev_surplus_kw,
+                get_parallel_charge_rate_kw,
+                get_stored_solar_surplus_config,
+            )
             from .ev_load_plan import ev_plan_from_demand, smart_schedule_charger_limits_kw
             from .price_level_projection import CHARGING_EFFICIENCY, FULL_EV_SOC
 
@@ -10479,10 +10483,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             elif i < min(len(solar_forecast_w), len(native_home_load_w)):
                                 pv, house = solar_forecast_w[i], native_home_load_w[i]
                                 if (type(pv) in (int, float) and math.isfinite(pv)
-                                        and type(house) in (int, float) and math.isfinite(house)
-                                        and pv > max(0.0, house)):
-                                    source, is_solar = "solar_surplus", True
-                                    forecast_power_kw = min(expanded_power, (pv - max(0.0, house)) / 1000)
+                                        and type(house) in (int, float) and math.isfinite(house)):
+                                    forecast_power_kw = min(expanded_power, forecast_ev_surplus_kw(
+                                        pv / 1000, house / 1000, solar_surplus_config,
+                                    ))
+                                    if forecast_power_kw > 0:
+                                        source, is_solar = "solar_surplus", True
                         can_use_window = active_window is not None or forecast_power_kw > 0
                         optimizer_only_slots.append(forecast_power_kw > 0)
 
@@ -10543,19 +10549,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 "allow_parallel_charging", False
                             )
                         )
-                        solar_reserve_kw = (
-                            max(
-                                0.0,
-                                float(
-                                    solar_surplus_config.get(
-                                        "max_battery_charge_rate_kw", 5.0
-                                    )
-                                    or 0.0
-                                ),
-                            )
-                            if solar_exception
-                            else 0.0
-                        )
+                        solar_reserve_kw = get_parallel_charge_rate_kw(solar_surplus_config) if solar_exception else 0.0
 
                         window_power_kw = forecast_power_kw
                         if active_window is not None:

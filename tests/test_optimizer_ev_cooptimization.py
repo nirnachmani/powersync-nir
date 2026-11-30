@@ -1673,6 +1673,7 @@ def build_ev_charge_plan():
         "solar_config": {
             "allow_parallel_charging": False,
             "max_battery_charge_rate_kw": 5.0,
+            "household_buffer_kw": 0.0,
         },
     }
     planner.get_auto_schedule_executor = lambda: holder["executor"]
@@ -1710,10 +1711,6 @@ def build_ev_charge_plan():
     )
     const = types.ModuleType("power_sync.const")
     const.DOMAIN = "power_sync"
-    solar_config = types.ModuleType("power_sync.solar_surplus_config")
-    solar_config.get_stored_solar_surplus_config = (
-        lambda _entry: holder["solar_config"]
-    )
     sys.modules.update(
         {
             "power_sync": package,
@@ -1722,9 +1719,10 @@ def build_ev_charge_plan():
             "power_sync.automations.ev_charging_planner": planner,
             "power_sync.automations.shared_loadpoint": shared_loadpoint,
             "power_sync.const": const,
-            "power_sync.solar_surplus_config": solar_config,
         }
     )
+    solar_config = importlib.import_module("power_sync.solar_surplus_config")
+    setattr(solar_config, "get_stored_solar_surplus_config", lambda _entry: holder["solar_config"])
 
     warnings: list[str] = []
     probe = types.ModuleType("power_sync.optimization._ev_plan_probe")
@@ -2394,6 +2392,38 @@ def test_smart_solve_can_select_future_slot_the_legacy_draft_omitted(
     reference = solve(ev_plan=legacy)
     assert failed.solver_used == reference.solver_used != 'highs'
     assert failed.ev_charge_by_vehicle_w == reference.ev_charge_by_vehicle_w
+
+
+@pytest.mark.parametrize('parallel, expected_power_kw', [(True, 1.5), (False, 3.5)])
+def test_joint_smart_forecast_honors_configured_reserves(
+    build_ev_charge_plan, optimizer_module, parallel, expected_power_kw,
+):
+    build, holder, warnings = build_ev_charge_plan
+    profile = holder['selected_profile'] = 'shared_ev_profile_a'
+    holder['solar_config'] = {'household_buffer_kw': .5, 'allow_parallel_charging': parallel,
+                              'max_battery_charge_rate_kw': 2.}
+    stamps = [_NOW + timedelta(minutes=5 * i) for i in range(4)]
+    ns = types.SimpleNamespace
+    settings = ns(enabled=True, max_charge_amps=25, voltage=240, phases=1,
+                  min_charge_amps=6, priority='solar_only', max_grid_price_cents=10.)
+    draft = ns(windows=[], energy_needed_kwh=.4, target_time=stamps[-1].isoformat())
+    holder['executor'] = ns(config_entry=_ENTRY, _settings={profile: settings},
+        _state={profile: ns(current_plan=draft)},
+        planner=ns(_is_grid_charging_blocked_at=lambda _: False))
+    prices, pv, home = [.4] * 4, [0., 5000., 0., 0.], [1000.] * 4
+    [intent] = build(ns(config_entry=_ENTRY, _ev_integration_enabled=True), stamps,
+                     retail_import_prices=prices, solar_forecast_w=pv, native_home_load_w=home)
+    assert not warnings
+    optimizer = optimizer_module.BatteryOptimizer(interval_minutes=5, horizon_hours=1,
+                                                   max_discharge_w=0, max_charge_w=0)
+    result = optimizer.optimize(import_prices=prices, export_prices=[.04] * 4,
+        load_forecast=[w / 1000 for w in home], solar_forecast=[w / 1000 for w in pv],
+        current_soc=.8, allow_grid_charge=False, allow_battery_export=False,
+        schedule_timestamps=stamps, ev_plan=intent)
+    assert result.feasible and not result.degraded and result.solver_used == 'highs'
+    assert result.ev_charge_by_vehicle_w[profile] == pytest.approx([0, expected_power_kw * 1000, 0, 0])
+    assert not any(result.ev_source_by_vehicle_w[profile]['grid'])
+    assert intent.max_power_kw == (0., expected_power_kw, 0., 0.)
 
 
 @pytest.mark.parametrize('strategy,draft,retail,covered,expected', [

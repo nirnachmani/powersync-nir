@@ -434,6 +434,16 @@ caller and port only the missing outcome; don't copy a second planning path.
   review the source delta and behavior before extending the exact protected
   lineage, never as a shortcut to make a failed gate pass.
 
+- Upstream `fb0e847b`: Smart uses saved Solar household margin and optional
+  battery reserve in the standalone preview and forecast-only unified Smart
+  slots, without creating dispatch authority. With 5 kW PV, 1 kW native load
+  and a 0.5 kW household margin, the offline preview changed from 3.0 kWh
+  to 1.5 kWh with a 2 kW parallel reserve, or 3.5 kWh without it. For the same
+  forecast, the joint solver reduced its one selected EV's solar allocation
+  from 4.0 kW to 1.5 kW or 3.5 kW, with no EV grid allocation. Live battery
+  floor, taper/full-battery handling, and the adopted plan's ownership and
+  command checks remain authoritative. No live delivery was exercised.
+
 - Upstream `2710a118`: the standalone Solar fallback leaves an unshared
   Generic or EVAC charger to an enabled Smart Schedule while its live
   charge decision is fresh, even between Start retries. This does not
