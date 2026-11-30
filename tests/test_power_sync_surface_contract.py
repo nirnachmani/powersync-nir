@@ -272,6 +272,22 @@ def _economic_mode_revision_diff_is_allowlisted(actual: str, path: Path) -> bool
     return hashlib.sha256(diff.encode("utf-8")).hexdigest() == _ECONOMIC_MODE_REVISION_DELTAS[path]
 
 
+_OPTIONAL_REPLAN_RECOVERY_BASE = "55c9542a850596f38dd12ee9162f11881ed274a3"
+_OPTIONAL_REPLAN_RECOVERY_DELTAS = {
+    BATTERY_OPTIMIZER: "92552de30c04d33d9380a1c0a0234d0981492c08cd7cf7ece8368a75a1ad455d",
+    COORDINATOR: "6b8e6f457952118272f2ce84d1333d18d7a55225bd676ae4253d513d612ad6b3",
+}
+
+
+def _optional_replan_recovery_diff_is_allowlisted(actual: str, path: Path) -> bool:
+    previous = _git_show(_OPTIONAL_REPLAN_RECOVERY_BASE, path)
+    diff = "\n".join(difflib.unified_diff(
+        previous.splitlines(), actual.splitlines(), fromfile="pre_optional_replan_recovery",
+        tofile="optional_replan_recovery", lineterm="",
+    ))
+    return hashlib.sha256(diff.encode("utf-8")).hexdigest() == _OPTIONAL_REPLAN_RECOVERY_DELTAS[path]
+
+
 # Upstream a89ee59e: only the public adapter verification and shared ownership
 # fence, not the unsupported Sungrow endpoints or charge-limit operations.
 _SOLAR_HOLD_RECOVERY_BASE = "91b055576aafee75d738cab3243a28281ce7921d"
@@ -1228,7 +1244,10 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
             assert _cost_neutral_preference_diff_is_allowlisted(
                 _git_show(_ECONOMIC_MODE_REVISION_BASE, COORDINATOR), COORDINATOR,
             )
-            assert _economic_mode_revision_diff_is_allowlisted(actual, COORDINATOR)
+            assert _economic_mode_revision_diff_is_allowlisted(
+                _git_show(_OPTIONAL_REPLAN_RECOVERY_BASE, COORDINATOR), COORDINATOR,
+            )
+            assert _optional_replan_recovery_diff_is_allowlisted(actual, COORDINATOR)
         elif relative_path == BATTERY_OPTIMIZER:
             # Preserve proof that e3c17217 itself contains only the earlier,
             # reviewed solar-refill and reachable-deadline changes before
@@ -1298,7 +1317,10 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
             assert _cost_neutral_preference_diff_is_allowlisted(
                 _git_show(_ECONOMIC_MODE_REVISION_BASE, BATTERY_OPTIMIZER), BATTERY_OPTIMIZER,
             )
-            assert _economic_mode_revision_diff_is_allowlisted(actual, BATTERY_OPTIMIZER)
+            assert _economic_mode_revision_diff_is_allowlisted(
+                _git_show(_OPTIONAL_REPLAN_RECOVERY_BASE, BATTERY_OPTIMIZER), BATTERY_OPTIMIZER,
+            )
+            assert _optional_replan_recovery_diff_is_allowlisted(actual, BATTERY_OPTIMIZER)
         elif relative_path == OPTIMIZATION / "battery_efficiency.py":
             assert _git_show(_REVIEWED_CYCLE_BASE, relative_path) == expected
             assert _reviewed_cycle_diff_is_allowlisted(_git_show(_REVIEWED_MAINTENANCE_BASE, relative_path), relative_path)
@@ -1499,10 +1521,21 @@ def test_economic_mode_revision_rejects_unreviewed_adoption_or_write_changes():
         (SOLAR_EXPORT, "raise _HoldWriteSuperseded\n                return", "pass\n                return"),
         (_PLANNING_RUN_MODULE, "result = await asyncio.shield(worker)", "result = await worker"),
     ):
-        source = (ROOT / path).read_text(encoding="utf-8")
+        source = _git_show(_OPTIONAL_REPLAN_RECOVERY_BASE, path)
         assert _economic_mode_revision_diff_is_allowlisted(source, path)
         assert source.count(old) == 1
         assert not _economic_mode_revision_diff_is_allowlisted(source.replace(old, new, 1), path)
+
+
+def test_optional_replan_recovery_rejects_unreviewed_executability_changes():
+    for path, old, new in (
+        (COORDINATOR, "and result.modeled_backup_reserve == self._config.backup_reserve", "and True"),
+        (BATTERY_OPTIMIZER, 'or reconciled.solver_used != "highs"', "or False"),
+    ):
+        source = (ROOT / path).read_text(encoding="utf-8")
+        assert _optional_replan_recovery_diff_is_allowlisted(source, path)
+        assert source.count(old) == 1
+        assert not _optional_replan_recovery_diff_is_allowlisted(source.replace(old, new, 1), path)
 
 
 def test_solar_hold_recovery_allowlist_rejects_ownership_mutation():

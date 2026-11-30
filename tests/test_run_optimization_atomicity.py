@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import copy
+import logging
 import importlib
 import math
 import re
@@ -98,10 +99,10 @@ def test_override_chain_blocks_are_present_and_ordered():
     ]
     assert [ast.unparse(call) for call in sorted(calls, key=lambda call: call.lineno)] == [
         "_prepare_schedule(result, reference_reserve_floor)",
-        "_prepare_schedule(result, applied_reserve_floor)",
+        "_prepare_schedule(rerun_result, applied_reserve_floor)",
     ]
     assert method_source.index(
-        "result, _ = _prepare_schedule(result, applied_reserve_floor)"
+        "result, _ = _prepare_schedule(rerun_result, applied_reserve_floor)"
     ) < method_source.index("await self._prepare_external_energy_plan(")
     positions = [helper.index(marker) for marker in _OVERLAY_CALL_MARKERS]
     assert positions == sorted(positions)
@@ -212,6 +213,7 @@ def _publication_pipeline(*, rerun=True, rollover_prepared=None, rollover_result
                      solve_timestamp=None, historical_ev_generation=0, smart_availability_generation=0,
                      lifecycle_generation=0, cost_neutral_status={},
                      planning_run=SimpleNamespace(check_current=lambda: None),
+                     _LOGGER=logging.getLogger(__name__),
                      rollover_prepared=rollover_prepared, rollover_results=rollover_results or {},
                      joint_selector=joint_selector, joint_forecast_settings=None,
                      manual_control_payload=None, external_ev_load_w=None,
@@ -249,7 +251,8 @@ def _publication_pipeline(*, rerun=True, rollover_prepared=None, rollover_result
     (False, "joint_forecast_price_disabled"), (True, "joint_forecast_solar_changed"),
     (True, "joint_forecast_vehicle_value_changed"),
     (False, "joint_forecast_timing_changed"), (False, "joint_forecast_unrelated_setting"),
-    (True, "economic_mode_superseded"),
+    (True, "economic_mode_superseded"), (True, "failed_optional_reserve_replan"),
+    (True, "failed_optional_reserve_unproven"),
 ])
 def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_stage, monkeypatch):
     """A refresh during either await must keep the previously committed plan."""
@@ -260,6 +263,8 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
         resolved_parameters = object()
         reference = SimpleNamespace(schedule=SimpleNamespace(actions=["export"]),
                                     future_export_protection_floor_slots=[], lp_stats={},
+                                    modeled_backup_reserve=0.18 if failure_stage == 'failed_optional_reserve_unproven' else 0.2,
+                                    feasible=True, degraded=False,
                                     solar_curtailment_w=[1000., 0.],
                                     reserve_recommendation={'suggested_optimizer_reserve_percent': 45})
         final = SimpleNamespace(schedule=SimpleNamespace(actions=["self_consumption", "export"]),
@@ -425,7 +430,7 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
                 raise RuntimeError("reserve solve failed")
             if failure_stage == "cancel":
                 raise asyncio.CancelledError()
-            if failure_stage == "degraded_reserve_rerun":
+            if failure_stage in ("degraded_reserve_rerun", "failed_optional_reserve_replan", "failed_optional_reserve_unproven"):
                 final.feasible = False
                 final.degraded = True
             return final
@@ -499,11 +504,14 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
             finish_cycle=lambda outcome: capture_calls.append(outcome),
         )
         async def commit_external(allocation, ledger):
-            published = final if rerun else reference
+            retain_reference = failure_stage == 'failed_optional_reserve_replan'
+            published = final if rerun and not retain_reference else reference
             assert subject._current_schedule is published.schedule
             assert adopted == [published]
             assert subject._force_discharge_reserve_floor() == (0.45 if rerun and final.feasible else 0.2)
-            if rerun and final.feasible:
+            if retain_reference:
+                assert published.reserve_recommendation["applied_optimizer_reserve_percent"] == 20
+            elif rerun and final.feasible:
                 assert published.reserve_recommendation["applied_optimizer_reserve_percent"] == 45
             assert subject._last_battery_export_allowed_slots == [True, False]
             assert subject._last_priority_export_slots == [True, False]
@@ -532,6 +540,8 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
             joint_selector=joint_selector,
             solve_inputs={'schedule_timestamps': [slot_start, slot_end],
                           'planning_run': SimpleNamespace(check_current=check_current),
+                          **({'solve_reserve_override': None, 'reference_reserve_floor': 0.2}
+                             if (failure_stage or '').startswith('failed_optional_reserve_') else {}),
                           'battery_export_allowed': [True, False],
                           'priority_export_slots': [True, False],
                           'profit_max_solar_export_slots': [False, True],
@@ -566,14 +576,15 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
             assert_previous_plan()
         elif failure_stage and failure_stage not in ('rollover_price', 'economic_pair_fresh', 'joint_forecast_fresh',
                                                        'single_price_fresh', 'single_solar_fresh',
-                                                       'degraded_reserve_rerun', 'joint_forecast_unrelated_setting'):
+                                                       'degraded_reserve_rerun', 'joint_forecast_unrelated_setting',
+                                                       'failed_optional_reserve_replan', 'failed_optional_reserve_unproven'):
             error = asyncio.CancelledError if failure_stage == "cancel" else RuntimeError
             with pytest.raises(error):
                 await publish(subject, reference, solve_again, resolved_parameters)
             assert_previous_plan()
         else:
             await publish(subject, reference, solve_again, resolved_parameters)
-            expected = final if rerun else reference
+            expected = final if rerun and failure_stage != 'failed_optional_reserve_replan' else reference
             assert subject._current_schedule is expected.schedule
             assert subject._last_optimizer_result is expected
             assert subject._last_published_optimizer_parameters is resolved_parameters

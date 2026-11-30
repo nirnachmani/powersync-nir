@@ -1887,13 +1887,25 @@ class BatteryOptimizer:
                                 earnings_caps_by_day=effective_caps,
                                 forecast_import_costs_by_day=settled_imports,
                             )
-                            result = _run_lp_once(
+                            reconciled = _run_lp_once(
                                 seeded_plan,
                                 account_for_planned_imports,
                             )
                             reconciliation_iterations += 1
-                            if not self.allow_greedy_fallback and not result.feasible:
+                            if not self.allow_greedy_fallback and (
+                                not reconciled.feasible or reconciled.degraded or reconciled.solver_used != "highs"
+                            ):
+                                failure = reconciled.lp_stats
+                                result.lp_stats.update(
+                                    cost_neutral_reconciliation_failure_status=failure.get("status"),
+                                    cost_neutral_reconciliation_failure_reason=failure.get("fallback_reason"),
+                                )
+                                _LOGGER.warning(
+                                    "Cost Neutral reconciliation failed (%s); keeping the executable plan",
+                                    failure.get("message") or failure.get("fallback_reason"),
+                                )
                                 break
+                            result = reconciled
                     if cost_neutral_plan is not None:
                         baseline_caps = {
                             day: round(cap, 6)

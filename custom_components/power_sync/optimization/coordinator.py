@@ -8689,22 +8689,38 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     staged_reserve if staged_reserve is not None
                     else self._reserve_ratio(self._config.backup_reserve, 0.0) or 0.0
                 )
-                result = await _run_optimizer_once(staged_reserve)
-                result, _ = _prepare_schedule(result, applied_reserve_floor)
-                if not getattr(result, "degraded", False):
-                    final_recommendation = dict(
-                        getattr(result, "reserve_recommendation", {}) or {}
+                rerun_result = await _run_optimizer_once(staged_reserve)
+                if (
+                    not rerun_result.feasible and result.feasible
+                    and not used_reference_override
+                    and result.modeled_backup_reserve == self._config.backup_reserve
+                ):
+                    # Only the prospective reserve change failed; the reference
+                    # and its joint EV allocation still use the active floor.
+                    staged_reserve = None
+                    result.reserve_recommendation["applied_optimizer_reserve_percent"] = int(
+                        round(self._config.backup_reserve * 100)
                     )
-                    for key in reserve_semantic_keys:
-                        final_recommendation.pop(key, None)
-                    final_recommendation.update(reference_reserve_semantics)
-                    final_recommendation["auto_apply_enabled"] = bool(
-                        self.auto_apply_reserve_enabled
+                    result.lp_stats["reserve_replan_failure_reason"] = rerun_result.lp_stats.get("fallback_reason")
+                    _LOGGER.warning(
+                        "Optimizer reserve replan failed; keeping the executable plan under the current reserve"
                     )
-                    final_recommendation["applied_optimizer_reserve_percent"] = int(
-                        round(applied_reserve_floor * 100)
-                    )
-                    result.reserve_recommendation = final_recommendation
+                else:
+                    result, _ = _prepare_schedule(rerun_result, applied_reserve_floor)
+                    if not getattr(result, "degraded", False):
+                        final_recommendation = dict(
+                            getattr(result, "reserve_recommendation", {}) or {}
+                        )
+                        for key in reserve_semantic_keys:
+                            final_recommendation.pop(key, None)
+                        final_recommendation.update(reference_reserve_semantics)
+                        final_recommendation["auto_apply_enabled"] = bool(
+                            self.auto_apply_reserve_enabled
+                        )
+                        final_recommendation["applied_optimizer_reserve_percent"] = int(
+                            round(applied_reserve_floor * 100)
+                        )
+                        result.reserve_recommendation = final_recommendation
             result, external_allocation, external_ledger = await self._prepare_external_energy_plan(
                 result,
                 timestamps=schedule_timestamps,

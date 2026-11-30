@@ -519,6 +519,11 @@ caller and port only the missing outcome; don't copy a second planning path.
   and retains live device ownership and recovery. The dashboard uses the
   existing optimizer status message; Android fields and licensing are unchanged.
 
+- Upstream `fb9aa857`: a timed-out optional Cost Neutral settlement rerun
+  retains the proven joint plan under the original limits. A failed staged
+  reserve rerun retains the reference only when it used the current reserve
+  and did not depend on an override. The prospective reserve is not applied.
+
 ## Directly coupled files
 
 - `custom_components/power_sync/automations/shared_loadpoint.py`
