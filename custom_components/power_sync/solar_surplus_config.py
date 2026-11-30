@@ -119,3 +119,39 @@ def get_stored_solar_surplus_config(entry_data: Mapping[str, Any] | None) -> dic
             stored_config = entry_data.get("solar_surplus_config")
 
     return normalize_solar_surplus_config(stored_config)
+
+
+def _finite_float(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def get_household_buffer_kw(config: Mapping[str, Any]) -> float:
+    """Return the nonnegative margin held back for household load."""
+    default = DEFAULT_SOLAR_SURPLUS_CONFIG["household_buffer_kw"]
+    value = _finite_float(config.get("household_buffer_kw", default))
+    return max(0.0, default if value is None else value)
+
+
+def get_parallel_charge_rate_kw(config: Mapping[str, Any]) -> float:
+    """Return the configured battery reserve when parallel charging is enabled."""
+    if not config.get("allow_parallel_charging", False):
+        return 0.0
+    default = DEFAULT_SOLAR_SURPLUS_CONFIG["max_battery_charge_rate_kw"]
+    raw = config.get("max_battery_charge_rate_kw", default)
+    value = _finite_float(0.0 if raw is None or raw == "" else raw)
+    return max(0.0, default if value is None else value)
+
+
+def forecast_ev_surplus_kw(pv_kw: float, load_kw: float, config: Mapping[str, Any]) -> float:
+    """Withhold the full configured reserve from a forecast-only opportunity."""
+    return max(
+        0.0,
+        pv_kw - max(0.0, load_kw) - get_household_buffer_kw(config)
+        - get_parallel_charge_rate_kw(config),
+    )

@@ -789,7 +789,7 @@ def test_amber_raw_one_second_starts_weight_current_and_future_hours(monkeypatch
     entry.data = {"amber_api_token": "token"}
     result = asyncio.run(ev_planner.PriceForecaster(hass, entry).get_price_forecast(2))
     assert [(p.hour, p.import_cents, p.export_cents) for p in result] == [
-        ("2026-07-03T01:00:00", 25, 4), ("2026-07-03T02:00:00", 30, 3)]
+        ("2026-07-03T01:00:00", 25, -4), ("2026-07-03T02:00:00", 30, -3)]
 
 
 @pytest.mark.parametrize(
@@ -1228,6 +1228,36 @@ def test_amber_weighted_earnings_rank_the_actual_smart_solar_preview(monkeypatch
     assert [(w.start_time, w.source, w.price_cents_kwh) for w in plan.windows] == [
         ('2026-11-25T14:00:00', 'solar_surplus', expected_earnings),
     ]
+
+
+@pytest.mark.parametrize('parallel, expected', [(True, 1.5), (False, 3.5)])
+def test_smart_solar_preview_uses_saved_household_and_parallel_reserves(monkeypatch, parallel, expected):
+    adelaide = ZoneInfo('Australia/Adelaide')
+    now = datetime(2026, 11, 25, 13, tzinfo=adelaide)
+    monkeypatch.setattr(ev_planner.dt_util, 'now', lambda: now)
+    hass, entry = _FakeHass(), _FakeConfigEntry()
+    hass.data['power_sync']['entry-1']['automation_store']._data['solar_surplus_config'] = {
+        'household_buffer_kw': .5, 'allow_parallel_charging': parallel,
+        'max_battery_charge_rate_kw': 2,
+    }
+    planner = ev_planner.ChargingPlanner(hass, entry)
+    forecaster = planner.surplus_forecaster
+    forecaster.solar_forecaster.get_solar_forecast = AsyncMock(return_value=[
+        {'pv_estimate_kw': 0, 'confidence': .9}, {'pv_estimate_kw': 5, 'confidence': .9},
+    ])
+    forecaster.load_estimator.update_from_history = AsyncMock()
+    forecaster.load_estimator.estimate_load_at_hour = lambda _: (1, .9)
+    planner.price_forecaster.get_price_forecast = AsyncMock(return_value=[
+        ev_planner.PriceForecast('2026-11-25T14:00:00', 40, 4, 'peak'),
+    ])
+    plan = asyncio.run(planner.plan_charging(
+        vehicle_id='shared_ev_profile_a', current_soc=50, target_soc=70,
+        target_time=now + timedelta(hours=2),
+        resolved_capacity=ev_capacity.resolve_ev_battery_capacity(manual_capacity_kwh=20),
+        charger_power_kw=6, priority=ev_planner.ChargingPriority.SOLAR_ONLY,
+    ))
+    assert plan.estimated_solar_kwh == pytest.approx(expected)
+    assert plan.estimated_grid_kwh == 0 and not plan.can_meet_target
 
 
 def test_amber_forecast_utc_start_times_normalize_to_ha_local(monkeypatch):
@@ -11686,7 +11716,7 @@ def test_adelaide_solar_preferred_uses_unoccupied_remainder_of_cheap_amber_hour(
         (end_solar, end_grid),
     ]
     assert plan.estimated_grid_kwh == pytest.approx(5.98 * 40 / 60)
-    assert plan.estimated_solar_kwh == pytest.approx(2.99)
+    assert plan.estimated_solar_kwh == pytest.approx(3.45)
 
 
 @pytest.mark.parametrize("mode", ["price_level", "scheduled"])

@@ -52,6 +52,7 @@ from ..optimization.price_level_projection import (
 )
 from ..solar_surplus_config import (
     DEFAULT_SOLAR_SURPLUS_MIN_BATTERY_SOC,
+    forecast_ev_surplus_kw,
     get_solar_surplus_max_export_price_cents,
     get_stored_solar_surplus_config,
     get_solar_surplus_min_battery_soc,
@@ -2211,18 +2212,10 @@ class SurplusForecaster:
     async def forecast_surplus(
         self,
         hours: int = 24,
-        battery_reserve_kw: float = 1.0,
     ) -> List[SurplusForecast]:
-        """
-        Forecast available solar surplus for each hour.
-
-        Args:
-            hours: Number of hours to forecast
-            battery_reserve_kw: Power to reserve for battery charging
-
-        Returns:
-            List of SurplusForecast objects
-        """
+        """Forecast available solar surplus after the configured reserves."""
+        entry_id = getattr(self.config_entry, "entry_id", None)
+        config = get_stored_solar_surplus_config(self.hass.data.get(DOMAIN, {}).get(entry_id))
         # Update load profiles if needed
         await self.load_estimator.update_from_history()
 
@@ -2243,8 +2236,7 @@ class SurplusForecaster:
             # Get load estimate
             load_kw, load_confidence = self.load_estimator.estimate_load_at_hour(hour_dt)
 
-            # Calculate surplus (available for EV after battery reserve)
-            surplus_kw = max(0, pv_kw - load_kw - battery_reserve_kw)
+            surplus_kw = forecast_ev_surplus_kw(pv_kw, load_kw, config)
 
             # Combined confidence
             confidence = (solar_confidence + load_confidence) / 2

@@ -84,6 +84,8 @@ from ..const import (
 )
 from ..solar_surplus_config import (
     DEFAULT_SOLAR_SURPLUS_MIN_BATTERY_SOC,
+    get_household_buffer_kw,
+    get_parallel_charge_rate_kw,
     get_solar_surplus_max_export_price_cents,
     get_solar_surplus_min_battery_soc,
     normalize_solar_surplus_config,
@@ -8585,13 +8587,7 @@ def _parallel_battery_reserve_kw(
     battery_charge_kw: float,
 ) -> float:
     """Return the extra battery charge reserve to withhold from EV surplus."""
-    if not config.get("allow_parallel_charging", False):
-        return 0.0
-
-    try:
-        max_charge_kw = max(0.0, float(config.get("max_battery_charge_rate_kw", 5.0) or 0.0))
-    except (TypeError, ValueError):
-        max_charge_kw = 5.0
+    max_charge_kw = get_parallel_charge_rate_kw(config)
     if max_charge_kw <= 0:
         return 0.0
 
@@ -8729,7 +8725,7 @@ def _calculate_solar_surplus(
     solar_kw = (live_status.get("solar_power") or 0) / 1000
     grid_kw = (live_status.get("grid_power") or 0) / 1000  # Positive = import, Negative = export
     battery_kw = (live_status.get("battery_power") or 0) / 1000  # Positive = discharge, Negative = charge
-    buffer_kw = config.get("household_buffer_kw", 0.5)
+    buffer_kw = get_household_buffer_kw(config)
     if _curtailed_full_battery_active_ev(live_status, current_ev_power_kw):
         buffer_kw = 0.0
 
