@@ -499,6 +499,13 @@ caller and port only the missing outcome; don't copy a second planning path.
   the installed Android route fixture does not establish support for the
   new action category. No data is sent to a notification provider.
 
+- Upstream `1b25f173`: the HA EV panel shows the optimizer's away forecasts
+  and local question estimates for configured vehicles. Its answer buttons
+  call `power_sync.set_ev_return` with the exact entry and vehicle; a separate
+  per-vehicle threshold edit does not change charger settings or ownership.
+  The slider uses the backend's range and the site's currency. No new route
+  or notification delivery is introduced.
+
 - Upstream `2710a118`: the standalone Solar fallback leaves an unshared
   Generic or EVAC charger to an enabled Smart Schedule while its live
   charge decision is fresh, even between Start retries. This does not

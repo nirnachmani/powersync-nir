@@ -5209,7 +5209,22 @@ const EV_PANEL_PATHS = {
   vehicleConfig: 'power_sync/ev/vehicle_config',
   vehicles: 'power_sync/ev/vehicles',
   boost: 'power_sync/ev/boost',
+  optimization: 'power_sync/optimization',
 };
+
+const EV_RETURN_SUMMARY = {
+  owner_not_home: 'You said it is not home tonight.',
+  owner_home_at: 'Expected at the time you gave.',
+  owner_home_at_overdue: 'Your arrival time passed. Waiting for the car to arrive.',
+  learned: 'Uses the car’s usual return pattern.',
+  no_return_evidence: 'No expected return. Waiting for the car to arrive.',
+};
+
+function evReturnThreshold(value) {
+  if (value == null || value === '' || typeof value === 'boolean') return 1;
+  const number = Number(value);
+  return Number.isFinite(number) ? Math.round(Math.min(20, Math.max(0, number)) * 2) / 2 : 1;
+}
 
 const EV_MANUAL_SOURCE_HELP = {
   solar_only: 'Uses spare solar instead of buying grid power for the car.',
@@ -5423,7 +5438,7 @@ class PowerSyncEVPanel extends HTMLElement {
       throw new Error(status.error || 'EV status API unavailable');
     }
 
-    const [solar, price, scheduled, autoStatus, vehicleConfig, vehicles, autoSettings] = await Promise.allSettled([
+    const [solar, price, scheduled, autoStatus, vehicleConfig, vehicles, autoSettings, optimization] = await Promise.allSettled([
       this._hass.callApi('GET', EV_PANEL_PATHS.solar),
       this._hass.callApi('GET', EV_PANEL_PATHS.price),
       this._hass.callApi('GET', EV_PANEL_PATHS.scheduled),
@@ -5431,6 +5446,7 @@ class PowerSyncEVPanel extends HTMLElement {
       this._hass.callApi('GET', EV_PANEL_PATHS.vehicleConfig),
       this._hass.callApi('GET', EV_PANEL_PATHS.vehicles),
       this._hass.callApi('GET', EV_PANEL_PATHS.autoSettings),
+      this._hass.callApi('GET', EV_PANEL_PATHS.optimization),
     ]);
 
     const modeErrors = [];
@@ -5464,6 +5480,8 @@ class PowerSyncEVPanel extends HTMLElement {
       autoSettings: unwrap(autoSettings, 'settings', null),
       vehicleConfigs: unwrap(vehicleConfig, 'configs', []),
       vehicles: unwrap(vehicles, 'vehicles', []),
+      evReturn: optimization.status === 'fulfilled' && optimization.value?.success !== false
+        ? optimization.value?.ev_return : undefined,
       modeErrors,
       fetchedAt: new Date().toISOString(),
     };
@@ -6138,6 +6156,7 @@ class PowerSyncEVPanel extends HTMLElement {
         ${selected && !selected.connected && !this._genericPlugUnknown(selected) ? this._noticeHtml('warn', 'EV is disconnected. Start is disabled until the charger reports a connected vehicle.') : ''}
         ${selected && !selected.connected && this._genericPlugUnknown(selected) ? this._noticeHtml('', 'No connector status sensor is configured. PowerSync cannot tell whether the car is plugged in. Start can enable the charger.') : ''}
         ${conflict ? this._noticeHtml('warn', `${this._title(selected.owner_mode)} currently controls this loadpoint. Manual Start will take over.`) : ''}
+        ${this._awayCarsHtml()}
         ${this._bydVehiclesHtml()}
         ${this._modeSectionsHtml()}
       </ha-card>
@@ -6184,6 +6203,69 @@ class PowerSyncEVPanel extends HTMLElement {
         <div class="pill ${stateClass}">${this._escHtml(stateText)}</div>
       </div>
     `;
+  }
+
+  _returnThresholdLabel(value) {
+    if (value === 0) return 'Never ask';
+    return `${value.toFixed(2)} ${_hassCurrency(this._hass)}`;
+  }
+
+  _awayCarsHtml() {
+    const cars = Object.entries(this._data?.evReturn || {}).filter(([, car]) => car?.away === true);
+    if (!cars.length) return '';
+    return `<div class="byd-vehicles away-cars">
+      <div class="byd-title">Away cars</div>
+      <div class="byd-subtitle">Expected home charging in the battery forecast. This does not start the charger.</div>
+      ${cars.map(([id, car]) => {
+        const config = this._data?.vehicleConfigs?.find(item => item.vehicle_id === id);
+        const owner = String(car.source || '').startsWith('owner_');
+        const disabled = this._savingKey || !car.entry_id;
+        const threshold = evReturnThreshold(config?.return_prompt_threshold);
+        const button = (mode, label) => `<button type="button" class="command" data-ev-return="${mode}"
+          data-ev-return-vehicle="${this._escAttr(id)}" data-ev-return-entry="${this._escAttr(car.entry_id || '')}"
+          ${disabled || typeof this._hass?.callService !== 'function' ? 'disabled' : ''}>${label}</button>`;
+        return `<div class="byd-vehicle" data-away-car="${this._escAttr(id)}">
+          <div class="byd-vehicle-head">
+            <div class="smart-name">${this._escHtml(config?.display_name || id)}</div>
+            <div class="pill ${car.counts_as_home_demand ? 'on' : 'warn'}">${car.counts_as_home_demand ? 'Planned' : 'Not planned'}</div>
+          </div>
+          <div class="smart-meta">${this._escHtml(EV_RETURN_SUMMARY[car.source] || car.reason || '')}</div>
+          ${!owner && car.question_at && Number.isFinite(car.question_value)
+            ? `<div class="smart-meta">Confirming return could change the plan by about ${this._escHtml(this._returnThresholdLabel(car.question_value))}.</div>` : ''}
+          <div class="capacity-editor">
+            ${car.source !== 'owner_not_home' ? button('not_home', 'Not home tonight') : ''}
+            ${owner ? button('auto', 'Back to automatic') : ''}
+          </div>
+          ${config && car.entry_id ? `<label>Show a return question if the estimated difference is at least
+            <output data-return-threshold-label="${this._escAttr(id)}">${this._escHtml(this._returnThresholdLabel(threshold))}</output>
+            <input type="range" min="0" max="20" step="0.5" value="${threshold}"
+              data-return-threshold="${this._escAttr(id)}" data-ev-return-entry="${this._escAttr(car.entry_id)}" ${disabled ? 'disabled' : ''}>
+          </label>` : ''}
+        </div>`;
+      }).join('')}
+    </div>`;
+  }
+
+  async _setEvReturn(entryId, vehicleId, mode) {
+    const current = this._data?.evReturn?.[vehicleId];
+    if (this._savingKey || !entryId || current?.entry_id !== entryId || current?.away !== true
+        || !['auto', 'not_home'].includes(mode) || typeof this._hass?.callService !== 'function') return;
+    this._savingKey = `ev-return:${vehicleId}`;
+    this._notice = null;
+    this._scheduleRender();
+    try {
+      await this._hass.callService('power_sync', 'set_ev_return', { entry_id: entryId, vehicle_id: vehicleId, mode });
+      this._notice = { type: '', message: mode === 'auto' ? 'Back to automatic' : 'Saved: not home tonight' };
+      this._lastFetch = 0;
+      this._lastRequestStartedAt = 0;
+      EV_PANEL_CACHE.delete(this._cacheKey());
+      await this._loadData(this._cacheKey());
+    } catch (err) {
+      this._settingError(err?.message || 'Could not save the return answer');
+    } finally {
+      this._savingKey = null;
+      this._scheduleRender();
+    }
   }
 
   _bydVehiclesHtml() {
@@ -6837,6 +6919,24 @@ class PowerSyncEVPanel extends HTMLElement {
   }
 
   _attachEvents() {
+    this.shadowRoot.querySelectorAll('[data-ev-return]').forEach(button => {
+      const { evReturnEntry, evReturnVehicle, evReturn } = button.dataset;
+      button.addEventListener('click', () => this._setEvReturn(evReturnEntry, evReturnVehicle, evReturn));
+    });
+    this.shadowRoot.querySelectorAll('[data-return-threshold]').forEach(input => {
+      const { returnThreshold: id, evReturnEntry: entry } = input.dataset;
+      const label = this.shadowRoot.querySelector(`[data-return-threshold-label="${CSS.escape(id)}"]`);
+      input.addEventListener('input', () => {
+        if (label) label.textContent = this._returnThresholdLabel(evReturnThreshold(input.value));
+      });
+      input.addEventListener('change', () => {
+        const current = this._data?.evReturn?.[id];
+        if (!entry || current?.entry_id !== entry || current?.away !== true) return;
+        return this._runCommand(`return-threshold:${id}`, EV_PANEL_PATHS.vehicleConfig,
+          { entry_id: entry, vehicle_id: id, return_prompt_threshold: evReturnThreshold(input.value) },
+          'Return-question threshold saved');
+      });
+    });
     this.shadowRoot.querySelector('[data-discard-conflict]')?.addEventListener('click', () => {
       for (const [key, draft] of this._notice?.conflicts || []) {
         if (this._settingDrafts.get(key) === draft) this._settingDrafts.delete(key);

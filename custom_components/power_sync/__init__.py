@@ -17590,6 +17590,35 @@ class VehicleChargingConfigView(HomeAssistantView):
             return await self._post_locked(request)
         return await run_ev_store_transaction(settings_store, lambda: self._post_locked(request))
 
+    async def _save_return_prompt_threshold(self, data, store, configs):
+        """Save an advisory setting without touching charger policy or aliases."""
+        from .optimization.ev_return import supported_vehicle_sources
+        from .optimization.ev_return_prompt import normalize_threshold
+
+        entry_id, vehicle_id = data.get("entry_id"), data["vehicle_id"]
+        if set(data) != {"entry_id", "vehicle_id", "return_prompt_threshold"} or not isinstance(entry_id, str):
+            return web.json_response({"success": False, "error": "Select the PowerSync entry and edit the return threshold separately"}, status=400)
+        entry = next((item for item in self._hass.config_entries.async_entries(DOMAIN) if item.entry_id == entry_id), None)
+        runtime = self._hass.data[DOMAIN].get(entry_id, {})
+        matches = [config for config in configs if config.get("vehicle_id") == vehicle_id]
+        if (entry is None or runtime.get("automation_store") is not store or len(matches) != 1
+                or vehicle_id not in supported_vehicle_sources(self._hass, entry, (vehicle_id,))):
+            return web.json_response({"success": False, "error": "The configured vehicle or PowerSync entry has changed"}, status=409)
+        saved = {**matches[0], "return_prompt_threshold": normalize_threshold(data["return_prompt_threshold"])}
+        updated = [saved if item is matches[0] else item for item in configs]
+        store._data["vehicle_charging_configs"] = updated
+        try:
+            await store.async_save()
+        except Exception:
+            if store._data.get("vehicle_charging_configs") is updated:
+                store._data["vehicle_charging_configs"] = configs
+            raise
+        coordinator = runtime.get("optimization_coordinator")
+        if coordinator is not None and self._hass.data[DOMAIN].get(entry_id) is runtime:
+            coordinator._smart_availability_generation = getattr(coordinator, "_smart_availability_generation", 0) + 1
+            coordinator._schedule_settings_reoptimization()
+        return web.json_response({"success": True, "config": saved})
+
     async def _post_locked(self, request: web.Request) -> web.Response:
         """Handle POST request - update vehicle charging config."""
         try:
@@ -17625,6 +17654,8 @@ class VehicleChargingConfigView(HomeAssistantView):
             # Get existing configs (use _data directly, it's already loaded at startup)
             stored_data = getattr(store, '_data', {}) or {}
             vehicle_configs = stored_data.get("vehicle_charging_configs", [])
+            if "return_prompt_threshold" in data:
+                return await self._save_return_prompt_threshold(data, store, vehicle_configs)
             vehicle_id = self._canonical_vehicle_id(vehicle_id, vehicle_configs)
             from .automations.shared_loadpoint import is_retired_shared_vehicle_id
 
@@ -17741,10 +17772,6 @@ class VehicleChargingConfigView(HomeAssistantView):
                 # A logical EV owns its own capacity. Older writes may have
                 # incorrectly persisted a charger fallback on its record.
                 data.pop("charger_fallback_battery_capacity_kwh", None)
-            if "return_prompt_threshold" in data:
-                from .optimization.ev_return_prompt import normalize_threshold
-
-                data["return_prompt_threshold"] = normalize_threshold(data["return_prompt_threshold"])
             capacity_changed = "battery_capacity_kwh" in data
             if "battery_capacity_kwh" in data:
                 try:

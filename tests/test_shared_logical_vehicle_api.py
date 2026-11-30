@@ -345,6 +345,62 @@ def test_vehicle_opportunistic_value_edit_is_independent_of_smart_and_sibling(mo
     assert store._data['vehicle_charging_configs'][0]['opportunistic_value']['full_soc_cents'] == 20
 
 
+@pytest.mark.parametrize("backend", ["generic", "evac"])
+def test_return_threshold_only_edits_exact_vehicle_and_rolls_back_on_save_failure(monkeypatch, backend):
+    power_sync = _power_sync_module()
+    entry = _shared_entry(backend=backend)
+    a, b = "shared_ev_profile_a", "shared_ev_profile_b"
+    first = {"vehicle_id": a, "external_control_policy": "override", "max_amps": 16}
+    second = {"vehicle_id": b, "return_prompt_threshold": 5}
+    saved = []
+    reopt = []
+
+    class Store:
+        _data = {"vehicle_charging_configs": [first, second]}
+        fail = False
+
+        async def async_save(self):
+            if self.fail:
+                raise OSError("save failed")
+            saved.append(self._data["vehicle_charging_configs"])
+
+    store = Store()
+    coordinator = SimpleNamespace(_schedule_settings_reoptimization=lambda: reopt.append(True))
+    hass = _Hass([], config_entries=[entry], entry_data={
+        "automation_store": store, "store": SimpleNamespace(), "optimization_coordinator": coordinator,
+    })
+    monkeypatch.setattr(power_sync.web, "json_response", lambda body, **kw: (kw.get("status", 200), body))
+    ev_return = importlib.import_module("power_sync.optimization.ev_return")
+    monkeypatch.setattr(ev_return, "supported_vehicle_sources", lambda _hass, candidate, ids: {
+        key: object() for key in ids if candidate is entry and key in (a, b)
+    })
+    view = power_sync.VehicleChargingConfigView(hass)
+    payload = {"entry_id": entry.entry_id, "vehicle_id": a, "return_prompt_threshold": 18.7}
+
+    def post(**edits):
+        async def body():
+            return {**payload, **edits}
+        return asyncio.run(view.post(SimpleNamespace(json=body)))
+
+    assert post(entry_id="other")[0] == 409
+    assert post(vehicle_id="generic_ev")[0] == 409
+    assert post(vehicle_id=a.upper())[0] == 409
+    assert post(max_amps=32)[0] == 400
+    assert not saved and not reopt
+    status, body = post()
+    assert status == 200 and body["config"] == {**first, "return_prompt_threshold": 18.5}
+    assert saved == [[body["config"], second]]
+    assert coordinator._smart_availability_generation == 1
+    status, body = asyncio.run(view.get(None))
+    assert status == 200
+    configs = {item["vehicle_id"]: item for item in body["configs"]}
+    assert configs[a]["return_prompt_threshold"] == 18.5 and configs[b]["return_prompt_threshold"] == 5
+    store.fail = True
+    assert post(return_prompt_threshold=0)[0] == 500
+    assert store._data["vehicle_charging_configs"] is saved[0]
+    assert reopt == [True]
+
+
 def test_logical_capacity_post_round_trip_and_selected_status_are_per_profile(monkeypatch):
     power_sync = _power_sync_module()
     shared = importlib.import_module("power_sync.automations.shared_loadpoint")

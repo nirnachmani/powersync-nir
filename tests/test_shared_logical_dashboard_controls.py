@@ -16,7 +16,7 @@ const registry = {};
 const context = {
   HTMLElement: class { attachShadow() { this.shadowRoot = {}; } },
   customElements: { get(name) { return registry[name]; }, define(name, klass) { registry[name] = klass; } },
-  window: {}, ResizeObserver: class {}, requestAnimationFrame() {},
+  window: {}, ResizeObserver: class {}, requestAnimationFrame() {}, CSS: {escape: id => id},
 };
 vm.runInNewContext(fs.readFileSync('custom_components/power_sync/frontend/power-sync-strategy.js', 'utf8'), context);
 const panel = new registry['power-sync-ev-panel']();
@@ -24,6 +24,39 @@ panel._data = JSON.parse(fs.readFileSync(0, 'utf8'));
 const calls = [];
 panel._runCommand = async (key, path, payload) => { calls.push({key, path, payload}); };
 (async () => {
+  if (panel._data.evReturn) {
+    const { evReturn } = panel._data;
+    const id = 'shared_ev_profile_a';
+    const entryId = evReturn[id].entry_id;
+    const serviceCalls = [];
+    const label = {};
+    const eventNode = (dataset, value) => ({dataset, value, addEventListener(event, fn) { this[event] = fn; }});
+    const button = eventNode({evReturnEntry: entryId, evReturnVehicle: id, evReturn: 'not_home'});
+    const slider = eventNode({evReturnEntry: entryId, returnThreshold: id}, '0.5');
+    panel.shadowRoot.querySelector = selector => selector.startsWith('[data-return-threshold-label=') ? label : null;
+    panel.shadowRoot.querySelectorAll = selector =>
+      selector === '[data-ev-return]' ? [button] : selector === '[data-return-threshold]' ? [slider] : [];
+    panel._loadData = async () => {};
+    panel._hass = {
+      callService: async (...args) => { serviceCalls.push(args); },
+      callApi: async (_method, path) => {
+        if (path === 'power_sync/optimization') throw Error('Optional status unavailable');
+        return {success: true};
+      },
+    };
+    const html = panel._awayCarsHtml();
+    panel._attachEvents();
+    await panel._setEvReturn('other-entry', id, 'not_home');
+    await button.click();
+    slider.input();
+    await slider.change();
+    evReturn[id].away = false;
+    await button.click();
+    await slider.change();
+    const withoutOptimization = await panel._fetchBundle();
+    console.log(JSON.stringify({html, calls, serviceCalls, label, withoutOptimization}));
+    return;
+  }
   panel._syncSelectedLoadpoint();
   const options = panel._loadpoints().map(lp => ({id: lp.vehicle_id, name: panel._loadpointLabel(lp)}));
   const canStart = panel._canStart(panel._selectedLoadpoint());
@@ -102,3 +135,28 @@ def test_opportunistic_value_preview_and_profile_exist_without_smart_schedule():
     assert '100 c/kWh below 50%, 35 c/kWh at 50%, 20 c/kWh at 100%' in html
     assert 'points="4,4 104,4 104,36.5 ' in html
     assert '35 c/kWh at any battery level' in html
+
+
+def test_away_car_advice_uses_exact_entry_and_never_calls_a_charger_route():
+    a, b = "shared_ev_profile_a", "shared_ev_profile_b"
+    result = _exercise({
+        "status": {"shared_loadpoint_active": True, "selected_vehicle_id": b},
+        "evReturn": {
+            a: {"away": True, "source": "learned", "entry_id": "entry-1", "counts_as_home_demand": True,
+                "question_at": "2026-11-25T18:00:00+10:30", "question_value": 1.8},
+            b: {"away": False, "entry_id": "entry-1"},
+        },
+        "vehicleConfigs": [{"vehicle_id": a, "display_name": "<Tank>", "return_prompt_threshold": 0}],
+    })
+    html = result["html"]
+    assert 'data-away-car="shared_ev_profile_a"' in html
+    assert b not in html and "&lt;Tank&gt;" in html
+    assert "1.80 AUD" in html and "Never ask" in html
+    assert result["label"] == {"textContent": "0.50 AUD"}
+    assert result["serviceCalls"] == [[
+        "power_sync", "set_ev_return", {"entry_id": "entry-1", "vehicle_id": a, "mode": "not_home"},
+    ]]
+    assert result["calls"] == [{"key": f"return-threshold:{a}", "path": "power_sync/ev/vehicle_config",
+                                "payload": {"entry_id": "entry-1", "vehicle_id": a, "return_prompt_threshold": 0.5}}]
+    assert "evReturn" not in result["withoutOptimization"]
+    assert result["withoutOptimization"]["modeErrors"] == []
