@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import json
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -31,6 +33,8 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path, Path, dict[str, str]]:
     skill = profile / "skills" / "powersync-private-updates"
     skill.mkdir(parents=True)
     (skill / "SKILL.md").write_text("# installed fixture skill\n", encoding="utf-8")
+    (profile / "scripts").mkdir()
+    shutil.copyfile(INSTALLER.parent / "maintainer_completion.py", profile / "scripts/maintainer_completion.py")
     reports = profile / "reports"
     reports.mkdir()
     state = profile / "state" / "review.json"
@@ -111,6 +115,9 @@ def test_apply_creates_one_paused_local_report_only_job_with_fixed_workdir(tmp_p
     assert f"--workdir {repo.resolve()}" in invocation
     assert "--deliver local --failure-deliver local" in invocation
     assert "--paused" in invocation
+    assert "--no-agent --script maintainer-regular-upstream.py" in invocation
+    config = json.loads((profile / "scripts/maintainer-regular-upstream.json").read_text())
+    assert config["ledger"] == str(state.resolve()) and config["repo"] == str(repo.resolve())
     assert "private-fork upstream maintenance cycle" in invocation
     assert str(state.resolve()) in invocation
     assert str((profile / "reports/latest.json").resolve()) in invocation

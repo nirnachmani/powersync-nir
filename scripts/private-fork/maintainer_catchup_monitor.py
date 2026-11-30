@@ -2,6 +2,7 @@
 """Supervise one explicitly configured PowerSync catch-up without running an agent locally."""
 import argparse
 import base64
+from collections import deque
 from datetime import datetime
 import fcntl
 import hashlib
@@ -33,6 +34,8 @@ def retry_budget(names, stem, verified_count):
 def decide(data, version):
     if data['busy']:
         return 'wait'
+    if data.get('unverified_detach'):
+        return 'unverified_detach'
     r, ledger = data['report'], data['ledger']
     n = ledger['remaining']
     current = (r.get('target') == ledger['target'] and r.get('checkpoint') == ledger['checkpoint']
@@ -114,10 +117,12 @@ def snapshot(cfg, repo, profile):
         start_index = next(i for i, e in enumerate(entries) if e['upstream']['sha'] == cfg['start_checkpoint'])
         substantive = any(e['outcome'] in {'amended', 'ported'} for e in entries[start_index + 1:])
     branch = git(repo, 'branch', '--show-current')
-    dirty = bool(git(repo, 'status', '--porcelain', '-uno'))
+    status = git(repo, 'status', '--porcelain')
+    dirty = bool(status)
     diff = digest(subprocess.check_output(['git', '--no-optional-locks', 'diff', '--binary', 'HEAD'], cwd=repo, timeout=10)) if dirty and not busy else ''
     return dict(run=run, busy=busy, ledger=ledger, head=head, branch=branch, dirty=dirty, diff=diff, attempts=attempts,
-                progress_bucket=bucket, restart_used=restart_used, progress=progress, substantive=substantive, report=brief), js, stem
+                progress_bucket=bucket, restart_used=restart_used, progress=progress, substantive=substantive, report=brief,
+                unverified_detach=(profile / 'state/maintainer-completion.in-flight.json').exists()), js, stem
 
 
 def signature(data):
@@ -127,6 +132,7 @@ def signature(data):
 def remote_main(cfg, mode, expected):
     profile, repo = PROFILE_HOME, HOME / 'PowerSync'
     for key, path in [('progress_sha256', profile / 'scripts/maintainer_progress.py'),
+                      ('completion_sha256', profile / 'scripts/maintainer_completion.py'),
                       ('skill_sha256', profile / 'skills/powersync-private-updates/SKILL.md'),
                       ('monitor_sha256', Path(__file__))]:
         if digest(path.read_bytes()) != cfg[key]:
@@ -161,15 +167,25 @@ def remote_main(cfg, mode, expected):
             'and reuse the verified slices. If the ledger is exhausted, resume finalization, not slice review. '
             'If publication already happened, verify it and finish reporting without duplicate publication or accepted email.'
         )
+        from maintainer_completion import configure
+        launcher = configure(profile, f'maintainer-catchup-{name.removeprefix(cfg["job_prefix"])}', {
+            'repo': str(repo), 'ledger': str(profile / 'state/maintainer_ledger.json'),
+            'report': str(profile / 'reports/latest.json'), 'prompt': prompt, 'target': cfg['target'],
+            'version': cfg['version'], 'start_checkpoint': cfg['start_checkpoint'],
+            'model_provider': template.get('provider'),
+            **{field: template.get(field) for field in ('model', 'reasoning_effort', 'enabled_toolsets')},
+        })
         cmd = [str(HOME / '.local/bin/hermes'), '--profile', PROFILE, 'cron', 'create', 'every 1m', prompt,
                '--name', name, '--repeat', '1', '--catch-up', 'on', '--workdir', str(repo), '--skill',
-               'powersync-private-updates', '--deliver', 'local', '--failure-deliver', 'local']
-        for field, flag in [('model', '--model'), ('model_provider', '--provider'), ('reasoning_effort', '--reasoning-effort')]:
+               'powersync-private-updates', '--no-agent', '--script', launcher,
+               '--deliver', 'local', '--failure-deliver', 'local']
+        for field, flag in [('model', '--model'), ('provider', '--provider'), ('reasoning_effort', '--reasoning-effort')]:
             if template.get(field):
                 cmd.extend([flag, template[field]])
         result = subprocess.run(cmd, capture_output=True, timeout=12)
         created = [j for j in jobs(profile).values() if j['name'] == name]
         if (len(created) != 1 or created[0]['prompt'] != prompt or created[0]['repeat']['times'] != 1
+                or not created[0]['no_agent'] or created[0]['script'] != launcher
                 or created[0]['workdir'] != str(repo) or created[0]['deliver'] != 'local'
                 or created[0]['failure_deliver'] != 'local' or not (created[0]['enabled'] or created[0].get('last_run_at'))):
             raise RuntimeError(f'Successor queue write not verified (CLI exit {result.returncode}); inspect before retrying')
@@ -190,9 +206,10 @@ def latest_matches(tag, head):
     if release['tag_name'] != tag or release['draft'] or release['prerelease']:
         return False
     ref = f'refs/tags/{tag}'
-    lines = subprocess.check_output(['git', 'ls-remote', f'https://github.com/{APPROVED}.git', ref, ref + '^{}'], text=True, timeout=10)
+    branches = ('refs/heads/main', 'refs/heads/feature/shared-logical-evs')
+    lines = subprocess.check_output(['git', 'ls-remote', f'https://github.com/{APPROVED}.git', ref, ref + '^{}', *branches], text=True, timeout=10)
     refs = {name: sha for sha, name in (line.split() for line in lines.splitlines())}
-    if refs.get(ref + '^{}', refs.get(ref)) != head:
+    if refs.get(ref + '^{}', refs.get(ref)) != head or any(refs.get(branch) != head for branch in branches):
         return False
     path = f'repos/{APPROVED}/contents/custom_components/power_sync/manifest.json?ref={head}'
     blob = json.loads(subprocess.check_output(['gh', 'api', path], timeout=10))
@@ -203,6 +220,21 @@ def journal(cfg, **values):
     path = HOME / '.hermes/cron' / f"{cfg['name']}.jsonl"
     with path.open('a', encoding='utf-8') as log:
         log.write(json.dumps({'checked_at': datetime.now(ZoneInfo('Australia/Adelaide')).isoformat(), **values}) + '\n')
+
+
+def last_observation(cfg):
+    path = HOME / '.hermes/cron' / f"{cfg['name']}.jsonl"
+    if not path.is_file():
+        return None
+    with path.open(encoding='utf-8') as log:
+        for line in reversed(deque(log, maxlen=8)):
+            try:
+                action = json.loads(line).get('action')
+            except (ValueError, AttributeError):
+                continue
+            if action:
+                return action
+    return None
 
 
 def finish(cfg, message):
@@ -243,23 +275,28 @@ def main():
         if not admission['queued']:
             raise SystemExit(1)
         return
-    journal(cfg, **data, action=action)
+    previous_action = last_observation(cfg)
     n = data['ledger']['remaining']
     mode = 'queue'
     if action == 'verify_release':
         tag = data['report']['release_tag']
         if latest_matches(tag, data['head']):
+            journal(cfg, **data, action='complete')
             finish(cfg, f'PowerSync finished {version}. Verified GitHub Latest: [{tag}](https://github.com/{APPROVED}/releases/tag/{tag}). No Home Assistant deployment.')
             return
         action = 'stalled' if data['attempts'] >= RETRY_LIMIT else 'retry'
         mode = 'reconcile-release'
+    journal(cfg, **data, action=action)
     if action == 'complete':
         finish(cfg, f'PowerSync finished reviewing {version}. No release was required.')
-    elif action == 'blocked':
+    elif action == 'blocked' and previous_action != action:
         kind = data['report']['blocker_kind'].replace('_', ' ')
-        finish(cfg, f'PowerSync reported a {kind} with **{n} commits pending**. Automatic continuation paused; see the maintainer report.')
-    elif action == 'stalled':
-        finish(cfg, f'PowerSync paused after two retries with no new verified progress (**{n} commits pending**). The saved candidate and next action are available for review.')
+        print(f'PowerSync reported a {kind} with **{n} commits pending**. Automatic continuation paused; see the maintainer report.')
+    elif action == 'stalled' and previous_action != action:
+        # Keep observing until the operator pauses supervision; notify only on transition.
+        print(f'PowerSync stalled after two retries with no new verified progress (**{n} commits pending**). The saved next action is available for review.')
+    elif action == 'unverified_detach' and previous_action != action:
+        print('The previous PowerSync Gateway turn has no confirmed stop. Check that session before starting another writer.')
     elif action == 'retry':
         admission = remote(cfg, mode, signature(data))
         journal(cfg, admission=admission, remaining=n, checkpoint=data['ledger']['checkpoint'])

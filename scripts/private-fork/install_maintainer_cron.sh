@@ -80,6 +80,7 @@ case "$reports_dir" in "$profile_home"/*) ;; *) die "--reports-dir is outside th
 [[ ${ledger_state##*/} != "upstream.json" ]] || die "--ledger-state must be a distinct ledger output, never legacy upstream.json"
 case "$ledger_state" in "$reports_dir"|"$reports_dir"/*) die "--ledger-state must be outside --reports-dir to prevent report collisions" ;; esac
 [[ -f "$profile_home/skills/$SKILL_NAME/SKILL.md" ]] || die "installed $SKILL_NAME skill is missing from --profile-home"
+[[ -f "$profile_home/scripts/maintainer_completion.py" ]] || die "install the maintainer completion guard first"
 
 origin_url=$(git -C "$repo" remote get-url origin 2>/dev/null) || die "origin remote is missing"
 case "$origin_url" in
@@ -110,9 +111,12 @@ Mixed-commit progress: Use the installed maintainer_progress.py at the exact pin
 EOF
 )
 
+launcher_name=maintainer-regular-upstream
 create_cmd=(hermes --profile "$PROFILE_NAME" cron create '0 1 */3 * *'
   --name "$JOB_NAME"
   --skill "$SKILL_NAME"
+  --no-agent
+  --script "$launcher_name.py"
   --workdir "$repo"
   --deliver local
   --failure-deliver local
@@ -130,20 +134,17 @@ if [[ $dry_run -eq 1 ]]; then
   exit 0
 fi
 
-# Refuse only active duplicates; an existing paused job remains deliberately inert.
+# Refuse duplicates in any state; the existing launcher may already be bound to a paused job.
 existing=$(hermes --profile "$PROFILE_NAME" cron list --all) || die "cannot inspect existing cron jobs"
-listed_job_active=0
 while IFS= read -r line; do
-  if [[ $line == *"[active]"* ]]; then
-    listed_job_active=1
-  elif [[ $line == *"[paused]"* || $line == *"[disabled]"* || $line == *"[completed]"* ]]; then
-    listed_job_active=0
-  fi
-  if [[ $line == *"$JOB_NAME"* && ( $listed_job_active -eq 1 || $line =~ (active|enabled|running|scheduled) ) ]]; then
-    die "an active $JOB_NAME job already exists; refusing duplicate creation"
+  if [[ $line == *"$JOB_NAME"* ]]; then
+    die "an active or paused $JOB_NAME job already exists; update it explicitly"
   fi
 done <<< "$existing"
 
+python3 -c 'import json, sys; json.dump(dict(zip(("repo", "ledger", "report", "prompt"), sys.argv[1:])), sys.stdout)' \
+  "$repo" "$ledger_state" "$report_json" "$prompt" |
+  python3 "$profile_home/scripts/maintainer_completion.py" --configure "$profile_home" "$launcher_name" >/dev/null
 "${create_cmd[@]}"
 printf 'Created paused %s with local/suppressed delivery.\n' "$JOB_NAME"
 printf 'Resume to enable automatic compatible-update maintenance: '

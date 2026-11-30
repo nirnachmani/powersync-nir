@@ -38,6 +38,7 @@ focused_tests=(
     tests/test_maintainer_ledger.py
     tests/test_maintainer_progress.py
     tests/test_maintainer_catchup_monitor.py
+    tests/test_maintainer_completion.py
     tests/test_maintainer_cycle.py
     tests/test_simulated_upstream_maintainer_validation.py
     tests/test_candidate_worktree.py
