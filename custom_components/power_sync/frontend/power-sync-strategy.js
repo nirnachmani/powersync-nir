@@ -6389,7 +6389,14 @@ class PowerSyncEVPanel extends HTMLElement {
   _openSolarSettings(opener) {
     this.dispatchEvent(new CustomEvent('ps-settings-open', {
       bubbles: true, composed: true,
-      detail: { row: { editor: 'solar', label: 'Automatic solar charging', help: 'Thresholds and delays for Solar Surplus. Solar Only in session controls selects the source when starting a car.' }, opener },
+      detail: {
+        row: {
+          editor: 'solar', label: 'Automatic solar charging',
+          help: 'Choose when spare solar can start an automatic charge. Solar Only in session controls selects the source when starting a car.',
+          tariffUnit: _priceMeta(this._hass, this._config?.exportPriceEntity).minorPriceUnit,
+        },
+        opener,
+      },
     }));
   }
 
@@ -8634,7 +8641,7 @@ function _boardCards(ctx) {
     });
   }
 
-  add({ key: 'ev', title: 'Car charging', card: _evPanel(), ownHeader: true });
+  add({ key: 'ev', title: 'Car charging', card: _evPanel(se('current_export_price')), ownHeader: true });
 
   if (hasOptimizer) {
     add({
@@ -8791,9 +8798,10 @@ function _aiPlanExplanation() {
   };
 }
 
-function _evPanel() {
+function _evPanel(exportPriceEntity) {
   return {
     type: 'custom:power-sync-ev-panel',
+    ...(exportPriceEntity ? { exportPriceEntity } : {}),
   };
 }
 

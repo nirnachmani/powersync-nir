@@ -442,6 +442,11 @@ caller and port only the missing outcome; don't copy a second planning path.
   Scheduled and Price-Level share price/protection validation without changing
   Charge now or Optimize timing. No deployment or hardware testing was performed.
 
+- Upstream `44c6e5b3`: the Solar Surplus dashboard editor exposes the already
+  supported grid-meter and direct measurements, accepts fractional export prices,
+  and shows the configured tariff unit. It posts only changed settings through
+  the same authenticated API; calculation and shared charger guards are unchanged.
+
 ## Directly coupled files
 
 - `custom_components/power_sync/automations/shared_loadpoint.py`

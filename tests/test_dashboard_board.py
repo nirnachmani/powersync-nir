@@ -137,7 +137,10 @@ def test_generate_hands_every_card_to_the_board():
         assert f"'{tag}':" in board_source, tag
     assert "switch.power_sync_monitoring_mode" in out["optRows"]
     assert "switch.power_sync_optimization_enabled" in out["optRows"]
-    assert out["evCard"] == {"type": "custom:power-sync-ev-panel"}
+    assert out["evCard"] == {
+        "type": "custom:power-sync-ev-panel",
+        "exportPriceEntity": "sensor.power_sync_current_export_price",
+    }
     assert out["controls"]["mode"] == "sensor.power_sync_battery_mode"
     assert out["controls"]["chargeDuration"] == "select.power_sync_force_charge_duration"
     assert out["tariffMeta"] == "Amber Residential"
@@ -766,6 +769,24 @@ def test_settings_editor_patch_preserves_other_values_and_encodes_one_percent():
     assert out["grid"]["patch"] == {"max_grid_export_w": None, "allow_grid_charge": False}
 
 
+def test_solar_editor_accepts_fractional_tariffs_and_only_saves_edits():
+    out = _run_board(r"""
+  const dialog = new T.PsSettingsDialog();
+  const keys = ['surplus_calculation', 'max_export_price_cents', 'household_buffer_kw'];
+  dialog._fields = T.PS_SETTING_EDITORS.solar.fields.filter(key => keys.includes(key));
+  dialog._tariffUnit = 'p/kWh';
+  dialog._values = { surplus_calculation: 'grid_based', max_export_price_cents: 15, household_buffer_kw: 0.5 };
+  const inputs = { surplus_calculation: 'direct', max_export_price_cents: '14.25', household_buffer_kw: '0.5' };
+  dialog.querySelector = sel => ({ value: inputs[sel.match(/name="(.*?)"/)[1]] });
+  const fields = Object.fromEntries(dialog._fields.map(key => [key, dialog._fieldHtml(key)]));
+  console.log(JSON.stringify({ fields, patch: dialog._changes().patch }));
+""")
+    assert "p/kWh" in out["fields"]["max_export_price_cents"]
+    assert 'step="any"' in out["fields"]["max_export_price_cents"]
+    assert '<option value="direct"' in out["fields"]["surplus_calculation"]
+    assert out["patch"] == {"surplus_calculation": "direct", "max_export_price_cents": 14.25}
+
+
 def test_settings_save_requires_successful_write_and_matching_readback():
     out = _run_board(r"""
   (async () => {
@@ -839,6 +860,8 @@ def test_solar_configuration_stays_in_existing_ev_mode_without_changing_session_
   let event;
   panel.dispatchEvent = value => { event = value; };
   const opener = {};
+  panel._config = { exportPriceEntity: 'sensor.export_price' };
+  panel._hass = { config: { currency: 'AUD' }, states: { 'sensor.export_price': { attributes: { currency: 'GBP', minor_price_unit: 'p/kWh' } } } };
   panel._openSolarSettings(opener);
   const calls = [];
   panel._selectedLoadpoint = () => ({ loadpoint_id: 'car' });
@@ -856,6 +879,7 @@ def test_solar_configuration_stays_in_existing_ev_mode_without_changing_session_
     assert 'data-setting="solar:household_buffer_kw"' in out["classic"]
     assert out["event"]["type"] == "ps-settings-open"
     assert out["event"]["detail"]["row"]["editor"] == "solar"
+    assert out["event"]["detail"]["row"]["tariffUnit"] == "p/kWh"
     assert out["event"]["composed"] is True
     assert len(out["calls"]) == 1
     assert out["calls"][0][2]["command"] == "start_policy_charging"
