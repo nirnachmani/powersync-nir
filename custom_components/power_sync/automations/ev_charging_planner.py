@@ -9590,6 +9590,35 @@ def _selected_shared_coordinated_vehicle(
     return True, resolve_active_shared_profile(hass, config_entry)
 
 
+def _restore_active_smart_preserve(hass: Any, config_entry: Any, state: dict) -> bool:
+    """Keep an eligible Smart hold when another EV mode relinquishes its hold."""
+    smart = get_auto_schedule_executor()
+    if not smart or smart.config_entry.entry_id != config_entry.entry_id:
+        return False
+    active = smart._active_charging_preserve_vehicles
+    shared, selected = _selected_shared_coordinated_vehicle(hass, config_entry)
+    if not active or (shared and (not selected or selected not in active)):
+        return False
+    reason = (smart._active_charging_preserve_reasons.get(selected)
+              if shared else smart._smart_schedule_active_preserve_reason())
+    was_active = bool(state.get("active"))
+    state.update({
+        "active": True,
+        "mode": "no_discharge_charge_allowed",
+        "source": "smart_schedule",
+        "reason": reason or "Smart Schedule charging",
+    })
+    if shared:
+        state["active_profile_id"] = selected
+    else:
+        state.pop("active_profile_id", None)
+    from ..const import DOMAIN
+
+    entry_data = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {})
+    _notify_ev_preserve_transition(entry_data, was_active)
+    return True
+
+
 def _matching_shared_mode_owner(hass: Any, config_entry: Any, profile: str, family: str) -> bool:
     """Find only the selected profile's existing PowerSync mode ownership.
 
@@ -12613,6 +12642,9 @@ class PriceLevelChargingExecutor:
             _notify_ev_preserve_transition(entry_data, was_active)
             self._preserve_home_battery_active = False
             return
+        if _restore_active_smart_preserve(self.hass, self.config_entry, state):
+            self._preserve_home_battery_active = False
+            return
         was_active = bool((entry_data.get("scheduled_ev_preserve_state") or {}).get("active"))
         state.update({
             "active": False,
@@ -13751,6 +13783,9 @@ class ScheduledChargingExecutor:
                 "reason": reason,
             })
             _notify_ev_preserve_transition(entry_data, was_active)
+            self._preserve_home_battery_active = False
+            return
+        if _restore_active_smart_preserve(self.hass, self.config_entry, state):
             self._preserve_home_battery_active = False
             return
         was_active = bool((entry_data.get("scheduled_ev_preserve_state") or {}).get("active"))

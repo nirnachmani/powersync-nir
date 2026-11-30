@@ -11087,3 +11087,84 @@ def test_adelaide_solar_preferred_uses_unoccupied_remainder_of_cheap_amber_hour(
     ]
     assert plan.estimated_grid_kwh == pytest.approx(5.98 * 40 / 60)
     assert plan.estimated_solar_kwh == pytest.approx(2.99)
+
+
+@pytest.mark.parametrize("mode", ["price_level", "scheduled"])
+@pytest.mark.parametrize("shared,selected,smart_vehicle", [(False, None, VIN), (True, VIN, VIN), (True, None, VIN), (True, "other", VIN)])
+def test_smart_preserve_restored_when_other_mode_clears(monkeypatch, mode, shared, selected, smart_vehicle):
+    hass = _FakeHass()
+    entry = _FakeConfigEntry()
+    data = hass.data["power_sync"]["entry-1"]
+    calls = []
+    data["optimization_coordinator"] = SimpleNamespace(request_ev_preservation_refresh=lambda: calls.append(data["scheduled_ev_preserve_state"]["active"]))
+    smart = ev_planner.AutoScheduleExecutor(hass, entry, None)
+    cls = ev_planner.PriceLevelChargingExecutor if mode == "price_level" else ev_planner.ScheduledChargingExecutor
+    other = cls(hass, entry)
+    monkeypatch.setattr(ev_planner, "get_auto_schedule_executor", lambda: smart)
+    monkeypatch.setattr(ev_planner, "get_price_level_executor", lambda: None)
+    monkeypatch.setattr(ev_planner, "get_scheduled_charging_executor", lambda: None)
+    monkeypatch.setattr(ev_planner, "_selected_shared_coordinated_vehicle", lambda *_: (shared, selected))
+    source = "price_level_charging" if mode == "price_level" else "scheduled_charging"
+    data["scheduled_ev_preserve_state"] = {"active": True, "source": source}
+    other._preserve_home_battery_active = True
+    smart._set_active_charging_preserve_intent(smart_vehicle, "smart charging")
+    other._clear_preserve_home_battery_intent("other ended")
+    state = data["scheduled_ev_preserve_state"]
+    if not shared or selected == smart_vehicle:
+        assert state["active"] is True
+        assert state["source"] == "smart_schedule"
+        assert calls == []
+    else:
+        assert state["active"] is False
+
+
+@pytest.mark.parametrize("mode", ["price_level", "scheduled"])
+def test_smart_preserve_reactivation_notifies_optimizer(monkeypatch, mode):
+    hass = _FakeHass()
+    entry = _FakeConfigEntry()
+    data = hass.data["power_sync"]["entry-1"]
+    calls = []
+    data["optimization_coordinator"] = SimpleNamespace(request_ev_preservation_refresh=lambda: calls.append(data["scheduled_ev_preserve_state"]["active"]))
+    smart = ev_planner.AutoScheduleExecutor(hass, entry, None)
+    smart._active_charging_preserve_vehicles.add(VIN)
+    other = (ev_planner.PriceLevelChargingExecutor if mode == "price_level" else ev_planner.ScheduledChargingExecutor)(hass, entry)
+    monkeypatch.setattr(ev_planner, "get_auto_schedule_executor", lambda: smart)
+    monkeypatch.setattr(ev_planner, "get_price_level_executor", lambda: None)
+    monkeypatch.setattr(ev_planner, "get_scheduled_charging_executor", lambda: None)
+    monkeypatch.setattr(ev_planner, "_selected_shared_coordinated_vehicle", lambda *_: (False, None))
+    data["scheduled_ev_preserve_state"] = {"active": False, "source": None}
+    other._clear_preserve_home_battery_intent("other ended")
+    assert calls == [True]
+    assert data["scheduled_ev_preserve_state"]["source"] == "smart_schedule"
+
+
+@pytest.mark.parametrize("backend", ["generic", "sigenergy"])
+@pytest.mark.parametrize("mode", ["price_level", "scheduled"])
+@pytest.mark.parametrize("selector,expected", [("tank", True), ("tesla", False), ("unknown", False)])
+def test_smart_preserve_handoff_uses_real_shared_selector(monkeypatch, backend, mode, selector, expected):
+    hass = _FakeHass()
+    entry = SimpleNamespace(entry_id="entry-1", data={}, options={
+        "generic_charger_enabled": backend == "generic",
+        "sigenergy_charger_enabled": backend == "sigenergy",
+        "sigenergy_charger_type": "evac",
+        "shared_loadpoint_connected_vehicle_entity": "sensor.connected_vehicle",
+        "shared_loadpoint_profile_a_name": "Tank",
+        "shared_loadpoint_profile_a_state": "tank",
+        "shared_loadpoint_profile_b_name": "Tesla",
+        "shared_loadpoint_profile_b_state": "tesla",
+    })
+    hass.states._states["sensor.connected_vehicle"] = SimpleNamespace(state=selector, attributes={})
+    smart = ev_planner.AutoScheduleExecutor(hass, entry, None)
+    smart._active_charging_preserve_vehicles.add("shared_ev_profile_a")
+    other = (ev_planner.PriceLevelChargingExecutor if mode == "price_level" else ev_planner.ScheduledChargingExecutor)(hass, entry)
+    monkeypatch.setattr(ev_planner, "get_auto_schedule_executor", lambda: smart)
+    monkeypatch.setattr(ev_planner, "get_price_level_executor", lambda: None)
+    monkeypatch.setattr(ev_planner, "get_scheduled_charging_executor", lambda: None)
+    data = hass.data["power_sync"]["entry-1"]
+    data["scheduled_ev_preserve_state"] = {"active": True, "source": "price_level_charging" if mode == "price_level" else "scheduled_charging"}
+    other._clear_preserve_home_battery_intent("other ended")
+    state = data["scheduled_ev_preserve_state"]
+    assert state["active"] is expected
+    if expected:
+        assert state["source"] == "smart_schedule"
+        assert state["active_profile_id"] == "shared_ev_profile_a"
