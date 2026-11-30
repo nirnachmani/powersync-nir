@@ -23,7 +23,7 @@ except (FileNotFoundError, json.JSONDecodeError):
     POWER_SYNC_VERSION = "0.0.0"
 
 # Dashboard JS version — bump this to cache-bust the strategy JS independently of the app version
-DASHBOARD_JS_VERSION = "66"
+DASHBOARD_JS_VERSION = "67"
 
 # User-Agent for API identification
 POWER_SYNC_USER_AGENT = f"PowerSync/{POWER_SYNC_VERSION} HomeAssistant"
@@ -1471,6 +1471,7 @@ SERVICE_SYNC_NOW = "sync_now"
 SENSOR_TYPE_CURRENT_PRICE = "current_price"  # Legacy - kept for compatibility
 SENSOR_TYPE_CURRENT_IMPORT_PRICE = "current_import_price"
 SENSOR_TYPE_CURRENT_EXPORT_PRICE = "current_export_price"
+SENSOR_TYPE_AMBER_FORECAST_ACCURACY = "amber_forecast_accuracy"
 SENSOR_TYPE_FORECAST_PRICE = "forecast_price"
 SENSOR_TYPE_SOLAR_POWER = "solar_power"
 SENSOR_TYPE_GRID_POWER = "grid_power"

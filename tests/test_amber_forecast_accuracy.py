@@ -7,12 +7,14 @@ display-only tracker behind the dashboard's Amber forecast accuracy card.
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 PATH = ROOT / "custom_components/power_sync/amber_forecast_accuracy.py"
@@ -194,12 +196,48 @@ def test_amber_coordinator_records_accuracy_without_failing_the_price_refresh():
 FRONTEND = ROOT / "custom_components/power_sync/frontend"
 
 
+def test_accuracy_sensor_publishes_one_hour_rate_and_read_only_chart_attributes():
+    from test_amber_price_cache import coordinator
+
+    source = (ROOT / "custom_components/power_sync/sensor.py").read_text()
+    tree = ast.parse(source)
+    sensor_class = next(node for node in tree.body if isinstance(node, ast.ClassDef)
+                        and node.name == "AmberForecastAccuracySensor")
+
+    class CoordinatorEntity:
+        def __init__(self, coordinator):
+            self.coordinator = coordinator
+            self.hass = None
+
+    namespace = {
+        "__package__": coordinator.__package__,
+        "CoordinatorEntity": CoordinatorEntity, "SensorEntity": type("SensorEntity", (), {}),
+        "PERCENTAGE": "%", "SensorStateClass": SimpleNamespace(MEASUREMENT="measurement"),
+        "SENSOR_TYPE_AMBER_FORECAST_ACCURACY": "amber_forecast_accuracy",
+        "DOMAIN": "power_sync", "dt_util": SimpleNamespace(utcnow=lambda: now),
+    }
+    exec(compile(ast.Module(body=[tree.body[1], sensor_class], type_ignores=[]), "sensor.py", "exec"), namespace)
+    tracker, now = run_history({10: (60, 55), 30: (80, 9), 50: (50, 10)}, hours=48)
+    price_coordinator = SimpleNamespace(forecast_accuracy=tracker)
+    sensor = namespace["AmberForecastAccuracySensor"](
+        price_coordinator, SimpleNamespace(entry_id="fixture", data={}, options={}),
+    )
+    assert sensor.available and sensor.native_value == 33
+    attrs = sensor.extra_state_attributes
+    assert attrs["advice"] == "consider_confidence"
+    assert attrs["leads"]["240"]["hit_rate"] == 33
+    assert attrs["points"] and attrs["events"]
+    assert {"points", "events", "leads"} <= sensor._unrecorded_attributes
+    price_coordinator.forecast_accuracy = None
+    assert not sensor.available and sensor.native_value is None and sensor.extra_state_attributes == {}
+
+
 def test_dashboard_card_shows_counts_chart_markers_and_advice():
     from test_dashboard_board import BOARD_PATH, _board_script
 
     def _run_board(body: str) -> dict:
         script = _board_script(body).replace(
-            "PsBatteryPlanCard, psApiCache", "PsBatteryPlanCard, PsForecastAccuracyCard, psApiCache", 1,
+            "PsBatteryPlanCard, PsTariffCard", "PsBatteryPlanCard, PsForecastAccuracyCard, PsTariffCard", 1,
         )
         result = subprocess.run(["node", "-e", script, str(BOARD_PATH)], capture_output=True, text=True, timeout=20)
         assert result.returncode == 0, result.stderr[-2000:]

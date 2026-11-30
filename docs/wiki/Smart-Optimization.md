@@ -21,6 +21,20 @@ solar generation can cover the charging power and grid import is negligible
 source readings keep the general **Charge** label. Past activity comes from
 measurements, independently of the future optimizer plan.
 
+## Amber forecast accuracy
+
+The Amber-only dashboard card compares earlier export price forecasts with
+settled prices. It starts collecting when this version is installed; it cannot
+reconstruct forecasts PowerSync did not see. The chart covers the last 48 hours,
+and the counts cover up to seven days, with views for forecasts made roughly one
+and four hours ahead.
+
+A spike is a forecast above the usual export price plus a margin. It counts as
+having happened when at least half of the forecast increase settled. After two
+days and at least three forecast spikes, the card offers advice on whether to
+enable Amber Forecast Confidence. It never changes the setting or optimizer
+plan. The Amber Forecast Accuracy sensor reports the one-hour hit rate.
+
 ## AI Plan Explanation
 
 AI Plan Explanation is optional. It turns an existing deterministic Smart

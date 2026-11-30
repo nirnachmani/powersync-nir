@@ -46,6 +46,7 @@ from .const import (
     SENSOR_TYPE_CURRENT_PRICE,
     SENSOR_TYPE_CURRENT_IMPORT_PRICE,
     SENSOR_TYPE_CURRENT_EXPORT_PRICE,
+    SENSOR_TYPE_AMBER_FORECAST_ACCURACY,
     SENSOR_TYPE_SOLAR_POWER,
     SENSOR_TYPE_GRID_POWER,
     SENSOR_TYPE_GRID_STATUS,
@@ -2007,6 +2008,8 @@ async def async_setup_entry(
                     entry=entry,
                 )
             )
+        if getattr(amber_coordinator, "forecast_accuracy", None) is not None:
+            entities.append(AmberForecastAccuracySensor(amber_coordinator, entry))
     elif localvolts_coordinator:
         _LOGGER.info("Adding Localvolts price sensors (import and export)")
         for description in PRICE_SENSORS:
@@ -7661,6 +7664,69 @@ class BatteryModeSensor(SensorEntity):
             attributes["description"] = "Battery operating in normal self-consumption mode"
 
         return attributes
+
+
+class AmberForecastAccuracySensor(CoordinatorEntity, SensorEntity):
+    """Display the share of Amber export price spikes that settled."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Amber Forecast Accuracy"
+    _attr_icon = "mdi:bullseye-arrow"
+    _attr_native_unit_of_measurement = PERCENTAGE
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _unrecorded_attributes = frozenset({"points", "events", "leads"})
+
+    def __init__(self, coordinator: AmberPriceCoordinator, entry: ConfigEntry) -> None:
+        super().__init__(coordinator)
+        self._entry = entry
+        self._attr_unique_id = f"{entry.entry_id}_{SENSOR_TYPE_AMBER_FORECAST_ACCURACY}"
+        self._attr_suggested_object_id = f"power_sync_{SENSOR_TYPE_AMBER_FORECAST_ACCURACY}"
+
+    @property
+    def device_info(self):
+        return family_device_info(self._entry.entry_id, SENSOR_FAMILY_PRICING)
+
+    def _confidence_enabled(self) -> bool:
+        from .const import CONF_AMBER_FORECAST_CONFIDENCE_ENABLED
+
+        entry_data = (self.hass.data.get(DOMAIN, {}) if self.hass else {}).get(self._entry.entry_id, {})
+        opt = entry_data.get("optimization_coordinator")
+        if opt is not None and hasattr(opt, "amber_forecast_confidence_enabled"):
+            return bool(opt.amber_forecast_confidence_enabled)
+        return bool(self._entry.options.get(
+            CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,
+            self._entry.data.get(CONF_AMBER_FORECAST_CONFIDENCE_ENABLED, False),
+        ))
+
+    def _summary(self) -> dict[str, Any]:
+        tracker = self.coordinator.forecast_accuracy
+        if tracker is not None:
+            try:
+                return tracker.summary(dt_util.utcnow(), confidence_enabled=self._confidence_enabled())
+            except Exception as err:
+                _LOGGER.debug("Amber forecast accuracy summary failed: %s", type(err).__name__)
+        return {}
+
+    @property
+    def available(self) -> bool:
+        return self.coordinator.forecast_accuracy is not None
+
+    @property
+    def native_value(self) -> int | None:
+        return self._summary().get("leads", {}).get("60", {}).get("hit_rate")
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        summary = self._summary()
+        if not summary:
+            return {}
+        one_hour = summary["leads"]["60"]
+        return {
+            **{key: one_hour[key] for key in ("predicted_spikes", "happened", "missed", "advice")},
+            **{key: summary[key] for key in (
+                "hours_tracked", "baseline_per_kwh", "confidence_enabled", "leads", "points", "events",
+            )},
+        }
 
 
 class AmberUsageSensor(PowerSyncCurrencyMixin, SensorEntity):
