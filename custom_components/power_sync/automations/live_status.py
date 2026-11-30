@@ -10,6 +10,91 @@ import math
 from ..ev_load import EvLoadQuality, ObservedEvLoadSnapshot, is_current_ev_power_observation
 
 
+# Order is the existing EV-control coordinator preference.
+SITE_LIVE_STATUS_COORDINATOR_KEYS = (
+    "tesla_coordinator",
+    "sigenergy_coordinator",
+    "sungrow_coordinator",
+    "foxess_coordinator",
+    "goodwe_coordinator",
+    "alphaess_coordinator",
+    "esy_sunhome_coordinator",
+    "solax_coordinator",
+    "saj_h2_coordinator",
+    "fronius_reserva_coordinator",
+    "neovolt_coordinator",
+    "solaredge_coordinator",
+    "anker_solix_coordinator",
+    "custom_energy_coordinator",
+)
+
+
+def coordinator_snapshot_is_usable(coordinator: Any, now: datetime) -> bool:
+    """Validate a cached normalized snapshot before relying on its power."""
+    if getattr(coordinator, "last_update_success", None) is not True:
+        return False
+    data = getattr(coordinator, "data", None)
+    if (not isinstance(data, dict) or data.get("telemetry_ready") is False
+            or data.get("grid_power_valid") is False):
+        return False
+    for key in ("grid_power", "solar_power", "battery_power"):
+        value = data.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            return False
+    interval = getattr(coordinator, "update_interval", None)
+    try:
+        stale_after = max(interval * 4 if interval is not None else timedelta(seconds=120),
+                          timedelta(seconds=60))
+        for observed_at in (getattr(coordinator, "last_update_success_time", None), data.get("last_update")):
+            if observed_at is None:
+                continue
+            aligned_now = now
+            if aligned_now.tzinfo is None and observed_at.tzinfo is not None:
+                aligned_now = aligned_now.replace(tzinfo=observed_at.tzinfo)
+            elif aligned_now.tzinfo is not None and observed_at.tzinfo is None:
+                observed_at = observed_at.replace(tzinfo=aligned_now.tzinfo)
+            if not -timedelta(seconds=5) <= aligned_now - observed_at <= stale_after:
+                return False
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return False
+    return True
+
+
+def site_live_status(
+    entry_data: Mapping[str, Any], now: datetime,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, bool]:
+    """Return normalized status, its raw source, and whether a coordinator exists."""
+    configured = False
+    for key in SITE_LIVE_STATUS_COORDINATOR_KEYS:
+        coordinator = entry_data.get(key)
+        if coordinator is None:
+            continue
+        configured = True
+        if not coordinator_snapshot_is_usable(coordinator, now):
+            continue
+        site = coordinator.data
+        status = coordinator_data_to_ev_live_status(site)
+        # Normal external AC production cannot erase the hybrid's own limit.
+        if entry_data.get("inverter_last_state") == "curtailed":
+            status["is_curtailed"] = True
+            status["ac_production_curtailed"] = True
+        return status, site, True
+    return None, None, configured
+
+
+def site_surplus_inputs(
+    entry_data: Mapping[str, Any], now: datetime,
+) -> tuple[dict[str, Any] | None, float]:
+    """Give views the validated site sample and its time-paired measured EV load."""
+    live_status, site, _ = site_live_status(entry_data, now)
+    if live_status is None or site is None:
+        return None, 0.0
+    draw_kw = measured_ev_draw_for_surplus(site, entry_data.get("observed_ev_load_snapshot"), now=now)
+    # The draw is already paired; do not apply drift for a different EV reading.
+    live_status.pop("ev_power_at_site_sample", None)
+    return live_status, draw_kw
+
+
 def measured_ev_draw_for_surplus(
     site: dict[str, Any], observation: ObservedEvLoadSnapshot | None, *, now: datetime,
 ) -> float:

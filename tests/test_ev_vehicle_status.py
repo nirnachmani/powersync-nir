@@ -250,7 +250,7 @@ def test_ev_surplus_views_credit_only_nearby_measured_draw(monkeypatch, measurem
     data = {"solar_power": 5.0, "grid_power": 0.25, "battery_power": 0.0,
             "load_power": home_kw, "home_load_basis": "excludes_ev", "battery_level": 100,
             "last_update": now}
-    entry_data = {"sigenergy_coordinator": SimpleNamespace(data=data),
+    entry_data = {"sigenergy_coordinator": SimpleNamespace(data=data, last_update_success=True),
                   "solar_surplus_config": {"surplus_calculation": method}}
     if measurement == "evac":
         data.update(evac_power_at_site_sample=3.75, evac_site_observed_at=now, ev_power=7.0)
@@ -270,6 +270,30 @@ def test_ev_surplus_views_credit_only_nearby_measured_draw(monkeypatch, measurem
             assert payload["recommendation"] == ("charge" if expected else "wait")
         else:
             assert payload["ev_power_kw"] == 7.0  # Preserve the legacy display field.
+
+
+@pytest.mark.parametrize("quality", ["fresh", "stale", "refresh_failed", "not_ready", "invalid"])
+def test_surplus_views_do_not_recommend_from_retained_sigenergy_readings(monkeypatch, quality):
+    ps = _power_sync_module()
+    now = datetime.now(timezone.utc)
+    entry = _Entry()
+    site_at = now - timedelta(minutes=3) if quality == "stale" else now
+    data = {"solar_power": 5.0, "grid_power": -3.25, "battery_power": 0.0,
+            "load_power": 1.75, "battery_level": 95, "last_update": site_at,
+            "telemetry_ready": quality != "not_ready"}
+    if quality == "invalid":
+        data["battery_power"] = float("nan")
+    coordinator = SimpleNamespace(data=data, last_update_success=quality != "refresh_failed")
+    hass = _Hass([], entry_data={"sigenergy_coordinator": coordinator}, config_entries=[entry])
+    monkeypatch.setattr(ps.dt_util, "utcnow", lambda: now)
+    monkeypatch.setattr(ps.web, "json_response", lambda body, **kwargs: body)
+    monkeypatch.setattr(ps, "_get_ev_vehicle_status", lambda *args: {"ev_power_kw": 0, "ev_soc": None})
+    for view in (ps.SolarSurplusStatusView(hass), ps.PriceRecommendationView(hass, entry)):
+        payload = asyncio.run(view.get(None))
+        assert payload["success"] is True, payload
+        assert payload["surplus_kw"] == (2.75 if quality == "fresh" else 0)
+        if "recommendation" in payload:
+            assert payload["recommendation"] == ("charge" if quality == "fresh" else "wait")
 
 
 @pytest.mark.parametrize("selector, connector_sensor, switch_state, flag", [
