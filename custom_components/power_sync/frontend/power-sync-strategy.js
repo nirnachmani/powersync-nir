@@ -6924,7 +6924,10 @@ class PowerSyncEVPanel extends HTMLElement {
       }
       if (!Object.keys(patch).length) return current;
       const payload = { vehicle_id: vehicleId, ...patch };
-      const reply = await request('POST', toggle ? EV_PANEL_PATHS.autoToggle : path, payload);
+      // Weekday maps replace the saved map, so guard the entire source of the merge.
+      const expected = Object.fromEntries(Object.keys(patch).map(key => [key, current[key]]));
+      const guarded = current.settings_precondition_supported === true ? { ...payload, expected_settings: expected } : payload;
+      const reply = await request('POST', toggle ? EV_PANEL_PATHS.autoToggle : path, guarded);
       this._requirePatch(toggle ? reply : reply.settings, payload);
       const confirmed = await read();
       this._requirePatch(confirmed, patch);
@@ -6967,8 +6970,18 @@ class PowerSyncEVPanel extends HTMLElement {
     this._scheduleRender();
     const hass = this._hass;
     const request = async (method, path, payload) => {
-      const reply = await hass.callApi(method, path, payload);
-      if (reply?.success !== true) throw new Error(reply?.error || 'Home Assistant did not confirm the request.');
+      let reply;
+      try {
+        reply = await hass.callApi(method, path, payload);
+      } catch (err) {
+        if (!err?.body?.error) throw err;
+        reply = err.body;
+      }
+      if (reply?.success !== true) {
+        const error = new Error(reply?.error || 'Home Assistant did not confirm the request.');
+        if (reply?.code === 'settings_conflict') error.field = reply.field;
+        throw error;
+      }
       return reply;
     };
     try {

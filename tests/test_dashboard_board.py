@@ -836,6 +836,7 @@ def test_ev_panel_confirms_partial_settings_for_the_exact_logical_profile():
           const panel = new Panel(), writes = [];
           let price = {recovery_price_cents: 12.5, recovery_soc: 30, opportunity_price_cents: 3};
           let profile = {vehicle_id: a, enabled: false, target_soc: 80, departure_times: {'0': '07:00'}};
+          if (scenario === 'guarded-race') profile.settings_precondition_supported = true;
           const sibling = {vehicle_id: b, enabled: false, target_soc: 65, departure_times: {'0': '08:00'}};
           let capacity = {vehicle_id: a, battery_capacity_kwh: 58, effective_battery_capacity_kwh: 58};
           const opened = copy(profile);
@@ -871,7 +872,14 @@ def test_ev_panel_confirms_partial_settings_for_the_exact_logical_profile():
             }
             assert.equal(payload.vehicle_id, a);
             if (path === api.autoSettings || path === api.autoToggle) {
-              profile = {...profile, ...payload};
+              if (scenario === 'guarded-race' && writes.length === 1) {
+                profile.departure_times['2'] = '11:00';
+                if (payload.expected_settings?.departure_times) throw {body: {
+                  success: false, code: 'settings_conflict', field: 'departure_times', error: 'Departure times changed',
+                }};
+              }
+              const {expected_settings, ...updates} = payload;
+              profile = {...profile, ...updates};
               return path === api.autoToggle ? {success: true, vehicle_id: a, enabled: profile.enabled} : {success: true, settings: copy(profile)};
             }
             assert.equal(path, api.vehicleConfig);
@@ -921,6 +929,17 @@ def test_ev_panel_confirms_partial_settings_for_the_exact_logical_profile():
           const cap = setup('wrong-capacity-ack'); cap.cap.edit('61');
           assert.equal(await cap.panel._saveVehicleCapacity(a, false), false);
           assert.equal(cap.panel._settingDrafts.size, 1);
+          const guarded = setup('guarded-race');
+          guarded.departure.edit('06:30');
+          guarded.profile().departure_times['1'] = '10:00';
+          assert.equal(await guarded.panel._saveDepartureTimes(a, false), false);
+          assert.deepEqual(guarded.writes[0].expected_settings, {departure_times: {'0': '07:00', '1': '10:00'}});
+          assert.equal(guarded.panel._notice.message, 'Departure times changed');
+          assert.equal(guarded.panel._settingDrafts.size, 1);
+          assert.equal(await guarded.panel._saveDepartureTimes(a, false), true);
+          assert.deepEqual(copy(guarded.profile().departure_times), {'0': '06:30', '1': '10:00', '2': '11:00'});
+          assert.equal(await guarded.panel._toggleSmartSchedule(a, true, guarded.opened), true);
+          assert.deepEqual(guarded.writes[2].expected_settings, {enabled: false});
           console.log(JSON.stringify({ok: true}));
         })().catch(err => {console.error(err); process.exit(1);});
         """
