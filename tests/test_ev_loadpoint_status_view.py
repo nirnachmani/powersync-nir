@@ -44,43 +44,23 @@ def _extract_site_snapshot():
     return namespace["_site_snapshot"]
 
 
-def test_loadpoint_site_surplus_uses_normalized_total_ev_power():
-    method = _get_method()
-    calls = [
-        node
-        for node in ast.walk(method)
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "_calculate_solar_surplus"
-        )
-    ]
-
-    assert len(calls) == 1
-    assert len(calls[0].args) >= 2
-    assert isinstance(calls[0].args[1], ast.Name)
-    assert calls[0].args[1].id == "total_ev_power_kw"
-    assert any(
-        isinstance(node, ast.Assign)
-        and any(
-            isinstance(target, ast.Name)
-            and target.id == "preliminary_loadpoints"
-            for target in node.targets
-        )
-        and node.lineno < calls[0].lineno
-        for node in ast.walk(method)
-    )
+def test_loadpoint_status_keeps_display_total_distinct_from_paired_surplus():
+    source = ast.unparse(_get_method())
+    assert "total_ev_power_kw = resolve_loadpoint_surplus_power_kw(preliminary_loadpoints)" in source
+    assert "site['ev_power_kw'] = None if has_unknown_active_ev_power else round(total_ev_power_kw, 2)" in source
+    assert "site['surplus_kw'] = _ev_display_site_surplus_kw(entry_data, dt_util.utcnow())" in source
+    assert "_calculate_solar_surplus" not in source
+    shared = next(node for node in ast.parse(INIT_PATH.read_text()).body
+                  if isinstance(node, ast.FunctionDef) and node.name == "_ev_display_site_surplus_kw")
+    assert "status, ev_draw_kw = site_surplus_inputs(entry_data, now)" in ast.unparse(shared)
 
 
-def test_loadpoint_status_preserves_curtailed_site_state_for_surplus_calculation():
+def test_loadpoint_status_preserves_curtailed_site_display_state():
     snapshot = _get_site_snapshot_method()
     snapshot_source = ast.unparse(snapshot)
 
     assert "data.get('is_curtailed', False) is True" in snapshot_source
     assert "'is_curtailed': is_curtailed" in snapshot_source
-
-    method_source = ast.unparse(_get_method())
-    assert "'is_curtailed': site['is_curtailed']" in method_source
 
     site_snapshot = _extract_site_snapshot()
     base_data = {

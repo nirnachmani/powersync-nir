@@ -506,6 +506,13 @@ caller and port only the missing outcome; don't copy a second planning path.
   The slider uses the backend's range and the site's currency. No new route
   or notification delivery is introduced.
 
+- Upstream `d8e946eb`: normalized EV loadpoint status and Android widgets
+  now calculate spare solar from the same freshness and EV-sample pairing
+  guards as the Solar recommendation. Display power and unknown readings
+  remain separate. A retained Sigenergy sample that formerly showed 2.75 kW
+  now shows no usable surplus; a fresh paired 2 kW EVAC sample contributes
+  exactly once. No charger or dispatch behavior is changed.
+
 - Upstream `2710a118`: the standalone Solar fallback leaves an unshared
   Generic or EVAC charger to an enabled Smart Schedule while its live
   charge decision is fresh, even between Start retries. This does not

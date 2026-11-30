@@ -19637,6 +19637,18 @@ class OCPPChargerStopView(HomeAssistantView):
             )
 
 
+def _ev_display_site_surplus_kw(entry_data, now):
+    """Use fresh site power and measured EV draw paired to that sample."""
+    from .automations.actions import _calculate_solar_surplus
+    from .automations.live_status import site_surplus_inputs
+    from .solar_surplus_config import get_stored_solar_surplus_config
+
+    status, ev_draw_kw = site_surplus_inputs(entry_data, now)
+    if status is None:
+        return 0.0
+    return round(_calculate_solar_surplus(status, ev_draw_kw, get_stored_solar_surplus_config(entry_data)), 2)
+
+
 def _get_ev_display_coordinator(hass, entry):
     """Return the entry-scoped coordinator for all EV display projections."""
     from .ev_display import EVDisplayCoordinator
@@ -19732,50 +19744,7 @@ def _get_ev_display_coordinator(hass, entry):
         # measured zero (or leave the pre-normalized gross load in the payload).
         normalized_site = status_view._site_snapshot()
         site.update(normalized_site)
-        normalized_live_status = {
-            "solar_power": (
-                None
-                if site["solar_power_kw"] is None
-                else site["solar_power_kw"] * 1000
-            ),
-            "grid_power": (
-                None
-                if site["grid_power_kw"] is None
-                else site["grid_power_kw"] * 1000
-            ),
-            "battery_power": (
-                None
-                if site["battery_power_kw"] is None
-                else site["battery_power_kw"] * 1000
-            ),
-            "load_power": (
-                None
-                if site["load_power_kw"] is None
-                else site["load_power_kw"] * 1000
-            ),
-            "battery_soc": site["battery_soc"],
-            "is_curtailed": site["is_curtailed"],
-        }
-        from .automations.actions import _calculate_solar_surplus
-        from .automations.loadpoint_status import resolve_loadpoint_surplus_power_kw
-        from .solar_surplus_config import get_stored_solar_surplus_config
-
-        # ``ev_power_kw`` is a display value: it remains None whenever an
-        # active loadpoint has unavailable power so consumers cannot mistake
-        # unknown demand for a measured zero.  Surplus arithmetic instead
-        # needs the resolved EV load, matching the first loadpoint-status
-        # calculation above.
-        known_loadpoint_power_kw = resolve_loadpoint_surplus_power_kw(
-            payload.get("loadpoints", [])
-        )
-        site["surplus_kw"] = round(
-            _calculate_solar_surplus(
-                normalized_live_status,
-                known_loadpoint_power_kw,
-                get_stored_solar_surplus_config(entry_data),
-            ),
-            2,
-        )
+        site["surplus_kw"] = _ev_display_site_surplus_kw(entry_data, observed_at)
         return payload
 
     coordinator = EVDisplayCoordinator(async_load_snapshot)
@@ -19917,7 +19886,7 @@ class EVLoadpointStatusView(HomeAssistantView):
     async def _async_build_response(self, request, *, observed_vehicle_sink=None):
         """Get normalized EV loadpoint status."""
         try:
-            from .automations.actions import _dynamic_ev_state, _calculate_solar_surplus
+            from .automations.actions import _dynamic_ev_state
             from .automations.loadpoint_status import (
                 build_loadpoint_status,
                 resolve_loadpoint_surplus_power_kw,
@@ -19938,7 +19907,6 @@ class EVLoadpointStatusView(HomeAssistantView):
                 resolve_ev_battery_capacity,
                 vehicle_ids_match,
             )
-            from .solar_surplus_config import get_stored_solar_surplus_config
             from .const import (
                 CONF_GENERIC_CHARGER_AMPS_ENTITY,
                 CONF_GENERIC_CHARGER_ENABLED,
@@ -19963,31 +19931,6 @@ class EVLoadpointStatusView(HomeAssistantView):
             )
 
             site = self._site_snapshot()
-            live_status = {
-                "solar_power": (
-                    None
-                    if site["solar_power_kw"] is None
-                    else site["solar_power_kw"] * 1000
-                ),
-                "grid_power": (
-                    None
-                    if site["grid_power_kw"] is None
-                    else site["grid_power_kw"] * 1000
-                ),
-                "battery_power": (
-                    None
-                    if site["battery_power_kw"] is None
-                    else site["battery_power_kw"] * 1000
-                ),
-                "load_power": (
-                    None
-                    if site["load_power_kw"] is None
-                    else site["load_power_kw"] * 1000
-                ),
-                "battery_soc": site["battery_soc"],
-                "is_curtailed": site["is_curtailed"],
-            }
-            solar_config = get_stored_solar_surplus_config(entry_data)
 
             observed_vehicles = []
             for vehicle in _get_ev_vehicles_status(self._hass, self._config_entry):
@@ -20177,8 +20120,8 @@ class EVLoadpointStatusView(HomeAssistantView):
             if observed_vehicle_sink is not None:
                 observed_vehicle_sink.extend(observed_vehicles)
 
-            # Normalize first so bridge/alias observations are counted once,
-            # then calculate site surplus with the actual aggregate EV draw.
+            # Normalize first so bridge/alias observations are counted once in
+            # the display total. Surplus uses only the time-paired EV draw.
             preliminary_loadpoints = build_loadpoint_status(
                 _dynamic_ev_state.get(entry_id, {}),
                 observed_vehicles,
@@ -20195,19 +20138,11 @@ class EVLoadpointStatusView(HomeAssistantView):
                 preliminary_loadpoints
             )
             # Never turn an active unavailable reading into a false site-wide
-            # 0 kW observation. Keep the numeric sum private to the surplus
-            # estimate below; it is not a measured aggregate.
+            # 0 kW observation. The numeric sum alone is not a measured aggregate.
             site["ev_power_kw"] = (
                 None if has_unknown_active_ev_power else round(total_ev_power_kw, 2)
             )
-            site["surplus_kw"] = round(
-                _calculate_solar_surplus(
-                    live_status,
-                    total_ev_power_kw,
-                    solar_config,
-                ),
-                2,
-            )
+            site["surplus_kw"] = _ev_display_site_surplus_kw(entry_data, dt_util.utcnow())
 
             loadpoints = build_loadpoint_status(
                 _dynamic_ev_state.get(entry_id, {}),

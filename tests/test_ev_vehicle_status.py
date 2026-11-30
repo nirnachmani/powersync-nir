@@ -296,6 +296,45 @@ def test_surplus_views_do_not_recommend_from_retained_sigenergy_readings(monkeyp
             assert payload["recommendation"] == ("charge" if quality == "fresh" else "wait")
 
 
+@pytest.mark.parametrize(("condition", "expected"), [
+    ("fresh", 2.75), ("failed_refresh", 0), ("stale", 0), ("paired_evac", 4.75), ("unpaired_evac", 2.75),
+])
+def test_normalized_ev_and_widget_surplus_requires_fresh_site_and_paired_draw(monkeypatch, condition, expected):
+    ps = _power_sync_module()
+    now = datetime(2026, 11, 25, 2, 0, tzinfo=timezone.utc)
+    entry = _Entry()
+    data = {"solar_power": 5.0, "grid_power": -3.25, "battery_power": 0.0,
+            "load_power": 1.75, "battery_level": 95,
+            "last_update": now - timedelta(minutes=3) if condition == "stale" else now}
+    if condition in {"paired_evac", "unpaired_evac"}:
+        data["evac_power_at_site_sample"] = 2.0
+        data["evac_site_observed_at"] = now if condition == "paired_evac" else now - timedelta(seconds=30)
+    coordinator = SimpleNamespace(data=data, last_update_success=condition != "failed_refresh")
+    hass = _Hass([], entry_data={"sigenergy_coordinator": coordinator}, config_entries=[entry])
+    monkeypatch.setattr(ps.dt_util, "utcnow", lambda: now)
+    monkeypatch.setattr(ps, "_get_ev_vehicles_status", lambda *_: [])
+    monkeypatch.setattr(ps, "_configured_sigenergy_charger_state", lambda *_: None)
+
+    async def no_ev_samples(*_args):
+        return []
+
+    monkeypatch.setattr(ps, "_get_ev_load_observations", no_ev_samples)
+    monkeypatch.setattr(ps.web, "json_response", lambda value, status=200: SimpleNamespace(
+        body=ps.json.dumps(value).encode(), status=status, value=value,
+    ))
+
+    async def read_both():
+        status = await ps.EVLoadpointStatusView(hass, entry).get(None)
+        widgets = await ps.EVWidgetDataView(hass, entry).get(None)
+        return status.value, widgets.value
+
+    status, widget = asyncio.run(read_both())
+    assert status["success"] and widget["success"], (status, widget)
+    assert status["site"]["grid_power_kw"] == -3.25  # Retain the display value, not its surplus authority.
+    assert status["site"]["surplus_kw"] == expected
+    assert widget["widgets"][0]["surplus_kw"] == expected
+
+
 @pytest.mark.parametrize("selector, connector_sensor, switch_state, flag", [
     ("a", "", "off", False), ("b", "", "off", False), ("unknown", "", "off", None),
     ("a", "sensor.connector_status", "off", None), ("a", "", "unavailable", None),
@@ -2453,6 +2492,7 @@ def test_display_snapshot_keeps_unknown_ev_power_out_of_surplus_arithmetic(
     power_sync = _power_sync_module()
     ev_load = importlib.import_module("power_sync.ev_load")
     observed_at = datetime(2026, 9, 9, 2, 55, tzinfo=timezone.utc)
+    monkeypatch.setattr(power_sync.dt_util, "utcnow", lambda: observed_at)
 
     async def get_ev_load_observations(hass, entry, vehicles):
         return [
@@ -2502,12 +2542,14 @@ def test_display_snapshot_keeps_unknown_ev_power_out_of_surplus_arithmetic(
         [],
         entry_data={
             "tesla_coordinator": SimpleNamespace(
+                last_update_success=True,
                 data={
                     "solar_power": 4.9,
                     "grid_power": -0.1,
                     "battery_power": 0.0,
                     "load_power": None,
                     "battery_level": 50,
+                    "last_update": observed_at,
                 }
             )
         },
@@ -2519,7 +2561,7 @@ def test_display_snapshot_keeps_unknown_ev_power_out_of_surplus_arithmetic(
 
     assert snapshot["site"]["ev_power_kw"] is None
     assert snapshot["site"]["observation_quality"] == "incomplete"
-    assert snapshot["site"]["surplus_kw"] == 1.6
+    assert snapshot["site"]["surplus_kw"] == 0.0  # Incomplete aggregate cannot be added back to grid power.
 
 
 def test_wall_connector_same_vehicle_edges_follow_source_timestamp():
