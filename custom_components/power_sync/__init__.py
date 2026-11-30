@@ -20331,11 +20331,13 @@ class EVLoadpointStatusView(HomeAssistantView):
                 },
             }
             from .automations.shared_loadpoint import project_shared_loadpoint_status
+            from .automations.ev_start_refusals import add_start_refusals_to_status
 
             payload = project_shared_loadpoint_status(
                 self._hass, self._config_entry, payload,
                 vehicle_configs=vehicle_configs,
             )
+            add_start_refusals_to_status(self._hass, self._config_entry, payload)
             return web.json_response(payload)
 
         except Exception as e:

@@ -135,6 +135,48 @@ def _generic_params() -> dict:
 @pytest.mark.parametrize("charger_type,loadpoint", [
     ("generic", "generic_ev"), ("sigenergy", "sigenergy_charger"),
 ])
+def test_dynamic_start_refusal_is_local_and_profile_specific(monkeypatch, caplog, charger_type, loadpoint):
+    shared_loadpoint = importlib.import_module("power_sync.automations.shared_loadpoint")
+    ev_start_refusals = importlib.import_module("power_sync.automations.ev_start_refusals")
+
+    hass, entry = _Hass(selector_state="tesla"), _Entry()
+    if charger_type == "sigenergy":
+        entry.options = {**entry.options, "generic_charger_enabled": False,
+                         "sigenergy_charger_enabled": True, "sigenergy_charger_type": "evac"}
+    params = {"charger_type": charger_type, "vehicle_id": "shared_ev_profile_a",
+              "owner_mode": "smart_schedule"}
+    with caplog.at_level("INFO", logger=ev_start_refusals.__name__):
+        for _ in range(2):
+            assert asyncio.run(actions._action_start_ev_charging_dynamic(hass, entry, params)) is False
+    last = ev_start_refusals.latest_start_refusal(hass, entry, params)
+    assert last and last["code"] == "profile_not_selected" and last["count"] == 2
+    assert sum("EV start not completed" in line for line in caplog.messages) == 1
+    assert not ownership.get_ev_last_commands(hass, entry)
+    assert ownership.get_ev_ownership(hass, entry, loadpoint)[1] is None
+    hass.services.async_call.assert_not_awaited()
+
+    def status():
+        result = shared_loadpoint.project_shared_loadpoint_status(
+            hass, entry, {"loadpoints": [{"loadpoint_id": loadpoint, "charging": False}]},
+        )
+        ev_start_refusals.add_start_refusals_to_status(hass, entry, result)
+        return result["loadpoints"][0]
+
+    assert "last_refusal" not in status()  # The sibling owns the projected row.
+    hass.states.get("sensor.connected_vehicle").state = "tank"
+    assert status()["last_refusal"] == last
+    assert status()["charging"] is False
+
+    monkeypatch.setattr(actions, "_action_start_ev_charging_dynamic_locked", AsyncMock(return_value=True))
+    assert asyncio.run(actions._action_start_ev_charging_dynamic(hass, entry, params)) is True
+    assert status()["last_refusal"] == last  # A newer success cannot erase the reason.
+    hass.states.get("sensor.connected_vehicle").state = "unavailable"
+    assert "last_refusal" not in status()
+
+
+@pytest.mark.parametrize("charger_type,loadpoint", [
+    ("generic", "generic_ev"), ("sigenergy", "sigenergy_charger"),
+])
 @pytest.mark.parametrize("grid_w,expected", [(30, 26), (-30, 26), (0, 26), (1000, 21)])
 def test_shared_battery_supply_grid_tolerance(monkeypatch, charger_type, loadpoint, grid_w, expected):
     hass, entry = _Hass(), _Entry()

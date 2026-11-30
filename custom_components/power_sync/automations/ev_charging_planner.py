@@ -9215,6 +9215,9 @@ class AutoScheduleExecutor:
         if self.get_execution_plan(vehicle_id, state) is not execution_plan:
             return False
         try:
+            from .ev_start_refusals import latest_start_refusal
+
+            prior_refusal = latest_start_refusal(self.hass, self.config_entry, params)
             success = await _action_start_ev_charging_dynamic(
                 self.hass, self.config_entry, params, context=None
             )
@@ -9244,12 +9247,14 @@ class AutoScheduleExecutor:
                     state.current_plan = None
                     state.current_window = None
                 count, delay = self._record_start_failure(vehicle_id)
+                refusal = latest_start_refusal(self.hass, self.config_entry, params)
                 _LOGGER.warning(
                     "Auto-schedule: Failed to start charging for %s "
-                    "(attempt %d; retry in %ds)",
+                    "(attempt %d; retry in %ds)%s",
                     vehicle_id,
                     count,
                     delay,
+                    f": {refusal['reason']}" if success is False and refusal and refusal != prior_refusal else "",
                 )
                 return False
         except Exception as e:

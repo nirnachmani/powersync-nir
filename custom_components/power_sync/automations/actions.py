@@ -5456,6 +5456,15 @@ _direct_shared_stop_owner: ContextVar[Any] = ContextVar("direct_shared_stop_owne
 _shared_callback_capability: ContextVar[Any] = ContextVar("shared_callback_capability", default=None)
 _decision_trace_id: ContextVar[Any] = ContextVar("ev_decision_trace_id", default=None)
 _opportunity_diagnostic_scope: ContextVar[Any] = ContextVar("ev_opportunity_diagnostic_scope", default=None)
+_start_refusal_scope: ContextVar[tuple[asyncio.Task | None, list[str]] | None] = ContextVar(
+    "ev_start_refusal_scope", default=None,
+)
+
+
+def _explain_start_refusal(code: str) -> None:
+    scope = _start_refusal_scope.get()
+    if scope is not None and scope[0] is asyncio.current_task():
+        scope[1].append(code)
 
 
 def _diagnostic_elapsed_seconds(value):
@@ -16164,11 +16173,19 @@ async def _action_start_ev_charging_dynamic(
     try:
         async with _start_dynamic_lock:
             token = _dynamic_start_lock_task.set(asyncio.current_task())
+            refusal: list[str] = []
+            refusal_token = _start_refusal_scope.set((asyncio.current_task(), refusal))
             try:
-                return await _action_start_ev_charging_dynamic_locked(
+                result = await _action_start_ev_charging_dynamic_locked(
                     hass, config_entry, params, context
                 )
+                if result is False and params.get("charger_type") in ("generic", "sigenergy"):
+                    from .ev_start_refusals import record_start_refusal
+
+                    record_start_refusal(hass, config_entry, params, refusal[-1] if refusal else "unconfirmed")
+                return result
             finally:
+                _start_refusal_scope.reset(refusal_token)
                 _dynamic_start_lock_task.reset(token)
     finally:
         if trace_token is not None:
@@ -16347,6 +16364,7 @@ async def _action_start_ev_charging_dynamic_locked(
                 _LOGGER.info(
                     "Dynamic EV start blocked: shared loadpoint profile is not selected"
                 )
+                _explain_start_refusal("profile_not_selected")
                 return False
             params = resolved_params
             vehicle_id = params["vehicle_id"]
@@ -16426,6 +16444,7 @@ async def _action_start_ev_charging_dynamic_locked(
 
     if shared_binding is not None:
         if not _shared_economic_write_allowed(hass, config_entry, vehicle_id, params):
+            _explain_start_refusal("plan_superseded")
             return False
         if ("_opportunity_generation" in params
                 and not await _shared_opportunity_revalidate(hass, config_entry, vehicle_id, params)):
@@ -16475,6 +16494,7 @@ async def _action_start_ev_charging_dynamic_locked(
         ):
             # A failed/unknown/timed-out stop leaves the outgoing physical
             # runtime fenced until a later reconciliation can prove it idle.
+            _explain_start_refusal("stop_unconfirmed")
             return False
         if (
             isinstance(existing_state, dict)
@@ -16671,6 +16691,7 @@ async def _action_start_ev_charging_dynamic_locked(
                 "Dynamic EV: refusing generic charger start because no positive "
                 "integer current is valid for the configured/entity bounds"
             )
+            _explain_start_refusal("invalid_current")
             return False
     elif (
         params.get("charger_type", "tesla") == "tesla"

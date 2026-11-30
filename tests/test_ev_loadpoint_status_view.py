@@ -291,3 +291,4 @@ def test_loadpoint_status_projects_selected_logical_ev_after_physical_accounting
     source = ast.unparse(_get_method())
     assert "project_shared_loadpoint_status(self._hass, self._config_entry, payload, vehicle_configs=vehicle_configs)" in source
     assert source.index('project_shared_loadpoint_status(') > source.index('loadpoint.update(capacity.to_dict())')
+    assert source.index('add_start_refusals_to_status(') > source.index('project_shared_loadpoint_status(')
