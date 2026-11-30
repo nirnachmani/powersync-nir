@@ -19424,11 +19424,43 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         from .ev_return import collect_away_demand
 
         try:
+            now = dt_util.now()
             self._ev_away_demand, self._ev_return_status = await collect_away_demand(
-                self.hass, entry, executor, getattr(self, "_historical_ev_plans", {}), dt_util.now(),
+                self.hass, entry, executor, getattr(self, "_historical_ev_plans", {}), now,
             )
+            self._restore_local_ev_return_questions(entry, runtime, now)
         except Exception:
             _LOGGER.debug("EV return forecast unavailable; keeping existing demand assumptions")
+
+    def _restore_local_ev_return_questions(self, entry, runtime, now) -> None:
+        """Carry a question only across refreshes of the same absence."""
+        cached = getattr(self, "_local_ev_return_questions", {})
+        if not cached:
+            return
+        from ..automations.shared_loadpoint import binding_for_entry, resolve_active_shared_profile
+        from .ev_return import supported_vehicle_sources
+        from .ev_return_prompt import normalize_threshold
+
+        sources = supported_vehicle_sources(self.hass, entry, cached)
+        shared = binding_for_entry(entry)
+        selected = resolve_active_shared_profile(self.hass, entry) if shared else None
+        configs = getattr(runtime.get("automation_store"), "_data", {}).get("vehicle_charging_configs", ())
+        generation = getattr(self, "_smart_availability_generation", 0)
+        for key, (entity, changed, saved_generation, source, question) in tuple(cached.items()):
+            status = self._ev_return_status.get(key)
+            binding = sources.get(key)
+            config = next((item for item in configs if isinstance(item, dict) and item.get("vehicle_id") == key), {})
+            threshold = normalize_threshold(config.get("return_prompt_threshold"))
+            if (status is None or status.get("source") != source or binding is None or binding.home != entity
+                    or (shared and selected != key)
+                    or getattr(self.hass.states.get(entity), "last_changed", None) != changed
+                    or generation != saved_generation or threshold <= 0 or question["question_value"] < threshold
+                    or now.timestamp() >= datetime.fromisoformat(question["question_window"][1]).timestamp()):
+                cached.pop(key, None)
+                continue
+            choices = [choice for choice in question["question_options"] if not choice.get("time")
+                       or datetime.fromisoformat(choice["time"]).timestamp() > now.timestamp()]
+            status.update({**question, "question_options": choices, "question_threshold": threshold})
 
     async def _update_local_ev_return_question(
         self, result, solve, plans, previews, times, buy, sell, availability_generation,
@@ -19485,6 +19517,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
                 if question is not None:
                     status.update(question)
+                    changed = getattr(reading, "last_changed", None)
+                    if source_binding is not None and changed is not None:
+                        cache = getattr(self, "_local_ev_return_questions", {})
+                        cache[key] = (source_binding.home, changed, availability_generation, source, question)
+                        self._local_ev_return_questions = cache
                 return  # At most one optional solve after each real plan.
         except Exception:
             _LOGGER.debug("EV return comparison did not produce a question")

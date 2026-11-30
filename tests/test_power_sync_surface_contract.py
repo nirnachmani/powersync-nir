@@ -369,6 +369,7 @@ _COORDINATOR_FOLLOWUP_DELTAS = (
     ("272e612cb75fb3101d91a4dab5e8bd2dc9fa6ebf", "98ae0a343da1edc3177cb826d4a4d29c8d6503175822bcb88e6fa1e8370cffa5"),
     ("f478b9954f8d7a8a12dcb7dc6ed5365aa653c85c", "17ad12e0aa72c8c7005c1b03e52a019e8ffad8fe1b0e627c94ae07d1dfe48b03"),
     ("8b16a61210366e54abbcff4f9ca2533502428762", "8105d5a2ed3161fd77649447fb8b45cfedac9c9e26c3c23b4f61ea8a0e93cb84"),
+    ("2c21d45802c13dedf6278bde90ddc45c75165142", "ee7dbda638489bd25fa2e0d02918372fdb5b2cf83639d6d6d198887b9c48fb9f"),
 )
 
 
@@ -1808,6 +1809,7 @@ def test_coordinator_followups_reject_mutated_smart_solar_or_tariff_authority():
         ("priced_mask[pos] = True", "priced_mask[:] = [True] * len(priced_mask)"),
         ("forecast_only=forecast_only,", "forecast_only=False,"),
         ("ev_return_previews[vehicle_id] = intent", "plans.append(intent)"),
+        ('or generation != saved_generation', 'or False'),
     ):
         assert old in source
         assert not _coordinator_followups_are_allowlisted(source.replace(old, new, 1))

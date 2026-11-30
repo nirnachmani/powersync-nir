@@ -2186,6 +2186,7 @@ def test_return_answer_shapes_one_forecast_without_adopting_an_away_ev(monkeypat
         _last_planned_ev_load_forecast_w=None, _last_effective_ev_load_forecast_w=None,
         _price_timestamps=lambda n: times[:n], _get_planned_ev_load_forecast=lambda _: None,
     )
+    coordinator._restore_local_ev_return_questions = _extract_coordinator_method('_restore_local_ev_return_questions').__get__(coordinator)
     refresh = _extract_coordinator_method('_refresh_ev_return_demand')
     charge_plan = _extract_coordinator_method('_build_ev_charge_plan')
     overlay = _extract_coordinator_method('_get_ev_planned_load_components')
@@ -2273,6 +2274,9 @@ def test_ev_return_question_compares_a_real_solve_without_dispatch(monkeypatch, 
     times = [now + timedelta(hours=i) for i in range(4)]
     key = 'generic_ev'
     hass = _FakeHass(states={'device_tracker.car': 'work', 'sensor.car_soc': '50'})
+    tracked = hass.states.get('device_tracker.car')
+    assert tracked is not None
+    tracked.last_changed = now - timedelta(hours=2)
     hass.entity_registry.entities = {
         name: SimpleNamespace(entity_id=name, device_id='car') for name in ('device_tracker.car', 'sensor.car_soc')
     }
@@ -2324,6 +2328,24 @@ def test_ev_return_question_compares_a_real_solve_without_dispatch(monkeypatch, 
         assert status['question_value'] == pytest.approx(1.80)
         assert status['question_window'][0] == times[1].isoformat()
         assert [choice['id'] for choice in status['question_options']] == ['before', 'after', 'not_tonight']
+
+        restored_status = {'away': True, 'source': 'no_return_evidence'}
+        restore = _extract_coordinator_method('_restore_local_ev_return_questions')
+        coordinator._ev_return_status = {key: restored_status}
+        restore(coordinator, entry, entry_data, now + timedelta(minutes=10))
+        assert restored_status['question_value'] == status['question_value']
+        assert restored_status['question_at'] == status['question_at']
+        restore(coordinator, entry, entry_data, now + timedelta(minutes=70))
+        assert [choice['id'] for choice in restored_status['question_options']] == ['after', 'not_tonight']
+
+        # A new absence must not inherit a prior answer prompt.
+        tracker = hass.states.get('device_tracker.car')
+        assert tracker is not None
+        tracker.last_changed = now + timedelta(minutes=75)
+        coordinator._ev_return_status[key] = {'away': True, 'source': 'no_return_evidence'}
+        restore(coordinator, entry, entry_data, now + timedelta(minutes=75))
+        assert 'question_at' not in coordinator._ev_return_status[key]
+        assert coordinator._local_ev_return_questions == {}
     else:
         assert 'question_at' not in status
     assert solve.await_count == (0 if stale == 'disabled' else 1)
