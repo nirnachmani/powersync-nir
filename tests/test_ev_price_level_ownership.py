@@ -1427,6 +1427,48 @@ def test_time_critical_reserved_solar_uses_only_permitted_grid(monkeypatch, dema
         assert plan.windows[0].estimated_power_kw <= 7.36
 
 
+@pytest.mark.parametrize('strategy', ['solar_preferred', 'cost_optimized', 'time_critical'])
+def test_hourly_amber_plan_respects_mid_hour_demand_boundaries(monkeypatch, strategy):
+    local_tz = timezone(timedelta(hours=10))
+    start = datetime(2026, 7, 16, 18, tzinfo=local_tz)
+    monkeypatch.setattr(ev_planner.dt_util, 'now', lambda: start)
+    monkeypatch.setattr(ev_planner.dt_util, 'as_local', lambda value: value.astimezone(local_tz), raising=False)
+    hass = _FakeHass()
+    demand = SimpleNamespace(enabled=True, start_time='18:15', end_time='18:45',
+        _is_in_peak_period=lambda value: value.hour == 18 and 15 <= value.minute < 45)
+    hass.data['power_sync']['entry-1']['demand_charge_coordinator'] = demand
+    planner = ev_planner.ChargingPlanner(hass, _FakeConfigEntry(), grid_capacity_kw=6)
+    plan = asyncio.run(getattr(planner, '_plan_' + strategy)(
+        vehicle_id=VIN, current_soc=20, target_soc=90,
+        target_time=start + timedelta(hours=1), energy_needed_kwh=6,
+        charger_power_kw=6, surplus_forecast=[],
+        price_forecast=[ev_planner.PriceForecast(start.replace(tzinfo=None).isoformat(), 10, 0, 'offpeak')],
+    ))
+    assert [(datetime.fromisoformat(w.start_time).minute, datetime.fromisoformat(w.end_time).minute)
+            for w in plan.windows] == [(0, 15), (45, 0)]
+    assert plan.estimated_grid_kwh == pytest.approx(3)
+    assert not plan.can_meet_target
+
+
+def test_demand_segments_respect_midnight_day_filter_and_override():
+    hass = _FakeHass()
+    demand = SimpleNamespace(enabled=True, start_time='23:30', end_time='01:15',
+        _is_in_peak_period=lambda value: value.weekday() == 3 and (value.hour >= 23 and value.minute >= 30))
+    hass.data['power_sync']['entry-1']['demand_charge_coordinator'] = demand
+    entry = _FakeConfigEntry()
+    planner = ev_planner.ChargingPlanner(hass, entry)
+    start = datetime(2026, 7, 16, 23, 0)
+    end = datetime(2026, 7, 17, 1, 30)
+    segments = planner._demand_window_segments(start, end)
+    assert [(a.strftime('%H:%M'), b.strftime('%H:%M'), blocked) for a, b, blocked in segments] == [
+        ('23:00', '23:30', False), ('23:30', '00:00', True),
+        ('00:00', '01:15', False), ('01:15', '01:30', False),
+    ]
+    from power_sync.const import CONF_DEMAND_ALLOW_GRID_CHARGING
+    entry.options[CONF_DEMAND_ALLOW_GRID_CHARGING] = True
+    assert planner._demand_window_segments(start, end) == [(start, end, False)]
+
+
 def test_solar_preferred_does_not_label_grid_headroom_as_solar(monkeypatch):
     local_tz = timezone(timedelta(hours=10))
     monkeypatch.setattr(ev_planner.dt_util, 'now', lambda: datetime(2026, 7, 16, 18, tzinfo=local_tz))

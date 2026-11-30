@@ -2981,6 +2981,41 @@ class ChargingPlanner:
         except Exception:
             return False
 
+    def _demand_window_segments(self, start: datetime, end: datetime):
+        """Split a local interval at demand boundaries and local midnight.
+
+        Midnight matters because the coordinator's day filter can change there,
+        even when the configured peak itself wraps overnight.
+        """
+        entry_data = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id, {})
+        coordinator = entry_data.get("demand_charge_coordinator")
+        boundaries = {start, end}
+        from ..const import CONF_DEMAND_ALLOW_GRID_CHARGING
+        override = self.config_entry.options.get(
+            CONF_DEMAND_ALLOW_GRID_CHARGING,
+            self.config_entry.data.get(CONF_DEMAND_ALLOW_GRID_CHARGING, False),
+        )
+        if coordinator and coordinator.enabled and not override:
+            day = start.replace(hour=0, minute=0, second=0, microsecond=0)
+            while day < end:
+                if start < day < end:
+                    boundaries.add(day)
+                for value in (getattr(coordinator, "start_time", None),
+                              getattr(coordinator, "end_time", None)):
+                    if not isinstance(value, str):
+                        continue
+                    try:
+                        parts = value.split(":")
+                        boundary = day.replace(hour=int(parts[0]), minute=int(parts[1]))
+                    except (AttributeError, ValueError, IndexError):
+                        continue
+                    if start < boundary < end:
+                        boundaries.add(boundary)
+                day += timedelta(days=1)
+        points = sorted(boundaries)
+        return [(left, right, self._is_grid_charging_blocked_at(left))
+                for left, right in zip(points, points[1:])]
+
     async def _get_battery_power_schedule(self, hours: int = 24) -> Dict[str, float]:
         """Get battery power usage per hour from optimizer schedule.
 
@@ -3697,8 +3732,8 @@ class ChargingPlanner:
                 end_dt, usable_fraction = usable_window
                 hour_key = hour_dt.replace(minute=0, second=0, microsecond=0).isoformat()
 
-                # Skip hours that fall inside a demand window (unless override set)
-                if self._is_grid_charging_blocked_at(hour_dt):
+                segments = self._demand_window_segments(max(hour_dt, now), end_dt)
+                if not any(not blocked for _, _, blocked in segments):
                     row['grid_reason'] = 'demand_window'
                     continue
 
@@ -3731,47 +3766,51 @@ class ChargingPlanner:
                     row['grid_reason'] = 'insufficient_power'
                     continue  # Not enough capacity, try next hour
 
-                row.update(grid_eligible=True, grid_reason='eligible', grid_selected=True)
-                energy_this_hour = min(
-                    available_power * usable_fraction,
-                    remaining_energy - grid_energy,
-                )
-                planned_start = max(hour_dt, now)
-                planned_end = end_dt
-                if energy_this_hour + 1e-9 < available_power * usable_fraction:
-                    planned_end = planned_start + timedelta(
-                        hours=energy_this_hour / available_power
+                for segment_start, segment_end, blocked in segments:
+                    if blocked or grid_energy >= remaining_energy:
+                        continue
+                    segment_hours = (segment_end - segment_start).total_seconds() / 3600
+                    row.update(grid_eligible=True, grid_reason='eligible', grid_selected=True)
+                    energy_this_hour = min(
+                        available_power * segment_hours,
+                        remaining_energy - grid_energy,
                     )
-                display_start, display_end = _forecast_window_display_bounds(
-                    price_data.hour,
-                    planned_end,
-                    start_dt=planned_start,
-                    preserve_offset=(
-                        hour_dt.replace(
-                            minute=0,
-                            second=0,
-                            microsecond=0,
-                        ).isoformat()
-                        in repeated_price_hours
-                    ),
-                )
+                    planned_start = segment_start
+                    planned_end = segment_end
+                    if energy_this_hour + 1e-9 < available_power * segment_hours:
+                        planned_end = planned_start + timedelta(
+                            hours=energy_this_hour / available_power
+                        )
+                    display_start, display_end = _forecast_window_display_bounds(
+                        price_data.hour,
+                        planned_end,
+                        start_dt=planned_start,
+                        preserve_offset=(
+                            hour_dt.replace(
+                                minute=0,
+                                second=0,
+                                microsecond=0,
+                            ).isoformat()
+                            in repeated_price_hours
+                        ),
+                    )
 
-                # Label source based on period type
-                reason = "offpeak_rate" if price_data.period == "offpeak" else "cheap_rate"
+                    # Label source based on period type
+                    reason = "offpeak_rate" if price_data.period == "offpeak" else "cheap_rate"
 
-                windows.append(PlannedChargingWindow(
-                    start_time=display_start,
-                    end_time=display_end,
-                    source=source,
-                    estimated_power_kw=available_power,
-                    estimated_energy_kwh=energy_this_hour,
-                    price_cents_kwh=price_data.import_cents,
-                    reason=reason,
-                ))
+                    windows.append(PlannedChargingWindow(
+                        start_time=display_start,
+                        end_time=display_end,
+                        source=source,
+                        estimated_power_kw=available_power,
+                        estimated_energy_kwh=energy_this_hour,
+                        price_cents_kwh=price_data.import_cents,
+                        reason=reason,
+                    ))
 
-                grid_energy += energy_this_hour
-                total_cost += energy_this_hour * price_data.import_cents
-                total_confidence += 0.9  # Grid is reliable
+                    grid_energy += energy_this_hour
+                    total_cost += energy_this_hour * price_data.import_cents
+                    total_confidence += 0.9  # Grid is reliable
 
         # Sort windows by time
         windows.sort(key=lambda w: w.start_time)
@@ -3941,6 +3980,10 @@ class ChargingPlanner:
                 charging_options.append({
                     "hour": display_start,
                     "hour_dt": hour_dt,
+                    "bounded_start": max(hour_dt, now),
+                    "bounded_end": hour_end,
+                    "forecast_hour": price.hour,
+                    "preserve_offset": (hour_dt.replace(minute=0, second=0, microsecond=0).isoformat() in repeated_price_hours),
                     "end_time": display_end,
                     "identity": option_identity,
                     "diagnostic_index": len(diagnostic_rows) if diagnostic_rows is not None else None,
@@ -3982,7 +4025,7 @@ class ChargingPlanner:
 
             # Skip grid hours that fall inside a demand-charge peak window unless
             # the user has opted into grid charging during demand windows.
-            grid_blocked = self._is_grid_charging_blocked_at(hour_dt)
+            grid_blocked = all(blocked for _, _, blocked in self._demand_window_segments(max(hour_dt, now), hour_end))
             grid_source = f"grid_{price.period}"
             price_allowed = is_smart_schedule_grid_price_allowed(
                 source=grid_source,
@@ -4032,6 +4075,29 @@ class ChargingPlanner:
                     "confidence": 0.95,
                     "usable_fraction": usable_fraction,
                 })
+
+        # Split both sources identically so a grid segment and its competing
+        # solar segment cannot be allocated twice, while solar remains allowed
+        # throughout a demand peak.
+        split_options = []
+        for option in charging_options:
+            for segment_start, segment_end, blocked in self._demand_window_segments(
+                option["bounded_start"], option["bounded_end"]
+            ):
+                if blocked and option["source"].startswith("grid"):
+                    continue
+                segment = option.copy()
+                segment["identity"] = (option["identity"], segment_start, segment_end)
+                segment["hour_dt"] = segment_start
+                segment["bounded_start"] = segment_start
+                segment["bounded_end"] = segment_end
+                segment["usable_fraction"] = (segment_end - segment_start).total_seconds() / 3600
+                segment["hour"], segment["end_time"] = _forecast_window_display_bounds(
+                    option["forecast_hour"], segment_end, start_dt=segment_start,
+                    preserve_offset=option["preserve_offset"],
+                )
+                split_options.append(segment)
+        charging_options = split_options
 
         # Log available options
         if charging_options:
@@ -4372,9 +4438,6 @@ class ChargingPlanner:
                 # Skip grid hours that fall inside a demand window (unless override set).
                 # If this leaves the deadline unmet, the warning/can_meet_target fields
                 # will reflect that — user can opt into demand_allow_grid_charging if needed.
-                if self._is_grid_charging_blocked_at(hour_dt):
-                    row['grid_reason'] = 'demand_window'
-                    continue
                 window_power_kw = self._get_available_ev_power(
                     hour_key, charger_power_kw, {}, solar_surplus_kw=surplus_kw,
                     **power_args,
@@ -4384,53 +4447,61 @@ class ChargingPlanner:
                 row.update(grid_eligible=True, grid_reason='eligible',
                            grid_rank=rank)
 
-            available_kwh = window_power_kw * usable_hours
-            remaining_kwh = energy_needed_kwh - energy_allocated
-            energy_this_hour = min(available_kwh, remaining_kwh)
-            if energy_this_hour <= 0:
-                row['solar_reason' if source == 'solar_surplus' else 'grid_reason'] = 'insufficient_power'
-                continue
+            segments = self._demand_window_segments(bounded_start, bounded_end)
+            for segment_start, segment_end, blocked in reversed(segments):
+                if energy_allocated >= energy_needed_kwh:
+                    break
+                if blocked and source != "solar_surplus":
+                    row['grid_reason'] = 'demand_window'
+                    continue
+                segment_hours = (segment_end - segment_start).total_seconds() / 3600
+                available_kwh = window_power_kw * segment_hours
+                remaining_kwh = energy_needed_kwh - energy_allocated
+                energy_this_hour = min(available_kwh, remaining_kwh)
+                if energy_this_hour <= 0:
+                    row['solar_reason' if source == 'solar_surplus' else 'grid_reason'] = 'insufficient_power'
+                    continue
 
-            row['solar_selected' if source == 'solar_surplus' else 'grid_selected'] = True
+                row['solar_selected' if source == 'solar_surplus' else 'grid_selected'] = True
 
-            if energy_this_hour + 1e-9 < available_kwh:
-                planned_start = bounded_end - timedelta(
-                    hours=energy_this_hour / window_power_kw
+                if energy_this_hour + 1e-9 < available_kwh:
+                    planned_start = segment_end - timedelta(
+                        hours=energy_this_hour / window_power_kw
+                    )
+                    planned_start = max(planned_start, segment_start)
+                else:
+                    planned_start = segment_start
+
+                display_start, display_end = _forecast_window_display_bounds(
+                    price.hour,
+                    segment_end,
+                    start_dt=planned_start,
+                    preserve_offset=(
+                        hour_dt.replace(
+                            minute=0,
+                            second=0,
+                            microsecond=0,
+                        ).isoformat()
+                        in repeated_price_hours
+                    ),
                 )
-                planned_start = max(planned_start, bounded_start)
-            else:
-                planned_start = bounded_start
 
-            display_start, display_end = _forecast_window_display_bounds(
-                price.hour,
-                bounded_end,
-                start_dt=planned_start,
-                preserve_offset=(
-                    hour_dt.replace(
-                        minute=0,
-                        second=0,
-                        microsecond=0,
-                    ).isoformat()
-                    in repeated_price_hours
-                ),
-            )
+                windows.append(PlannedChargingWindow(
+                    start_time=display_start,
+                    end_time=display_end,
+                    source=source,
+                    estimated_power_kw=window_power_kw,
+                    estimated_energy_kwh=energy_this_hour,
+                    price_cents_kwh=cost,
+                    reason="target_deadline",
+                ))
 
-            windows.append(PlannedChargingWindow(
-                start_time=display_start,
-                end_time=display_end,
-                source=source,
-                estimated_power_kw=window_power_kw,
-                estimated_energy_kwh=energy_this_hour,
-                price_cents_kwh=cost,
-                reason="target_deadline",
-            ))
-
-            energy_allocated += energy_this_hour
-            if source == "solar_surplus":
-                solar_energy += energy_this_hour
-            else:
-                grid_energy += energy_this_hour
-            total_cost += energy_this_hour * cost
+                energy_allocated += energy_this_hour
+                if source == "solar_surplus":
+                    solar_energy += energy_this_hour
+                else:
+                    grid_energy += energy_this_hour
+                total_cost += energy_this_hour * cost
 
         # Candidates are traversed backwards from the deadline. Reverse the
         # selected list rather than sorting ISO strings, which misorders the
