@@ -5560,7 +5560,12 @@ class PowerSyncEVPanel extends HTMLElement {
   _canStart(loadpoint) {
     // Manual Start is an explicit takeover. Backend ownership arbitration
     // remains authoritative for all safety and availability checks.
-    return !!loadpoint && loadpoint.connected && !this._savingKey;
+    if (!loadpoint || this._savingKey || (loadpoint.shared_loadpoint && !loadpoint.vehicle_id)) return false;
+    return !!loadpoint.connected || this._genericPlugUnknown(loadpoint);
+  }
+
+  _genericPlugUnknown(loadpoint) {
+    return loadpoint?.loadpoint_id === 'generic_ev' && loadpoint.plug_state_known === false;
   }
 
   _canStop(loadpoint) {
@@ -6130,7 +6135,8 @@ class PowerSyncEVPanel extends HTMLElement {
         ${loadpoints.length === 0 && this._data ? this._noticeHtml('warn', 'No EV loadpoints detected. Configure EV charging in PowerSync options or the mobile app.') : ''}
         ${selected ? this._statusHtml(selected, conflict) : ''}
         ${selected ? this._controlsHtml(loadpoints, selected, canStart, canStop) : ''}
-        ${selected && !selected.connected ? this._noticeHtml('warn', 'EV is disconnected. Start is disabled until the charger reports a connected vehicle.') : ''}
+        ${selected && !selected.connected && !this._genericPlugUnknown(selected) ? this._noticeHtml('warn', 'EV is disconnected. Start is disabled until the charger reports a connected vehicle.') : ''}
+        ${selected && !selected.connected && this._genericPlugUnknown(selected) ? this._noticeHtml('', 'No connector status sensor is configured. PowerSync cannot tell whether the car is plugged in. Start can enable the charger.') : ''}
         ${conflict ? this._noticeHtml('warn', `${this._title(selected.owner_mode)} currently controls this loadpoint. Manual Start will take over.`) : ''}
         ${this._bydVehiclesHtml()}
         ${this._modeSectionsHtml()}
@@ -6156,7 +6162,8 @@ class PowerSyncEVPanel extends HTMLElement {
 
   _statusHtml(loadpoint, conflict) {
     const stateClass = loadpoint.actual_charging ? 'on' : (conflict || loadpoint.blocking_reason ? 'warn' : '');
-    const stateText = loadpoint.actual_charging ? 'Charging' : (loadpoint.connected ? 'Connected' : 'Disconnected');
+    const stateText = loadpoint.actual_charging ? 'Charging'
+      : (loadpoint.connected ? 'Connected' : (this._genericPlugUnknown(loadpoint) ? 'Charger off' : 'Disconnected'));
     const countdown = this._countdown(loadpoint.expires_at);
     const owner = this._title(loadpoint.owner_mode || loadpoint.owner || 'idle');
     const source = this._sourceLabel(loadpoint);

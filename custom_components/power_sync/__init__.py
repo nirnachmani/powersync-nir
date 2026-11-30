@@ -20347,6 +20347,16 @@ class EVLoadpointStatusView(HomeAssistantView):
                 self._hass, self._config_entry, payload,
                 vehicle_configs=vehicle_configs,
             )
+            switch_entity = str(opts.get(CONF_GENERIC_CHARGER_SWITCH_ENTITY) or "").strip()
+            if (opts.get(CONF_GENERIC_CHARGER_ENABLED)
+                    and not opts.get(CONF_GENERIC_CHARGER_STATUS_ENTITY)
+                    and switch_entity.startswith("switch.") and switch_entity != "switch."):
+                switch = self._hass.states.get(switch_entity)
+                if switch is not None and switch.state == "off":
+                    for row in payload["loadpoints"]:
+                        if (row.get("loadpoint_id") == "generic_ev" and row.get("charger_type") == "generic"
+                                and (not row.get("shared_loadpoint") or row.get("vehicle_id"))):
+                            row["plug_state_known"] = False
             add_start_refusals_to_status(self._hass, self._config_entry, payload)
             return web.json_response(payload)
 

@@ -478,6 +478,8 @@ def _merge_duplicate_generic_observations(
         target = dict(merged[generic_index])
         _merge_observation_status(target, observation)
         target["charger_type"] = "generic"
+        if observation.get("include_idle"):
+            target["include_idle"] = True
         for field in (
             "vehicle_id",
             "charger_id",

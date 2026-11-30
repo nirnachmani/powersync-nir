@@ -272,6 +272,34 @@ def test_ev_surplus_views_credit_only_nearby_measured_draw(monkeypatch, measurem
             assert payload["ev_power_kw"] == 7.0  # Preserve the legacy display field.
 
 
+@pytest.mark.parametrize("selector, connector_sensor, switch_state, flag", [
+    ("a", "", "off", False), ("b", "", "off", False), ("unknown", "", "off", None),
+    ("a", "sensor.connector_status", "off", None), ("a", "", "unavailable", None),
+])
+def test_shared_generic_status_marks_configured_switch_without_plug_sensor(monkeypatch, selector, connector_sensor, switch_state, flag):
+    ps = _power_sync_module()
+    entry = _Entry()
+    entry.options = {
+        "generic_charger_enabled": True, "generic_charger_switch_entity": "switch.charger",
+        "generic_charger_status_entity": connector_sensor,
+        "shared_loadpoint_connected_vehicle_entity": "input_select.connected_ev",
+        "shared_loadpoint_profile_a_name": "A", "shared_loadpoint_profile_a_state": "a",
+        "shared_loadpoint_profile_b_name": "B", "shared_loadpoint_profile_b_state": "b",
+    }
+    hass = _Hass([_State("switch.charger", switch_state), _State("input_select.connected_ev", selector),
+                  _State("sensor.connector_status", "unplugged")], config_entries=[entry])
+    monkeypatch.setattr(ps, "_configured_sigenergy_charger_state", lambda *_: None)
+    monkeypatch.setattr(ps.web, "json_response", lambda body, **kwargs: body)
+    observations = []
+    payload = asyncio.run(ps.EVLoadpointStatusView(hass, entry)._async_build_response(None, observed_vehicle_sink=observations))
+    assert payload["success"] is True, payload
+    assert any(item["loadpoint_id"] == "generic_ev" for item in payload["loadpoints"]), observations
+    row = next(item for item in payload["loadpoints"] if item["loadpoint_id"] == "generic_ev")
+    assert row["connected"] is False
+    assert row.get("plug_state_known") is flag
+    assert row["vehicle_id"] == ({"a": "shared_ev_profile_a", "b": "shared_ev_profile_b"}.get(selector))
+
+
 def _fake_site_snapshot(hass) -> dict:
     """Mirror ``EVLoadpointStatusView._site_snapshot`` for the stub views.
 

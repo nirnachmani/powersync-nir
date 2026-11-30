@@ -26,11 +26,12 @@ panel._runCommand = async (key, path, payload) => { calls.push({key, path, paylo
 (async () => {
   panel._syncSelectedLoadpoint();
   const options = panel._loadpoints().map(lp => ({id: lp.vehicle_id, name: panel._loadpointLabel(lp)}));
+  const canStart = panel._canStart(panel._selectedLoadpoint());
   await panel._startPolicy();
   await panel._stopLoadpoint();
   await panel._boostLoadpoint();
   const valueSettings = panel._data.vehicleConfigs ? panel._evValueSettings() : undefined;
-  console.log(JSON.stringify({options, calls, valueSettings}));
+  console.log(JSON.stringify({options, calls, valueSettings, canStart}));
 })().catch(error => { console.error(error); process.exit(1); });
 """
     result = subprocess.run(
@@ -61,7 +62,21 @@ def test_unknown_selector_has_no_dashboard_vehicle_commands():
                         "vehicle_name": None, "shared_loadpoint": True,
                         "connected": True, "current_power_kw": 3.2}],
     }})
-    assert result == {"options": [], "calls": []}
+    assert result == {"options": [], "calls": [], "canStart": False}
+
+
+def test_statusless_generic_start_uses_selected_profile_without_claiming_connection():
+    row = {"loadpoint_id": "generic_ev", "vehicle_id": "shared_ev_profile_a",
+           "vehicle_name": "Car A", "shared_loadpoint": True, "connected": False}
+    payload = {"status": {"shared_loadpoint_active": True, "selected_vehicle_id": "shared_ev_profile_a",
+                          "loadpoints": [row]}}
+    assert _exercise(payload)["canStart"] is False
+    row["plug_state_known"] = False
+    result = _exercise(payload)
+    assert result["canStart"] is True
+    assert result["calls"][0]["path"] == "power_sync/ev/vehicles/shared_ev_profile_a/command"
+    row["loadpoint_id"] = "sigenergy_charger"
+    assert _exercise(payload)["canStart"] is False
 
 
 def test_unbound_dashboard_keeps_existing_physical_command_id():
