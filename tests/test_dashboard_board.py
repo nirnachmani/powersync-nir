@@ -769,6 +769,38 @@ def test_settings_editor_patch_preserves_other_values_and_encodes_one_percent():
     assert out["grid"]["patch"] == {"max_grid_export_w": None, "allow_grid_charge": False}
 
 
+def test_ev_panel_restores_unsaved_logical_profile_edit_on_rerender():
+    out = _run(
+        "const fs = require('node:fs'); const vm = require('node:vm');" + BROWSER_STUBS
+        + "vm.createContext(context);"
+        + f"vm.runInContext(fs.readFileSync({json.dumps(str(STRATEGY_PATH))}, 'utf8'), context);"
+        + r"""
+  const Panel = vm.runInContext('PowerSyncEVPanel', context), panel = new Panel();
+  const a = 'shared_ev_profile_a', b = 'shared_ev_profile_b';
+  panel.getBoundingClientRect = () => ({width: 720});
+  const input = (id, value) => ({ dataset: { targetInput: id }, value, validity: {},
+    addEventListener(name, callback) { this[name] = callback; }, closest() { return null; },
+    focus() { this.focused = true; } });
+  panel._data = {autoStatus: {settings: {[a]: {target_soc: 80}, [b]: {target_soc: 65}}}};
+  const first = input(a, '80');
+  panel.shadowRoot.querySelectorAll = () => [first];
+  panel._attachEvents = panel._syncDelayTimerTick = () => {};
+  panel._render();
+  first.value = '91';
+  first.input?.();
+  panel.shadowRoot.activeElement = first;
+  panel._data = {autoStatus: {settings: {[a]: {target_soc: 82}, [b]: {target_soc: 65}}}};
+  const nextA = input(a, '82'), nextB = input(b, '65');
+  panel.shadowRoot.querySelectorAll = () => [nextA, nextB];
+  panel._render();
+  const draft = panel._settingDrafts?.get(nextA._evFieldKey);
+  console.log(JSON.stringify({a: nextA.value, b: nextB.value, focused: nextA.focused ?? false,
+     opened: draft?.opened?.target_soc ?? null}));
+"""
+    )
+    assert out == {"a": "91", "b": "65", "focused": True, "opened": 80}
+
+
 def test_solar_editor_accepts_fractional_tariffs_and_only_saves_edits():
     out = _run_board(r"""
   const dialog = new T.PsSettingsDialog();

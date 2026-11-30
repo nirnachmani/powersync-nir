@@ -5227,6 +5227,7 @@ class PowerSyncEVPanel extends HTMLElement {
     this._durationMinutes = 60;
     this._policy = 'solar_only';
     this._modesExpanded = true;
+    this._settingDrafts = new Map();
   }
 
   setConfig(config) {
@@ -5537,6 +5538,8 @@ class PowerSyncEVPanel extends HTMLElement {
     const canStart = this._canStart(selected);
     const canStop = this._canStop(selected);
 
+    const active = this.shadowRoot.activeElement;
+    const focus = active?._evFieldKey ? { key: active._evFieldKey, start: active.selectionStart, end: active.selectionEnd } : null;
     this.shadowRoot.innerHTML = `
       <style>
         ha-card {
@@ -6087,6 +6090,7 @@ class PowerSyncEVPanel extends HTMLElement {
       </ha-card>
     `;
 
+    this._bindSettingDrafts(focus);
     this._attachEvents();
     this._syncDelayTimerTick();
   }
@@ -6564,6 +6568,63 @@ class PowerSyncEVPanel extends HTMLElement {
         <div class="smart-list">${rows}</div>
       </div>
     `;
+  }
+
+  _modeSettings(kind) {
+    return this._data?.[{ solar: 'solarConfig', price: 'priceSettings', scheduled: 'scheduledSettings' }[kind]];
+  }
+
+  _smartSettings(id) {
+    return (this._data?.autoSettings ?? this._data?.autoStatus?.settings)?.[id];
+  }
+
+  _fieldContext(input) {
+    const d = input.dataset;
+    if (d.setting) {
+      const [scope, field] = d.setting.split(':');
+      return { scope, field, opened: this._modeSettings(scope) };
+    }
+    if (d.targetInput || d.departureTime) {
+      const id = d.targetInput || d.departureTime;
+      return { scope: `smart:${id}`, field: d.targetInput ? 'target_soc' : `day:${d.departureDay}`, opened: this._smartSettings(id) };
+    }
+    if (d.capacityInput) {
+      return { scope: `capacity:${d.capacityInput}`, field: 'battery_capacity_kwh',
+        opened: this._data?.vehicleConfigs?.find(record => record.vehicle_id === d.capacityInput) };
+    }
+    return null;
+  }
+
+  _bindSettingDrafts(focus) {
+    const selector = '[data-setting], [data-target-input], [data-departure-time], [data-capacity-input]';
+    for (const input of this.shadowRoot.querySelectorAll(selector)) {
+      const context = this._fieldContext(input);
+      if (!context) continue;
+      const key = JSON.stringify([context.scope, context.field]);
+      input._evFieldKey = key;
+      const read = () => input.type === 'checkbox' ? input.checked : input.value;
+      const initial = read();
+      const draft = this._settingDrafts.get(key);
+      if (draft) {
+        if (input.type === 'checkbox') input.checked = draft.value;
+        else input.value = draft.value;
+        const details = input.closest('details');
+        if (details) details.open = true;
+      }
+      const record = () => {
+        const before = this._settingDrafts.get(key);
+        const value = read();
+        const invalid = Boolean(input.validity?.badInput);
+        if (value === initial && !invalid) this._settingDrafts.delete(key);
+        else this._settingDrafts.set(key, { ...context, opened: before?.opened ?? context.opened, value, invalid });
+      };
+      input.addEventListener('input', record);
+      input.addEventListener('change', record);
+      if (focus?.key === key) {
+        input.focus({ preventScroll: true });
+        if (focus.start != null) input.setSelectionRange?.(focus.start, focus.end);
+      }
+    }
   }
 
   _attachEvents() {
