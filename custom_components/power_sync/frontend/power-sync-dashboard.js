@@ -315,6 +315,13 @@ details.res .kv { margin-top: 10px; font-size: 13px; }
 .switch[aria-checked="true"]::after { transform: translateX(18px); }
 .switch:disabled { opacity: .45; cursor: not-allowed; }
 .switch-list { display: flex; flex-direction: column; gap: 12px; }
+.opt-section { display: grid; gap: 10px; padding-top: 14px; border-top: 1px solid var(--border-subtle); }
+.opt-section h3 { margin: 0; font-size: 14px; }
+.opt-goals { display: grid; gap: 8px; }
+.opt-goal { display: grid; gap: 4px; width: 100%; padding: 10px 12px; text-align: left; border: 1px solid var(--border); border-radius: var(--r); background: var(--bg-2); color: var(--fg); cursor: pointer; }
+.opt-goal[aria-pressed="true"] { border-color: var(--green); background: var(--tint-green); }
+.opt-goal:disabled { opacity: .55; cursor: not-allowed; }
+.opt-goal small, .opt-note { color: var(--fg-2); }
 
 
 /* The native dialog stays inside the board shadow root and shares its tokens. */
@@ -1499,7 +1506,7 @@ class PsSettingsDialog extends HTMLElement {
     const editor = PS_SETTING_EDITORS[row.editor];
     this._editor = { ...editor, path: editor.path + (editor.entityScoped ? `?entity_id=${encodeURIComponent(row.entity)}` : '') };
     this._opener = opener;
-    this._owner = opener.closest('ps-settings-card') || opener.getRootNode().host;
+    this._owner = opener.closest('ps-settings-card, ps-optimizer-card') || opener.getRootNode().host;
     this.innerHTML = `<dialog class="settings-dialog" aria-labelledby="settings-title"><header><h2 id="settings-title">${psEsc(row.label)}</h2><button type="button" class="btn quiet" data-close aria-label="Close settings">×</button></header><p class="hint">${psEsc(row.help || '')}</p><div data-body role="status">Loading settings…</div><p class="settings-error" role="alert" hidden></p><footer><button type="button" class="btn quiet" data-close>Cancel</button><button type="submit" form="ps-settings-form" class="btn primary" data-save disabled>Save changes</button></footer></dialog>`;
     const dialog = this.querySelector('dialog');
     this._dialog = dialog;
@@ -1668,38 +1675,45 @@ class PsSettingsCard extends PsCardBase {
       this.innerHTML = '<p class="empty">None of these settings are available right now.</p>';
       return;
     }
-    const html = rows.map(r => {
-      const i = this._config.rows.indexOf(r);
-      const s = psState(hass, r.entity);
-      const unavailable = s.state === 'unavailable';
-      const help = r.help ? `<small>${psEsc(r.help)}</small>` : '';
-      const label = psEsc(r.label || psFriendly(hass, r.entity));
-      const labelHtml = r.editor && PS_SETTING_EDITORS[r.editor]
-        ? `<button type="button" class="lab settings-open" id="set-${this._settingsId}-${i}" data-editor="${i}" aria-haspopup="dialog">${label}<span class="settings-chevron" aria-hidden="true">›</span>${help}</button>`
-        : `<span class="lab" id="set-${this._settingsId}-${i}">${label}${help}</span>`;
-      if (r.kind === 'switch') {
-        return `<div class="row2">${labelHtml}<button type="button" class="switch" role="switch" aria-checked="${s.state === 'on'}" aria-labelledby="set-${this._settingsId}-${i}" data-i="${i}" ${unavailable ? 'disabled' : ''}></button></div>`;
-      }
-      if (r.kind === 'select') {
-        const options = Array.isArray(s.attributes?.options) ? s.attributes.options : [];
-        const text = o => psEsc(r.labels?.[o] || o);
-        if (options.length && options.length <= 3) {
-          return `<div class="field"><span class="lab" id="set-${this._settingsId}-${i}">${label}</span><div class="seg" style="--n:${options.length}" role="group" aria-labelledby="set-${this._settingsId}-${i}">${options.map(o => `<button type="button" data-i="${i}" data-opt="${psEsc(o)}" aria-pressed="${o === s.state}" ${unavailable ? 'disabled' : ''}>${text(o)}</button>`).join('')}</div></div>`;
-        }
-        return `<div class="row2"><span class="lab" id="set-${this._settingsId}-${i}">${label}${help}</span><select class="pick" data-i="${i}" aria-labelledby="set-${this._settingsId}-${i}" ${unavailable ? 'disabled' : ''}>${options.map(o => `<option value="${psEsc(o)}" ${o === s.state ? 'selected' : ''}>${text(o)}</option>`).join('')}</select></div>`;
-      }
-      if (r.kind === 'number') {
-        const v = Number(s.state);
-        const min = Number(s.attributes?.min ?? 0), max = Number(s.attributes?.max ?? 100);
-        const unit = r.unit ?? s.attributes?.unit_of_measurement ?? '';
-        const shown = !Number.isFinite(v) ? '—' : (v === 0 && r.zeroLabel) ? r.zeroLabel : `${+v.toFixed(2)}${unit === '%' ? '%' : unit ? ` ${unit}` : ''}`;
-        return `<div class="row2"><span class="lab" id="set-${this._settingsId}-${i}">${label}${help}</span><div class="stepper" role="group" aria-labelledby="set-${this._settingsId}-${i}"><button type="button" data-i="${i}" data-d="-1" aria-label="Lower ${label}" ${unavailable || v <= min ? 'disabled' : ''}>−</button><output class="num">${psEsc(shown)}</output><button type="button" data-i="${i}" data-d="1" aria-label="Raise ${label}" ${unavailable || v >= max ? 'disabled' : ''}>+</button></div></div>`;
-      }
-      return '';
-    }).join('');
+    const html = this._rowsHtml(rows);
     const list = this.querySelector('.switch-list');
     if (list) list.innerHTML = html;
     else this.innerHTML = `<div class="switch-list">${html}</div>`;
+  }
+
+  _rowsHtml(rows) { return rows.map(row => this._rowHtml(row)).join(''); }
+
+  _rowHtml(r, note = '') {
+    const hass = this._hass;
+    const i = this._config.rows.indexOf(r);
+    const s = psState(hass, r.entity);
+    if (!s) return '';
+    const unavailable = s.state === 'unavailable';
+    const help = `${r.help ? `<small>${psEsc(r.help)}</small>` : ''}${note ? `<small class="opt-note">${psEsc(note)}</small>` : ''}`;
+    const label = psEsc(r.label || psFriendly(hass, r.entity));
+    const labelHtml = r.editor && PS_SETTING_EDITORS[r.editor]
+      ? `<button type="button" class="lab settings-open" id="set-${this._settingsId}-${i}" data-editor="${i}" aria-haspopup="dialog">${label}<span class="settings-chevron" aria-hidden="true">›</span>${help}</button>`
+      : `<span class="lab" id="set-${this._settingsId}-${i}">${label}${help}</span>`;
+    if (r.kind === 'link') return `<div class="row2">${labelHtml}</div>`;
+    if (r.kind === 'switch') {
+      return `<div class="row2">${labelHtml}<button type="button" class="switch" role="switch" aria-checked="${s.state === 'on'}" aria-labelledby="set-${this._settingsId}-${i}" data-i="${i}" ${unavailable ? 'disabled' : ''}></button></div>`;
+    }
+    if (r.kind === 'select') {
+      const options = Array.isArray(s.attributes?.options) ? s.attributes.options : [];
+      const text = o => psEsc(r.labels?.[o] || o);
+      if (options.length && options.length <= 3) {
+        return `<div class="field"><span class="lab" id="set-${this._settingsId}-${i}">${label}</span><div class="seg" style="--n:${options.length}" role="group" aria-labelledby="set-${this._settingsId}-${i}">${options.map(o => `<button type="button" data-i="${i}" data-opt="${psEsc(o)}" aria-pressed="${o === s.state}" ${unavailable ? 'disabled' : ''}>${text(o)}</button>`).join('')}</div></div>`;
+      }
+      return `<div class="row2"><span class="lab" id="set-${this._settingsId}-${i}">${label}${help}</span><select class="pick" data-i="${i}" aria-labelledby="set-${this._settingsId}-${i}">${options.map(o => `<option value="${psEsc(o)}" ${o === s.state ? 'selected' : ''}>${text(o)}</option>`).join('')}</select></div>`;
+    }
+    if (r.kind === 'number') {
+      const v = Number(s.state);
+      const min = Number(s.attributes?.min ?? 0), max = Number(s.attributes?.max ?? 100);
+      const unit = r.unit ?? s.attributes?.unit_of_measurement ?? '';
+      const shown = !Number.isFinite(v) ? '—' : (v === 0 && r.zeroLabel) ? r.zeroLabel : `${+v.toFixed(2)}${unit === '%' ? '%' : unit ? ` ${unit}` : ''}`;
+      return `<div class="row2"><span class="lab" id="set-${this._settingsId}-${i}">${label}${help}</span><div class="stepper" role="group" aria-labelledby="set-${this._settingsId}-${i}"><button type="button" data-i="${i}" data-d="-1" aria-label="Lower ${label}" ${unavailable || v <= min ? 'disabled' : ''}>−</button><output class="num">${psEsc(shown)}</output><button type="button" data-i="${i}" data-d="1" aria-label="Raise ${label}" ${unavailable || v >= max ? 'disabled' : ''}>+</button></div></div>`;
+    }
+    return '';
   }
 
   _onClick(e) {
@@ -1735,6 +1749,115 @@ class PsSettingsCard extends PsCardBase {
     if (!sel) return;
     const r = this._config.rows[Number(sel.dataset.i)];
     if (r) this._call('select', 'select_option', { entity_id: r.entity, option: sel.value });
+  }
+}
+
+const PS_OPT_GOALS = [
+  { id: 'standard', title: 'Standard', help: 'Charges and exports when prices make it worthwhile, keeping charge for later.' },
+  { id: 'profit', entity: 'profitMax', title: 'Profit Max', help: 'Exports when it earns more than it costs.' },
+  { id: 'neutral', entity: 'costNeutral', title: 'Cost Neutral', help: 'Limits discretionary battery exports to what is needed to cover today’s costs.' },
+];
+const PS_PROFIT_MAX_REASONS = {
+  export_limit_not_configured: 'Solar export stays off until a maximum grid export is set in Smart Optimization settings.',
+  zero_export_site: 'Your maximum grid export is 0 kW, so solar can’t be exported.',
+  battery_limits_unknown: 'Check battery capacity and charge power in Smart Optimization settings.',
+};
+const PS_COST_NEUTRAL_REASONS = {
+  pending_solve: 'Waiting for the next plan.',
+  covered: 'Planned battery exports cover the rest of today’s costs.',
+  already_covered_by_measured_or_natural_export: 'Today’s costs are already covered without planned battery export.',
+  no_eligible_export_slots_before_midnight: 'No eligible export windows are left today.',
+  site_or_network_export_limit: 'The site export limit leaves no room for battery export.',
+  battery_or_reserve_limit: 'The battery reserve limits export.',
+  insufficient_eligible_capacity: 'Not enough spare battery to cover all of today’s costs.',
+};
+
+function psSwitchOn(hass, entity) {
+  const state = psState(hass, entity)?.state;
+  return state === 'on' ? true : state === 'off' ? false : null;
+}
+
+function psOptimizerGoal(hass, en, data) {
+  const neutral = psSwitchOn(hass, en.costNeutral), profit = psSwitchOn(hass, en.profitMax);
+  if (neutral === true) return PS_OPT_GOALS[2];
+  if (profit === true) return PS_OPT_GOALS[1];
+  if (neutral === null && (data?.cost_neutral_enabled ?? data?.config?.cost_neutral_enabled)) return PS_OPT_GOALS[2];
+  if (profit === null && (data?.profit_max_mode ?? data?.profit_max_enabled ?? data?.config?.profit_max_enabled)) return PS_OPT_GOALS[1];
+  return PS_OPT_GOALS[0];
+}
+
+// The existing switches arbitrate the actual battery goal. This card changes
+// presentation and orders UI requests, not optimizer or update authority.
+class PsOptimizerCard extends PsSettingsCard {
+  _signature() {
+    return [super._signature(), ...['profitMax', 'costNeutral'].map(key =>
+      psState(this._hass, this.ents[key])?.state), Math.floor(Date.now() / PS_API_TTL_MS)].join('|');
+  }
+
+  _render() {
+    const hass = this._hass, en = this.ents;
+    const data = this._api('power_sync/optimization');
+    const enabled = psSwitchOn(hass, en.enabled) ?? data?.enabled;
+    const monitoring = psSwitchOn(hass, en.monitoring) ?? data?.monitoring_mode;
+    const active = psOptimizerGoal(hass, en, data);
+    const status = enabled == null ? 'Checking optimiser status…'
+      : !enabled ? 'Smart Optimization is off. The battery follows its own settings.'
+      : monitoring ? 'Monitoring only. Smart Optimization plans but sends no battery commands.'
+      : data?.optimizer_available === false ? 'The optimiser is unavailable.'
+      : `Smart Optimization is on. Battery goal: ${active.title}.${data?.optimization_status === 'stale' ? ' The plan is out of date.' : ''}`;
+    const rows = group => (this._config.rows || []).filter(r => r.group === group && psState(hass, r.entity));
+    const main = this._rowsHtml(rows('main'));
+    const goals = this._goalHtml(active, data, enabled);
+    const goalRows = rows('goal').map(row => {
+      const soc = data?.config?.charge_by_time_target_soc;
+      const time = data?.config?.charge_by_time_target_time;
+      return this._rowHtml(row, row.entity === en.chargeByTime && Number.isFinite(soc) && time
+        ? `Target: ${Math.round(soc)}% by ${time}.` : '');
+    }).join('');
+    const tuning = this._rowsHtml(rows('tuning'));
+    const goalId = `opt-${this._settingsId}-goal`;
+    this.innerHTML = `<p role="status">${psEsc(status)}</p>`
+      + (main ? `<div class="switch-list">${main}</div>` : '')
+      + (goals || goalRows ? `<section class="opt-section" aria-labelledby="${goalId}"><h3 id="${goalId}">Battery goal</h3>${enabled === false ? '<p class="hint">Saved now, used when Smart Optimization is on.</p>' : ''}${goals}<div class="switch-list">${goalRows}</div></section>` : '')
+      + (tuning ? `<section class="opt-section"><h3>Fine tuning</h3><div class="switch-list">${tuning}</div></section>` : '');
+  }
+
+  _goalHtml(active, data, enabled) {
+    const en = this.ents, hass = this._hass;
+    const options = PS_OPT_GOALS.filter(goal => !goal.entity || psState(hass, en[goal.entity]));
+    if (options.length === 1) return '';
+    const canChange = goal => psSwitchOn(hass, en[goal.entity]) !== null;
+    const reason = goal => goal !== active ? null : goal.id === 'profit'
+      ? PS_PROFIT_MAX_REASONS[data?.profit_max_solar_export?.capability?.reason]
+      : goal.id === 'neutral' && enabled ? PS_COST_NEUTRAL_REASONS[data?.cost_neutral?.reason] : null;
+    const buttons = options.map(goal => {
+      const available = goal.entity ? canChange(goal) : options.some(canChange);
+      const detail = reason(goal);
+      return `<button type="button" class="opt-goal" aria-pressed="${goal === active}" data-goal="${goal.id}"${available ? '' : ' disabled'}>`
+        + `<strong>${psEsc(goal.title)}</strong><small>${psEsc(goal.help)}</small>`
+        + (detail ? `<small>${psEsc(detail)}</small>` : '')
+        + (available ? '' : '<small>Unavailable right now.</small>') + '</button>';
+    }).join('');
+    return `<div class="opt-goals" role="group" aria-labelledby="opt-${this._settingsId}-goal">${buttons}</div>`;
+  }
+
+  _onClick(event) {
+    if (event.target.closest('ps-settings-dialog')) return;
+    const button = event.target.closest('button[data-goal]');
+    if (!button) return super._onClick(event);
+    const goal = PS_OPT_GOALS.find(option => option.id === button.dataset.goal);
+    if (!goal || button.disabled) return;
+    const en = this.ents;
+    // Standard may be clicked before a previous turn_on appears in HA state.
+    // Wait for that service, then send off to both available goal switches.
+    this._goalChange = (this._goalChange || Promise.resolve()).then(async () => {
+      const apply = (service, entity) => psSwitchOn(this._hass, entity) === null
+        ? Promise.resolve(false) : this._call('homeassistant', service, { entity_id: entity });
+      if (goal.entity) await apply('turn_on', en[goal.entity]);
+      else for (const entity of [en.profitMax, en.costNeutral]) await apply('turn_off', entity);
+      this._invalidate();
+    });
+    return this._goalChange;
   }
 }
 
@@ -3298,6 +3421,7 @@ const PS_ELEMENTS = {
   'power-sync-board': PowerSyncBoard,
   'ps-kv-card': PsKvCard,
   'ps-settings-card': PsSettingsCard,
+  'ps-optimizer-card': PsOptimizerCard,
   'ps-settings-dialog': PsSettingsDialog,
   'ps-missing-cards': PsMissingCards,
   'ps-now-card': PsNowCard,

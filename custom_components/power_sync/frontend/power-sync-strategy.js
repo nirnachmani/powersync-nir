@@ -9102,21 +9102,24 @@ function _boardCards(ctx) {
   add({ key: 'ev', title: 'Car charging', card: _evPanel(se('current_export_price')), ownHeader: true });
 
   if (hasOptimizer) {
+    const entities = {
+      enabled: reg('switch', 'optimization_enabled'), monitoring: reg('switch', 'monitoring_mode'),
+      profitMax: reg('switch', 'profit_max_mode'), costNeutral: reg('switch', 'cost_neutral'),
+      chargeByTime: reg('switch', 'charge_by_time'),
+    };
     add({
-      key: 'optset', title: 'Optimizer settings', native: 'ps-settings-card',
-      config: { rows: [
-        { kind: 'switch', entity: reg('switch', 'optimization_enabled'), label: 'Smart Optimization', editor: 'optimizer', help: 'Plans the battery around prices and forecasts' },
-        { kind: 'switch', entity: reg('switch', 'monitoring_mode'), label: 'Monitoring mode', help: 'Plans and reports only, without sending commands' },
-        { kind: 'switch', entity: reg('switch', 'optimization_auto_apply_reserve'), label: 'Apply recommended reserve', editor: 'reserve', help: 'Sets the export floor from the forecast' },
-        { kind: 'switch', entity: reg('switch', 'cost_neutral'), label: 'Cost neutral', editor: 'cost_neutral', help: 'Aims to cover the daily bill with exports' },
-        { kind: 'switch', entity: reg('switch', 'profit_max_mode'), label: 'Profit max', help: 'Exports whenever it earns more than it costs' },
-        { kind: 'switch', entity: reg('switch', 'charge_by_time'), label: 'Charge by time', editor: 'charge_by_time', help: 'Reaches a target charge by a set time' },
-        { kind: 'switch', entity: reg('switch', 'optimization_disable_idle'), label: 'Disable idle', help: 'Uses the battery instead of holding it' },
-        { kind: 'switch', entity: reg('switch', 'optimization_spread_export'), label: 'Spread export', help: 'Exports across more intervals at lower power' },
-        { kind: 'switch', entity: reg('switch', 'optimization_spread_import'), label: 'Spread import', help: 'Charges across more intervals at lower power' },
-        { kind: 'switch', entity: reg('switch', 'amber_forecast_confidence'), label: 'Amber forecast confidence', help: 'Plans around Amber price uncertainty' },
-        { kind: 'switch', entity: reg('switch', 'away_mode'), label: 'Away mode', help: 'Plans for a lower home load while you are away' },
-        { kind: 'switch', entity: reg('switch', 'auto_update'), label: 'Auto update', editor: 'auto_update', help: 'Installs PowerSync updates automatically' },
+      key: 'optset', title: 'Optimiser settings', native: 'ps-optimizer-card',
+      config: { entities, rows: [
+        { group: 'main', kind: 'switch', entity: entities.enabled, label: 'Smart Optimization', editor: 'optimizer', help: 'Plans the battery around prices and forecasts' },
+        { group: 'main', kind: 'switch', entity: entities.monitoring, label: 'Monitoring only', help: 'Plans without sending battery commands' },
+        { group: 'goal', kind: 'link', entity: entities.costNeutral, label: 'Daily supply charge', editor: 'cost_neutral', help: 'Counted in the Cost Neutral target' },
+        { group: 'goal', kind: 'switch', entity: entities.chargeByTime, label: 'Charge by time', editor: 'charge_by_time', help: 'Reaches a target charge by a set time, whatever the goal' },
+        { group: 'tuning', kind: 'switch', entity: reg('switch', 'optimization_auto_apply_reserve'), label: 'Apply recommended reserve', editor: 'reserve', help: 'Sets the export floor from the forecast' },
+        { group: 'tuning', kind: 'switch', entity: reg('switch', 'optimization_disable_idle'), label: 'Disable idle', help: 'Uses the battery instead of holding it' },
+        { group: 'tuning', kind: 'switch', entity: reg('switch', 'optimization_spread_export'), label: 'Spread export', help: 'Exports across more intervals at lower power' },
+        { group: 'tuning', kind: 'switch', entity: reg('switch', 'optimization_spread_import'), label: 'Spread import', help: 'Charges across more intervals at lower power' },
+        { group: 'tuning', kind: 'switch', entity: reg('switch', 'amber_forecast_confidence'), label: 'Amber forecast confidence', help: 'Plans around Amber price uncertainty' },
+        { group: 'tuning', kind: 'switch', entity: reg('switch', 'away_mode'), label: 'Away mode', help: 'Plans for a lower home load while you are away' },
       ].filter(r => r.entity) },
     });
   }

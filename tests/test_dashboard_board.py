@@ -88,6 +88,7 @@ def _strategy_script(board_missing: bool) -> str:
     'select.power_sync_force_charge_duration': s('30', { options: ['15', '30', '60'] }),
     'switch.power_sync_monitoring_mode': s('on'),
     'switch.power_sync_optimization_enabled': s('on'),
+    'switch.power_sync_auto_update': s('off'),
   };
   const hass = {
     states,
@@ -113,6 +114,7 @@ def _strategy_script(board_missing: bool) -> str:
       natives: [...new Set(cards.map(c => c.native).filter(Boolean))],
       missingRender: cards.filter(c => !c.native && !c.card).map(c => c.key),
       optRows: (cards.find(c => c.key === 'optset')?.config.rows || []).map(r => r.entity),
+      optCard: cards.find(c => c.key === 'optset')?.native,
       evCard: cards.find(c => c.key === 'ev')?.card || null,
       controls: cards.find(c => c.key === 'controls')?.config.entities || null,
       tariffMeta: cards.find(c => c.key === 'tariff')?.meta || null,
@@ -138,6 +140,8 @@ def test_generate_hands_every_card_to_the_board():
         assert f"'{tag}':" in board_source, tag
     assert "switch.power_sync_monitoring_mode" in out["optRows"]
     assert "switch.power_sync_optimization_enabled" in out["optRows"]
+    assert "switch.power_sync_auto_update" not in out["optRows"]
+    assert out["optCard"] == "ps-optimizer-card"
     assert out["evCard"] == {
         "type": "custom:power-sync-ev-panel",
         "exportPriceEntity": "sensor.power_sync_current_export_price",
@@ -820,6 +824,71 @@ def test_optimizer_car_fields_hide_only_when_both_inventories_are_known_empty():
             "fields": ["allow_grid_charge", "ev_integration", "use_historical_ev_data"],
             "hidden": False, "patch": {"allow_grid_charge": True}, "calls": calls,
         }
+
+
+def test_optimizer_card_uses_live_goals_and_serializes_standard_behind_pending_goal():
+    out = _run_board(r"""
+  (async () => {
+    const Card = context.customElements.get('ps-optimizer-card');
+    if (!Card) { console.log(JSON.stringify({active: false})); return; }
+    const card = new Card(), en = {enabled: 'switch.enable', monitoring: 'switch.monitor',
+      profitMax: 'switch.profit', costNeutral: 'switch.neutral', chargeByTime: 'switch.deadline'};
+    const states = Object.fromEntries(Object.values(en).map(id => [id, {state: 'off'}]));
+    let releaseFirst;
+    const first = new Promise(resolve => { releaseFirst = resolve; });
+    const calls = [];
+    card._hass = {states, callService: async (domain, service, data) => {
+      calls.push([domain, service, data.entity_id]);
+      if (calls.length === 1) await first;
+    }};
+    card._config = {entities: en, rows: [
+      {group: 'main', kind: 'switch', entity: en.enabled, label: 'Smart Optimization'},
+      {group: 'main', kind: 'switch', entity: en.monitoring, label: 'Monitoring only'},
+      {group: 'goal', kind: 'link', entity: en.costNeutral, label: 'Daily supply charge', editor: 'cost_neutral'},
+      {group: 'goal', kind: 'switch', entity: en.chargeByTime, label: 'Charge by time'},
+    ]};
+    const data = {enabled: true, monitoring_mode: true, config: {profit_max_enabled: true,
+      charge_by_time_target_soc: 80, charge_by_time_target_time: '14:00'},
+      profit_max_solar_export: {capability: {reason: 'zero_export_site'}},
+      cost_neutral: {reason: 'covered'}};
+    card._api = () => data;
+    card._render();
+    const liveOff = card.innerHTML;
+    states[en.enabled].state = 'on';
+    states[en.costNeutral].state = 'on';
+    card._render();
+    const liveNeutral = card.innerHTML;
+    states[en.costNeutral].state = 'off';
+    states[en.profitMax].state = 'unavailable';
+    card._render();
+    const cachedProfit = card.innerHTML;
+    states[en.profitMax].state = 'off';
+    const pick = id => card._onClick({target: {closest: q => q === 'button[data-goal]'
+      ? {disabled: false, dataset: {goal: id}} : null}});
+    const selecting = pick('profit');
+    await Promise.resolve();
+    const resetting = pick('standard'); // Both live switches still report off.
+    const before = calls.slice();
+    releaseFirst();
+    await Promise.all([selecting, resetting]);
+    console.log(JSON.stringify({active: true, liveOff, liveNeutral, cachedProfit, before, calls}));
+  })().catch(err => { console.error(err); process.exit(1); });
+""")
+    assert out["active"]
+    assert 'aria-pressed="true" data-goal="standard"' in out["liveOff"]
+    assert "Smart Optimization is off" in out["liveOff"]
+    assert 'aria-pressed="true" data-goal="neutral"' in out["liveNeutral"]
+    assert "Planned battery exports cover the rest of today’s costs." in out["liveNeutral"]
+    assert "no battery commands" not in out["liveNeutral"].split('</p>', 1)[0]
+    assert "Target: 80% by 14:00." in out["liveNeutral"]
+    assert 'aria-pressed="true" data-goal="profit" disabled' in out["cachedProfit"]
+    assert "maximum grid export is 0 kW" in out["cachedProfit"]
+    assert out["before"] == [["homeassistant", "turn_on", "switch.profit"]]
+    assert out["calls"] == [
+        ["homeassistant", "turn_on", "switch.profit"],
+        ["homeassistant", "turn_off", "switch.profit"],
+        ["homeassistant", "turn_off", "switch.neutral"],
+    ]
 
 
 def test_ev_panel_smart_policy_edits_exact_logical_vehicle_and_weekday():
