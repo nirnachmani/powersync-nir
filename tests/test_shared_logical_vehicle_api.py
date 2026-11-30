@@ -653,6 +653,18 @@ def test_guarded_smart_edits_check_latest_settings_inside_store_transaction(monk
         failed, _ = await editor.post(request(**{key: {"0": 0}, "expected_settings": {key: {"0": -2.125}}}))
         assert failed == 500
         assert executor.get_settings(a).to_dict()[key] == stored["auto_schedule_settings"][a][key] == {"0": -2.125}
+        store.async_save.side_effect = save
+        preserve, consume = "departure_preserve_home_battery", "departure_consume_battery_level"
+        assert (await editor.post(request(**{preserve: {"0": True}, "expected_settings": {preserve: {}}})))[0] == 200
+        assert stored["auto_schedule_settings"][a][consume] == {}  # still inherited
+        assert (await editor.post(request(consume_battery_level=40, expected_settings={"consume_battery_level": 0})))[0] == 400
+        assert stored["auto_schedule_settings"][a]["consume_battery_level"] == 0
+        code, body = await editor.post(request(**{
+            preserve: {"0": False}, consume: {"0": 40},
+            "expected_settings": {preserve: {"0": True}, consume: {}},
+        }))
+        assert code == 200 and body["settings"][preserve] == {"0": False} and body["settings"][consume] == {"0": 40}
+        assert stored["auto_schedule_settings"][b]["target_soc"] == 67
 
     asyncio.run(run())
 

@@ -6026,7 +6026,9 @@ class AutoScheduleExecutor:
                     raise ValueError("A guarded toggle requires an explicit enabled value")
                 check_smart_settings_precondition(original.to_dict(), updates)
                 patch = {key: value for key, value in updates.items() if key != "expected_settings"}
-            self._apply_settings_update(candidate, patch)
+            self._apply_settings_update(candidate, patch, explicit_battery_rules=guarded)
+            if guarded:
+                self._check_edited_battery_rules(original, candidate)
             if guarded and previous is not None and candidate == original:
                 return previous, False
             self.resolve_vehicle_capacity(identifier, candidate)
@@ -6075,7 +6077,23 @@ class AutoScheduleExecutor:
             self._invalidate_settings_plan(vehicle_id, self.get_state(vehicle_id))
         return settings
 
-    def _apply_settings_update(self, settings: AutoScheduleSettings, updates: dict) -> None:
+    @staticmethod
+    def _check_edited_battery_rules(before: AutoScheduleSettings, after: AutoScheduleSettings) -> None:
+        """A guarded patch must describe its own battery changes, including inheritance."""
+        def validate(old, new, label):
+            if new != old and new[0] and new[1] > 0:
+                raise ValueError(f"Choose either keeping the home battery for the house or letting the car use it{label}, not both")
+
+        validate((before.preserve_home_battery, before.consume_battery_level),
+                 (after.preserve_home_battery, after.consume_battery_level), " by default")
+        for day in range(7):
+            validate((before.get_effective_preserve_home_battery(day), before.get_effective_consume_battery_level(day)),
+                     (after.get_effective_preserve_home_battery(day), after.get_effective_consume_battery_level(day)),
+                     f" on weekday {day + 1}")
+
+    def _apply_settings_update(
+        self, settings: AutoScheduleSettings, updates: dict, *, explicit_battery_rules: bool = False,
+    ) -> None:
         """Normalize known fields without allowing a patch to change identity."""
 
         updates = dict(updates)
@@ -6125,6 +6143,10 @@ class AutoScheduleExecutor:
                 value = {int(k): int(v) for k, v in value.items()}
             if key in AutoScheduleSettings.__dataclass_fields__:
                 setattr(settings, key, value)
+                if explicit_battery_rules:
+                    # Guarded editors should never rewrite a paired, unedited
+                    # field or turn a blank weekday into an implicit override.
+                    continue
                 if key == "preserve_home_battery" and bool(value):
                     settings.consume_battery_level = 0
                 elif key == "consume_battery_level" and _safe_int(value, 0) > 0:

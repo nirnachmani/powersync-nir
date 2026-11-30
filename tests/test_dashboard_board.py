@@ -770,6 +770,77 @@ def test_settings_editor_patch_preserves_other_values_and_encodes_one_percent():
     assert out["grid"]["patch"] == {"max_grid_export_w": None, "allow_grid_charge": False}
 
 
+def test_ev_panel_smart_policy_edits_exact_logical_vehicle_and_weekday():
+    result = _run(
+        "const fs = require('node:fs'); const vm = require('node:vm');"
+        + BROWSER_STUBS
+        + f"const strategy = {json.dumps(str(STRATEGY_PATH))};"
+        + r"""
+        const assert = require('node:assert/strict');
+        vm.createContext(context);
+        vm.runInContext(fs.readFileSync(strategy, 'utf8'), context);
+        const Panel = vm.runInContext('PowerSyncEVPanel', context), panel = new Panel();
+        const a = 'shared_ev_profile_a', b = 'shared_ev_profile_b';
+        const copy = x => JSON.parse(JSON.stringify(x));
+        let saved = {vehicle_id: a, display_name: 'A', priority: 'solar_only', max_grid_price_cents: 35,
+          departure_times: {'1': '06:00'}, departure_max_grid_price_cents: {'0': 25, '1': 0},
+          departure_priorities: {'1': 'time_critical'}, departure_preserve_home_battery: {}, settings_precondition_supported: true};
+        const sibling = {vehicle_id: b, display_name: 'B', max_grid_price_cents: 25, settings_precondition_supported: true};
+        const writes = [];
+        panel._data = {status: {shared_loadpoint_active: true, shared_loadpoint_id: 'generic_ev'},
+          autoSettings: {[a]: copy(saved), [b]: copy(sibling), generic_ev: {...saved, vehicle_id: 'generic_ev'}}};
+        panel._hass = {config: {time_zone: 'Australia/Adelaide'}, callApi: async (method, path, payload) => {
+          assert.equal(path, 'power_sync/ev/auto_schedule/settings');
+          if (method === 'GET') return {success: true, settings: {[a]: copy(saved), [b]: copy(sibling)}};
+          writes.push(copy(payload));
+          assert.equal(payload.vehicle_id, a);
+          const {expected_settings, ...patch} = copy(payload);
+          for (const [key, value] of Object.entries(expected_settings)) assert.deepEqual(saved[key], value);
+          saved = {...saved, ...patch};
+          return {success: true, settings: copy(saved)};
+        }};
+        panel._loadData = async () => {};
+        panel._scheduleRender = () => {};
+        const day = panel._scheduledPolicyDay.bind(panel), now = new Date('2026-11-30T13:10:00Z'); // Monday 23:40 in HA
+        panel._scheduledPolicyDay = vehicle => day(vehicle, now);
+        function field(id, key, value, day, type = 'number') {
+          return {dataset: {smartPolicy: id, ruleField: key, ruleDay: day}, type, value, validity: {},
+            addEventListener(name, fn) {this[name] = fn;}, closest: () => null,
+            edit(value) {this.value = value; this.input();}};
+        }
+        const defaultPrice = field(a, 'max_grid_price_cents', '35');
+        const monday = field(a, 'max_grid_price_cents', '25', '0');
+        const tuesday = field(a, 'max_grid_price_cents', '0', '1');
+        const preserve = field(a, 'preserve_home_battery', '', '3', 'select-one');
+        const other = field(b, 'max_grid_price_cents', '25');
+        panel.shadowRoot.querySelectorAll = () => [defaultPrice, monday, tuesday, preserve, other];
+        (async () => {
+          const html = panel._smartScheduleCard();
+          assert.match(html, /Next scheduled departure: Tuesday 06:00 \(Meet Deadline, 0 .*grid price limit\)/);
+          assert.match(html, /Meet Deadline can exceed the price limit/);
+          assert.match(html, /data-policy-save="shared_ev_profile_b"/);
+          assert.doesNotMatch(html, /data-policy-save="generic_ev"/);
+          assert.doesNotMatch(panel._smartPolicyHtml(b, sibling, 'B'), /Weekday overrides/);
+          assert.deepEqual(copy(day({departure_times: {}}, new Date('2026-11-30T14:00:00Z'))), {day: 1, time: null});
+          panel._bindSettingDrafts();
+          defaultPrice.edit('0'); monday.edit(''); tuesday.edit('-2.125'); preserve.edit('false'); other.edit('40');
+          saved.departure_max_grid_price_cents['4'] = 12;
+          assert.equal(await panel._saveSmartPolicy(a, panel._smartSettings(a), 'A'), true);
+          assert.deepEqual(writes[0], {vehicle_id: a, max_grid_price_cents: 0, departure_max_grid_price_cents: {'1': -2.125, '4': 12},
+            departure_preserve_home_battery: {'3': false}, expected_settings: {max_grid_price_cents: 35,
+              departure_max_grid_price_cents: {'0': 25, '1': 0, '4': 12}, departure_preserve_home_battery: {}}});
+          assert.equal([...panel._settingDrafts.values()][0].scope, `policy:${b}`);
+          assert.equal(sibling.max_grid_price_cents, 25);
+          defaultPrice.edit('12'); saved.settings_precondition_supported = false;
+          assert.equal(await panel._saveSmartPolicy(a, panel._smartSettings(a), 'A'), false);
+          assert.equal(writes.length, 1);
+          console.log(JSON.stringify({ok: true}));
+        })().catch(err => {console.error(err); process.exit(1);});
+        """
+    )
+    assert result == {"ok": True}
+
+
 def test_ev_panel_mode_controls_distinguish_tariffs_and_protection_choices():
     result = _run(
         "const fs = require('node:fs'); const vm = require('node:vm');"
