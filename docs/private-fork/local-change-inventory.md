@@ -532,6 +532,13 @@ caller and port only the missing outcome; don't copy a second planning path.
   Smart solar cases still withheld start. The adopted plan, physical write
   guards and Android contract are unchanged. This is not hardware readback.
 
+- Upstream `b213a733`: reconcile a continuous proportional discharge from its
+  opening energy mix when SOC arrives in steps. Unchanged SOC still defers
+  to measured energy; a missing sample, capacity change, new charge, or
+  solar-specific export ends the episode. Metered export debits and the
+  persisted inventory schema are unchanged. A 6 kWh final inventory retained
+  0.60 kWh solar rather than 0.47 kWh in the same stepped-SOC fixture.
+
 ## Directly coupled files
 
 - `custom_components/power_sync/automations/shared_loadpoint.py`

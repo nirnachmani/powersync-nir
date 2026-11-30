@@ -1,4 +1,4 @@
-"""Stepped or delayed SOC must not discard measured charging origins."""
+"""Stepped or delayed SOC must not discard measured battery origins."""
 
 from datetime import datetime, timedelta, timezone
 
@@ -138,3 +138,50 @@ def test_charge_episode_does_not_cross_unmeasured_boundaries(opt_module, boundar
     # for source attribution using this new episode's measured charge.
     assert c._battery_provenance_unknown_kwh > 2
     assert c._battery_provenance_unknown_kwh <= opening_unknown
+
+
+def _discharge(c, target, energy, *, exported=0.0, gap=False):
+    c._record_battery_provenance_interval(
+        solar_charge_kwh=0.0, grid_charge_kwh=0.0, grid_charge_cost=0.0,
+        discharge_kwh=energy, current_soc=target / 27, capacity_wh=27000,
+        telemetry_gap=gap, battery_export_kwh=exported,
+    )
+
+
+@pytest.mark.parametrize("lagging", [False, True])
+def test_stepped_soc_during_discharge_keeps_proportional_origins(opt_module, lagging):
+    c = _opening(opt_module)
+    level = 10.0
+    for _ in range(40):
+        if lagging:
+            _discharge(c, level - 0.001, 0.05)
+            level -= 0.1
+            _discharge(c, level, 0.05)
+        else:
+            level -= 0.1
+            _discharge(c, level, 0.1)
+    assert c._battery_provenance_total_kwh() == pytest.approx(6.0)
+    assert c._battery_provenance_solar_kwh == pytest.approx(0.6)
+    assert c._battery_provenance_grid_kwh == pytest.approx(4.2)
+    assert c._battery_provenance_unknown_kwh == pytest.approx(1.2)
+    assert c._battery_provenance_grid_cost == pytest.approx(0.42)
+
+
+@pytest.mark.parametrize("boundary", ["gap", "charge", "rise", "export"])
+def test_discharge_episode_stops_at_source_or_measurement_boundary(opt_module, boundary):
+    c = _opening(opt_module)
+    _discharge(c, 9.9, 0.1)
+    if boundary == "gap":
+        _discharge(c, 9.9, 0, gap=True)
+    elif boundary == "charge":
+        _charge(c, 9.91, solar=0.01, grid=0.0)
+    elif boundary == "rise":
+        c._reconcile_battery_provenance(10.2 / 27, 27000, reason="optimizer_run")
+        assert c._battery_provenance_unknown_kwh == pytest.approx(2.28)
+    elif boundary == "export":
+        # The first SOC snapshot is still unchanged after the export debit.
+        _discharge(c, 9.9, 0.5, exported=0.5)
+        c._reconcile_battery_provenance(9.9 / 27, 27000, reason="optimizer_run")
+        c._reconcile_battery_provenance(9.4 / 27, 27000, reason="optimizer_run")
+        assert c._battery_provenance_solar_kwh == pytest.approx(0.49)
+    assert getattr(c, "_battery_provenance_discharge_run", None) is None
