@@ -1308,6 +1308,30 @@ def test_cost_neutral_reserves_remaining_solar_for_the_grid_blocked_ev(
         assert sources is None
 
 
+@pytest.mark.parametrize("allowed,action,solar,grid,site_cap,feasible", [
+    (True, "charge", 7., 10., 10., True),
+    (False, "charge", 7., 10., 10., False),
+    (True, "self_consumption", 7., 10., 10., False),
+    (True, "charge", 6., 11., 12., False),
+    (True, "charge", 7., 10., 9., False),
+    (True, "charge", 7., 9., 10., False),
+])
+def test_ev_source_swap_needs_home_battery_grid_permission_and_actual_headroom(
+    optimizer_module, allowed, action, solar, grid, site_cap, feasible,
+):
+    module = optimizer_module
+    schedule = module.OptimizationSchedule(
+        actions=[module.ScheduleAction(timestamp=_timestamps(1)[0], action=action, power_w=10_000,
+                 soc=0.5, battery_charge_w=10_000, ev_charge_w=4_000)],
+        predicted_cost=0.0, predicted_savings=0.0,
+    )
+    sources = module._reconcile_ev_sources_to_schedule(
+        {"solar_car": [4.]}, {"solar_car": {"solar": [4.]}}, schedule, [solar], [3.], [grid],
+        max_grid_import_kw=site_cap, battery_grid_charge_allowed=[allowed],
+    )
+    assert sources == ({"solar_car": {"solar": [4.], "battery": [0.], "grid": [0.]}} if feasible else None)
+
+
 @pytest.mark.parametrize("use_highs", [True, False], ids=["lp-then-greedy", "greedy"])
 def test_unreconciled_cost_neutral_ev_plan_cannot_force_grid_charge(
     optimizer_module, monkeypatch, use_highs,

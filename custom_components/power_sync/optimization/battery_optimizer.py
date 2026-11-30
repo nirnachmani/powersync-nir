@@ -332,6 +332,7 @@ def _reconcile_ev_sources_to_schedule(
     grid_reallocation_allowed: dict[str, list[bool]] | None = None,
     solar_reallocation_allowed: dict[str, list[bool]] | None = None,
     max_grid_import_kw: float | None = None,
+    battery_grid_charge_allowed: list[bool] | None = None,
 ) -> dict[str, dict[str, list[float]]] | None:
     """Reattribute EV draw to sources available in the emitted schedule.
 
@@ -446,6 +447,23 @@ def _reconcile_ev_sources_to_schedule(
                 "battery": target if incumbent["battery"] > 1e-9 else 0.0,
             }
         allocated = _allocate_ev_sources_for_slot(target_by_vehicle, prior, limits, budgets)
+        if (
+            allocated is None
+            and action.action == "charge"
+            and battery_grid_charge_allowed
+            and slot < len(battery_grid_charge_allowed)
+            and battery_grid_charge_allowed[slot]
+            and within_import_limit
+            and solar_to_battery > 0
+            and budgets["grid"] > 0
+            and discharge == 0
+            and total_ev_kw <= solar_for_ev + budgets["grid"] + EV_SOURCE_ROUNDING_TOLERANCE_KW
+        ):
+            # Switch only the sources of unchanged draws. Each extra kW of
+            # EV solar consumes a kW of import otherwise available to the EV.
+            # The joint bound prevents assigning that same import twice.
+            budgets["solar"] += min(solar_to_battery, budgets["grid"])
+            allocated = _allocate_ev_sources_for_slot(target_by_vehicle, prior, limits, budgets)
         if allocated is None:
             return None
         for car, by_source in allocated.items():
@@ -976,6 +994,7 @@ class OptimizerResult:
     # Keep solver-resolved eligibility for the final schedule reconciliation.
     ev_grid_reallocation_allowed: dict[str, list[bool]] = field(default_factory=dict)
     ev_solar_reallocation_allowed: dict[str, list[bool]] = field(default_factory=dict)
+    battery_grid_charge_allowed: list[bool] = field(default_factory=list)
     ev_smart_overlap_slots: dict[str, list[bool]] = field(default_factory=dict)
     # Solver evidence for the local recorder; not an actuator directive or API stat.
     ev_solver_deadlines: dict[str, list[tuple[int, float, float]]] = field(default_factory=dict)
@@ -7813,7 +7832,12 @@ class BatteryOptimizer:
         grid_import, grid_export = self._grid_flows_from_schedule(
             schedule, n, solar, load
         )
+        battery_grid_charge_allowed = []
         if ev_charge_active and cost_neutral_active:
+            battery_grid_charge_allowed = [
+                allow_grid_charge and permitted and not blocked
+                for permitted, blocked in zip(grid_charge_allowed, block_battery_charge)
+            ]
             reconciled_sources = _reconcile_ev_sources_to_schedule(
                 ev_charge_kw_by_vehicle,
                 ev_source_kw_by_vehicle,
@@ -7824,6 +7848,7 @@ class BatteryOptimizer:
                 grid_reallocation_allowed=ev_grid_reallocation_allowed,
                 solar_reallocation_allowed=ev_solar_reallocation_allowed,
                 max_grid_import_kw=self.max_grid_import_kw,
+                battery_grid_charge_allowed=battery_grid_charge_allowed,
             )
             if reconciled_sources is None:
                 raise ValueError(
@@ -7965,6 +7990,7 @@ class BatteryOptimizer:
             },
             ev_grid_reallocation_allowed=ev_grid_reallocation_allowed,
             ev_solar_reallocation_allowed=ev_solar_reallocation_allowed,
+            battery_grid_charge_allowed=battery_grid_charge_allowed,
         )
 
     def _build_reserve_recommendation(
@@ -12044,6 +12070,11 @@ class BatteryOptimizer:
         result.ev_charge_by_vehicle_w = reconciled_by_vehicle_w
         if cost_neutral_settlement_active:
             prior_sources_by_vehicle_w = dict(result.ev_source_by_vehicle_w or {})
+            blocked_slots = block_battery_charge or []
+            battery_grid_charge_allowed = [
+                permitted and not (slot < len(blocked_slots) and blocked_slots[slot])
+                for slot, permitted in enumerate(getattr(result, "battery_grid_charge_allowed", ()))
+            ]
             reconciled_sources = _reconcile_ev_sources_to_schedule(
                 {
                     vehicle_id: [value / 1000.0 for value in series]
@@ -12067,6 +12098,7 @@ class BatteryOptimizer:
                     result, "ev_solar_reallocation_allowed", None
                 ),
                 max_grid_import_kw=self.max_grid_import_kw,
+                battery_grid_charge_allowed=battery_grid_charge_allowed,
             )
             if reconciled_sources is None:
                 _LOGGER.warning(

@@ -447,6 +447,15 @@ caller and port only the missing outcome; don't copy a second planning path.
   and shows the configured tariff unit. It posts only changed settings through
   the same authenticated API; calculation and shared charger guards are unchanged.
 
+- Upstream `bed952c0`: Cost Neutral can redistribute already-emitted EV sources
+  through permitted lanes, or move a home battery's solar share to a solar-only
+  EV when the battery is allowed to use the same grid import. No action, site
+  load, import limit, or charger authority changes. In a joint projection with
+  7 kW solar, 3 kW home load and a permitted 10 kW grid battery charge, the
+  selected logical EV kept 2.0 kWh of planned solar energy instead of a degraded
+  zero-EV schedule. A final charge block still rejects the exchange. This is not
+  an observed benefit on the installed Cost goal or evidence of physical delivery.
+
 ## Directly coupled files
 
 - `custom_components/power_sync/automations/shared_loadpoint.py`
