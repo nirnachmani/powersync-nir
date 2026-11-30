@@ -220,6 +220,20 @@ def _refill_home_protection_diff_is_allowlisted(actual: str) -> bool:
     return hashlib.sha256(diff.encode("utf-8")).hexdigest() == _REFILL_HOME_PROTECTION_DELTA
 
 
+# Upstream 9bd15fbd: verify a reachable deadline under No Idle before adoption.
+_NO_IDLE_DEADLINE_RECOVERY_BASE = "f5a1b43d4509385e5adbbcd3be786a0b032f5ac2"
+_NO_IDLE_DEADLINE_RECOVERY_DELTA = "f7eee8bcb7bbe55e164aca5f43cd7538723d2f4e239391ac23c598fcb1f8a208"
+
+
+def _no_idle_deadline_recovery_diff_is_allowlisted(actual: str) -> bool:
+    previous = _git_show(_NO_IDLE_DEADLINE_RECOVERY_BASE, BATTERY_OPTIMIZER)
+    diff = "\n".join(difflib.unified_diff(
+        previous.splitlines(), actual.splitlines(), fromfile="pre_no_idle_deadline_recovery",
+        tofile="no_idle_deadline_recovery", lineterm="",
+    ))
+    return hashlib.sha256(diff.encode("utf-8")).hexdigest() == _NO_IDLE_DEADLINE_RECOVERY_DELTA
+
+
 # Upstream a89ee59e: only the public adapter verification and shared ownership
 # fence, not the unsupported Sungrow endpoints or charge-limit operations.
 _SOLAR_HOLD_RECOVERY_BASE = "91b055576aafee75d738cab3243a28281ce7921d"
@@ -1225,7 +1239,10 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
             assert _profit_max_greedy_refill_diff_is_allowlisted(
                 _git_show(_REFILL_HOME_PROTECTION_BASE, BATTERY_OPTIMIZER)
             )
-            assert _refill_home_protection_diff_is_allowlisted(actual)
+            assert _refill_home_protection_diff_is_allowlisted(
+                _git_show(_NO_IDLE_DEADLINE_RECOVERY_BASE, BATTERY_OPTIMIZER)
+            )
+            assert _no_idle_deadline_recovery_diff_is_allowlisted(actual)
         elif relative_path == OPTIMIZATION / "battery_efficiency.py":
             assert _git_show(_REVIEWED_CYCLE_BASE, relative_path) == expected
             assert _reviewed_cycle_diff_is_allowlisted(_git_show(_REVIEWED_MAINTENANCE_BASE, relative_path), relative_path)
@@ -1389,11 +1406,23 @@ def test_profit_max_greedy_refill_allowlist_rejects_permission_and_floor_mutatio
 
 
 def test_refill_home_protection_rejects_unreviewed_valuable_load_changes():
-    source = (ROOT / BATTERY_OPTIMIZER).read_text(encoding="utf-8")
+    source = _git_show(_NO_IDLE_DEADLINE_RECOVERY_BASE, BATTERY_OPTIMIZER)
     assert _refill_home_protection_diff_is_allowlisted(source)
     old = "remaining_output_kwh = min(remaining_output_kwh, home_margin_kwh)"
     assert source.count(old) == 1
     assert not _refill_home_protection_diff_is_allowlisted(source.replace(old, "pass", 1))
+
+
+def test_no_idle_deadline_recovery_rejects_unreviewed_revalidation_changes():
+    source = (ROOT / BATTERY_OPTIMIZER).read_text(encoding="utf-8")
+    assert _no_idle_deadline_recovery_diff_is_allowlisted(source)
+    for old, new in (
+        ('and result.lp_stats.get("status") == int(highspy.HighsModelStatus.kInfeasible)', "and True"),
+        ("pre_window_effective_target = min(pre_window_effective_target, projected_deadline_soc_limit)",
+         "pre_window_effective_target = 0.0"),
+    ):
+        assert source.count(old) == 1
+        assert not _no_idle_deadline_recovery_diff_is_allowlisted(source.replace(old, new, 1))
 
 
 def test_solar_hold_recovery_allowlist_rejects_ownership_mutation():

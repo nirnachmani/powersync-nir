@@ -385,9 +385,10 @@ For every electricity provider, No Idle mode replaces optimizer idle hold action
 with self-consumption. No Idle takes precedence over Charge By Time, so PowerSync
 does not retain an IDLE hold solely to keep the target SOC reachable. As a result,
 the battery may miss the configured Charge By Time target when serving forecast
-home load leaves too little charging time or headroom. The 24-hour Action Plan and
-battery-power graph show those periods as self-consumption and battery-to-home
-power.
+home load leaves too little charging time or headroom. The optimizer can keep a
+usable plan when HiGHS verifies it at a lower reachable charge level. This does
+not change the saved target. The 24-hour Action Plan and battery-power graph
+show those periods as self-consumption and battery-to-home power.
 
 ## EV charging in the plan
 

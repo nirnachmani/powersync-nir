@@ -506,6 +506,12 @@ caller and port only the missing outcome; don't copy a second planning path.
   solver-only methods; unknown or changed dynamic lookups still do. This is
   offline comparison only and does not alter capture, HA control or Android.
 
+- Upstream `9bd15fbd`: the fail-closed HiGHS planner can retry an infeasible
+  No Idle projection at the lower, projected Charge By Time charge level.
+  The retry retains the joint EV allocation and all existing power and reserve
+  constraints; an unsuccessful retry still returns the native hold, without a
+  new EV allocation. The saved target is unchanged and the miss is reported.
+
 ## Directly coupled files
 
 - `custom_components/power_sync/automations/shared_loadpoint.py`
