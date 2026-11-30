@@ -13584,9 +13584,13 @@ async def _dynamic_ev_update_surplus_impl(
             state.pop('_solar_opportunity_cycle', None)
             if changed:
                 coordinator._schedule_settings_reoptimization()
-    planned_ev_charge_kw = _optimizer_planned_ev_charge_kw(
-        hass, config_entry, vehicle_id, params
-    )
+    # The timed manual Solar Surplus lease uses live surplus, not the
+    # automated EV allocation. The normal physical write guards still apply.
+    planned_ev_charge_kw = None
+    if params.get("owner_mode") != "manual_solar_surplus":
+        planned_ev_charge_kw = _optimizer_planned_ev_charge_kw(
+            hass, config_entry, vehicle_id, params
+        )
     entry_data = hass.data.get(DOMAIN, {}).get(entry_id, {})
     solar_request = entry_data.get('_shared_opportunity_request')
     if (effective_current_amps <= 0 and competing_fresh

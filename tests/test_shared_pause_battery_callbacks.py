@@ -165,6 +165,62 @@ def test_live_solar_surplus_enters_optimizer_even_when_old_window_was_zero(rig, 
     assert coordinator._schedule_settings_reoptimization.call_count == 2
 
 
+@pytest.mark.parametrize('backend, physical', [('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger')])
+@pytest.mark.parametrize('mode, export_w, expected_amps', [
+    ('manual_solar_surplus', 3840, 16),
+    ('manual_solar_surplus', 0, 0),
+    ('smart_schedule_solar_surplus', 3840, 0),
+])
+def test_timed_solar_uses_live_surplus_with_a_future_smart_allocation(
+    rig, monkeypatch, backend, physical, mode, export_w, expected_amps,
+):
+    now = datetime.now(timezone.utc)
+    profile = 'shared_ev_profile_a'
+    params = rig.runtime['params']
+    params.update(charger_type=backend, vehicle_id=physical, owner_mode=mode,
+                  duration_minutes=30, voltage=240, phases=1, household_buffer_kw=0,
+                  notify_on_start=False)
+    ownership.release_ev_ownership(rig.hass, rig.entry, 'generic_ev', command='stop', success=True)
+    if backend == 'sigenergy':
+        rig.entry.options = {**rig.entry.options, 'generic_charger_enabled': False,
+            'sigenergy_charger_enabled': True, 'sigenergy_charger_type': 'evac',
+            'sigenergy_charger_host': 'charger.invalid'}
+        monkeypatch.setattr(actions, '_read_sigenergy_charger_power_kw', AsyncMock(return_value=0))
+    actions._dynamic_ev_state[rig.entry.entry_id] = {physical: rig.runtime}
+    ownership.claim_ev_ownership(rig.hass, rig.entry, physical, owner_mode=mode,
+                                 extra={'active_profile_id': profile})
+    rig.power.state = '0'
+    rig.live.update(battery_soc=90, solar_power=export_w + 660, grid_power=-export_w, load_power=660)
+    rig.runtime.update(current_amps=0, target_amps=0, charging_started=False,
+                       high_surplus_start=datetime.now() - timedelta(minutes=4))
+    current = SimpleNamespace(timestamp=now)
+    future = SimpleNamespace(timestamp=now + timedelta(minutes=5))
+    data = rig.hass.data['power_sync'][rig.entry.entry_id]
+    data.update(
+        auto_schedule_executor=SimpleNamespace(_settings={profile: SimpleNamespace(enabled=True)}),
+        optimization_coordinator=SimpleNamespace(_enabled=True, _get_current_action=lambda: current,
+            _current_schedule=SimpleNamespace(last_updated=now, actions=[current, future]),
+            _last_ev_charge_schedule_updated=now, _last_ev_charge_by_vehicle_w={profile: [0, 3840]}),
+    )
+    monkeypatch.setattr(actions.dt_util, 'now', lambda: now, raising=False)
+    assert actions._optimizer_planned_ev_charge_kw(rig.hass, rig.entry, physical, params) == 0.0
+    start = AsyncMock(return_value=True)
+    set_amps = AsyncMock(return_value=True)
+    monkeypatch.setattr(actions, '_action_start_ev_charging', start)
+    monkeypatch.setattr(actions, '_set_vehicle_amps', set_amps)
+
+    asyncio.run(actions._dynamic_ev_update_surplus(rig.hass, rig.entry, rig.entry.entry_id, physical))
+
+    if expected_amps:
+        start.assert_awaited_once()
+        assert set_amps.await_args.args[2:4] == (physical, expected_amps)
+    else:
+        start.assert_not_awaited()
+        set_amps.assert_not_awaited()
+    assert data['optimization_coordinator']._last_ev_charge_by_vehicle_w == {profile: [0, 3840]}
+    assert '_shared_opportunity_request' not in data
+
+
 def test_solar_without_smart_adopts_real_solver_before_charger_start(rig, monkeypatch):
     import importlib
     from test_ev_load_profile_bucketing import _extract_coordinator_method

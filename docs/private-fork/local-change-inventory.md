@@ -525,6 +525,13 @@ caller and port only the missing outcome; don't copy a second planning path.
   reserve rerun retains the reference only when it used the current reserve
   and did not depend on an override. The prospective reserve is not applied.
 
+- Upstream `db147b78`: a timed dashboard Solar Only session already holding
+  the selected loadpoint can respond to live surplus without inheriting a
+  zero rate from Smart Schedule. In the shared Generic and EVAC fixture, 3.84 kW
+  of measured export requested 16 A instead of zero; no-surplus and automated
+  Smart solar cases still withheld start. The adopted plan, physical write
+  guards and Android contract are unchanged. This is not hardware readback.
+
 ## Directly coupled files
 
 - `custom_components/power_sync/automations/shared_loadpoint.py`
