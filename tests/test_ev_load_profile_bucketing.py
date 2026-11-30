@@ -1903,6 +1903,57 @@ def test_solved_ev_series_keeps_exact_vehicle_zeroes_and_schedule_identity():
     assert coordinator._last_effective_ev_load_forecast_w == [1380.0, 230.0]
 
 
+@pytest.mark.parametrize("cost_neutral", [False, True], ids=["cost", "cost-neutral"])
+@pytest.mark.parametrize("grid_battery", [False, True], ids=["solar-battery", "grid-battery"])
+def test_shared_joint_ev_and_battery_reserve_household_solar(monkeypatch, cost_neutral, grid_battery):
+    from test_shared_loadpoint_action_guard import _Entry, _Hass
+
+    battery = importlib.import_module("power_sync.optimization.battery_optimizer")
+    now = datetime(2026, 8, 21, tzinfo=timezone.utc)
+    monkeypatch.setattr(_ha_dt, "now", lambda: now)
+    monkeypatch.setattr(_ha_dt, "parse_datetime", datetime.fromisoformat, raising=False)
+    monkeypatch.setattr(_ha_dt, "UTC", timezone.utc, raising=False)
+    stamps = [now, now + timedelta(minutes=30)]
+    hass, entry = _Hass(profile_a_soc="50"), _Entry()
+    hass.states.get("sensor.connected_vehicle").last_changed = now
+    profile = "shared_ev_profile_a"
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, ev_planner.ChargingPlanner(hass, entry))
+    executor._settings[profile] = ev_planner.AutoScheduleSettings(
+        vehicle_id=profile, enabled=True, target_soc=53, min_battery_to_start=0,
+        priority=ev_planner.ChargingPriority.SOLAR_ONLY,
+    )
+    window = ev_planner.PlannedChargingWindow(stamps[0].isoformat(), stamps[1].isoformat(), "solar_surplus", 3., 1.5, 0., "solar")
+    draft = ev_planner.ChargingPlan(profile, 50, 53, stamps[1].isoformat(), 1.5, windows=[window])
+    draft.charger_power_kw = 3.
+    executor.get_state(profile).current_plan = draft
+    monkeypatch.setattr(ev_planner, "get_auto_schedule_executor", lambda: executor)
+    buy, zeros, solar, house = [0. if grid_battery else .05, .70], [0., 0.], [6., 0.], [2., 2.]
+    coordinator = SimpleNamespace(hass=hass, config_entry=entry, _ev_integration_enabled=True,
+        _enabled=True, _config=SimpleNamespace(interval_minutes=30), _last_display_import_prices=buy,
+        _last_planned_ev_load_forecast_w=None, _last_effective_ev_load_forecast_w=None)
+    [intent] = _extract_coordinator_method("_build_ev_charge_plan")(coordinator, stamps, retail_import_prices=buy)
+    optimizer = battery.BatteryOptimizer(capacity_wh=10_000, max_charge_w=3_000, max_discharge_w=5_000,
+        max_grid_import_w=9_000, efficiency=.92, backup_reserve=.2, hardware_reserve=0.,
+        interval_minutes=30, horizon_hours=1, allow_greedy_fallback=False)
+    options = dict(cost_neutral_earnings_cap=.7 if cost_neutral else None, cost_neutral_slots=[cost_neutral] * 2)
+    result = optimizer.optimize(import_prices=buy, export_prices=zeros, solar_forecast=solar, load_forecast=house,
+        current_soc=.60, allow_grid_charge=grid_battery, allow_battery_export=True,
+        schedule_timestamps=stamps, ev_plan=[intent], **options)
+    result = optimizer.reconcile_result_with_schedule(result, result.schedule,
+        import_prices=buy, export_prices=zeros, solar=solar, load=house, initial_soc=.60, **options)
+    first = result.schedule.actions[0]
+    assert (result.feasible, result.degraded, first.ev_charge_w, first.battery_charge_w, result.grid_import_w[0]) == (
+        True, False, pytest.approx(3000), pytest.approx(3000 if grid_battery else 1000),
+        pytest.approx(2000 if grid_battery else 0),
+    )
+    result.schedule.last_updated = now
+    coordinator._current_schedule = result.schedule
+    coordinator._pending_ev_charge_plan = [intent]
+    _extract_coordinator_method("_adopt_solved_ev_series")(coordinator, result)
+    assert coordinator._last_ev_source_by_vehicle_w[profile] == {"solar": pytest.approx([3000, 0]), "grid": zeros, "battery": zeros}
+    assert coordinator._adopted_smart_handover[profile]["plan"].can_meet_target
+
+
 @pytest.mark.parametrize("final_block", [False, True], ids=["permitted", "final-block"])
 def test_cost_neutral_adopts_shared_solar_ev_during_permitted_free_home_charge(monkeypatch, final_block):
     from test_shared_loadpoint_action_guard import _Entry, _Hass

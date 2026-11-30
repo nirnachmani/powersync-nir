@@ -456,6 +456,14 @@ caller and port only the missing outcome; don't copy a second planning path.
   zero-EV schedule. A final charge block still rejects the exchange. This is not
   an observed benefit on the installed Cost goal or evidence of physical delivery.
 
+- Upstream `2c5fe250`: the joint Cost and Cost Neutral solve models household
+  PV first; EV solar and battery solar share only the remaining budget. In a
+  6 kW solar / 2 kW house projection with battery grid charging disabled, the
+  selected EV still plans 1.5 kWh from solar by departure, the battery charges
+  at 1 kW, and grid import is zero. Previously Cost showed 2 kW of unintended
+  import and Cost Neutral could reject the EV plan. Grid-funded battery charge
+  remains available only when permitted; separate curtailment is unchanged.
+
 ## Directly coupled files
 
 - `custom_components/power_sync/automations/shared_loadpoint.py`

@@ -163,6 +163,20 @@ def _ev_cost_neutral_capacity_diff_is_allowlisted(actual: str) -> bool:
     return hashlib.sha256(diff.encode("utf-8")).hexdigest() == _EV_COST_NEUTRAL_CAPACITY_DELTA
 
 
+# Upstream 2c5fe250: keep the household PV priority as a separate constraint.
+_EV_HOUSEHOLD_SOLAR_BASE = "1e7516321e051f01e7c9d534c38dcfca480f27a4"
+_EV_HOUSEHOLD_SOLAR_DELTA = "d52b216beea4eaabb9bf1aaac76f870d7ed482e99ab1321241effc576484a542"
+
+
+def _ev_household_solar_diff_is_allowlisted(actual: str) -> bool:
+    previous = _git_show(_EV_HOUSEHOLD_SOLAR_BASE, BATTERY_OPTIMIZER)
+    diff = "\n".join(difflib.unified_diff(
+        previous.splitlines(), actual.splitlines(), fromfile="pre_ev_household_solar",
+        tofile="ev_household_solar", lineterm="",
+    ))
+    return hashlib.sha256(diff.encode("utf-8")).hexdigest() == _EV_HOUSEHOLD_SOLAR_DELTA
+
+
 # Upstream a89ee59e: only the public adapter verification and shared ownership
 # fence, not the unsupported Sungrow endpoints or charge-limit operations.
 _SOLAR_HOLD_RECOVERY_BASE = "91b055576aafee75d738cab3243a28281ce7921d"
@@ -1156,7 +1170,10 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
             assert _ev_solar_settlement_diff_is_allowlisted(
                 _git_show(_EV_COST_NEUTRAL_CAPACITY_BASE, BATTERY_OPTIMIZER)
             )
-            assert _ev_cost_neutral_capacity_diff_is_allowlisted(actual)
+            assert _ev_cost_neutral_capacity_diff_is_allowlisted(
+                _git_show(_EV_HOUSEHOLD_SOLAR_BASE, BATTERY_OPTIMIZER)
+            )
+            assert _ev_household_solar_diff_is_allowlisted(actual)
         elif relative_path == OPTIMIZATION / "battery_efficiency.py":
             assert _git_show(_REVIEWED_CYCLE_BASE, relative_path) == expected
             assert _reviewed_cycle_diff_is_allowlisted(_git_show(_REVIEWED_MAINTENANCE_BASE, relative_path), relative_path)
@@ -1276,7 +1293,7 @@ def test_ev_solar_settlement_allowlist_rejects_unreviewed_changes():
 
 
 def test_ev_cost_neutral_capacity_allowlist_rejects_permission_and_budget_mutations():
-    source = (ROOT / BATTERY_OPTIMIZER).read_text(encoding="utf-8")
+    source = _git_show(_EV_HOUSEHOLD_SOLAR_BASE, BATTERY_OPTIMIZER)
     assert _ev_cost_neutral_capacity_diff_is_allowlisted(source)
     for old, new in (
         ('target if can_add_grid else incumbent["grid"]', 'target'),
@@ -1286,6 +1303,14 @@ def test_ev_cost_neutral_capacity_allowlist_rejects_permission_and_budget_mutati
     ):
         assert old in source
         assert not _ev_cost_neutral_capacity_diff_is_allowlisted(source.replace(old, new, 1))
+
+
+def test_ev_household_solar_allowlist_rejects_unreviewed_budget_changes():
+    source = (ROOT / BATTERY_OPTIMIZER).read_text(encoding="utf-8")
+    assert _ev_household_solar_diff_is_allowlisted(source)
+    old = 'b_ub.append(max(0.0, p_solar[t] - p_load[t]))\n\n                A_ub[len(b_ub), grid_charge_var(t)]'
+    assert source.count(old) == 1
+    assert not _ev_household_solar_diff_is_allowlisted(source.replace(old, old.replace(' - p_load[t]', ''), 1))
 
 
 def test_solar_hold_recovery_allowlist_rejects_ownership_mutation():

@@ -1332,6 +1332,24 @@ def test_ev_source_swap_needs_home_battery_grid_permission_and_actual_headroom(
     assert sources == ({"solar_car": {"solar": [4.], "battery": [0.], "grid": [0.]}} if feasible else None)
 
 
+def test_joint_ev_solar_budget_keeps_curtailment_separate(optimizer_module):
+    module = optimizer_module
+    optimizer = module.BatteryOptimizer(
+        capacity_wh=10_000, max_charge_w=3_000, max_discharge_w=5_000,
+        max_grid_import_w=9_000, efficiency=0.92, backup_reserve=0.2,
+        interval_minutes=30, horizon_hours=1, allow_greedy_fallback=False,
+    )
+    ev = module.EVChargePlan(vehicle_id="solar_car", max_power_kw=(3., 3.), energy_needed_kwh=1.5,
+        charge_efficiency=1., min_power_kw=1., allow_grid=(False, False), allow_solar=(True, True),
+        allow_battery=(False, False))
+    result = optimizer.optimize(import_prices=[-.8, .2], export_prices=[0., 0.],
+        solar_forecast=[2., 6.], load_forecast=[2., 2.], current_soc=1.,
+        allow_battery_export=False, allow_grid_charge=False, ev_plan=ev)
+    assert result.feasible and result.solver_used == "highs"
+    assert result.solar_curtailment_w == pytest.approx([2000, 0])
+    assert result.ev_source_by_vehicle_w["solar_car"]["solar"] == pytest.approx([0, 3000])
+
+
 @pytest.mark.parametrize("use_highs", [True, False], ids=["lp-then-greedy", "greedy"])
 def test_unreconciled_cost_neutral_ev_plan_cannot_force_grid_charge(
     optimizer_module, monkeypatch, use_highs,
