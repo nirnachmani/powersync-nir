@@ -355,6 +355,20 @@ def _deadline_drift_diff_is_allowlisted(actual: str) -> bool:
     return hashlib.sha256(diff.encode("utf-8")).hexdigest() == _DEADLINE_DRIFT_DELTA
 
 
+# Upstream b911223b: use the same capped refill ledger for earlier import credit.
+_PREMIUM_REFILL_BASE = "54a83c0952e5e3554e2495514b829d57654399d8"
+_PREMIUM_REFILL_DELTA = "d8672aa68edc2c470ebe391d2356c7d0b04283b2d73f78b296ca0487219cbc36"
+
+
+def _premium_refill_diff_is_allowlisted(actual: str) -> bool:
+    previous = _git_show(_PREMIUM_REFILL_BASE, BATTERY_OPTIMIZER)
+    diff = "\n".join(difflib.unified_diff(
+        previous.splitlines(), actual.splitlines(), fromfile="pre_premium_refill",
+        tofile="premium_refill", lineterm="",
+    ))
+    return hashlib.sha256(diff.encode("utf-8")).hexdigest() == _PREMIUM_REFILL_DELTA
+
+
 # Upstream a89ee59e: only the public adapter verification and shared ownership
 # fence, not the unsupported Sungrow endpoints or charge-limit operations.
 _SOLAR_HOLD_RECOVERY_BASE = "91b055576aafee75d738cab3243a28281ce7921d"
@@ -1392,7 +1406,8 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
             )
             assert _deadline_without_no_idle_diff_is_allowlisted(_git_show(_RESERVE_CREDIT_BASE, BATTERY_OPTIMIZER))
             assert _reserve_credit_diff_is_allowlisted(_git_show(_DEADLINE_DRIFT_BASE, BATTERY_OPTIMIZER))
-            assert _deadline_drift_diff_is_allowlisted(actual)
+            assert _deadline_drift_diff_is_allowlisted(_git_show(_PREMIUM_REFILL_BASE, BATTERY_OPTIMIZER))
+            assert _premium_refill_diff_is_allowlisted(actual)
         elif relative_path == OPTIMIZATION / "battery_efficiency.py":
             assert _git_show(_REVIEWED_CYCLE_BASE, relative_path) == expected
             assert _reviewed_cycle_diff_is_allowlisted(_git_show(_REVIEWED_MAINTENANCE_BASE, relative_path), relative_path)
@@ -1606,7 +1621,7 @@ def test_optional_replan_recovery_rejects_unreviewed_executability_changes():
     ):
         source = (ROOT / path).read_text(encoding="utf-8")
         if path == BATTERY_OPTIMIZER:
-            continuity = _deadline_drift_diff_is_allowlisted
+            continuity = _premium_refill_diff_is_allowlisted
         else:
             continuity = _custom_tariff_cost_diff_is_allowlisted
         assert continuity(source)
@@ -1634,11 +1649,22 @@ def test_reserve_credit_allowlist_rejects_unreviewed_quota_and_export_mutations(
 
 
 def test_deadline_drift_allowlist_rejects_unverified_retention():
-    source = (ROOT / BATTERY_OPTIMIZER).read_text(encoding="utf-8")
+    source = _git_show(_PREMIUM_REFILL_BASE, BATTERY_OPTIMIZER)
     assert _deadline_drift_diff_is_allowlisted(source)
     old = "and self._verify_retained_deadline_plan(retained, solar, load)"
     assert source.count(old) == 1
     assert not _deadline_drift_diff_is_allowlisted(source.replace(old, "and True", 1))
+
+
+def test_premium_refill_allowlist_rejects_uncredited_or_future_refill():
+    source = (ROOT / BATTERY_OPTIMIZER).read_text(encoding="utf-8")
+    assert _premium_refill_diff_is_allowlisted(source)
+    for old, new in (
+        ('refill_pairs.append((t, prior, "rebate"))', 'refill_pairs.append((t, prior, "grid"))'),
+        ("if prior >= t:", "if False:"),
+    ):
+        assert source.count(old) == 1
+        assert not _premium_refill_diff_is_allowlisted(source.replace(old, new, 1))
 
 
 def test_custom_tariff_cost_allowlist_rejects_first_rate_mutation():

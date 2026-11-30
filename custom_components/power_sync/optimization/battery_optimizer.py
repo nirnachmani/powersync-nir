@@ -4388,6 +4388,41 @@ class BatteryOptimizer:
                         refill_pairs.append((t, future, "rebate"))
                     if solar_cost < limit:
                         refill_pairs.append((t, future, "solar"))
+        # A below-reserve battery can buy credited energy before a later
+        # premium export. Link such exports to the same bounded refill ledger
+        # as the other economic exceptions, rather than treating the entire
+        # battery inventory as cheap whenever a tariff advertises a rebate.
+        credited_recovery_exports: set[int] = set()
+        if (
+            soc_0 < self.backup_reserve and bonus_import_active
+            and allow_grid_charge and acquisition_cost_kwh > 0
+        ):
+            import_caps = self._quota_import_caps_by_group
+            grouped = bool(import_caps and any(p_import_groups))
+            credited_charges = [
+                (t, max(0.0, p_import[t] - p_import_bonus[t]))
+                for t in bonus_import_periods
+                if p_price_valid_slots[t] and p_grid_charge_allowed[t] and not p_block_charge[t]
+                and not p_manual_control[t] and not _priority_export_slot(t)
+                and p_mode[t] in (None, "charge")
+                and (not grouped or import_caps.get(p_import_groups[t] or "", 0.0) > 1e-6)
+            ]
+            for t in range(p_n) if credited_charges else ():
+                export_value = p_export[t] + p_export_bonus[t]
+                priority = _priority_export_slot(t)
+                if (not p_allow_export[t] or not p_price_valid_slots[t] or p_manual_control[t]
+                        or _cost_neutral_export_slot(t) or p_mode[t] not in (None, "export")
+                        or not (priority or p_export_bonus[t] > 1e-6)
+                        or not 0.001 < export_value < p_effective_acquisition[t]
+                        or (priority and export_value >= future_priority_recharge_cost[t])):
+                    continue
+                max_refill_price = export_value * self.economic_round_trip_efficiency
+                for prior, net_price in credited_charges:
+                    if prior >= t:
+                        break
+                    if net_price < max_refill_price:
+                        refill_pairs.append((t, prior, "rebate"))
+                        credited_recovery_exports.add(t)
         refill_by_export: dict[int, list[int]] = {}
         refill_by_charge: dict[int, list[int]] = {}
         solar_refill: dict[int, list[int]] = {}
@@ -5319,6 +5354,7 @@ class BatteryOptimizer:
                 not _priority_export_slot(t)
                 or acquisition_cost_kwh <= 0
                 or export_value + 1e-9 >= p_effective_acquisition[t]
+                or t in credited_recovery_exports
             ):
                 continue
             eligible_recharge = []

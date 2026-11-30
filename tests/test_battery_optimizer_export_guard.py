@@ -5870,12 +5870,15 @@ def test_home_import_hold_requires_planned_higher_value_discharge(
     assert schedule.actions[0].action == expected
 
 
-@pytest.mark.parametrize("joint,cap,known_zero,allow_charge", [
-    (False, 30, False, True), (True, 30, True, True),
-    (True, 1, True, True), (True, 30, True, False),
+@pytest.mark.parametrize("joint,cap,known_zero,allow_charge,acquisition_cost", [
+    (False, 30, False, True, 0.0), (True, 30, True, True, 0.0),
+    (True, 1, True, True, 0.0), (True, 30, True, False, 0.0),
+    (False, 30, False, True, 0.385), (True, 30, False, True, 0.385),
+    (True, 1, False, True, 0.385), (True, 30, False, False, 0.385),
 ])
+@pytest.mark.parametrize("priority", [False, True])
 def test_below_reserve_recovery_uses_only_backed_import_credit(
-    battery_optimizer_module, joint, cap, known_zero, allow_charge,
+    battery_optimizer_module, joint, cap, known_zero, allow_charge, acquisition_cost, priority,
 ):
     module = battery_optimizer_module
     if not module.HIGHS_AVAILABLE:
@@ -5904,8 +5907,9 @@ def test_below_reserve_recovery_uses_only_backed_import_credit(
     result = optimizer.optimize(
         import_prices=import_prices, export_prices=[0.05] * n,
         solar_forecast=[0.0] * n, load_forecast=[0.3] * n, current_soc=0.35,
-        acquisition_cost_kwh=0.0, acquisition_cost_known_zero=known_zero,
-        allow_battery_export=[allowed or t in free_window for t, allowed in enumerate(exports)],
+        acquisition_cost_kwh=acquisition_cost, acquisition_cost_known_zero=known_zero,
+        allow_battery_export=[True] * n,
+        priority_export_slots=exports if priority else None,
         block_battery_charge=exports,
         grid_charge_allowed=[allow_charge or t not in free_window for t in range(n)],
         export_bonus_prices=[0.10 if allowed else 0.0 for allowed in exports],
@@ -5921,3 +5925,4 @@ def test_below_reserve_recovery_uses_only_backed_import_credit(
         assert min(action.soc for action in result.schedule.actions if action.action == "export") >= 0.53 - 1e-4
     if joint:
         assert sum(result.ev_charge_by_vehicle_w["shared_ev_profile_a"]) * optimizer.dt_hours / 1000 == pytest.approx(1.0)
+    assert all(not (imp > 1 and exp > 1) for imp, exp in zip(result.grid_import_w, result.grid_export_w))
