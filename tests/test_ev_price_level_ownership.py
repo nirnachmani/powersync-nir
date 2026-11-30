@@ -1401,6 +1401,32 @@ def test_cost_optimized_solar_respects_battery_and_ev_reservations(monkeypatch):
     assert plan.estimated_solar_kwh == pytest.approx(2)
 
 
+@pytest.mark.parametrize('demand_blocked', [False, True])
+def test_time_critical_reserved_solar_uses_only_permitted_grid(monkeypatch, demand_blocked):
+    local_tz = timezone(timedelta(hours=10))
+    monkeypatch.setattr(ev_planner.dt_util, 'now', lambda: datetime(2026, 7, 16, 18, tzinfo=local_tz))
+    monkeypatch.setattr(ev_planner.dt_util, 'as_local', lambda value: value.astimezone(local_tz), raising=False)
+    planner = ev_planner.ChargingPlanner(_FakeHass(), _FakeConfigEntry())
+    monkeypatch.setattr(planner, '_is_grid_charging_blocked_at', lambda _: demand_blocked)
+    hour = '2026-07-16T18:00:00'
+    plan = asyncio.run(planner._plan_time_critical(
+        vehicle_id=VIN, current_soc=60, target_soc=70,
+        target_time=datetime(2026, 7, 16, 19, tzinfo=local_tz),
+        energy_needed_kwh=5, charger_power_kw=7.36,
+        surplus_forecast=[ev_planner.SurplusForecast(hour=hour, solar_kw=2, load_kw=0,
+                                                    surplus_kw=2, confidence=.8)],
+        price_forecast=[ev_planner.PriceForecast(hour=hour, import_cents=40,
+                                                export_cents=0, period='peak')],
+        reserved_ev_power_schedule={hour: 2}, minimum_charging_power_kw=1.4,
+    ))
+    if demand_blocked:
+        assert plan.windows == []
+    else:
+        assert len(plan.windows) == 1
+        assert plan.windows[0].source == 'grid_peak'
+        assert plan.windows[0].estimated_power_kw <= 7.36
+
+
 def test_cost_optimized_values_solar_at_foregone_export_price(monkeypatch):
     brisbane_tz = timezone(timedelta(hours=10))
     monkeypatch.setattr(

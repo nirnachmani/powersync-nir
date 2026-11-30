@@ -4349,11 +4349,19 @@ class ChargingPlanner:
                 row['grid_reason'] = 'outside_window'
                 continue
 
-            # Use one consistent power for capacity, timestamps, publication,
-            # and downstream optimizer demand.
-            if surplus is not None and surplus.surplus_kw >= 1.0:
-                # Prefer solar
-                window_power_kw = min(surplus.surplus_kw, charger_power_kw)
+            # Deadline demand may displace battery charging, but never another EV.
+            hour_key = hour_dt.replace(minute=0, second=0, microsecond=0).isoformat()
+            surplus_kw = surplus.surplus_kw if surplus is not None else 0.0
+            power_args = {
+                'reserved_ev_power_schedule': reserved_ev_power_schedule,
+                'minimum_charging_power_kw': minimum_charging_power_kw,
+                'charging_power_step_kw': charging_power_step_kw,
+            }
+            window_power_kw = self._get_available_ev_power(
+                hour_key, charger_power_kw, {}, solar_surplus_kw=surplus_kw,
+                allow_grid_import=False, **power_args,
+            )
+            if window_power_kw > 0:
                 source = "solar_surplus"
                 cost = 0
                 row.update(solar_eligible=True, solar_reason='eligible',
@@ -4366,8 +4374,10 @@ class ChargingPlanner:
                 if self._is_grid_charging_blocked_at(hour_dt):
                     row['grid_reason'] = 'demand_window'
                     continue
-                # Use grid
-                window_power_kw = charger_power_kw
+                window_power_kw = self._get_available_ev_power(
+                    hour_key, charger_power_kw, {}, solar_surplus_kw=surplus_kw,
+                    **power_args,
+                )
                 source = f"grid_{price.period}"
                 cost = price.import_cents
                 row.update(grid_eligible=True, grid_reason='eligible',
