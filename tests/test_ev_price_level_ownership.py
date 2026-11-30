@@ -10955,3 +10955,135 @@ def test_planning_shares_only_concurrent_ev_window_power(
                          if instant(w.start_time) <= at < instant(w.end_time)))
     assert draws == pytest.approx(expected)
     assert plan.estimated_grid_kwh + plan.estimated_solar_kwh == pytest.approx(sum(expected) / 60)
+
+
+def _adelaide_executor_plan(monkeypatch, now, departure, priority, *, amber_rates=(), pv_kw=(), price_cap=20, tariff_schedule=None):
+    """Run real plan regeneration, replacing only external time/forecast inputs."""
+    zone = ZoneInfo("Australia/Adelaide")
+    monkeypatch.setattr(ev_planner.dt_util, "now", lambda: now)
+    monkeypatch.setattr(ev_planner.dt_util, "as_local", lambda value: value.astimezone(zone), raising=False)
+    hass, entry = _FakeHass(), _FakeConfigEntry()
+    entry.data = {"amber_api_token": "fixture"}
+    entry_data = hass.data["power_sync"][entry.entry_id]
+    entry_data["automation_store"].get_custom_tariff = lambda: None
+    if tariff_schedule is not None:
+        entry_data["tariff_schedule"] = tariff_schedule
+    if amber_rates:
+        rows = [
+            dict(nemTime=(start.astimezone(timezone.utc) + timedelta(minutes=minute)).isoformat(),
+                 duration=30, channelType=channel, perKwh=price)
+            for start, buy, sell in amber_rates
+            for minute in (30, 60)
+            for channel, price in (("general", buy), ("feedIn", sell))
+        ]
+        entry_data["amber_coordinator"] = SimpleNamespace(data={"forecast": rows})
+    planner = ev_planner.ChargingPlanner(hass, entry, grid_capacity_kw=6)
+    surplus = planner.surplus_forecaster
+    surplus.load_estimator.update_from_history = AsyncMock()
+    surplus.load_estimator.estimate_load_at_hour = lambda _hour: (0.0, 1.0)
+    surplus.solar_forecaster.get_solar_forecast = AsyncMock(
+        return_value=[{"pv_estimate_kw": power} for power in pv_kw],
+    )
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, planner)
+    vehicle_id = "generic_ev"
+    settings = ev_planner.AutoScheduleSettings(
+        vehicle_id=vehicle_id, charger_type="generic", max_charge_amps=26,
+        voltage=230, enabled=True, target_soc=80, departure_time=departure,
+        departure_days=[now.weekday()], priority=ev_planner.ChargingPriority(priority),
+        max_grid_price_cents=price_cap,
+    )
+    state = ev_planner.AutoScheduleState(vehicle_id)
+    executor._settings[vehicle_id] = settings
+    executor._state[vehicle_id] = state
+    asyncio.run(executor._regenerate_plan(
+        vehicle_id, settings, state, current_soc=50,
+        charger_capability={"capability_known": False},
+    ))
+    assert state.current_plan is not None
+    return state.current_plan
+
+
+def _adelaide_window_bounds(window):
+    def utc(stamp):
+        value = datetime.fromisoformat(stamp)
+        return (value if value.tzinfo else value.replace(tzinfo=ZoneInfo("Australia/Adelaide"))).astimezone(timezone.utc)
+
+    return utc(window.start_time), utc(window.end_time)
+
+
+@pytest.mark.parametrize("priority", ["cost_optimized", "solar_preferred", "time_critical"])
+def test_adelaide_amber_second_fold_plans_only_remaining_time(monkeypatch, priority):
+    zone = ZoneInfo("Australia/Adelaide")
+    now = datetime(2026, 4, 5, 2, 20, tzinfo=zone, fold=1)
+    plan = _adelaide_executor_plan(
+        monkeypatch, now, "03:00", priority,
+        amber_rates=[(now.replace(minute=0), 10, 0)],
+    )
+    assert [_adelaide_window_bounds(w) for w in plan.windows] == [
+        (now.astimezone(timezone.utc), now.replace(hour=3, minute=0).astimezone(timezone.utc)),
+    ]
+    assert plan.estimated_grid_kwh == pytest.approx(5.98 * 40 / 60)
+
+
+def test_adelaide_amber_forecast_reaches_departure_after_fall_back(monkeypatch):
+    zone = ZoneInfo("Australia/Adelaide")
+    now = datetime(2026, 4, 5, 1, 50, tzinfo=zone)
+    plan = _adelaide_executor_plan(
+        monkeypatch, now, "03:20", "cost_optimized",
+        amber_rates=[(now.replace(hour=hour, minute=0, fold=fold), buy, 0)
+                     for hour, fold, buy in ((1, 0, 50), (2, 0, 50), (2, 1, 50), (3, 0, 10))],
+    )
+    assert [_adelaide_window_bounds(w) for w in plan.windows] == [
+        tuple(now.replace(hour=3, minute=minute).astimezone(timezone.utc) for minute in (0, 20)),
+    ]
+
+
+@pytest.mark.parametrize("site_tou", [False, True])
+def test_adelaide_amber_tou_fallback_does_not_repeat_spring_forward_window(monkeypatch, site_tou):
+    zone = ZoneInfo("Australia/Adelaide")
+    now = datetime(2026, 10, 4, 1, tzinfo=zone)
+    plan = _adelaide_executor_plan(
+        monkeypatch, now, "04:00", "time_critical",
+        tariff_schedule={"buy_rates": {"ALL": 25}, "sell_rates": {"ALL": 8}} if site_tou else None,
+    )
+    start = now.astimezone(timezone.utc)
+    assert [_adelaide_window_bounds(w) for w in plan.windows] == [
+        (start + timedelta(hours=h), start + timedelta(hours=h + 1)) for h in range(2)
+    ]
+    assert plan.estimated_grid_kwh == pytest.approx(5.98 * 2)
+
+
+@pytest.mark.parametrize("priority", ["solar_only", "solar_preferred"])
+@pytest.mark.parametrize("opens_at_boundary", [False, True])
+def test_adelaide_solar_forecast_observes_amber_export_boundary(monkeypatch, priority, opens_at_boundary):
+    zone = ZoneInfo("Australia/Adelaide")
+    now = datetime(2026, 7, 3, 10, 20, tzinfo=zone)
+    hourly_export = (100, 1) if opens_at_boundary else (1, 100)
+    plan = _adelaide_executor_plan(
+        monkeypatch, now, "12:00", priority, pv_kw=(4, 0),
+        amber_rates=[(now.replace(hour=hour, minute=0), 50, sell)
+                     for hour, sell in zip((10, 11), hourly_export)],
+    )
+    boundary = now.replace(hour=11, minute=0).astimezone(timezone.utc)
+    expected = ((boundary, boundary + timedelta(minutes=20)) if opens_at_boundary
+                else (now.astimezone(timezone.utc), boundary))
+    assert [(_adelaide_window_bounds(w), w.source, w.price_cents_kwh) for w in plan.windows] == [
+        (expected, "solar_surplus", 1),
+    ]
+
+
+def test_adelaide_solar_preferred_uses_unoccupied_remainder_of_cheap_amber_hour(monkeypatch):
+    zone = ZoneInfo("Australia/Adelaide")
+    now = datetime(2026, 7, 3, 10, 20, tzinfo=zone)
+    plan = _adelaide_executor_plan(
+        monkeypatch, now, "12:00", "solar_preferred", pv_kw=(4, 0),
+        amber_rates=[(now.replace(hour=hour, minute=0), buy, 1)
+                     for hour, buy in ((10, 50), (11, 10))],
+    )
+    end_solar = now.replace(hour=11).astimezone(timezone.utc)
+    end_grid = now.replace(hour=12, minute=0).astimezone(timezone.utc)
+    assert [_adelaide_window_bounds(w) for w in plan.windows if w.source.startswith("grid")] == [
+        (end_solar, end_grid),
+    ]
+    assert plan.estimated_grid_kwh == pytest.approx(5.98 * 40 / 60)
+    assert plan.estimated_solar_kwh == pytest.approx(2.99)

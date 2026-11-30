@@ -415,20 +415,33 @@ def _planning_now_utc(available_from: Optional[datetime]) -> datetime:
     return max(start, _forecast_instant(available_from.isoformat())) if available_from is not None else start
 
 
-def _covering_export_price(prices: Sequence["PriceForecast"], hour: str) -> Optional[float]:
-    """Find a tariff slot spanning a solar forecast's start across clock hours."""
-    try:
-        at = _forecast_instant(hour)
-    except (TypeError, ValueError):
-        return None
+def _local_forecast_hours(now: datetime, hours: int) -> Iterator[datetime]:
+    """Walk elapsed hours, not wall hours that can repeat or not exist."""
+    zone = getattr(dt_util.now(), "tzinfo", None) or timezone.utc
+    start = now.replace(tzinfo=zone).astimezone(timezone.utc)
+    for hour in range(hours):
+        yield (start + timedelta(hours=hour)).astimezone(zone)
+
+
+def _local_forecast_stamp(local: datetime) -> str:
+    """Keep the offset of an ambiguous hour even if only one fold is present."""
+    if local.replace(fold=0).utcoffset() != local.replace(fold=1).utcoffset():
+        return local.isoformat()
+    return local.replace(tzinfo=None).isoformat()
+
+
+def _export_price_intervals(prices: Sequence["PriceForecast"]) -> list[tuple[datetime, datetime, float]]:
+    """Read the actual tariff bounds before partitioning surplus estimates."""
+    intervals = []
     for i, price in enumerate(prices):
         try:
             start = _forecast_instant(price.hour)
-            if start <= at < _forecast_interval_end(prices, i, start):
-                return price.export_cents
+            end = _forecast_interval_end(prices, i, start)
         except (TypeError, ValueError):
             continue
-    return None
+        if end > start:
+            intervals.append((start, end, price.export_cents))
+    return intervals
 
 
 def _usable_forecast_window(
@@ -2527,15 +2540,10 @@ class PriceForecaster:
                 channel, count, first_local.isoformat(), default,
             )
 
-        counts = {}
-        for local, _ in buckets:
-            key = local.replace(tzinfo=None).isoformat()
-            counts[key] = counts.get(key, 0) + 1
         forecasts = []
         for local, (import_cents, export_cents) in buckets:
-            key = local.replace(tzinfo=None).isoformat()
             forecasts.append(PriceForecast(
-                hour=local.isoformat() if counts[key] > 1 else key,
+                hour=_local_forecast_stamp(local),
                 import_cents=import_cents,
                 export_cents=export_cents,
                 period="offpeak" if import_cents < 15 else "peak" if import_cents > 35 else "shoulder",
@@ -2751,8 +2759,7 @@ class PriceForecaster:
                 microsecond=0,
             )
 
-            for h in range(hours):
-                hour_dt = now + timedelta(hours=h)
+            for hour_dt in _local_forecast_hours(now, hours):
                 hour = hour_dt.hour
                 dow = hour_dt.weekday()
                 tesla_dow = (dow + 1) % 7  # Convert Python dow to Tesla dow (0=Sunday)
@@ -2794,7 +2801,7 @@ class PriceForecaster:
                     period = "shoulder"
 
                 forecasts.append(PriceForecast(
-                    hour=hour_dt.isoformat(),
+                    hour=_local_forecast_stamp(hour_dt),
                     import_cents=import_cents,
                     export_cents=export_cents,
                     period=period,
@@ -2869,8 +2876,7 @@ class PriceForecaster:
             forecasts = []
             now = _ha_local_now_naive()
 
-            for h in range(hours):
-                hour_dt = now + timedelta(hours=h)
+            for hour_dt in _local_forecast_hours(now, hours):
                 hour_str = f"{hour_dt.hour:02d}"
 
                 # Get price for :00 slot (use as representative for the hour)
@@ -2896,7 +2902,7 @@ class PriceForecaster:
                     period = "shoulder"
 
                 forecasts.append(PriceForecast(
-                    hour=hour_dt.isoformat(),
+                    hour=_local_forecast_stamp(hour_dt),
                     import_cents=import_cents,
                     export_cents=export_cents,
                     period=period,
@@ -2981,8 +2987,7 @@ class PriceForecaster:
         PEAK_RATE = 45
         EXPORT_RATE = 8
 
-        for h in range(hours):
-            hour_dt = now + timedelta(hours=h)
+        for hour_dt in _local_forecast_hours(now, hours):
             hour = hour_dt.hour
             is_weekend = hour_dt.weekday() >= 5
 
@@ -3005,7 +3010,7 @@ class PriceForecaster:
                 import_cents = SHOULDER_RATE
 
             forecasts.append(PriceForecast(
-                hour=hour_dt.isoformat(),
+                hour=_local_forecast_stamp(hour_dt),
                 import_cents=import_cents,
                 export_cents=EXPORT_RATE,
                 period=period,
@@ -3111,7 +3116,8 @@ class ChargingPlanner:
         return [(left, right, self._is_grid_charging_blocked_at(left))
                 for left, right in zip(points, points[1:])]
 
-    def _planning_price_intervals(self, prices, reservations, *, now=None, departure=None, minimum_hours=0.0):
+    def _planning_price_intervals(self, prices, reservations, *, now=None, departure=None,
+                                  minimum_hours=0.0, extra_boundaries=()):
         """Split tariff intervals at local hours, demand and EV reservations."""
         zone = getattr(dt_util.now(), "tzinfo", None) or timezone.utc
         local_minutes = set(range(0, 1440, 60))
@@ -3126,7 +3132,9 @@ class ChargingPlanner:
                 except (AttributeError, TypeError, ValueError):
                     continue
 
-        cuts = set(reservations.times if isinstance(reservations, _EVPowerReservations) else ())
+        cuts = set(extra_boundaries)
+        if isinstance(reservations, _EVPowerReservations):
+            cuts.update(reservations.times)
         days = set()
         source_intervals = []
         for index, price in enumerate(prices):
@@ -3179,12 +3187,12 @@ class ChargingPlanner:
                 result.append(replace(price, hour=left.isoformat(), end_time=right.isoformat()))
         return result
 
-    def _solar_planning_intervals(self, forecast, following, reservations, now, departure):
-        """Use the hourly solar estimate without overlapping a subsequent estimate."""
+    def _solar_planning_intervals(self, forecast, following, reservations, now, departure, export_prices):
+        """Split a surplus estimate at tariff changes as well as capacity changes."""
         try:
             start = _forecast_instant(forecast.hour)
         except (TypeError, ValueError):
-            return []
+            return
         end = start + timedelta(hours=1)
         if following is not None:
             try:
@@ -3194,9 +3202,15 @@ class ChargingPlanner:
             except (TypeError, ValueError):
                 pass
         row = PriceForecast(start.isoformat(), 0.0, 0.0, "solar", end.isoformat())
-        return self._planning_price_intervals(
+        covering = [(left, right, rate) for left, right, rate in export_prices if left < end and start < right]
+        for interval in self._planning_price_intervals(
             [row], reservations, now=now, departure=departure, minimum_hours=0.1,
-        )
+            extra_boundaries=(edge for left, right, _ in covering for edge in (left, right)),
+        ):
+            left = _forecast_instant(interval.hour)
+            right = _forecast_instant(interval.end_time)
+            export_value = next((rate for begin, stop, rate in covering if begin <= left < stop), None)
+            yield left, right, export_value
 
     async def _get_battery_power_schedule(self, hours: int = 24) -> Dict[str, float]:
         """Get battery power usage per hour from optimizer schedule.
@@ -3463,6 +3477,23 @@ class ChargingPlanner:
             # Exact hours available until departure — ceil to include the partial final hour
             import math
             hours_available = max(1, math.ceil((target_time_local - now).total_seconds() / 3600))
+            # Amber counts the partially elapsed first bucket. Retain the
+            # post-transition bucket when the departure crosses a DST change.
+            from ..const import CONF_ELECTRICITY_PROVIDER
+            provider = self.config_entry.options.get(
+                CONF_ELECTRICITY_PROVIDER,
+                self.config_entry.data.get(CONF_ELECTRICITY_PROVIDER, "amber"),
+            )
+            if provider == "amber":
+                zone = getattr(dt_util.now(), "tzinfo", None) or timezone.utc
+                departure = (target_time.astimezone(zone) if target_time.tzinfo
+                             else target_time.replace(tzinfo=zone))
+                local_now = now.replace(tzinfo=zone)
+                if departure.utcoffset() != local_now.utcoffset():
+                    first_hour = local_now.replace(minute=0, second=0, microsecond=0)
+                    hours_available = max(1, math.ceil((
+                        departure.astimezone(timezone.utc) - first_hour.astimezone(timezone.utc)
+                    ).total_seconds() / 3600))
         else:
             hours_available = 24
 
@@ -3636,11 +3667,7 @@ class ChargingPlanner:
         battery_power_schedule = battery_power_schedule or {}
         planning_now = _planning_now_utc(available_from)
         policy = await self._get_solar_surplus_config()
-        export_by_hour = {
-            key: price.export_cents
-            for price in (price_forecast or [])
-            if (key := _forecast_hour_key(price.hour)) is not None
-        }
+        export_prices = _export_price_intervals(price_forecast or ())
         diagnostic_rows = [{'hour': forecast.hour, 'solar_selected': False,
                             'solar_reason': 'not_considered'} for forecast in surplus_forecast]
         _smart_candidate_diagnostics.set(diagnostic_rows)
@@ -3651,28 +3678,20 @@ class ChargingPlanner:
             diagnostic_rows[index]['solar_rank'] = index + 1
             diagnostic_rows[index]['solar_reason'] = 'insufficient_solar'
             if forecast.surplus_kw >= 1.0:  # Minimum 1kW to charge
-                export_value = export_by_hour.get(_forecast_hour_key(forecast.hour))
-                if export_value is None:
-                    export_value = _covering_export_price(price_forecast or [], forecast.hour)
-                if price_forecast is not None and not solar_surplus_price_allows_charging(
-                    export_value,
-                    policy,
-                ):
-                    diagnostic_rows[index]['solar_reason'] = 'export_limit'
-                    continue
-                index_in_forecast = index
-                following = (surplus_forecast[index_in_forecast + 1]
-                             if index_in_forecast + 1 < len(surplus_forecast) else None)
+                following = surplus_forecast[index + 1] if index + 1 < len(surplus_forecast) else None
                 intervals = self._solar_planning_intervals(
-                    forecast, following, reserved_ev_power_schedule, planning_now, target_time,
+                    forecast, following, reserved_ev_power_schedule, planning_now, target_time, export_prices,
                 )
-                diagnostic_rows[index]['solar_reason'] = 'insufficient_power' if intervals else 'outside_window'
-                for interval in intervals:
-                    remaining = energy_needed_kwh - (energy_allocated)
+                row = diagnostic_rows[index]
+                row['solar_reason'] = 'outside_window'
+                for start, end, export_value in intervals:
+                    remaining = energy_needed_kwh - energy_allocated
                     if remaining <= 0:
                         break
-                    start = _forecast_instant(interval.hour)
-                    end = _forecast_instant(interval.end_time)
+                    if price_forecast is not None and not solar_surplus_price_allows_charging(export_value, policy):
+                        if not row.get('solar_selected'):
+                            row['solar_reason'] = 'export_limit'
+                        continue
                     hour_key = _as_ha_local_naive(start).replace(minute=0, second=0, microsecond=0).isoformat()
                     available_power = self._get_available_ev_power(
                         hour_key, charger_power_kw, battery_power_schedule,
@@ -3683,8 +3702,10 @@ class ChargingPlanner:
                         allow_grid_import=False, interval_start=start,
                     )
                     if available_power < minimum_charging_power_kw:
+                        if not row.get('solar_selected'):
+                            row['solar_reason'] = 'insufficient_power'
                         continue
-                    diagnostic_rows[index].update(solar_eligible=True, solar_reason='eligible', solar_selected=True)
+                    row.update(solar_eligible=True, solar_reason='eligible', solar_selected=True)
                     energy = min(available_power * (end - start).total_seconds() / 3600, remaining)
                     end = min(end, start + timedelta(hours=energy / available_power))
                     display_start, display_end = _price_window_times(start, end, False)
@@ -3746,11 +3767,7 @@ class ChargingPlanner:
             [price.hour for price in price_forecast]
         )
         policy = await self._get_solar_surplus_config()
-        export_by_hour = {
-            key: price.export_cents
-            for price in price_forecast
-            if (key := _forecast_hour_key(price.hour)) is not None
-        }
+        export_prices = _export_price_intervals(price_forecast)
 
         # Diagnostics reflect actual passes; unvisited candidates stay explicit.
         diagnostic_rows = [{'hour': p.hour, 'solar_reason': 'not_considered',
@@ -3776,25 +3793,19 @@ class ChargingPlanner:
             row['solar_rank'] = rank
             row['solar_reason'] = 'insufficient_solar'
             if forecast.surplus_kw >= 1.0:
-                export_value = export_by_hour.get(_forecast_hour_key(forecast.hour))
-                if export_value is None:
-                    export_value = _covering_export_price(price_forecast, forecast.hour)
-                if not solar_surplus_price_allows_charging(export_value, policy):
-                    row['solar_reason'] = 'export_limit'
-                    continue
-                index_in_forecast = rank - 1
-                following = (surplus_forecast[index_in_forecast + 1]
-                             if index_in_forecast + 1 < len(surplus_forecast) else None)
+                following = surplus_forecast[rank] if rank < len(surplus_forecast) else None
                 intervals = self._solar_planning_intervals(
-                    forecast, following, reserved_ev_power_schedule, planning_now, target_time,
+                    forecast, following, reserved_ev_power_schedule, planning_now, target_time, export_prices,
                 )
-                row['solar_reason'] = 'insufficient_power' if intervals else 'outside_window'
-                for interval in intervals:
+                row['solar_reason'] = 'outside_window'
+                for start, end, export_value in intervals:
                     remaining = energy_needed_kwh - (solar_energy + grid_energy)
                     if remaining <= 0:
                         break
-                    start = _forecast_instant(interval.hour)
-                    end = _forecast_instant(interval.end_time)
+                    if not solar_surplus_price_allows_charging(export_value, policy):
+                        if not row.get('solar_selected'):
+                            row['solar_reason'] = 'export_limit'
+                        continue
                     hour_key = _as_ha_local_naive(start).replace(minute=0, second=0, microsecond=0).isoformat()
                     available_power = self._get_available_ev_power(
                         hour_key, charger_power_kw, battery_power_schedule,
@@ -3805,6 +3816,8 @@ class ChargingPlanner:
                         allow_grid_import=False, interval_start=start,
                     )
                     if available_power < minimum_charging_power_kw:
+                        if not row.get('solar_selected'):
+                            row['solar_reason'] = 'insufficient_power'
                         continue
                     row.update(solar_eligible=True, solar_reason='eligible', solar_selected=True)
                     energy = min(available_power * (end - start).total_seconds() / 3600, remaining)
@@ -3823,10 +3836,15 @@ class ChargingPlanner:
         # Cheap hours are when battery also charges - use dynamic power sharing
         remaining_energy = energy_needed_kwh - solar_energy
         if remaining_energy > 0 and price_forecast:
-            # Sort all hours by price (cheapest first)
+            # Only the occupied part of a grid slot is unavailable. Keep the
+            # same demand and reservation boundaries for the remainder.
             intervals = self._planning_price_intervals(
                 price_forecast, reserved_ev_power_schedule, now=planning_now,
                 departure=target_time, minimum_hours=0.1,
+                extra_boundaries=(
+                    _forecast_instant(edge) for window in windows
+                    for edge in (window.start_time, window.end_time)
+                ),
             )
             sorted_by_price = sorted(intervals, key=lambda p: p.import_cents)
 
@@ -3983,10 +4001,7 @@ class ChargingPlanner:
         - Arrive home 6pm at 58c/kWh, depart 6am with 15-20c overnight -> wait for cheap overnight
         - Battery charging at 5kW during cheap period -> EV charges at reduced rate
         """
-        now = _ha_local_now_naive()
-        planning_now = _forecast_instant(now.isoformat())
-        if available_from is not None:
-            planning_now = max(planning_now, _forecast_instant(available_from.isoformat()))
+        planning_now = _planning_now_utc(available_from)
         battery_power_schedule = battery_power_schedule or {}
 
         # Convert target_time to naive local time for comparison
@@ -4387,10 +4402,7 @@ class ChargingPlanner:
 
         # Calculate minimum hours needed (0.85 efficiency: AC-DC losses, ramp-up, thermal)
         hours_needed = energy_needed_kwh / (charger_power_kw * 0.85)
-        now = _ha_local_now_naive()
-        planning_now = _forecast_instant(now.isoformat())
-        if available_from is not None:
-            planning_now = max(planning_now, _forecast_instant(available_from.isoformat()))
+        planning_now = _planning_now_utc(available_from)
 
         # Convert target_time to naive local time for comparison
         # Price forecast hours are stored as naive local time strings
