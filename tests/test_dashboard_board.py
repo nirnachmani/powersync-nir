@@ -774,6 +774,54 @@ def test_settings_editor_patch_preserves_other_values_and_encodes_one_percent():
     assert out["grid"]["patch"] == {"max_grid_export_w": None, "allow_grid_charge": False}
 
 
+def test_optimizer_car_fields_hide_only_when_both_inventories_are_known_empty():
+    out = _run_board(r"""
+  (async () => {
+    const cases = {
+      empty: [{success: true, vehicles: []}, {success: true, loadpoints: []}, false],
+      saved: [{success: true, vehicles: []}, {success: true, loadpoints: []}, true],
+      profile: [{success: true, vehicles: [{vehicle_id: 'shared_ev_profile_a'}]}, {success: true, loadpoints: []}, false],
+      charger: [{success: true, vehicles: []}, {success: true, loadpoints: [{loadpoint_id: 'generic_ev'}]}, false],
+      missing: [{success: true, vehicles: []}, null, false],
+      unavailable: [{success: false, vehicles: []}, {success: true, loadpoints: []}, false],
+      stale: [{success: true, vehicles: []}, {success: true, stale: true, loadpoints: []}, false],
+    };
+    const results = {};
+    for (const [name, [vehicles, loadpoints, integration]] of Object.entries(cases)) {
+      const dialog = new T.PsSettingsDialog();
+      const calls = [];
+      dialog._hass = {callApi: async (method, path) => {
+        calls.push([method, path]);
+        const data = path.endsWith('/vehicles') ? vehicles : loadpoints;
+        if (!data) throw new Error('unavailable');
+        return data;
+      }};
+      dialog._values = {allow_grid_charge: false, ev_integration: integration, use_historical_ev_data: false};
+      const fields = Object.keys(dialog._values);
+      const gated = await dialog._gateFields(fields);
+      dialog._fields = gated.fields;
+      dialog.querySelector = sel => ({checked: sel.includes('allow_grid_charge')});
+      results[name] = { ...gated, patch: dialog._changes().patch, calls };
+    }
+    console.log(JSON.stringify(results));
+  })().catch(err => { console.error(err); process.exit(1); });
+""")
+    calls = [["GET", "power_sync/ev/vehicles"], ["GET", "power_sync/ev/loadpoints/status"]]
+    assert out["empty"] == {
+        "fields": ["allow_grid_charge"], "hidden": True,
+        "patch": {"allow_grid_charge": True}, "calls": calls,
+    }
+    assert out["saved"] == {
+        "fields": ["allow_grid_charge", "ev_integration"], "hidden": True,
+        "patch": {"allow_grid_charge": True, "ev_integration": False}, "calls": calls,
+    }
+    for key in ("profile", "charger", "missing", "unavailable", "stale"):
+        assert out[key] == {
+            "fields": ["allow_grid_charge", "ev_integration", "use_historical_ev_data"],
+            "hidden": False, "patch": {"allow_grid_charge": True}, "calls": calls,
+        }
+
+
 def test_ev_panel_smart_policy_edits_exact_logical_vehicle_and_weekday():
     result = _run(
         "const fs = require('node:fs'); const vm = require('node:vm');"

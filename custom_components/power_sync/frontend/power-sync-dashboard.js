@@ -1470,8 +1470,8 @@ const PS_SETTING_FIELDS = {
   max_grid_export_w: { label: 'Maximum grid export', unit: 'W', min: 0, nullable: true, help: 'Leave blank to use the system limit. Zero prevents planned export.' },
   allow_grid_charge: { label: 'Allow grid charging', type: 'checkbox' },
   grid_charge_soc_cap: { label: 'Grid charge ceiling', unit: '%', min: 0, max: 100, ratio: true },
-  use_historical_ev_data: { label: 'Use Historical EV Data', type: 'checkbox', help: 'Anticipate weekday EV demand while away; actual battery data takes over on return.' },
-  ev_integration: { label: 'Include PowerSync EV plans', type: 'checkbox', help: 'Include planned car demand in battery planning.' },
+  use_historical_ev_data: { label: 'Use historical car data', type: 'checkbox', requiresVehicle: true, help: 'Anticipate weekday EV demand while away; actual battery data takes over on return.' },
+  ev_integration: { label: 'Include PowerSync car charging plans', type: 'checkbox', requiresVehicle: true, help: 'Include planned car demand in battery planning.' },
   battery_efficiency_learning_enabled: { label: 'Learn battery efficiency', type: 'checkbox' },
   surplus_calculation: { label: 'Measure spare solar using', type: 'select', options: [['grid_based', 'Grid meter'], ['direct', 'Solar production and household load']] },
   household_buffer_kw: { label: 'Household buffer', unit: 'kW', min: 0, max: 5, step: 'any' },
@@ -1524,14 +1524,44 @@ class PsSettingsDialog extends HTMLElement {
       if (!this.isConnected) return;
       this._values = { ...data, ...(data.config || {}) };
       const schema = data.settings_schema?.fields;
-      this._fields = this._editor.fields.filter(key => key in this._values && (!schema || key in schema));
+      const available = this._editor.fields.filter(key => key in this._values && (!schema || key in schema));
+      const {fields, hidden} = await this._gateFields(available);
+      if (!this.isConnected) return;
+      this._fields = fields;
+      const hint = hidden ? '<p class="hint">Car charging settings appear here once a vehicle or charger is set up.</p>' : '';
       this.querySelector('[data-body]').innerHTML = this._fields.length
-        ? `<form id="ps-settings-form" class="settings-fields">${this._fields.map(key => this._fieldHtml(key)).join('')}</form>`
-        : '<p class="hint">No configurable options are available for this system.</p>';
+        ? `<form id="ps-settings-form" class="settings-fields">${this._fields.map(key => this._fieldHtml(key)).join('')}${hint}</form>`
+        : hint || '<p class="hint">No configurable options are available for this system.</p>';
       this.querySelector('[data-body]').removeAttribute('role');
       this.querySelector('form')?.addEventListener('submit', e => { e.preventDefault(); this._save(); });
       this.querySelector('[data-save]').disabled = !this._fields.length;
-    } catch (err) { this.querySelector('[data-body]').textContent = ''; this._error(`Could not load settings: ${err?.body?.error || err?.body?.message || err.message || err}`); }
+    } catch (err) {
+      if (!this.isConnected) return;
+      this.querySelector('[data-body]').textContent = '';
+      this._error(`Could not load settings: ${err?.body?.error || err?.body?.message || err.message || err}`);
+    }
+  }
+
+  async _gateFields(fields) {
+    if (!fields.some(key => PS_SETTING_FIELDS[key]?.requiresVehicle && !this._values[key])) {
+      return {fields, hidden: false};
+    }
+    // Read the existing inventories. A failed, incomplete or stale answer
+    // cannot establish absence; keep the controls visible in that case.
+    const listIsEmpty = async (path, key) => {
+      try {
+        const data = await this._hass.callApi('GET', path);
+        return data?.success !== false && data?.stale !== true &&
+          Array.isArray(data?.[key]) && data[key].length === 0;
+      } catch { return false; }
+    };
+    const empty = await Promise.all([
+      listIsEmpty('power_sync/ev/vehicles', 'vehicles'),
+      listIsEmpty('power_sync/ev/loadpoints/status', 'loadpoints'),
+    ]);
+    if (!empty.every(Boolean)) return {fields, hidden: false};
+    const kept = fields.filter(key => !PS_SETTING_FIELDS[key]?.requiresVehicle || this._values[key]);
+    return {fields: kept, hidden: kept.length < fields.length};
   }
 
   async _load() {
