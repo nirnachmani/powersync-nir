@@ -140,6 +140,18 @@ cannot block an eligible export today.
 The battery's own backup reserve. PowerSync restores this value after temporary
 hold or force-control modes.
 
+### Refused battery commands
+
+The **Current Action** sensor and optimiser API can report `command_failure`
+when a charge or export service call was refused and the current slot still
+requests that action. It includes `command` (`force_charge` or
+`force_discharge`), `reason` (`network_envelope` or `command_failed`), a short
+fixed `message`, and the time `at`. It does not contain device error strings.
+The dashboard shows **Charge blocked** or **Export blocked** without changing
+the effective action. The attribute is `null` if no matching recent refusal
+applies, including after a matching success, on stale plans, or in Monitoring
+mode. A missing refusal does not verify physical delivery.
+
 ### Timed manual controls in the Action Plan
 
 When an external PowerSync control is active — Force Charge, Force Discharge,
