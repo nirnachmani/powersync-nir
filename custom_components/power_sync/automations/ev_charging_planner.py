@@ -69,6 +69,7 @@ from ..tesla_ble import (
     get_tesla_ble_charging_state,
     get_tesla_ble_plug_state,
 )
+from .ev_start_refusals import EV_DECISION_LOGGER
 from .ev_vehicle_capacity import (
     CAPACITY_SOURCE_CHARGER_FALLBACK,
     CAPACITY_SOURCE_DEFAULT_ESTIMATE,
@@ -7016,7 +7017,7 @@ class AutoScheduleExecutor:
         if previous is not None and previous[0] == key and now - previous[1] < 900:
             return
         logged[vehicle_id] = (key, now)
-        _LOGGER.info("EV decision: Smart Schedule %s -> %s (charging=%s): %s", vehicle_id, *key)
+        EV_DECISION_LOGGER.info("EV decision: Smart Schedule %s -> %s (charging=%s): %s", vehicle_id, *key)
 
     def _sync_charger_params_from_vehicle_configs(
         self,

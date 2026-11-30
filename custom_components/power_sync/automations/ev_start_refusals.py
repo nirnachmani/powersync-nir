@@ -15,7 +15,9 @@ from .shared_loadpoint import (
     canonical_shared_loadpoint_id,
 )
 
-_LOGGER = logging.getLogger(__name__)
+EV_DECISION_LOGGER = logging.getLogger("custom_components.power_sync.automations.ev_decisions")
+if EV_DECISION_LOGGER.level == logging.NOTSET or EV_DECISION_LOGGER.level > logging.INFO:
+    EV_DECISION_LOGGER.setLevel(logging.INFO)
 _STORE_KEY = "ev_start_refusals"
 _LOG_REPEAT_SECONDS = 900
 _PHYSICAL_IDS = {"generic": "generic_ev", "sigenergy": "sigenergy_charger"}
@@ -73,7 +75,7 @@ def record_start_refusal(hass: Any, entry: Any, params: dict[str, Any], code: st
     count = previous["count"] + 1 if previous is not None and same else 1
     record = {"command": "start", "code": code, "reason": reason, "at": at, "count": count}
     if not same or logged is None or now - logged >= _LOG_REPEAT_SECONDS:
-        _LOGGER.info("EV start not completed (%s): %s", key[1] or key[0], reason)
+        EV_DECISION_LOGGER.info("EV start not completed (%s): %s", key[1] or key[0], reason)
         logged = now
     records[key] = record, logged
 

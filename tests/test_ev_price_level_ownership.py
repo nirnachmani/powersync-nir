@@ -235,7 +235,9 @@ def test_smart_decision_logs_only_safe_selected_changes(monkeypatch, caplog):
         state.last_decision, state.last_decision_reason = requested
 
     executor._evaluate_vehicle = evaluate_vehicle
-    with caplog.at_level(20, logger=ev_planner._LOGGER.name):
+    with caplog.at_level(30):  # Home Assistant's default WARNING threshold
+        caplog.handler.setLevel(0)  # Observe records admitted by the emitting loggers.
+        ev_planner._LOGGER.info("Unrelated EV planner message")
         asyncio.run(executor.evaluate({}))
         asyncio.run(executor.evaluate({}))
         requested[:] = ["away", "Private location and entity ID"]
@@ -249,6 +251,7 @@ def test_smart_decision_logs_only_safe_selected_changes(monkeypatch, caplog):
     assert "away" in messages[1] and messages[1] == messages[2]
     assert all(a in message and b not in message and VIN not in message
                and "Private location" not in message for message in messages)
+    assert "Unrelated EV planner message" not in caplog.text
 
 
 @pytest.mark.parametrize("stop_succeeds", [False, True])

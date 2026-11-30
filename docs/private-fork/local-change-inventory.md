@@ -540,6 +540,12 @@ caller and port only the missing outcome; don't copy a second planning path.
   persisted inventory schema are unchanged. A 6 kWh final inventory retained
   0.60 kWh solar rather than 0.47 kWh in the same stepped-SOC fixture.
 
+- Upstream `5bafb3ed` and `251b73db`: supported Smart Schedule transitions and
+  bounded start refusals use a dedicated local INFO logger, including on
+  default WARNING installs. The new lines use fixed decision text and the
+  logical slot or supported physical type; they include no raw vehicle ID,
+  location, or exception. They have no command authority or remote delivery.
+
 ## Directly coupled files
 
 - `custom_components/power_sync/automations/shared_loadpoint.py`
