@@ -7638,8 +7638,47 @@ class AutoScheduleExecutor:
             priority=effective_priority,
         )
 
+        # The planner can refuse before the executor's tariff guard sees a
+        # source. Only retain a source that this exact session already used:
+        # a planned solar slot or an explicit free-grid period. A paid window
+        # ending is not a missing-price exception.
+        price_hold = None
+        running_mode = (gap_runtime.get("params") or {}).get("owner_mode") if gap_runtime else None
+        if running_mode == "smart_schedule_solar_surplus":
+            entry_data = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id, {})
+            solar_policy = get_stored_solar_surplus_config(entry_data)
+            missing_export = (not should_charge and current_export_price_cents is None
+                              and reason == "Export price unavailable; automatic solar charging paused")
+            price_hold = _policy_data_gap(
+                gap_runtime, "smart_export_price", gap_scope,
+                (state.settings_revision, id(execution_plan), effective_priority,
+                 get_solar_surplus_max_export_price_cents(solar_policy)),
+                missing=missing_export, valid=(should_charge and source == "solar_surplus"
+                    and current_export_price_cents is not None
+                    and solar_surplus_price_allows_charging(current_export_price_cents, solar_policy)),
+                label="Export price unavailable",
+            )
+            if price_hold is not None:
+                should_charge, source = True, "solar_surplus"
+        elif running_mode == "smart_schedule":
+            missing_retail = (not should_charge and current_price_cents is None
+                              and reason == "Current retail price unavailable")
+            price_hold = _policy_data_gap(
+                gap_runtime, "smart_free_price", gap_scope,
+                (state.settings_revision, id(execution_plan), effective_priority,
+                 effective_max_price, effective_limit_grid),
+                missing=missing_retail, valid=(should_charge and source == "grid_free"
+                    and current_price_cents is not None and current_price_cents <= FREE_GRID_PRICE_EPSILON_CENTS
+                    and is_smart_schedule_grid_price_allowed(source=source, price_cents=current_price_cents,
+                        max_grid_price_cents=effective_max_price, priority=effective_priority)
+                    and not self.planner._is_grid_charging_blocked_at(ha_now)),
+                label="Current retail price unavailable",
+            )
+            if price_hold is not None:
+                should_charge, source = True, "grid_free"
+
         if (
-            should_charge
+            should_charge and price_hold is None
             and source == "solar_surplus"
             and effective_priority == ChargingPriority.SOLAR_PREFERRED
             and current_price_cents is not None
@@ -7661,7 +7700,6 @@ class AutoScheduleExecutor:
                           f"usable solar surplus is {available_surplus_kw:.1f} kW")
 
         # Apply additional constraints based on priority mode
-        price_hold = None
         checks_running_grid_price = False
         demand_blocked = False
         if should_charge and source.startswith("grid"):

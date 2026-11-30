@@ -581,6 +581,11 @@ caller and port only the missing outcome; don't copy a second planning path.
   It grants no planning eligibility or start permission, and does not relax
   tariffs, demand windows, mode transitions, or physical stop verification.
 
+- Upstream `1f427b5a`: Smart's own missing-tariff refusal can retain the
+  exact running solar-window or previously free-grid session. It cannot
+  extend a paid window that ended, renew free-grid authority, grant a new
+  allocation, change sources, or bypass live demand/physical limits.
+
 ## Directly coupled files
 
 - `custom_components/power_sync/automations/shared_loadpoint.py`

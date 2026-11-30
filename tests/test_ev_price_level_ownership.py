@@ -9921,7 +9921,10 @@ def test_owned_policy_availability_gap_is_not_charging_eligibility(monkeypatch, 
 
 
 @pytest.mark.parametrize('backend, physical', [('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger')])
-@pytest.mark.parametrize('gap, demand_cutoff', [('soc', False), ('price', False), ('price', True)])
+@pytest.mark.parametrize('gap, demand_cutoff', [
+    ('soc', False), ('price', False), ('price', True),
+    ('export', False), ('free', False), ('free', True), ('paid-ended', False),
+])
 @pytest.mark.parametrize('shared', [False, True])
 def test_smart_running_data_gap_does_not_refresh_dispatch(monkeypatch, backend, physical, gap, demand_cutoff, shared):
     actions = importlib.import_module('power_sync.automations.actions')
@@ -9936,7 +9939,8 @@ def test_smart_running_data_gap_does_not_refresh_dispatch(monkeypatch, backend, 
     entry.options = {f'{backend}_charger_enabled': True, 'sigenergy_charger_type': 'evac'}
     vehicle = physical
     lease_fields = {}
-    params = {'charger_type': backend, 'vehicle_id': physical, 'sigenergy_charger_type': 'evac', 'owner_mode': 'smart_schedule'}
+    owner_mode = 'smart_schedule_solar_surplus' if gap == 'export' else 'smart_schedule'
+    params = {'charger_type': backend, 'vehicle_id': physical, 'sigenergy_charger_type': 'evac', 'owner_mode': owner_mode}
     if shared:
         entry.options.update({
             'shared_loadpoint_connected_vehicle_entity': 'sensor.selected',
@@ -9951,14 +9955,16 @@ def test_smart_running_data_gap_does_not_refresh_dispatch(monkeypatch, backend, 
         vehicle = 'shared_ev_profile_a'
         lease_fields['active_profile_id'] = vehicle
         params.update(shared_loadpoint_binding=True, active_logical_vehicle_id=vehicle)
-    ownership.claim_ev_ownership(hass, entry, physical, owner_mode='smart_schedule', session_id='running', extra=lease_fields)
+    ownership.claim_ev_ownership(hass, entry, physical, owner_mode=owner_mode, session_id='running', extra=lease_fields)
     runtime = {'active': True, 'charging_started': True, 'current_amps': 6, 'params': params,
                'session_id': 'running', **lease_fields}
     monkeypatch.setitem(actions._dynamic_ev_state, entry.entry_id, {physical: runtime})
     monkeypatch.setattr(ev_planner, 'get_ev_location', AsyncMock(return_value='home'))
     monkeypatch.setattr(ev_planner, 'is_ev_plugged_in', AsyncMock(return_value=True))
     planner = ev_planner.ChargingPlanner(hass, entry)
-    planner._get_solar_surplus_config = AsyncMock(return_value={})
+    tariff = SimpleNamespace(export=2)
+    monkeypatch.setattr(ev_pricing, 'get_current_export_price', lambda *_: tariff.export)
+    planner._get_solar_surplus_config = AsyncMock(return_value={'max_export_price_cents': 10})
     monkeypatch.setattr(planner, '_is_grid_charging_blocked_at', Mock(return_value=False))
     executor = ev_planner.AutoScheduleExecutor(hass, entry, planner=planner)
     executor._resolve_effective_charger_capability = AsyncMock(return_value=None)
@@ -9974,13 +9980,15 @@ def test_smart_running_data_gap_does_not_refresh_dispatch(monkeypatch, backend, 
     monkeypatch.setattr(actions, '_set_vehicle_amps_io', set_amps_io)
     state = executor.get_state(vehicle)
     state.is_charging = True
-    state.current_plan = SimpleNamespace(windows=[SimpleNamespace(
+    state.current_plan = SimpleNamespace(windows=[] if gap == 'free' else [SimpleNamespace(
         start_time='2026-09-17T11:00:00', end_time='2026-09-17T13:00:00',
-        source='grid_offpeak', price_cents_kwh=10,
+        source='solar_surplus' if gap == 'export' else 'grid_offpeak', price_cents_kwh=10,
     )], target_time=None)
     state.last_plan_update = now.replace(tzinfo=None)
     settings = ev_planner.AutoScheduleSettings(enabled=True, vehicle_id=vehicle, target_soc=80, max_grid_price_cents=20)
     live = {'battery_soc': 80, 'solar_power': 1200, 'load_power': 1700, 'grid_power': 500}
+    if gap == 'export':
+        live.update(solar_power=6000, grid_power=-4300)
     if shared:
         accepted = SimpleNamespace(windows=state.current_plan.windows, target_time=None)
         hass.data['power_sync'][entry.entry_id]['optimization_coordinator'] = SimpleNamespace(
@@ -9990,7 +9998,7 @@ def test_smart_running_data_gap_does_not_refresh_dispatch(monkeypatch, backend, 
         assert executor.get_execution_plan(vehicle, state) is accepted
 
     async def scenario():
-        await executor._evaluate_vehicle(vehicle, settings, live, 10)
+        await executor._evaluate_vehicle(vehicle, settings, live, 0 if gap == 'free' else 10)
         publish.assert_called_once()
         if gap == 'soc':
             if shared:
@@ -10000,7 +10008,18 @@ def test_smart_running_data_gap_does_not_refresh_dispatch(monkeypatch, backend, 
                 sample.state = 'unavailable'
             else:
                 soc.return_value = None
-        await executor._evaluate_vehicle(vehicle, settings, live, None if gap == 'price' else 10)
+        if gap == 'export':
+            tariff.export = None
+        if gap == 'paid-ended':
+            # The applicable paid window actually ended; a missing live rate
+            # does not extend it or invent a free-grid period.
+            state.current_plan.windows[0].end_time = '2026-09-17T12:00:00'
+            await executor._evaluate_vehicle(vehicle, settings, live, None)
+            start.assert_not_awaited()
+            stop.assert_awaited_once()
+            return
+        missing_price = None if gap in ('price', 'free') else 10
+        await executor._evaluate_vehicle(vehicle, settings, live, missing_price)
         stop.assert_not_awaited()
         publish.assert_called_once()
         assert '15 min' in state.last_decision_reason
@@ -10011,7 +10030,7 @@ def test_smart_running_data_gap_does_not_refresh_dispatch(monkeypatch, backend, 
             planner._is_grid_charging_blocked_at.return_value = True
         else:
             clock.now += stale_data.STALE_DATA_GRACE_SECONDS
-        await executor._evaluate_vehicle(vehicle, settings, live, None if gap == 'price' else 10)
+        await executor._evaluate_vehicle(vehicle, settings, live, missing_price)
         start.assert_not_awaited()
         stop.assert_awaited_once()
 
