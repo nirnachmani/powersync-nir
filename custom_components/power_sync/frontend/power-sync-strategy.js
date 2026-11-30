@@ -6754,7 +6754,7 @@ class PowerSyncEVPanel extends HTMLElement {
         policy: this._policy,
         duration_minutes: this._durationMinutes,
       },
-      'Charging started',
+      'Start request accepted',
     );
   }
 
@@ -6765,7 +6765,7 @@ class PowerSyncEVPanel extends HTMLElement {
       'command:stop',
       this._commandPath(loadpoint.vehicle_id || loadpoint.loadpoint_id),
       { command: 'stop_charging' },
-      'Charging stopped',
+      'Stop request accepted',
     );
   }
 
@@ -6779,7 +6779,7 @@ class PowerSyncEVPanel extends HTMLElement {
         vehicle_id: loadpoint.vehicle_id || loadpoint.loadpoint_id,
         duration_minutes: this._durationMinutes,
       },
-      'Boost started',
+      'Boost request accepted',
     );
   }
 
@@ -6992,24 +6992,25 @@ class PowerSyncEVPanel extends HTMLElement {
   }
 
   async _runCommand(savingKey, path, payload, successMessage, onSaved = null) {
-    if (!this._hass || typeof this._hass.callApi !== 'function') return;
+    if (this._savingKey || typeof this._hass?.callApi !== 'function') return false;
     this._savingKey = savingKey;
     this._notice = null;
     this._error = null;
     this._scheduleRender();
     try {
       const response = await this._hass.callApi('POST', path, payload);
-      if (response?.success === false) {
-        throw new Error(response.error || 'Command failed');
+      if (response?.success !== true || response.data?.success === false) {
+        throw new Error(response?.error || response?.data?.message || response?.message || 'Home Assistant did not confirm the command.');
       }
       onSaved?.();
-      this._notice = { type: '', message: response?.data?.message || response?.message || successMessage };
+      this._notice = { type: '', message: successMessage };
       this._lastFetch = 0;
       this._lastRequestStartedAt = 0;
       EV_PANEL_CACHE.delete(this._cacheKey());
       await this._loadData(this._cacheKey());
+      return true;
     } catch (err) {
-      this._notice = { type: 'error', message: err?.message || 'Command failed' };
+      return this._settingError(err?.body?.error || err?.message || 'Command failed');
     } finally {
       this._savingKey = null;
       this._scheduleRender();

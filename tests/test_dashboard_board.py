@@ -770,6 +770,53 @@ def test_settings_editor_patch_preserves_other_values_and_encodes_one_percent():
     assert out["grid"]["patch"] == {"max_grid_export_w": None, "allow_grid_charge": False}
 
 
+def test_ev_panel_only_reports_acknowledged_commands():
+    result = _run(
+        "const fs = require('node:fs'); const vm = require('node:vm');"
+        + BROWSER_STUBS
+        + f"const strategy = {json.dumps(str(STRATEGY_PATH))};"
+        + r"""
+        const assert = require('node:assert/strict');
+        vm.createContext(context);
+        vm.runInContext(fs.readFileSync(strategy, 'utf8'), context);
+        const Panel = vm.runInContext('PowerSyncEVPanel', context), panel = new Panel();
+        const id = 'shared_ev_profile_a';
+        const calls = [];
+        panel._selectedLoadpoint = () => ({loadpoint_id: 'physical', vehicle_id: id});
+        panel._scheduleRender = () => {};
+        panel._loadData = async () => {};
+        let reply;
+        panel._hass = {callApi: async (_verb, path, payload) => {
+          calls.push([path, JSON.parse(JSON.stringify(payload))]);
+          return reply;
+        }};
+        (async () => {
+          for (const response of [{}, null, {success: false, error: 'Choose the connected vehicle'},
+              {success: true, data: {success: false, message: 'Controller refused'}}]) {
+            reply = response;
+            await panel._startPolicy();
+            assert.equal(panel._notice.type, 'error');
+            if (response?.error || response?.data?.message) assert.equal(panel._notice.message, response.error || response.data.message);
+          }
+          assert(calls.every(([path, payload]) => path.endsWith(`/${id}/command`) && payload.command === 'start_policy_charging'));
+          calls.length = 0;
+          let finish;
+          reply = new Promise(done => {finish = done;});
+          const stopping = panel._stopLoadpoint();
+          const duplicate = panel._boostLoadpoint();
+          assert.equal(calls.length, 1);
+          finish({success: true, data: {message: 'Charging stopped'}});
+          await Promise.all([stopping, duplicate]);
+          assert.equal(panel._notice.message, 'Stop request accepted');
+          assert(calls[0][0].endsWith(`/${id}/command`));
+          assert.equal(calls[0][1].command, 'stop_charging');
+          console.log(JSON.stringify({ok: true}));
+        })().catch(err => {console.error(err); process.exit(1);});
+        """
+    )
+    assert result == {"ok": True}
+
+
 def test_ev_panel_confirms_partial_settings_for_the_exact_logical_profile():
     result = _run(
         "const fs = require('node:fs'); const vm = require('node:vm');"
