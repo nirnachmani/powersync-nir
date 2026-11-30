@@ -1800,6 +1800,32 @@ def test_today_average_labels_net_home_energy_cost_not_battery_acquisition():
     assert 'Month to date 162.0 c' in out['html']
 
 
+def test_today_average_uses_sensor_unit_not_value_magnitude():
+    out = _run_board(r"""
+  const render = (avg, mtd, unit) => {
+    const card = new T.PsTodayCard();
+    const state = value => ({ state: String(value), attributes: {unit_of_measurement: unit} });
+    card.config = { entities: { avgCost: 'sensor.avg', mtdAvgCost: 'sensor.mtd' } };
+    card.hass = {
+      states: {'sensor.avg': state(avg), 'sensor.mtd': state(mtd)},
+      config: { currency: 'AUD' }, locale: {}, callApi: async () => null,
+    };
+    card._render();
+    return card.innerHTML;
+  };
+  console.log(JSON.stringify({
+    major: render(5.3797, 3.543, 'AUD/kWh'),
+    minor: render(1.2, 3.5, 'c/kWh'),
+    negative: render(-0.12, -0.05, 'AUD/kWh'),
+  }));
+""")
+    assert '538.0<small>c/kWh</small>' in out['major']
+    assert 'Month to date 354.3 c' in out['major']
+    assert '1.2<small>c/kWh</small>' in out['minor']
+    assert 'Month to date 3.5 c' in out['minor']
+    assert '-12.0<small>c/kWh</small>' in out['negative']
+
+
 @pytest.mark.parametrize("start,expected_left,expected_width", [
     ("13:30", "56.2500", "10.4167"),
     ("00:00", "0.0000", "66.6667"),
