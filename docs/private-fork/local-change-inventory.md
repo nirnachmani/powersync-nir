@@ -586,6 +586,13 @@ caller and port only the missing outcome; don't copy a second planning path.
   extend a paid window that ended, renew free-grid authority, grant a new
   allocation, change sources, or bypass live demand/physical limits.
 
+- Upstream `16e6d855`: the provider forecast tail uses the preceding day's
+  estimated price shape instead of repeating one final price. Short or
+  sparse series keep carry-forward. Actual provider/Android display coverage,
+  signed export settlement, and EV eligibility masks remain distinct from
+  the full-horizon solver input. This does not create a second forecast or
+  a dispatch permission from an estimated price.
+
 ## Directly coupled files
 
 - `custom_components/power_sync/automations/shared_loadpoint.py`

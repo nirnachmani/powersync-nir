@@ -17922,6 +17922,24 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             filled.append(last)
         return filled
 
+    @classmethod
+    def _fill_price_gaps_daily_tail(
+        cls, values: list[float | None], slots_per_day: int, default: float | None = None,
+    ) -> list[float]:
+        """Repeat the preceding day's shape beyond dynamic provider coverage.
+
+        This is a planning estimate only. Keep the caller's real-slot mask
+        and display length unchanged. Sparse forecasts and slots with no
+        earlier day in the horizon keep the ordinary carry-forward.
+        """
+        filled = cls._fill_price_gaps(values, default)
+        real_indices = [index for index, value in enumerate(values) if value is not None]
+        if slots_per_day <= 0 or not real_indices or len(real_indices) * 2 < slots_per_day:
+            return filled
+        for index in range(max(real_indices[-1] + 1, slots_per_day), len(filled)):
+            filled[index] = filled[index - slots_per_day]
+        return filled
+
     @staticmethod
     def _dynamic_import_price_dollar(
         entry: dict,
@@ -18720,7 +18738,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             priced_mask[pos] = True
                         last_import_slot = max(last_import_slot, end_idx)
 
-                    import_prices = self._fill_price_gaps(import_slots)
+                    slots_per_day = (24 * 60) // interval if (24 * 60) % interval == 0 else 0
+                    import_prices = self._fill_price_gaps_daily_tail(import_slots, slots_per_day)
 
                     export_slots: list[float | None] = [None] * n_steps
                     display_export_slots: list[float | None] = [None] * n_steps
@@ -18778,9 +18797,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             export_slots[pos] = lp_price
                             display_export_slots[pos] = display_price
 
-                    export_prices = self._fill_price_gaps(export_slots)
-                    display_export_raw = self._fill_price_gaps(
-                        display_export_slots,
+                    export_prices = self._fill_price_gaps_daily_tail(export_slots, slots_per_day)
+                    display_export_raw = self._fill_price_gaps_daily_tail(
+                        display_export_slots, slots_per_day,
                         export_prices[0] if export_prices else None,
                     )
 
@@ -18892,7 +18911,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 )
                                 confidence_used = confidence_diagnostics["used"]
                                 if confidence_used:
-                                    export_prices = self._fill_price_gaps(weighted_slots)
+                                    export_prices = self._fill_price_gaps_daily_tail(weighted_slots, slots_per_day)
                             else:
                                 confidence_diagnostics = {"used": False, "reason": "custom_export_source"}
                             self._pending_amber_forecast_confidence = {

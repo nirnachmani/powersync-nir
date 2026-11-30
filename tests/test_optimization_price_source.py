@@ -3840,3 +3840,73 @@ def test_history_alone_does_not_subtract_ev_without_replacement(opt_module):
             "optimization_ev_integration": False, "optimization_use_historical_ev_data": True,
             "generic_charger_power_entity": "sensor.ev_power"}))
     assert coordinator._ev_load_subtraction_entities() == []
+
+
+def _daily_tail_price_fixture(opt_module, monkeypatch, provider):
+    start = datetime(2026, 11, 26, 12, tzinfo=timezone.utc)
+    monkeypatch.setattr(opt_module.dt_util, "now", lambda: start)
+    current = []
+    forecast = []
+    for k in range(49):
+        slot = start + timedelta(minutes=30 * k)
+        price = 41.0 if k == 0 else (43.0 if k == 48 else 10.0)
+        export = -2.0 if k == 2 else (14.0 if k == 48 else 5.0)
+        kind = "CurrentInterval" if k == 0 else "ForecastInterval"
+        pair = [
+            _dynamic_price_entry(slot, price, "general", interval_type=kind, advanced_price={"predicted": price}),
+            _dynamic_price_entry(slot, export, "feedIn", interval_type=kind, advanced_price={"predicted": -export}),
+        ]
+        if k == 0:
+            current.extend(pair)
+        forecast.extend(pair)
+    return _coordinator_with_dynamic_price_provider(opt_module, provider, forecast, current=current, horizon_hours=48)
+
+
+@pytest.mark.parametrize("provider", ["amber", "octopus"])
+def test_dynamic_price_tail_keeps_daily_shape_and_real_coverage(opt_module, monkeypatch, provider):
+    coordinator = _daily_tail_price_fixture(opt_module, monkeypatch, provider)
+    imports, exports = asyncio.run(coordinator._get_price_forecast())
+    valid = coordinator._last_optimizer_price_valid_slots
+    assert len(imports) == len(exports) == 576
+    assert valid == [True] * 294 + [False] * 282
+    for index in range(294, 576):
+        assert imports[index] == pytest.approx(imports[index - 288])
+        assert exports[index] == pytest.approx(exports[index - 288])
+    # Signed monetary valuation still differs from the LP clamp, and neither
+    # padding nor the signed series extends actual provider coverage.
+    assert coordinator._last_settlement_export_prices[300] == pytest.approx(-0.02)
+    assert exports[300] == 0
+    assert len(coordinator._last_display_import_prices) == len(coordinator._last_display_export_prices) == 294
+
+
+def test_dynamic_tail_changes_future_battery_use_without_reallocating_selected_ev(opt_module, monkeypatch):
+    coordinator = _daily_tail_price_fixture(opt_module, monkeypatch, "amber")
+    imports, exports = asyncio.run(coordinator._get_price_forecast())
+    optimizer = opt_module.BatteryOptimizer(capacity_wh=10_000, max_charge_w=0, max_discharge_w=4000,
+        max_grid_import_w=5000, backup_reserve=0.05, interval_minutes=5, horizon_hours=48)
+    model = importlib.import_module("power_sync.optimization.battery_optimizer")
+    n = len(imports)
+    load = [0.0] * n
+    load[1:6] = load[300:305] = [4.0] * 5  # kW
+    request = model.EVChargePlan(vehicle_id="shared_ev_profile_a", max_power_kw=(4.0,) + (0.0,) * (n - 1),
+        energy_needed_kwh=0.2, charge_efficiency=1.0, min_power_kw=1.4,
+        allow_grid=(True,) + (False,) * (n - 1), allow_solar=(False,) * n, allow_battery=(False,) * n)
+    result = optimizer.optimize(import_prices=imports, export_prices=exports, solar_forecast=[0.0] * n,
+        load_forecast=load, current_soc=0.3, allow_grid_charge=False, allow_battery_export=False,
+        ev_plan=request, price_valid_slots=coordinator._last_optimizer_price_valid_slots)
+    assert result.feasible and not result.degraded and result.solver_used == "highs"
+    ev_kwh = sum(result.ev_charge_by_vehicle_w["shared_ev_profile_a"]) / 12000
+    assert ev_kwh == pytest.approx(0.2, abs=0.001)
+    assert max(result.grid_import_w) <= 5000.01
+    assert sum(result.grid_import_w[1:6]) == pytest.approx(0, abs=1)
+    # The padded midday is 10c rather than 43c. The joint plan no longer
+    # discharges an extra 0.2 kWh into that synthetic household load.
+    assert sum(result.grid_import_w[300:305]) / 12000 == pytest.approx(1.2333, abs=0.001)
+
+
+def test_dynamic_tail_keeps_carry_for_short_and_missing_forecasts(opt_module):
+    fill = opt_module.OptimizationCoordinator._fill_price_gaps_daily_tail
+    assert fill([0.3] * 100 + [None] * 476, 288) == [0.3] * 576
+    sparse = [0.1] + [None] * 289 + [0.43] + [None] * 285
+    assert fill(sparse, 288)[291:] == [0.43] * 285
+    assert fill([None] * 10, 288) == []
