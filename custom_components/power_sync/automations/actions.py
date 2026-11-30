@@ -9632,6 +9632,7 @@ async def _set_vehicle_amps_io(
                 and params.get("charger_type") in ("generic", "sigenergy")):
             return _SHARED_PHASE_STOP_REQUIRED
         if amps > 0 and applied_amps <= 0 and current_amps <= 0:
+            _explain_start_refusal("phase_headroom")
             _LOGGER.info(
                 "EV phase load management blocked the managed start for %s",
                 vehicle_id,
@@ -17329,6 +17330,7 @@ async def _action_start_ev_charging_dynamic_locked(
             params,
         ) if _phase_load_management_applies(hass, config_entry, params) else start_amps
         if start_amps > 0 and phase_safe_start_amps <= 0:
+            _explain_start_refusal("phase_headroom")
             record_ev_command(
                 hass,
                 config_entry,

@@ -27,6 +27,7 @@ _REASONS = {
     "plan_superseded": "The current site plan does not authorize this start.",
     "stop_unconfirmed": "Waiting for fresh idle evidence for the previous shared charger session.",
     "invalid_current": "No valid charge current within the configured and entity bounds.",
+    "phase_headroom": "Per-phase mains headroom could not support the start rate.",
 }
 
 

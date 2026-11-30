@@ -177,6 +177,26 @@ def test_dynamic_start_refusal_is_local_and_profile_specific(monkeypatch, caplog
 @pytest.mark.parametrize("charger_type,loadpoint", [
     ("generic", "generic_ev"), ("sigenergy", "sigenergy_charger"),
 ])
+def test_dynamic_start_reports_phase_headroom_refusal(monkeypatch, charger_type, loadpoint):
+    refusal_store = importlib.import_module("power_sync.automations.ev_start_refusals")
+    hass, entry = _Hass(), _Entry()
+    if charger_type == "sigenergy":
+        entry.options = {**entry.options, "generic_charger_enabled": False,
+                         "sigenergy_charger_enabled": True, "sigenergy_charger_type": "evac"}
+    monkeypatch.setattr(actions, "_phase_load_management_applies", lambda *_: True)
+    monkeypatch.setattr(actions, "_phase_load_managed_target_amps", AsyncMock(return_value=0))
+    params = {**_generic_params(), "charger_type": charger_type, "vehicle_id": "shared_ev_profile_a",
+              "owner_mode": "scheduled", "dynamic_mode": "battery_target"}
+
+    assert asyncio.run(actions._action_start_ev_charging_dynamic(hass, entry, params)) is False
+    hass.services.async_call.assert_not_awaited()
+    assert actions._phase_load_managed_target_amps.await_args.args[2] == loadpoint
+    assert refusal_store.latest_start_refusal(hass, entry, params)["code"] == "phase_headroom"
+
+
+@pytest.mark.parametrize("charger_type,loadpoint", [
+    ("generic", "generic_ev"), ("sigenergy", "sigenergy_charger"),
+])
 @pytest.mark.parametrize("grid_w,expected", [(30, 26), (-30, 26), (0, 26), (1000, 21)])
 def test_shared_battery_supply_grid_tolerance(monkeypatch, charger_type, loadpoint, grid_w, expected):
     hass, entry = _Hass(), _Entry()
