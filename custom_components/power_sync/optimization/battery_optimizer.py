@@ -7582,9 +7582,11 @@ class BatteryOptimizer:
                 time.monotonic() - solver_start
             )
             work = OPTIMIZATION_RUN.get()
+            # Free-charge and fewer-export-slots preferences are optional
+            # stages of the same solve cycle, not extra primary solve time.
             preference_scope = (
                 work.free_preference(remaining_time)
-                if cost_neutral_free_charge_tiebreak and work is not None
+                if work is not None
                 else nullcontext(remaining_time)
             )
             with preference_scope as preference_limit:

@@ -560,6 +560,45 @@ def test_free_preference_budget_bounds_joint_cost_neutral_replans(optimizer_modu
     assert stats["elapsed_s"] == pytest.approx(12.25)
 
 
+def test_export_slot_preference_shares_the_existing_cycle_budget(optimizer_module, monkeypatch):
+    module = optimizer_module
+    solve = module._solve_lp_highs
+    clock = 0.0
+    limits = []
+
+    def observe(*args, **kwargs):
+        nonlocal clock
+        if kwargs.get("solve_role") == "tiebreak":
+            limit = kwargs["time_limit"]
+            limits.append(limit)
+            clock += limit
+            return module._HighsResult(None, False, "Time limit reached", 13, None)
+        return solve(*args, **kwargs)
+
+    fake_time = types.SimpleNamespace(monotonic=lambda: clock)
+    monkeypatch.setattr(module, "time", fake_time)
+    monkeypatch.setattr(sys.modules[module.OptimizationRun.__module__], "time", fake_time)
+    monkeypatch.setattr(module, "_solve_lp_highs", observe)
+    run = module.OptimizationRun()
+    ev = module.EVChargePlan(
+        vehicle_id="shared_ev_profile_a", max_power_kw=(0., 0., 1., 0.),
+        energy_needed_kwh=1., charge_efficiency=1., allow_grid=(False, False, True, False),
+        allow_solar=(False,) * 4, allow_battery=(False,) * 4, min_power_kw=0.5,
+    )
+    for _ in range(5):
+        result = run.solve(
+            _optimizer(module).optimize,
+            import_prices=[0.31] * 4, export_prices=[0.25, 0.25, 0.05, 0.05],
+            solar_forecast=[0.0] * 4, load_forecast=[0.5] * 4, current_soc=0.8,
+            allow_battery_export=True, schedule_timestamps=_timestamps(4),
+            cost_neutral_earnings_cap=0.2, cost_neutral_slots=[True] * 4, ev_plan=ev,
+        )
+        assert result.solver_used == "highs" and result.feasible
+        assert result.ev_charge_by_vehicle_w["shared_ev_profile_a"] == pytest.approx([0, 0, 1000, 0], abs=1)
+    assert limits == pytest.approx([3] * 4)
+    assert run.preference_stats()["skips"] > 0
+
+
 @pytest.mark.parametrize("warm_start_seconds", [2.75, 3.25])
 def test_rejected_free_preference_start_cannot_reset_deadline(
     optimizer_module, monkeypatch, warm_start_seconds,
