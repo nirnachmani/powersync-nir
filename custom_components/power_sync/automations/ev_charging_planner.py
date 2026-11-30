@@ -6011,6 +6011,7 @@ class AutoScheduleExecutor:
         """Commit a Smart Schedule patch before exposing it to runtime readers."""
         from copy import deepcopy
         from homeassistant.helpers.storage import Store
+        from ..ev_mode_settings import check_smart_settings_precondition
         from .ev_store_lock import run_ev_store_transaction
 
         async def commit():
@@ -6019,7 +6020,15 @@ class AutoScheduleExecutor:
             original = previous if previous is not None else AutoScheduleSettings(vehicle_id=identifier)
             candidate = deepcopy(original)
             patch = {"enabled": not original.enabled} if toggle else updates
+            guarded = "expected_settings" in updates
+            if guarded:
+                if toggle:
+                    raise ValueError("A guarded toggle requires an explicit enabled value")
+                check_smart_settings_precondition(original.to_dict(), updates)
+                patch = {key: value for key, value in updates.items() if key != "expected_settings"}
             self._apply_settings_update(candidate, patch)
+            if guarded and previous is not None and candidate == original:
+                return previous, False
             self.resolve_vehicle_capacity(identifier, candidate)
             changed = candidate != original
             state = self.get_state(identifier)

@@ -592,6 +592,71 @@ def test_concurrent_smart_settings_post_and_toggle_preserve_both_profile_rows(mo
     assert stored["unrelated"] == {"keep": 1}
 
 
+@pytest.mark.parametrize("backend", ["generic", "evac"])
+def test_guarded_smart_edits_check_latest_settings_inside_store_transaction(monkeypatch, backend):
+    from copy import deepcopy
+    from unittest.mock import AsyncMock
+
+    power_sync = _power_sync_module()
+    smart = importlib.import_module("power_sync.automations.ev_charging_planner")
+    entry = _shared_entry(backend=backend)
+    a, b = "shared_ev_profile_a", "shared_ev_profile_b"
+    key = "departure_max_grid_price_cents"
+    stored = {"auto_schedule_settings": {b: {"vehicle_id": b, "target_soc": 67}}}
+    store = SimpleNamespace(async_load=AsyncMock(side_effect=lambda: deepcopy(stored)))
+    hass = _Hass([], entry_data={"store": store}, config_entries=[entry])
+    executor = smart.AutoScheduleExecutor(hass, entry, smart.ChargingPlanner(hass, entry))
+    executor._regenerate_plan = AsyncMock()
+    hass.data["power_sync"][entry.entry_id]["auto_schedule_executor"] = executor
+    monkeypatch.setattr(power_sync.web, "json_response", lambda body, status=200: (status, body))
+    editor = power_sync.AutoScheduleSettingsView(hass, entry)
+    toggle = power_sync.AutoScheduleToggleView(hass, entry)
+
+    def request(**fields):
+        return SimpleNamespace(json=AsyncMock(return_value={"vehicle_id": a, **fields}))
+
+    async def run():
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def save(data):
+            started.set()
+            await release.wait()
+            stored.update(deepcopy(data))
+
+        store.async_save = AsyncMock(side_effect=save)
+        first = {key: {"0": -2.125}, "expected_settings": {key: {}}}
+        second = {key: {"1": 0}, "expected_settings": {key: {}}}
+        writer_a = asyncio.create_task(editor.post(request(**first)))
+        await asyncio.wait_for(started.wait(), 2)
+        writer_b = asyncio.create_task(editor.post(request(**second)))
+        await asyncio.sleep(0)
+        assert not writer_b.done()
+        release.set()
+        ok, stale = await asyncio.gather(writer_a, writer_b)
+        assert ok[0] == 200
+        assert stale[0] == 409 and stale[1]["code"] == "settings_conflict" and stale[1]["field"] == key
+        assert store.async_save.await_count == executor._regenerate_plan.await_count == 1
+        assert executor.get_settings(a).to_dict()[key] == {"0": -2.125}
+        saved = stored["auto_schedule_settings"]
+        assert saved[a][key] == {"0": -2.125} and saved[b]["target_soc"] == 67
+        assert "expected_settings" not in saved[a] and "settings_precondition_supported" not in saved[a]
+        assert (await editor.get(None))[1]["settings"][a]["settings_precondition_supported"] is True
+        assert (await editor.post(request(**first)))[0] == 200
+        assert store.async_save.await_count == executor._regenerate_plan.await_count == 1
+        for expected in ({}, [], {key: {"7": 0}}, {key: {"0": False}}, {key: {"0": float("nan")}}, {"vehicle_id": a}):
+            assert (await editor.post(request(**{key: {}, "expected_settings": expected})))[0] == 400
+        assert (await toggle.post(request(expected_settings={"enabled": False})))[0] == 400
+        assert (await toggle.post(request(enabled=True, expected_settings={"enabled": False})))[0] == 200
+        assert (await toggle.post(request(enabled=True, expected_settings={"enabled": False})))[0] == 200
+        assert store.async_save.await_count == 2
+        store.async_save.side_effect = OSError("simulated save failure")
+        failed, _ = await editor.post(request(**{key: {"0": 0}, "expected_settings": {key: {"0": -2.125}}}))
+        assert failed == 500
+        assert executor.get_settings(a).to_dict()[key] == stored["auto_schedule_settings"][a][key] == {"0": -2.125}
+
+    asyncio.run(run())
+
+
 def test_smart_settings_post_distinguishes_pending_draft_and_adopted_plan(monkeypatch):
     from datetime import datetime, timedelta, timezone
     from math import isclose

@@ -20609,6 +20609,8 @@ class AutoScheduleSettingsView(HomeAssistantView):
 
     async def get(self, request):
         """Get auto-schedule settings for all vehicles."""
+        from .automations.shared_loadpoint import is_retired_shared_vehicle_id
+
         try:
             runtime = self._hass.data.get(DOMAIN, {}).get(self._config_entry.entry_id, {})
             executor = runtime.get("auto_schedule_executor")
@@ -20621,7 +20623,10 @@ class AutoScheduleSettingsView(HomeAssistantView):
             settings = {}
             for vehicle_id, vehicle_settings in executor._settings.items():
                 executor.resolve_vehicle_capacity(vehicle_id, vehicle_settings)
-                settings[vehicle_id] = vehicle_settings.to_dict()
+                row = vehicle_settings.to_dict()
+                if not is_retired_shared_vehicle_id(self._config_entry, vehicle_id):
+                    row["settings_precondition_supported"] = True
+                settings[vehicle_id] = row
 
             return web.json_response({
                 "success": True,
@@ -20646,6 +20651,8 @@ class AutoScheduleSettingsView(HomeAssistantView):
 
     async def _post_locked(self, request):
         """Update auto-schedule settings for a vehicle."""
+        from .ev_mode_settings import SmartScheduleSettingsConflict
+
         try:
             data = await request.json()
             if not isinstance(data, dict):
@@ -20670,7 +20677,8 @@ class AutoScheduleSettingsView(HomeAssistantView):
             store = runtime.get("store")
             if store is None:
                 return web.json_response({"success": False, "error": "Storage not available"}, status=503)
-            updated_settings, _ = await executor.async_save_settings_update(store, vehicle_id, data)
+            updated_settings, changed = await executor.async_save_settings_update(store, vehicle_id, data)
+            guarded = "expected_settings" in data
 
             # Regenerate plan immediately with new settings
             plan_data = None
@@ -20679,7 +20687,8 @@ class AutoScheduleSettingsView(HomeAssistantView):
                 settings = executor.get_settings(vehicle_id)
                 executor._sync_charger_params_from_vehicle_configs(vehicle_id, settings)
                 state = executor.get_state(vehicle_id)
-                await executor._regenerate_plan(vehicle_id, settings, state)
+                if changed or not guarded:
+                    await executor._regenerate_plan(vehicle_id, settings, state)
                 effective_plan = executor.get_execution_plan(vehicle_id, state)
                 plan_source = executor.execution_plan_source(
                     vehicle_id, state, effective_plan, enabled=settings.enabled,
@@ -20688,15 +20697,23 @@ class AutoScheduleSettingsView(HomeAssistantView):
                     plan_data = effective_plan.to_dict()
             except Exception as e:
                 _LOGGER.warning(f"Failed to regenerate plan after settings update: {e}")
-            executor.request_shared_smart_replan(vehicle_id)
+            if changed or not guarded:
+                executor.request_shared_smart_replan(vehicle_id)
 
+            response_settings = updated_settings.to_dict()
+            if guarded:
+                response_settings["settings_precondition_supported"] = True
             return web.json_response({
                 "success": True,
-                "settings": updated_settings.to_dict(),
+                "settings": response_settings,
                 "plan": plan_data,
                 "plan_source": plan_source,
             })
 
+        except SmartScheduleSettingsConflict as err:
+            return web.json_response({
+                "success": False, "code": "settings_conflict", "field": err.field, "error": str(err),
+            }, status=409)
         except ValueError as err:
             return web.json_response({"success": False, "error": str(err)}, status=400)
         except Exception as e:
@@ -20723,6 +20740,8 @@ class AutoScheduleStatusView(HomeAssistantView):
 
     async def get(self, request):
         """Get auto-schedule status for all vehicles."""
+        from .automations.shared_loadpoint import is_retired_shared_vehicle_id
+
         try:
             runtime = self._hass.data.get(DOMAIN, {}).get(self._config_entry.entry_id, {})
             executor = runtime.get("auto_schedule_executor")
@@ -20779,6 +20798,8 @@ class AutoScheduleStatusView(HomeAssistantView):
                     "departure_no_grid_import": {str(k): v for k, v in vehicle_settings.departure_limit_grid_import.items()},
                     "departure_home_battery_min": {str(k): v for k, v in vehicle_settings.departure_min_battery_to_start.items()},
                 }
+                if not is_retired_shared_vehicle_id(self._config_entry, vehicle_id):
+                    settings[vehicle_id]["settings_precondition_supported"] = True
 
             states = executor.get_all_states()
 
@@ -20825,6 +20846,8 @@ class AutoScheduleToggleView(HomeAssistantView):
         return await run_ev_store_transaction(store, lambda: self._post_locked(request))
 
     async def _post_locked(self, request):
+        from .ev_mode_settings import SmartScheduleSettingsConflict
+
         try:
             data = await request.json()
             if not isinstance(data, dict):
@@ -20851,9 +20874,10 @@ class AutoScheduleToggleView(HomeAssistantView):
             store = runtime.get("store")
             if store is None:
                 return web.json_response({"success": False, "error": "Storage not available"}, status=503)
-            settings, changed = await executor.async_save_settings_update(
-                store, vehicle_id, {"enabled": enabled}, toggle=enabled is None,
-            )
+            updates = {"enabled": enabled}
+            if "expected_settings" in data:
+                updates["expected_settings"] = data["expected_settings"]
+            settings, changed = await executor.async_save_settings_update(store, vehicle_id, updates, toggle=enabled is None)
 
             if changed:
                 if settings.enabled and executor._shared_smart_optimizer(settings.vehicle_id) is not None:
@@ -20865,12 +20889,21 @@ class AutoScheduleToggleView(HomeAssistantView):
                 executor.request_shared_smart_replan(vehicle_id)
             _LOGGER.info(f"Auto-schedule {'enabled' if settings.enabled else 'disabled'} for {vehicle_id}")
 
-            return web.json_response({
+            response = {
                 "success": True,
                 "vehicle_id": vehicle_id,
                 "enabled": settings.enabled,
-            })
+            }
+            if "expected_settings" in updates:
+                response["settings_precondition_supported"] = True
+            return web.json_response(response)
 
+        except SmartScheduleSettingsConflict as err:
+            return web.json_response({
+                "success": False, "code": "settings_conflict", "field": err.field, "error": str(err),
+            }, status=409)
+        except ValueError as err:
+            return web.json_response({"success": False, "error": str(err)}, status=400)
         except Exception as e:
             _LOGGER.error(f"Error toggling auto-schedule: {e}", exc_info=True)
             return web.json_response({
