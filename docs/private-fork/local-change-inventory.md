@@ -554,6 +554,11 @@ caller and port only the missing outcome; don't copy a second planning path.
   and EVAC fixtures changed the displayed surplus from 0 to 3.0 kW, without
   changing API fields or charging control.
 
+- Upstream `873f3046`: a measured near-zero PV reading reports no solar
+  generation in the existing export-price pause branch, while missing PV and
+  daytime readings keep the real price reason. The pause, stop and retry
+  behavior, price authorization, and economic allocation are unchanged.
+
 ## Directly coupled files
 
 - `custom_components/power_sync/automations/shared_loadpoint.py`

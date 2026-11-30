@@ -13201,7 +13201,11 @@ async def _dynamic_ev_update_surplus_impl(
         deadline_override=deadline_override,
     ):
         limit = get_solar_surplus_max_export_price_cents(params)
-        if export_price_cents is None:
+        solar_w = live_status.get("solar_power")
+        if (isinstance(solar_w, (int, float)) and not isinstance(solar_w, bool)
+                and math.isfinite(solar_w) and 0 <= solar_w < 50):
+            paused_reason = "No solar generation right now"
+        elif export_price_cents is None:
             paused_reason = "Export price unavailable; automatic solar charging paused"
         else:
             paused_reason = (

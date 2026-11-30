@@ -607,6 +607,25 @@ def test_floor_pause_pending_repeated_ticks_stale_and_fresh_idle(rig):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize('solar_w, price, reason', [
+    (0, 50, 'No solar generation right now'),
+    (None, None, 'Export price unavailable; automatic solar charging paused'),
+    (800, 50, 'Export value 50.0c/kWh exceeds Solar Surplus limit 10.0c/kWh'),
+])
+def test_export_price_pause_reports_confirmed_night_without_changing_stop(rig, monkeypatch, solar_w, price, reason):
+    rig.live.update(battery_soc=90, solar_power=solar_w)
+    rig.runtime['params']['max_export_price_cents'] = 10
+    monkeypatch.setattr(actions, '_get_current_ev_export_price', lambda *_: price)
+    write = AsyncMock(return_value=True)
+    monkeypatch.setattr(actions, '_set_vehicle_amps', write)
+    asyncio.run(rig.tick())
+    assert rig.runtime['paused_by_export_price'] is True
+    assert rig.runtime['paused_reason'] == reason
+    write.assert_awaited_once()
+    assert write.await_args is not None
+    assert write.await_args.args[2:4] == ('generic_ev', 0)
+
+
 def test_external_generic_export_price_pending_does_not_reissue_each_tick(rig, monkeypatch):
     rig.runtime['external_generic_session'] = True
     monkeypatch.setattr(actions, '_get_current_ev_export_price', lambda *_: 50)
