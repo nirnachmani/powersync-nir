@@ -11,16 +11,19 @@ import logging
 from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, Mock
 
-import aiohttp
-from aiohttp import web
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1] / "custom_components" / "power_sync"
 PACKAGE = "power_sync_notification_fixture"
 MUTED = "ExponentPushToken[muted-fixture]"
 ACTIVE = "ExponentPushToken[active-fixture]"
+
+
+def _json_response(payload, *, status=200):
+    return SimpleNamespace(body=json.dumps(payload).encode(), status=status)
 
 
 class MemoryStore:
@@ -67,7 +70,8 @@ def _load_node(relative_path, name, *, package=PACKAGE, **bindings):
 
 def _registration(hass):
     view = _load_node("__init__.py", "PushTokenRegisterView", HomeAssistantView=object,
-                      web=web, DOMAIN="power_sync",
+                      web=SimpleNamespace(Request=object, Response=object, json_response=_json_response),
+                      DOMAIN="power_sync",
                       dt_util=SimpleNamespace(now=lambda: datetime.now(timezone.utc)))
     assert view.requires_auth and view.url == "/api/power_sync/push/register"
     return view(hass)
@@ -108,7 +112,9 @@ async def test_device_preferences_filter_expo_after_restart(monkeypatch, notific
         sends.append([(message["to"], message["channelId"]) for message in json])
         return _context(response)
 
-    monkeypatch.setattr(aiohttp, "ClientSession", lambda: _context(SimpleNamespace(post=post)))
+    aiohttp = ModuleType("aiohttp")
+    aiohttp.__dict__["ClientSession"] = lambda: _context(SimpleNamespace(post=post))
+    monkeypatch.setitem(sys.modules, "aiohttp", aiohttp)
     sender = _load_node("automations/actions.py", "_send_expo_push",
                         package=f"{PACKAGE}.automations")
     await sender(restarted, "Grid outage", "An outage", notification_type="grid_outage")
@@ -150,3 +156,22 @@ async def test_unconfirmed_save_does_not_publish_new_preferences(notifications):
     assert hass.saved == persisted
     prefs = await notifications.async_get_notification_preferences(hass)
     assert not prefs.allows(MUTED, "automation")
+
+
+@pytest.mark.asyncio
+async def test_automation_event_uses_typed_sender_and_retains_persistent_notice(monkeypatch):
+    actions = ModuleType(f"{PACKAGE}.automations.actions")
+    push = AsyncMock()
+    actions.__dict__["_send_expo_push"] = push
+    monkeypatch.setitem(sys.modules, actions.__name__, actions)
+    path = ROOT / "automations" / "__init__.py"
+    node = next(node for node in ast.walk(ast.parse(path.read_text()))
+                if isinstance(node, ast.AsyncFunctionDef) and node.name == "_async_send_notification")
+    namespace: dict[str, Any] = {"__package__": f"{PACKAGE}.automations"}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace)
+    hass = SimpleNamespace(services=SimpleNamespace(async_call=AsyncMock()))
+    await namespace[node.name](SimpleNamespace(_hass=hass), "Trigger")
+    hass.services.async_call.assert_awaited_once_with("persistent_notification", "create", {
+        "title": "PowerSync Automation", "message": "Trigger",
+    })
+    push.assert_awaited_once_with(hass, "PowerSync", "Trigger", notification_type="automation")

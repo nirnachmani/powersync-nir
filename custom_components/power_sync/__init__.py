@@ -4414,6 +4414,7 @@ class GenericAEMOSpikeManager:
                     self.hass,
                     "Price Spike",
                     f"${current_price:.0f}/MWh - discharging battery",
+                    notification_type="price_spike",
                 )
             except Exception as notify_err:
                 _LOGGER.debug("Could not send spike start notification: %s", notify_err)
@@ -4452,6 +4453,7 @@ class GenericAEMOSpikeManager:
                     self.hass,
                     "Price Normal",
                     f"${current_price:.0f}/MWh - spike ended ({spike_duration_minutes}min)",
+                    notification_type="price_normal",
                 )
             except Exception as notify_err:
                 _LOGGER.debug("Could not send spike end notification: %s", notify_err)
@@ -21564,7 +21566,7 @@ async def _notify_api_error(hass, title: str, message: str) -> None:
 
     try:
         from .automations.actions import _send_expo_push
-        await _send_expo_push(hass, f"⚠️ {title}", message)
+        await _send_expo_push(hass, f"⚠️ {title}", message, notification_type="connection_error")
         _last_api_error_notification[title] = now
     except Exception:
         pass  # Don't let notification failures cascade
@@ -27461,6 +27463,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         hass,
                         "Amber Forecast Confidence",
                         notif_body,
+                        notification_type="amber_forecast_confidence",
                     )
                 except Exception as notify_err:
                     _LOGGER.debug(f"Could not send forecast discrepancy notification: {notify_err}")
@@ -27525,6 +27528,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         hass,
                         f"High {direction.title()} Price Forecast",
                         f"${price / 100:.2f}/kWh forecast for {spike_time}",
+                        notification_type=f"high_{direction}_price_forecast",
                     )
                     if _aemo_dispatch_entry_data() is not entry_data:
                         return
@@ -37817,7 +37821,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         await _send_expo_push(
                             hass,
                             "Battery",
-                            "Normal operation restored"
+                            "Normal operation restored",
+                            notification_type="battery_restored",
                         )
                     except Exception as notify_err:
                         _LOGGER.debug(f"Could not send success notification: {notify_err}")

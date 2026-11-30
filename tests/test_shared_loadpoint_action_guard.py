@@ -164,8 +164,9 @@ def test_shared_battery_supply_grid_tolerance(monkeypatch, charger_type, loadpoi
 @pytest.mark.parametrize("charger_type,loadpoint", [
     ("generic", "generic_ev"), ("sigenergy", "sigenergy_charger"),
 ])
-def test_shared_dynamic_window_failed_stop_does_not_announce_success(
-    monkeypatch, charger_type, loadpoint,
+@pytest.mark.parametrize("stopped,physical_stop", [(False, False), (True, False), (True, True)])
+def test_shared_dynamic_window_only_announces_reported_stop(
+    monkeypatch, charger_type, loadpoint, stopped, physical_stop,
 ):
     hass = _Hass()
     entry = _Entry()
@@ -182,7 +183,12 @@ def test_shared_dynamic_window_failed_stop_does_not_announce_success(
     actions._dynamic_ev_state[entry.entry_id] = {
         loadpoint: {"active": True, "params": params},
     }
-    stop = AsyncMock(return_value=False)
+    async def stop_with_report(_hass, _entry, stop_params):
+        if physical_stop:
+            stop_params["_physical_stop_report"]["physical_stop_vehicle_ids"] = [loadpoint]
+        return stopped
+
+    stop = AsyncMock(side_effect=stop_with_report)
     push = AsyncMock()
     monkeypatch.setattr(actions, "_release_dynamic_tesla_if_away", AsyncMock(return_value=False))
     monkeypatch.setattr(actions, "_clear_ble_dynamic_session_if_unplugged", AsyncMock(return_value=False))
@@ -195,7 +201,11 @@ def test_shared_dynamic_window_failed_stop_does_not_announce_success(
     assert stop.await_args.args[:2] == (hass, entry)
     assert stop.await_args.args[2]["vehicle_id"] == loadpoint
     assert stop.await_args.args[2]["stop_reason"] == "time window ended"
-    push.assert_not_awaited()
+    if physical_stop:
+        push.assert_awaited_once_with(hass, "EV Charging", "Stopped - time window ended",
+                                      notification_type="ev_charge_stopped")
+    else:
+        push.assert_not_awaited()
     hass.services.async_call.assert_not_awaited()
 
 
