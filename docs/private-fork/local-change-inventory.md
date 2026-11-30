@@ -453,6 +453,13 @@ caller and port only the missing outcome; don't copy a second planning path.
   7 kW), with no new command-based add-back or API fields. Native site-export
   readback is still independent of an external AC inverter's state.
 
+- Upstream `2600e248`: a positive Price-Level home-battery minimum now waits
+  for a reading before starting Generic or EVAC. Unknown SoC alone does not
+  stop an exact running lease or authorize a fresh opportunity; a real 0%
+  or a tariff cutoff still stops it. Smart grid starts honor the configured
+  start floor, including fallback from a solar window. The existing consume
+  floor, Solar parallel exception, source checks and stop/readback are kept.
+
 - Upstream `2710a118`: the standalone Solar fallback leaves an unshared
   Generic or EVAC charger to an enabled Smart Schedule while its live
   charge decision is fresh, even between Start retries. This does not

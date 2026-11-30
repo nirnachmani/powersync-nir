@@ -3042,6 +3042,67 @@ def test_price_level_native_home_battery_minimum_blocks_shared_generic_start(
     )
 
 
+@pytest.mark.parametrize('backend, physical', [('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger')])
+@pytest.mark.parametrize('shared', [False, True])
+@pytest.mark.parametrize('reading, floor, running, price, expected_start, expected_stop', [
+    (None, 20, False, 5, False, False), (None, 0, False, 5, True, False),
+    (50, 20, False, 5, True, False), (0, 20, True, 5, False, True),
+    (None, 20, True, 5, False, False), (None, 20, True, 40, False, True),
+])
+def test_price_level_home_battery_floor_gates_starts_without_stopping_for_unknown(
+    monkeypatch, backend, physical, reading, floor, running, price, expected_start, expected_stop, shared,
+):
+    entry = _FakeConfigEntry()
+    entry.options = {f'{backend}_charger_enabled': True, 'sigenergy_charger_type': 'evac'}
+    hass = _FakeHass(price_settings={'home_battery_minimum': floor, 'opportunity_price_cents': 10},
+                     states={'sensor.selected': 'a'})
+    vehicle_id = physical
+    lease_fields = {}
+    if shared:
+        vehicle_id = 'shared_ev_profile_a'
+        lease_fields['active_profile_id'] = vehicle_id
+        entry.options.update({
+            'shared_loadpoint_connected_vehicle_entity': 'sensor.selected',
+            'shared_loadpoint_profile_a_name': 'A', 'shared_loadpoint_profile_a_state': 'a',
+            'shared_loadpoint_profile_b_name': 'B', 'shared_loadpoint_profile_b_state': 'b',
+        })
+        selector = hass.states.get('sensor.selected')
+        assert selector is not None
+        selector.last_changed = datetime.now(timezone.utc) - timedelta(minutes=10)
+    entry_data = hass.data['power_sync'][entry.entry_id]
+    entry_data['battery_energy_coordinator'] = SimpleNamespace(data={'battery_level': reading})
+    monkeypatch.setattr(ev_planner, 'get_ev_location', AsyncMock(return_value='home'))
+    monkeypatch.setattr(ev_planner, 'is_ev_plugged_in', AsyncMock(return_value=True))
+    monkeypatch.setattr(ev_planner, 'discover_all_tesla_vehicles', AsyncMock(return_value=[]))
+    actions = importlib.import_module('power_sync.automations.actions')
+    lease = importlib.import_module('power_sync.automations.ev_ownership')
+    executor = ev_planner.PriceLevelChargingExecutor(hass, entry)
+    executor._get_ev_soc = AsyncMock(return_value=50)
+    executor._start_charging = AsyncMock(return_value=False)
+    executor._stop_charging = AsyncMock(return_value=True)
+    executor.apply_preserve_home_battery = AsyncMock()
+    if running:
+        mode = 'price_level_opportunity'
+        state = executor._get_or_create_vehicle_state(vehicle_id)
+        state.is_charging, state.charging_mode = True, mode
+        params = {'charger_type': backend, 'sigenergy_charger_type': 'evac',
+                  'owner_mode': mode, 'vehicle_id': physical}
+        if shared:
+            params.update(shared_loadpoint_binding=True, active_logical_vehicle_id=vehicle_id)
+        runtime = {'active': True, 'charging_started': True, 'current_amps': 6,
+                   'session_id': 'running-price', 'params': params, **lease_fields}
+        monkeypatch.setitem(actions._dynamic_ev_state, entry.entry_id, {physical: runtime})
+        lease.claim_ev_ownership(hass, entry, physical, owner_mode=mode, session_id='running-price', extra=lease_fields)
+    else:
+        monkeypatch.setitem(actions._dynamic_ev_state, entry.entry_id, {})
+    results = asyncio.run(executor.evaluate_all_vehicles(price))
+    assert executor._start_charging.await_count == int(expected_start)
+    assert executor._stop_charging.await_count == int(expected_stop)
+    if reading is None and floor and price == 5:
+        assert results[vehicle_id][0] is False
+        assert 'Home battery level' in results[vehicle_id][1]
+
+
 def test_solar_only_plan_reserves_only_forecast_solar_budget(
     monkeypatch,
 ):
@@ -9819,6 +9880,40 @@ def test_smart_schedule_unknown_home_battery_preserves_only_allowed_charge(
     elif battery_soc is None:
         planner.should_charge_now.assert_awaited_once()
         assert planner.should_charge_now.await_args.kwargs['battery_soc'] is None
+
+
+@pytest.mark.parametrize('backend, physical', [('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger')])
+@pytest.mark.parametrize('soc, running, expect_start', [(19, False, False), (20, False, True), (19, True, False)])
+def test_smart_grid_requires_start_floor_without_stopping_a_running_charge(
+    monkeypatch, backend, physical, soc, running, expect_start,
+):
+    hass, entry = _FakeHass(), _FakeConfigEntry()
+    entry.options = {f'{backend}_charger_enabled': True, 'sigenergy_charger_type': 'evac'}
+    monkeypatch.setattr(ev_planner, 'get_ev_location', AsyncMock(return_value='home'))
+    monkeypatch.setattr(ev_planner, 'is_ev_plugged_in', AsyncMock(return_value=True))
+    planner = SimpleNamespace(
+        should_charge_now=AsyncMock(return_value=(True, 'grid decision', 'grid_offpeak')),
+        _is_grid_charging_blocked_at=lambda *_: False,
+    )
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, planner=planner)
+    executor._get_vehicle_soc = AsyncMock(return_value=40)
+    executor._resolve_effective_charger_capability = AsyncMock(return_value=None)
+    executor._start_charging = AsyncMock(return_value=False)
+    executor._stop_charging = AsyncMock(return_value=True)
+    settings = executor.get_settings(physical)
+    settings.enabled = True
+    settings.min_battery_to_start = 20
+    state = executor.get_state(physical)
+    state.is_charging = running
+    state.current_plan = SimpleNamespace(windows=[], target_time=None)
+    state.last_plan_update = ev_planner._ha_local_now_naive()
+    if running:
+        lease = importlib.import_module('power_sync.automations.ev_ownership')
+        lease.claim_ev_ownership(hass, entry, physical, owner_mode='smart_schedule')
+    live = {'battery_soc': soc, 'solar_power': 1000, 'load_power': 2000, 'grid_power': 1000}
+    asyncio.run(executor._evaluate_vehicle(physical, settings, live, 8))
+    assert executor._start_charging.await_count == int(expect_start)
+    executor._stop_charging.assert_not_awaited()
 
 
 @pytest.mark.parametrize('backend, physical', [('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger')])

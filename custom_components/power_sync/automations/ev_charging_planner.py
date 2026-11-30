@@ -7924,6 +7924,10 @@ class AutoScheduleExecutor:
                 reason = "Waiting for missing data before changing charging source" if data_hold else (
                     "Waiting for the home battery level before changing charging source"
                 )
+        if (should_charge and source != "solar_surplus" and not state.is_charging
+                and battery_soc is not None and battery_soc < effective_home_min):
+            should_charge = False
+            reason = f"Home battery {battery_soc:.0f}% < {effective_home_min}% minimum to start"
         if should_charge and data_hold:
             current_runtime, current_scope = _running_policy_gap_scope(
                 self.hass, self.config_entry, vehicle_id, "smart_schedule",
@@ -12282,7 +12286,8 @@ class PriceLevelChargingExecutor:
         for coordinator_key in ("battery_energy_coordinator", "tesla_coordinator"):
             coordinator = entry_data.get(coordinator_key)
             data = getattr(coordinator, "data", None) if coordinator else None
-            if not isinstance(data, Mapping):
+            if (not isinstance(data, Mapping) or data.get("telemetry_ready") is False
+                    or getattr(coordinator, "last_update_success", None) is False):
                 continue
             battery_level = _valid_soc(data.get("battery_level"))
             if battery_level is not None:
@@ -12307,6 +12312,32 @@ class PriceLevelChargingExecutor:
                             return battery_level
 
         return None
+
+    async def _home_battery_floor_refusal(
+        self, minimum: float, vehicle_id: str | None = None,
+        availability: _RunningAvailabilityCheck | None = None,
+    ) -> str | None:
+        """Refuse a supported new start without battery-floor evidence."""
+        if minimum <= 0:
+            return None
+        reading = await self._get_home_battery_soc()
+        if reading is not None:
+            return f"Home battery {reading:.0f}% < {minimum}% minimum" if reading < minimum else None
+
+        opts = {**self.config_entry.data, **self.config_entry.options}
+        backend = _configured_charger_type(opts)
+        if backend not in {"generic", "sigenergy"} or (
+            backend == "sigenergy" and str(opts.get("sigenergy_charger_type") or "evac").lower() != "evac"
+        ):
+            return None
+        if vehicle_id not in (None, "generic_ev", "sigenergy_charger", "shared_ev_profile_a", "shared_ev_profile_b"):
+            return None
+        if availability is not None and availability.still_running():
+            # Return through the exact-session hold path after the other price
+            # and demand checks. No fresh start/opportunity or source switch.
+            availability.reason = availability.reason or "Home battery level unavailable; continuing the verified running charge"
+            return None
+        return f"Home battery level unknown; waiting to check the {minimum:g}% minimum"
 
     async def _get_ev_soc(self, vehicle_vin: Optional[str] = None) -> Optional[int]:
         """Get EV's current state of charge from HA entities.
@@ -13417,14 +13448,13 @@ class PriceLevelChargingExecutor:
             return False, "Vehicle not plugged in", ""
 
         # Check minimum home battery SOC
-        min_home_battery = settings.get("home_battery_minimum", 20)
-        if min_home_battery > 0:
-            home_battery_soc = await self._get_home_battery_soc()
-            if home_battery_soc is not None and home_battery_soc < min_home_battery:
-                reason = f"Home battery {home_battery_soc:.0f}% < {min_home_battery}% minimum"
-                self._state.last_decision = "waiting"
-                self._state.last_decision_reason = reason
-                return False, reason, ""
+        floor_refusal = await self._home_battery_floor_refusal(
+            settings.get("home_battery_minimum", 20), availability=_availability,
+        )
+        if floor_refusal is not None:
+            self._state.last_decision = "waiting"
+            self._state.last_decision_reason = floor_refusal
+            return False, floor_refusal, ""
 
         # Get current EV SoC. SOC may be unavailable for chargers without a
         # paired vehicle integration (e.g. generic OCPP / Sigen EVAC). In that
@@ -13551,14 +13581,13 @@ class PriceLevelChargingExecutor:
             return False, "Vehicle not plugged in", ""
 
         # Check minimum home battery SOC
-        min_home_battery = settings.get("home_battery_minimum", 20)
-        if min_home_battery > 0:
-            home_battery_soc = await self._get_home_battery_soc()
-            if home_battery_soc is not None and home_battery_soc < min_home_battery:
-                reason = f"Home battery {home_battery_soc:.0f}% < {min_home_battery}% minimum"
-                vehicle_state.last_decision = "waiting"
-                vehicle_state.last_decision_reason = reason
-                return False, reason, ""
+        floor_refusal = await self._home_battery_floor_refusal(
+            settings.get("home_battery_minimum", 20), vehicle_id=vehicle_vin,
+        )
+        if floor_refusal is not None:
+            vehicle_state.last_decision = "waiting"
+            vehicle_state.last_decision_reason = floor_refusal
+            return False, floor_refusal, ""
 
         # Get current EV SoC. May be unavailable for chargers without a paired
         # vehicle integration (generic OCPP, Sigen EVAC, etc). When unknown,
