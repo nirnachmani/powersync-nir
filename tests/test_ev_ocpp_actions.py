@@ -5005,6 +5005,142 @@ def test_generic_dynamic_start_promotes_only_fresh_physical_readback():
     ]
 
 
+@pytest.mark.parametrize(
+    "shared, scenario, expected_calls, started",
+    [
+        (False, "site-short", [], False),
+        (False, "site-missing", [], False),
+        (False, "after-wake", ["wake-on", "wake-off"], False),
+        (False, "fits", ["charger-on"], True),
+        (False, "already-on", [], True),
+        (False, "refresh-not-readback", ["charger-on", "charger-off"], False),
+        (True, "plan-short", [], False),
+        (True, "fits", ["charger-on"], True),
+        (True, "adopted-fits", ["charger-on"], True),
+        (True, "adoption-revoked", [], False),
+        (True, "selector-changed", [], False),
+    ],
+)
+def test_price_level_switch_only_admits_full_draw_at_write(
+    monkeypatch, shared, scenario, expected_calls, started,
+):
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(actions.dt_util, "now", lambda: now, raising=False)
+    monkeypatch.setattr(actions.dt_util, "utcnow", lambda: now, raising=False)
+    charger = _State("switch.garage_ev", "on" if scenario == "already-on" else "off")
+    wake = _State("switch.vehicle_wake", "off")
+    selector = _State("sensor.connected_vehicle", "tank", last_changed=now)
+    power = _State("sensor.garage_ev_power", "0", {"unit_of_measurement": "W"})
+    hass = _Hass([charger, wake, selector, power])
+    entry = _Entry()
+    logical = "shared_ev_profile_a" if shared else "generic_ev"
+    options: dict[str, object] = {"generic_charger_prioritise_price_level_ev": True}
+    if shared:
+        options.update(
+            generic_charger_enabled=True,
+            generic_charger_switch_entity=charger.entity_id,
+            generic_charger_power_entity=power.entity_id,
+            shared_loadpoint_connected_vehicle_entity=selector.entity_id,
+            shared_loadpoint_profile_a_name="Tank",
+            shared_loadpoint_profile_a_state="tank",
+            shared_loadpoint_profile_b_name="Tesla",
+            shared_loadpoint_profile_b_state="tesla",
+        )
+    entry.options = options
+    site = {
+        "grid_power": {"site-short": 6.721, "site-missing": None, "already-on": 13.6}.get(scenario, 6.72),
+        "solar_power": 0.0, "battery_power": 0.0, "load_power": 6.72, "battery_level": 70,
+    }
+    calls = []
+    refreshed = False
+
+    async def refresh_site():
+        nonlocal refreshed
+        refreshed = True
+        assert "charger-on" not in calls
+        # A delayed EV report during telemetry refresh is not post-command proof.
+        if scenario == "refresh-not-readback":
+            power.state = "7680"
+            power.last_reported = datetime.now(timezone.utc)
+        if scenario == "selector-changed":
+            selector.state = "tesla"
+        if scenario == "adoption-revoked":
+            data.pop("_shared_opportunity_request")
+
+    async def record_switch(domain, service, data, blocking=True):
+        target = "wake" if data["entity_id"] == wake.entity_id else "charger"
+        calls.append(f"{target}-{service.removeprefix('turn_')}")
+        if target == "wake" and service == "turn_off":
+            site["grid_power"] = 13.6
+        if target == "charger" and service == "turn_on" and scenario != "refresh-not-readback":
+            power.state = "7680"
+            power.last_reported = datetime.now(timezone.utc)
+
+    hass.services.async_call = record_switch
+    data = hass.data["power_sync"][entry.entry_id]
+    data["sigenergy_coordinator"] = SimpleNamespace(
+        data=site, async_refresh=refresh_site, last_update_success=True,
+        last_update_success_time=now, update_interval=timedelta(seconds=5),
+    )
+    if shared:
+        slot = SimpleNamespace(action="hold", timestamp=now)
+        data["optimization_coordinator"] = SimpleNamespace(
+            _get_current_action=lambda: slot,
+            _current_schedule=SimpleNamespace(
+                actions=[slot, SimpleNamespace(timestamp=now + timedelta(minutes=5))], last_updated=now,
+            ),
+            _last_ev_charge_schedule_updated=now,
+            _last_ev_charge_by_vehicle_w={
+                logical: [7679 if scenario == "plan-short" else 7680],
+                "shared_ev_profile_b": [9000],
+            },
+        )
+    if scenario == "already-on":
+        async def confirm_existing(_hass, _params, _started_at):
+            return True, "already-on observation"
+        monkeypatch.setattr(actions, "_wait_for_generic_physical_start", confirm_existing)
+    params = {
+        "vehicle_id": logical, "owner_mode": "price_level_recovery", "dynamic_mode": "battery_target",
+        "charger_type": "generic", "charger_switch_entity": charger.entity_id,
+        "charger_power_entity": power.entity_id,
+        "require_physical_start_confirmation": True, "_generic_start_confirmation_timeout_seconds": 0,
+        "max_grid_import_kw": 14.4, "max_charge_amps": 32, "start_amps": 16,
+        "min_charge_amps": 6, "voltage": 240, "phases": 1,
+    }
+    if scenario == "after-wake":
+        params.update(pre_charge_wake_entity=wake.entity_id, pre_charge_wake_duration_seconds=0)
+    if scenario in ("adopted-fits", "adoption-revoked"):
+        price_config = {"enabled": True}
+        mode = params["owner_mode"]
+        planner = types.ModuleType("power_sync.automations.ev_charging_planner")
+        planner.__dict__["get_price_level_executor"] = lambda: SimpleNamespace(
+            config_entry=entry, get_charging_decision=AsyncMock(return_value=(True, "cheap", mode)),
+        )
+        monkeypatch.setitem(sys.modules, planner.__name__, planner)
+        request = {
+            "generation": "current", "profile": logical, "mode": mode, "selection_changed": now,
+            "decided_at": now, "price_cents": 8, "price_config": price_config,
+        }
+        data.update(
+            _shared_opportunity_request=request, amber_prices={"import_cents": 8},
+            automation_store=SimpleNamespace(_data={"price_level_charging": price_config}),
+        )
+        data["optimization_coordinator"]._adopted_shared_opportunity = {"request": request, "schedule_updated": now}
+        params["_opportunity_generation"] = request["generation"]
+
+    result = asyncio.run(actions._action_start_ev_charging_dynamic(hass, entry, params))
+    assert refreshed is (scenario != "already-on")
+    assert calls == expected_calls
+    assert result is started
+    runtime = actions._dynamic_ev_state.get(entry.entry_id, {}).get("generic_ev")
+    if started:
+        assert runtime["current_amps"] == 32
+        if shared:
+            assert runtime["active_profile_id"] == logical
+    else:
+        assert runtime is None
+
+
 @pytest.mark.parametrize("readback", [
     "status", "power", "stale", "none", "cancel", "stop", "stop_all",
     "stop_other", "ownership",

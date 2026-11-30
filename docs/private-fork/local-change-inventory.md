@@ -464,6 +464,15 @@ caller and port only the missing outcome; don't copy a second planning path.
   import and Cost Neutral could reject the EV plan. Grid-funded battery charge
   remains available only when permitted; separate curtailment is unchanged.
 
+- Upstream `72683ee2`: with switch-only Price-Level priority enabled, Generic
+  starts and resumes require the full configured draw to fit fresh site import
+  headroom and any current exact-profile EV allocation. Check after wake/reset
+  at the actual switch write, then recheck the selected profile, lease and
+  adopted opportunity. A report received during preparation does not confirm
+  the later switch-on. A 7.680 kW switch stayed off with 7.679 kW of headroom or
+  selected EV allocation and started when both fit. No plan creation, EVAC
+  control, or Android contract changed; this is mocked dispatch evidence.
+
 ## Directly coupled files
 
 - `custom_components/power_sync/automations/shared_loadpoint.py`

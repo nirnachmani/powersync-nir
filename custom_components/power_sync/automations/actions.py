@@ -31,7 +31,7 @@ import asyncio
 import math
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Awaitable, Mapping
 from contextvars import ContextVar
 from typing import List, Dict, Any, Optional, Callable
 
@@ -446,6 +446,8 @@ async def _start_generic_charger_switch(
     manual_failure: dict | None = None,
     authorize_write=None,
     on_start_dispatch=None,
+    *,
+    before_turn_on: Callable[[], Awaitable[bool]] | None = None,
 ) -> bool:
     """Start a generic charger switch without duplicating active transactions."""
     entity_id = str(entity_id or "").strip()
@@ -500,6 +502,8 @@ async def _start_generic_charger_switch(
                 blocking=True,
             )
             await asyncio.sleep(1)
+        if before_turn_on is not None and not await before_turn_on():
+            return False
         if authorize_write is not None and not authorize_write():
             return False
         if on_start_dispatch is not None:
@@ -9540,6 +9544,55 @@ async def _set_vehicle_amps_io(
         return success
 
 
+def _prioritise_switch_only_price_level(hass, config_entry, params) -> bool:
+    from .ev_ownership import owner_family
+    from .shared_loadpoint import binding_for_entry, shared_physical_charger_fields
+
+    if config_entry is None or params.get("charger_type") != "generic":
+        return False
+    physical = (
+        shared_physical_charger_fields(config_entry)
+        if binding_for_entry(config_entry) is not None else params
+    )
+    return (
+        bool(physical.get("charger_switch_entity"))
+        and not physical.get("charger_amps_entity")
+        and owner_family(params.get("owner_mode")) == "price_level"
+        and not params.get("no_grid_import", False)
+        and config_entry.options.get(
+            CONF_GENERIC_CHARGER_PRIORITISE_PRICE_LEVEL_EV,
+            config_entry.data.get(CONF_GENERIC_CHARGER_PRIORITISE_PRICE_LEVEL_EV),
+        ) is True
+        and not _phase_load_management_enabled(hass, config_entry)
+    )
+
+
+async def _switch_only_price_level_start_fits(hass, config_entry, vehicle_id, params) -> bool:
+    """Budget an additional full switch load, without credit for charger telemetry."""
+    limit_kw = await _resolve_max_grid_import_kw(hass, config_entry, params)
+    site = await _get_initial_smart_schedule_live_status(hass, config_entry)
+    grid_w = (site or {}).get("grid_power")
+    voltage = _coerce_positive_float(params.get("voltage", 240))
+    if (
+        isinstance(grid_w, bool)
+        or not isinstance(grid_w, (int, float))
+        or not math.isfinite(grid_w)
+        or voltage is None
+    ):
+        _LOGGER.info("Price Level: waiting for valid site import and charger voltage before switch-on")
+        return False
+    full_w = _effective_max_charge_amps(params, hass) * voltage * _get_phases_from_config(hass, config_entry, params)
+    headroom_w = (limit_kw if limit_kw is not None else 12.5) * 1000 - grid_w
+    planned_kw = _optimizer_planned_ev_charge_kw(hass, config_entry, vehicle_id, params)
+    if full_w > headroom_w + 1e-6 or (planned_kw is not None and full_w > planned_kw * 1000 + 1e-6):
+        _LOGGER.info(
+            "Price Level: holding switch off (full rate %.0f W, site headroom %.0f W, EV plan %s kW)",
+            full_w, headroom_w, planned_kw,
+        )
+        return False
+    return True
+
+
 async def _set_vehicle_amps_unchecked(
     hass: HomeAssistant,
     config_entry: ConfigEntry | None,
@@ -9718,6 +9771,7 @@ async def _set_vehicle_amps_unchecked(
         return start_ok
 
     elif charger_type == "generic":
+        priority_switch = amps > 0 and _prioritise_switch_only_price_level(hass, config_entry, params)
         shared_lease = None
         shared_guard = _shared_positive_write_guard(hass, config_entry, params, amps=amps)
         from .ev_ownership import get_ev_ownership
@@ -9845,34 +9899,60 @@ async def _set_vehicle_amps_unchecked(
                     # must not confirm the later switch start.
                     confirmation_started_at = datetime.now(dt_timezone.utc)
                 start_dispatched = False
+                diagnostic_link = False
                 if switch_entity:
-                    if shared_lease is not None or "_price_preserve_ready" in params:
+                    switch_kwargs = {}
+                    guarded = shared_lease is not None or "_price_preserve_ready" in params
+                    diagnostic_link = guarded and _opportunity_diagnostic_link(hass, config_entry)
+                    if priority_switch:
+                        assert config_entry is not None
+                        from .shared_loadpoint import shared_physical_charger_fields
+
+                        entry_data = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {})
+                        runtime = _dynamic_ev_state.get(config_entry.entry_id, {}).get(vehicle_id)
+                        lease = get_ev_ownership(hass, config_entry, vehicle_id)[1]
+
+                        async def admit_switch_start() -> bool:
+                            if not await _switch_only_price_level_start_fits(hass, config_entry, vehicle_id, params):
+                                return False
+                            current = _dynamic_ev_state.get(config_entry.entry_id, {}).get(vehicle_id)
+                            pending = params.get("_generic_pending_start")
+                            pending_now = entry_data.get("_pending_generic_ev_starts", {}).get(vehicle_id)
+                            return (
+                                current is runtime
+                                and (current is None or current.get("active") is True)
+                                and get_ev_ownership(hass, config_entry, vehicle_id)[1] is lease
+                                and _prioritise_switch_only_price_level(hass, config_entry, params)
+                                and (not params.get("shared_loadpoint_binding") or
+                                     shared_physical_charger_fields(config_entry).get("charger_switch_entity") == switch_entity)
+                                and (pending is None or (pending_now is pending and not pending.get("cancelled")))
+                            )
+
+                        switch_kwargs["before_turn_on"] = admit_switch_start
+                    if priority_switch or diagnostic_link:
+                        def on_start_dispatch():
+                            nonlocal confirmation_started_at, start_dispatched
+                            if priority_switch and confirmation_started_at is not None:
+                                confirmation_started_at = datetime.now(dt_timezone.utc)
+                            start_dispatched = True
+                            if diagnostic_link:
+                                _record_shared_start_evidence(hass, config_entry, params, 'generic', 'shared_start_dispatched')
+
+                        switch_kwargs["on_start_dispatch"] = on_start_dispatch
+                    if guarded:
                         def authorize_write():
                             return bool(shared_guard()
                                         and get_ev_ownership(hass, config_entry, vehicle_id)[1] is shared_lease
                                         and _generic_shared_start_still_authorized(hass, config_entry, vehicle_id, params)
                                         and ("_opportunity_generation" not in params or
                                              _shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, params)))
-                        if _opportunity_diagnostic_link(hass, config_entry):
-                            def on_start_dispatch():
-                                nonlocal start_dispatched
-                                start_dispatched = True
-                                _record_shared_start_evidence(hass, config_entry, params, 'generic', 'shared_start_dispatched')
-
-                            started = await _start_generic_charger_switch(
-                                hass, switch_entity, manual_failure, authorize_write=authorize_write,
-                                on_start_dispatch=on_start_dispatch,
-                            )
-                        else:
-                            started = await _start_generic_charger_switch(
-                                hass, switch_entity, manual_failure, authorize_write=authorize_write
-                            )
-                    else:
-                        started = await _start_generic_charger_switch(hass, switch_entity, manual_failure)
+                        switch_kwargs["authorize_write"] = authorize_write
+                    started = await _start_generic_charger_switch(hass, switch_entity, manual_failure, **switch_kwargs)
                     if not started:
-                        if start_dispatched:
+                        if start_dispatched and diagnostic_link:
                             _record_shared_start_evidence(hass, config_entry, params, 'generic', 'shared_start_observation')
-                        await compensate_guarded_start()
+                        if not priority_switch or start_dispatched:
+                            await compensate_guarded_start()
                         return False
                 if confirmation_started_at is not None:
                     confirmed = False
@@ -9894,7 +9974,7 @@ async def _set_vehicle_amps_unchecked(
                                 "authority changed"
                             )
                     finally:
-                        if start_dispatched:
+                        if start_dispatched and diagnostic_link:
                             _record_shared_start_evidence(hass, config_entry, params, 'generic',
                                                           'shared_start_observation', charging=True if confirmed else None)
                         # Cancellation during cloud settlement must compensate
@@ -9933,7 +10013,7 @@ async def _set_vehicle_amps_unchecked(
                             or params.get("charger_status_entity"),
                         )
                         return False
-                elif start_dispatched:
+                elif start_dispatched and diagnostic_link:
                     _record_shared_start_evidence(hass, config_entry, params, 'generic', 'shared_start_observation')
             _LOGGER.info(
                 "Set generic charger to %sA via %s",
@@ -15276,26 +15356,7 @@ async def _dynamic_ev_update(
     params = state.get("params") or {}
 
     no_grid_import = params.get("no_grid_import", False)
-    switch_entity = params.get("charger_switch_entity")
-    amps_entity = params.get("charger_amps_entity")
-    if params.get("charger_type") == "generic":
-        from .shared_loadpoint import binding_for_entry, shared_physical_charger_fields
-        if binding_for_entry(config_entry) is not None:
-            physical = shared_physical_charger_fields(config_entry)
-            switch_entity = physical.get("charger_switch_entity")
-            amps_entity = physical.get("charger_amps_entity")
-    prioritise_ev = (
-        params.get("charger_type") == "generic"
-        and switch_entity
-        and not amps_entity
-        and owner_family(params.get("owner_mode")) == "price_level"
-        and not no_grid_import
-        and config_entry.options.get(
-            CONF_GENERIC_CHARGER_PRIORITISE_PRICE_LEVEL_EV,
-            config_entry.data.get(CONF_GENERIC_CHARGER_PRIORITISE_PRICE_LEVEL_EV),
-        ) is True
-        and not _phase_load_management_enabled(hass, config_entry)
-    )
+    prioritise_ev = _prioritise_switch_only_price_level(hass, config_entry, params)
     # The current optimizer interval outranks the battery target at session start.
     target_battery_charge_kw = _resolve_battery_reservation_kw(
         session_target_kw=params.get("target_battery_charge_kw", 5.0),
@@ -17371,11 +17432,15 @@ async def _action_start_ev_charging_dynamic_locked(
                 )
         elif charger_type in ("ocpp", "generic", "zaptec", "sigenergy") or _is_ha_native_charger_type(charger_type):
             start_params = dict(params)
+            priority_switch = _prioritise_switch_only_price_level(hass, config_entry, params)
+            if priority_switch:
+                start_amps = max_charge_amps
+                start_params["max_charge_amps"] = max_charge_amps
             if shared_binding is not None and _shared_economic_request_for(
                 hass.data.get(DOMAIN, {}).get(entry_id, {}), config_entry, params,
             ) is not None:
                 ceiling = _shared_opportunity_ceiling_amps(hass, config_entry, vehicle_id, params)
-                if ceiling in (None, 0):
+                if ceiling in (None, 0) or (priority_switch and ceiling < start_amps):
                     return False  # No executable rate, not a stop request.
                 start_amps = min(start_amps, ceiling)
             if charger_type == "sigenergy":
