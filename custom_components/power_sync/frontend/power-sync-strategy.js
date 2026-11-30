@@ -9147,7 +9147,8 @@ function _boardCards(ctx) {
     });
   }
 
-  if (hasE('amber_forecast_accuracy')) {
+  // Hit rate is unknown until a spike settles; show the collecting state.
+  if (hasEntityE('amber_forecast_accuracy')) {
     add({
       key: 'fcacc', title: 'Amber forecast accuracy', meta: 'Export price spikes, last 7 days', native: 'ps-forecast-accuracy-card',
       config: { entities: {

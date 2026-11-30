@@ -293,12 +293,12 @@ def test_dashboard_card_shows_counts_chart_markers_and_advice():
 def test_strategy_adds_the_card_only_when_the_accuracy_sensor_exists():
     from test_dashboard_board import _strategy_script, STRATEGY_PATH
 
-    def run(with_sensor: bool) -> dict:
+    def run(state: str | None) -> dict:
         script = _strategy_script(False)
-        if with_sensor:
+        if state is not None:
             script = script.replace(
                 "  const hass = {",
-                "states['sensor.power_sync_amber_forecast_accuracy'] = s(40, { leads: {} });"
+                f"states['sensor.power_sync_amber_forecast_accuracy'] = s({json.dumps(state)}, {{ leads: {{}} }});"
                 "states['switch.power_sync_amber_forecast_confidence'] = s('off');\n  const hass = {",
             )
         script = script.replace(
@@ -308,13 +308,14 @@ def test_strategy_adds_the_card_only_when_the_accuracy_sensor_exists():
         result = subprocess.run(["node", "-e", script, str(STRATEGY_PATH)], check=True, capture_output=True, text=True)
         return json.loads(result.stdout.strip().splitlines()[-1])
 
-    assert "fcacc" not in run(False)["keys"]
-    out = run(True)
-    card = out["fcacc"]
-    assert card["native"] == "ps-forecast-accuracy-card"
-    assert card["title"] == "Amber forecast accuracy"
-    assert card["config"]["entities"] == {
-        "accuracy": "sensor.power_sync_amber_forecast_accuracy",
-        "confidence": "switch.power_sync_amber_forecast_confidence",
-    }
+    assert "fcacc" not in run(None)["keys"]
+    for state in ("40", "unknown"):
+        card = run(state)["fcacc"]
+        assert card is not None, state
+        assert card["native"] == "ps-forecast-accuracy-card"
+        assert card["title"] == "Amber forecast accuracy"
+        assert card["config"]["entities"] == {
+            "accuracy": "sensor.power_sync_amber_forecast_accuracy",
+            "confidence": "switch.power_sync_amber_forecast_confidence",
+        }
     assert "'ps-forecast-accuracy-card': PsForecastAccuracyCard" in (FRONTEND / "power-sync-dashboard.js").read_text()
