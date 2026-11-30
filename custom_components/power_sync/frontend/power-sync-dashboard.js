@@ -1774,7 +1774,7 @@ class PsSettingsCard extends PsCardBase {
 }
 
 const PS_OPT_GOALS = [
-  { id: 'standard', title: 'Standard', help: 'Charges and exports when prices make it worthwhile, keeping charge for later.' },
+  { id: 'standard', title: 'Standard', help: 'Minimizes overall cost by charging and exporting when worthwhile and keeping charge for later.' },
   { id: 'profit', entity: 'profitMax', title: 'Profit Max', help: 'Exports when it earns more than it costs.' },
   { id: 'neutral', entity: 'costNeutral', title: 'Cost Neutral', help: 'Limits discretionary battery exports to what is needed to cover today’s costs.' },
 ];

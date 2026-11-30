@@ -25,7 +25,9 @@ def test_cost_neutral_is_exposed_on_config_api_metadata_and_switch_surfaces():
     assert '"cost_neutral_planned_earnings_by_day"' in coordinator_source
     assert '"cost_neutral_enabled": opt_coordinator.cost_neutral_enabled' in init_source
     assert "Profit Max and Cost Neutral cannot both be enabled" in init_source
-    assert config_flow_source.count("CONF_COST_NEUTRAL_ENABLED") >= 10
+    assert "new_options[CONF_COST_NEUTRAL_ENABLED] = cost_neutral_enabled" in config_flow_source
+    assert '"cost_neutral_enabled": CONF_COST_NEUTRAL_ENABLED' in config_flow_source
+    assert "profit_max_enabled, cost_neutral_enabled = battery_goal_flags(user_input)" in config_flow_source
     assert '"exclusive_with": ["profit_max_enabled"]' in metadata_source
     assert "class CostNeutralSwitch" in switch_source
     assert '"switch_add_cost_neutral"' in switch_source
@@ -39,13 +41,10 @@ def test_cost_neutral_english_strings_exist_on_all_optimizer_forms():
     for payload in (strings, translations):
         initial = payload["config"]["step"]["ml_options"]
         options = payload["options"]["step"]["optimization"]
-        assert initial["data"]["cost_neutral_enabled"] == "Enable Cost Neutral"
-        assert "natural solar export is not capped" in initial["data_description"][
-            "cost_neutral_enabled"
-        ].lower()
-        assert options["sections"]["core_goals"]["data"][
-            "cost_neutral_enabled"
-        ] == "Enable Cost Neutral"
+        assert set(payload["selector"]["battery_goal"]["options"]) == {"standard", "profit_max", "cost_neutral"}
+        for form in (initial, options, options["sections"]["core_goals"]):
+            assert form["data"]["battery_goal"] == "Battery goal"
+            assert "discretionary battery exports" in form["data_description"]["battery_goal"]
         assert options["sections"]["core_goals"]["data"][
             "daily_supply_charge"
         ] == "Daily supply charge"
@@ -74,7 +73,7 @@ def test_supply_charge_is_owned_by_optimizer_not_demand_charge_form():
     schema_source = optimizer_source[
         optimizer_source.index("schema_fields.update("):
     ]
-    assert schema_source.index("CONF_COST_NEUTRAL_ENABLED") < schema_source.index(
+    assert schema_source.index("CONF_BATTERY_GOAL") < schema_source.index(
         "CONF_DAILY_SUPPLY_CHARGE"
     ) < schema_source.index("CONF_CHARGE_BY_TIME_ENABLED")
     assert "CONF_DAILY_SUPPLY_CHARGE" not in demand_source

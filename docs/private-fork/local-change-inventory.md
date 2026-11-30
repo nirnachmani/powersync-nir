@@ -520,6 +520,13 @@ caller and port only the missing outcome; don't copy a second planning path.
   before the refill and the blocked 2.4 kW EV slot is preserved. The existing
   adopted scheduling and dispatch checks remain in place.
 
+- Upstream `b8a22306`: the HA board labels plan slots by the effective
+  planned action, not instantaneous watts or an implied hardware receipt.
+  Older responses still use power-based labels. Setup and Optimization
+  options expose one Battery goal choice but store and live-apply the
+  existing Profit Max and Cost Neutral flags; Standard clears both.
+  No Android settings fields or optimizer objective changed.
+
 - Upstream `2710a118`: the standalone Solar fallback leaves an unshared
   Generic or EVAC charger to an enabled Smart Schedule while its live
   charge decision is fresh, even between Start retries. This does not

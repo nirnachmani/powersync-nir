@@ -1794,10 +1794,11 @@ def test_optimization_options_exposes_enabled_toggle():
     assert "CONF_PROFIT_MAX_ENABLED" in method_source
     assert "new_options[CONF_PROFIT_MAX_ENABLED] = profit_max_enabled" in method_source
     assert "new_options[CONF_CHARGE_BY_TIME_ENABLED] = charge_by_time_enabled" in method_source
+    core_goals = method_source.split('"core_goals": {', 1)[1].split("},", 1)[0]
     assert (
-        method_source.index("CONF_PROFIT_MAX_ENABLED")
-        < method_source.index("CONF_CHARGE_BY_TIME_ENABLED")
-        < method_source.index("CONF_CHARGE_BY_TIME_TARGET_TIME")
+        core_goals.index("CONF_BATTERY_GOAL")
+        < core_goals.index("CONF_CHARGE_BY_TIME_ENABLED")
+        < core_goals.index("CONF_CHARGE_BY_TIME_TARGET_TIME")
     )
     assert "optimization_provider != OPT_PROVIDER_POWERSYNC" in method_source
 
@@ -2179,8 +2180,8 @@ def test_initial_smart_optimization_configuration_exposes_enabled_toggle():
     assert "CONF_OPTIMIZATION_DISABLE_IDLE" in method_source
     assert "user_input.get(CONF_OPTIMIZATION_DISABLE_IDLE, False)" in method_source
     assert "supports_no_idle_mode_provider" not in method_source
-    assert "CONF_PROFIT_MAX_ENABLED" in method_source
-    assert "user_input.get(CONF_PROFIT_MAX_ENABLED, False)" in method_source
+    assert "CONF_PROFIT_MAX_ENABLED: battery_goal_flags(user_input)[0]" in method_source
+    assert "CONF_COST_NEUTRAL_ENABLED: battery_goal_flags(user_input)[1]" in method_source
     assert "CONF_CHARGE_BY_TIME_ENABLED" in method_source
     assert "user_input.get(CONF_CHARGE_BY_TIME_ENABLED, False)" in method_source
     assert (
@@ -2254,11 +2255,11 @@ def test_powerwall_smart_optimization_hides_spread_options():
     for method_source in (initial_source, options_source):
         assert "False\n                    if is_tesla" in method_source
         spread_block_start = method_source.index("if not is_tesla:")
-        profit_block_start = method_source.index(
-            "CONF_PROFIT_MAX_ENABLED",
+        goal_block_start = method_source.index(
+            "CONF_BATTERY_GOAL",
             spread_block_start,
         )
-        spread_schema_block = method_source[spread_block_start:profit_block_start]
+        spread_schema_block = method_source[spread_block_start:goal_block_start]
 
         assert "CONF_OPTIMIZATION_SPREAD_EXPORT_ENABLED" in spread_schema_block
         assert "CONF_OPTIMIZATION_SPREAD_IMPORT_ENABLED" in spread_schema_block
@@ -2418,6 +2419,52 @@ def test_native_optimizer_saves_daily_supply_charge_for_custom_tou(
     assert flow.config_entry.data["daily_supply_charge"] == new_charge
     assert flow.config_entry.data["optimization_provider"] == "native"
     assert daily_cost.configured_supply_charge(flow.config_entry, datetime(2026, 11, 20)) == new_charge
+
+
+@pytest.mark.parametrize(("goal", "expected"), [
+    ("standard", (False, False)), ("profit_max", (True, False)), ("cost_neutral", (False, True)),
+])
+@pytest.mark.parametrize("visible", [True, False])
+def test_battery_goal_submission_updates_both_flags_only_when_owned(goal, expected, visible):
+    package = types.ModuleType("_goal_test_power_sync")
+    package.__path__ = [str(ROOT / "custom_components" / "power_sync")]
+    sys.modules[package.__name__] = package
+    goal_module = importlib.import_module(package.__name__ + ".battery_goal")
+    settings = importlib.import_module(package.__name__ + ".settings_metadata")
+    profit, neutral = "profit_max_enabled", "cost_neutral_enabled"
+    namespace = {
+        "CONF_BATTERY_GOAL": "battery_goal", "CONF_PROFIT_MAX_ENABLED": profit, "CONF_COST_NEUTRAL_ENABLED": neutral,
+        "merge_optimization_section_input": settings.merge_optimization_section_input,
+    }
+    method = _options_flow_method("_async_optimization_section", implementation=False)
+    module = ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), method],
+                        type_ignores=[])
+    exec(compile(ast.fix_missing_locations(module), str(CONFIG_FLOW_PATH), "exec"), namespace)
+
+    class Flow:
+        submit = namespace["_async_optimization_section"]
+        _optimization_submitted_fields: set[str]
+
+        async def _async_step_optimization(self, user_input, **kwargs):
+            if user_input is None:
+                # The flags have changed since the browser opened the form.
+                self._optimization_form_values = {profit: False, neutral: True}
+                self._optimization_visible_fields = {"battery_goal"} if visible else {"daily_supply_charge"}
+                return None
+            flags = goal_module.battery_goal_flags(user_input)
+            return flags, settings.submitted_live_settings(
+                dict(zip((profit, neutral), flags)), self._optimization_submitted_fields,
+                {profit: profit, neutral: neutral},
+            )
+
+    flags, live = asyncio.run(Flow().submit("optimization", {"core_goals": {"battery_goal": goal}}))
+    if visible:
+        assert flags == expected
+        assert live == dict(zip((profit, neutral), expected))
+        assert goal_module.battery_goal_from_flags(*flags) == goal
+    else:
+        assert flags == (False, True) and live == {}
+    assert goal_module.battery_goal_from_flags(True, True) == "cost_neutral"
 
 
 def test_optimization_options_use_one_grouped_form_without_stale_replay():

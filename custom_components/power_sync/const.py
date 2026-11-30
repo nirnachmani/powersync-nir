@@ -2160,6 +2160,12 @@ CONF_AWAY_DISABLED_AT = "away_disabled_at"  # ISO timestamp when away mode was t
 CONF_AMBER_FORECAST_CONFIDENCE_ENABLED = "amber_forecast_confidence_enabled"
 CONF_PROFIT_MAX_ENABLED = "profit_max_enabled"  # Whether profit maximisation mode is on
 CONF_COST_NEUTRAL_ENABLED = "cost_neutral_enabled"  # Cap daily battery-export earnings at projected costs
+# Home Assistant form choice; keep the existing persisted and API flags.
+CONF_BATTERY_GOAL = "battery_goal"
+BATTERY_GOAL_STANDARD = "standard"
+BATTERY_GOAL_PROFIT_MAX = "profit_max"
+BATTERY_GOAL_COST_NEUTRAL = "cost_neutral"
+BATTERY_GOAL_OPTIONS = [BATTERY_GOAL_STANDARD, BATTERY_GOAL_PROFIT_MAX, BATTERY_GOAL_COST_NEUTRAL]
 CONF_CHARGE_BY_TIME_ENABLED = "charge_by_time_enabled"  # Whether charge-by-time prefill is on
 CONF_CHARGE_BY_TIME_TARGET_TIME = "charge_by_time_target_time"  # HH:MM time to reach target SOC
 CONF_CHARGE_BY_TIME_TARGET_SOC = "charge_by_time_target_soc"  # Target SOC before the configured time
