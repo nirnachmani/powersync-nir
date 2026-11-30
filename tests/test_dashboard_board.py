@@ -831,9 +831,13 @@ def test_ev_panel_smart_policy_edits_exact_logical_vehicle_and_weekday():
               departure_max_grid_price_cents: {'0': 25, '1': 0, '4': 12}, departure_preserve_home_battery: {}}});
           assert.equal([...panel._settingDrafts.values()][0].scope, `policy:${b}`);
           assert.equal(sibling.max_grid_price_cents, 25);
+          const success = panel._smartPolicyHtml(a, saved, 'A');
+          assert.match(success, /role="status"[^>]*data-policy-feedback>Charging rules saved for A/);
+          assert.doesNotMatch(panel._smartPolicyHtml(b, sibling, 'B'), /data-policy-feedback/);
           defaultPrice.edit('12'); saved.settings_precondition_supported = false;
           assert.equal(await panel._saveSmartPolicy(a, panel._smartSettings(a), 'A'), false);
           assert.equal(writes.length, 1);
+          assert.match(panel._smartPolicyHtml(a, saved, 'A'), /role="alert"[^>]*data-policy-feedback>Update PowerSync/);
           console.log(JSON.stringify({ok: true}));
         })().catch(err => {console.error(err); process.exit(1);});
         """

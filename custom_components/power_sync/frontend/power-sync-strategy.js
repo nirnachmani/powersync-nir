@@ -5570,6 +5570,7 @@ class PowerSyncEVPanel extends HTMLElement {
     const conflict = this._ownerConflict(selected);
     const canStart = this._canStart(selected);
     const canStop = this._canStop(selected);
+    const policyNoticeVisible = this._notice?.policyVehicle && this._visibleSmartScheduleEntries().some(([id]) => id === this._notice.policyVehicle);
 
     const active = this.shadowRoot.activeElement;
     const focus = active?._evFieldKey ? { key: active._evFieldKey, start: active.selectionStart, end: active.selectionEnd } : null;
@@ -6116,8 +6117,8 @@ class PowerSyncEVPanel extends HTMLElement {
         </div>
         ${!hasApi ? this._noticeHtml('error', 'Home Assistant API access is unavailable for this dashboard card.') : ''}
         ${this._error ? this._noticeHtml('error', this._error) : ''}
-        ${this._notice ? this._noticeHtml(this._notice.type, this._notice.message) : ''}
-        ${this._notice?.conflicts?.length ? '<button class="command" data-discard-conflict>Discard conflicting edits and refresh</button>' : ''}
+        ${this._notice && !policyNoticeVisible ? this._noticeHtml(this._notice.type, this._notice.message) : ''}
+        ${!policyNoticeVisible && this._notice?.conflicts?.length ? '<button class="command" data-discard-conflict>Discard conflicting edits and refresh</button>' : ''}
         ${this._data?.modeErrors?.length ? this._noticeHtml('warn', this._data.modeErrors.join(' | ')) : ''}
         ${this._loading && !this._data ? this._noticeHtml('', 'Loading EV status...') : ''}
         ${loadpoints.length === 0 && this._data ? this._noticeHtml('warn', 'No EV loadpoints detected. Configure EV charging in PowerSync options or the mobile app.') : ''}
@@ -6702,6 +6703,7 @@ class PowerSyncEVPanel extends HTMLElement {
     const defaults = fields.map(field => this._policyFieldHtml(vehicleId, vehicle, field, null)).join('');
     const hasOverrides = fields.some(field => Object.hasOwn(vehicle, EV_SMART_RULES[field][0]));
     if (!defaults && !hasOverrides) return '';
+    const notice = this._notice?.policyVehicle === vehicleId ? this._notice : null;
     return `<details class="charging-rules" data-charging-rules="${this._escAttr(vehicleId)}" ${this._openChargingRules.has(vehicleId) ? 'open' : ''}>
       <summary>Charging rules for ${this._escHtml(name)}</summary>
       <p class="smart-meta">${this._escHtml(this._smartPolicySummary(vehicle))}</p>
@@ -6711,13 +6713,21 @@ class PowerSyncEVPanel extends HTMLElement {
         <p class="smart-meta">Blank or Default inherits the vehicle rule. Strategy and price follow the departure day; battery and grid protections follow the local day of charging.</p>
         ${EV_WEEKDAYS.map((dayName, day) => `<fieldset><legend>${dayName}</legend><div class="rule-fields">${fields.map(field => this._policyFieldHtml(vehicleId, vehicle, field, day)).join('')}</div></fieldset>`).join('')}
       </fieldset>` : ''}
+      ${notice ? `<div class="notice ${this._escAttr(notice.type)}" role="${notice.type === 'error' ? 'alert' : 'status'}" aria-atomic="true" data-policy-feedback>${this._escHtml(notice.message)}</div>` : ''}
+      ${notice?.conflicts?.length ? '<button class="command" data-discard-conflict>Discard conflicting edits and refresh</button>' : ''}
       <button class="command" data-policy-save="${this._escAttr(vehicleId)}" data-vehicle-name="${this._escAttr(name)}" ${this._savingKey ? 'disabled' : ''}>Save charging rules</button>
     </details>`;
   }
 
   async _saveSmartPolicy(vehicleId, source, name) {
     const drafts = [...this._settingDrafts].filter(([, draft]) => draft.scope === `policy:${vehicleId}`);
-    if (!source || !drafts.length) return false;
+    this._openChargingRules.add(vehicleId);
+    if (!source) return this._settingError('The vehicle schedule is unavailable. Refresh and try again.', undefined, vehicleId);
+    if (!drafts.length) {
+      this._notice = {type: '', message: `No unsaved charging rule changes for ${name}.`, policyVehicle: vehicleId};
+      this._scheduleRender();
+      return false;
+    }
     const opened = {...source};
     const changes = {};
     const parse = (draft, key, optional) => {
@@ -6754,9 +6764,9 @@ class PowerSyncEVPanel extends HTMLElement {
         }
       }
     } catch (err) {
-      return this._settingError(err.message);
+      return this._settingError(err.message, undefined, vehicleId);
     }
-    return this._writeSmartSettings(vehicleId, opened, changes, {message: `Charging rules saved for ${name}`, drafts, requireGuard: true});
+    return this._writeSmartSettings(vehicleId, opened, changes, {message: `Charging rules saved for ${name}`, drafts, requireGuard: true, policyVehicle: vehicleId});
   }
 
   _fieldContext(input) {
@@ -7079,7 +7089,7 @@ class PowerSyncEVPanel extends HTMLElement {
     return ['enabled', 'stop_at_battery_floor', 'limit_grid_import', 'preserve_home_battery'].includes(field) && typeof value === 'boolean';
   }
 
-  async _writeSmartSettings(vehicleId, opened, changes, { toggle = false, message = 'Smart Schedule settings saved', drafts = [], requireGuard = false } = {}) {
+  async _writeSmartSettings(vehicleId, opened, changes, { toggle = false, message = 'Smart Schedule settings saved', drafts = [], requireGuard = false, policyVehicle } = {}) {
     return this._settingsWrite(`smart:${vehicleId}`, message, async request => {
       const path = EV_PANEL_PATHS.autoSettings;
       const read = async () => {
@@ -7123,7 +7133,7 @@ class PowerSyncEVPanel extends HTMLElement {
       const confirmed = await read();
       this._requirePatch(confirmed, patch);
       return confirmed;
-    }, drafts);
+    }, drafts, policyVehicle);
   }
 
   _equalSetting(a, b) {
@@ -7147,17 +7157,17 @@ class PowerSyncEVPanel extends HTMLElement {
     }
   }
 
-  _settingError(message, conflicts) {
-    this._notice = { type: 'error', message, conflicts };
+  _settingError(message, conflicts, policyVehicle) {
+    this._notice = { type: 'error', message, conflicts, policyVehicle };
     this._scheduleRender();
     return false;
   }
 
-  async _settingsWrite(savingKey, message, write, drafts = []) {
+  async _settingsWrite(savingKey, message, write, drafts = [], policyVehicle) {
     if (this._savingKey) return false;
-    if (typeof this._hass?.callApi !== 'function') return this._settingError('Home Assistant is unavailable.');
+    if (typeof this._hass?.callApi !== 'function') return this._settingError('Home Assistant is unavailable.', undefined, policyVehicle);
     this._savingKey = savingKey;
-    this._notice = { type: '', message: 'Checking and saving settings…' };
+    this._notice = { type: '', message: 'Checking and saving settings…', policyVehicle };
     this._scheduleRender();
     const hass = this._hass;
     const request = async (method, path, payload) => {
@@ -7182,13 +7192,13 @@ class PowerSyncEVPanel extends HTMLElement {
         if (draft === sent) this._settingDrafts.delete(key);
         else if (draft) this._settingDrafts.set(key, { ...draft, opened: confirmed });
       }
-      this._notice = { type: '', message };
+      this._notice = { type: '', message, policyVehicle };
       EV_PANEL_CACHE.delete(this._cacheKey());
       await this._loadData(this._cacheKey());
       return true;
     } catch (err) {
       return this._settingError(err?.body?.error || err?.message || 'Could not confirm the saved settings.',
-        err?.field ? drafts.filter(([, draft]) => draft.field === err.field) : undefined);
+        err?.field ? drafts.filter(([, draft]) => draft.field === err.field) : undefined, policyVehicle);
     } finally {
       this._savingKey = null;
       this._scheduleRender();
