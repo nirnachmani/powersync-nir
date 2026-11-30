@@ -21306,7 +21306,17 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     grid_import_kw,
                 )
                 self._pending_custom_tariff_quota_settlement = 0.0
-                base_import_price = rule.base_price_c_per_kwh / 100.0
+                if rule.contains(now):
+                    base_import_price = rule.base_price_c_per_kwh / 100.0
+                else:
+                    # The tariff can change between the forecast's first slot
+                    # and this observation. Preserve the original settlement grid.
+                    settlement_import = self._last_settlement_import_prices
+                    rate = (
+                        self._current_import_price_for_action(settlement_import, now)
+                        if settlement_import else None
+                    )
+                    base_import_price = rate if rate is not None else import_price
                 actual_import_cost = (
                     grid_import_kwh * base_import_price
                     - max(0.0, eligible_import)

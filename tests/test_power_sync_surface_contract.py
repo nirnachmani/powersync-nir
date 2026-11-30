@@ -313,6 +313,20 @@ def _deadline_without_no_idle_diff_is_allowlisted(actual: str) -> bool:
     return _optional_replan_recovery_diff_is_allowlisted(actual, BATTERY_OPTIMIZER)
 
 
+# Upstream 846fa5db: raw slot-rate lookup for custom tariff measurements only.
+_CUSTOM_TARIFF_COST_BASE = "c17902988c7694832325d7b2796182ed14bcc94e"
+_CUSTOM_TARIFF_COST_DELTA = "f8df25496645c3582afebf2d0d551750f35e0c6691688b991029bf4c9bf34b31"
+
+
+def _custom_tariff_cost_diff_is_allowlisted(actual: str) -> bool:
+    previous = _git_show(_CUSTOM_TARIFF_COST_BASE, COORDINATOR)
+    diff = "\n".join(difflib.unified_diff(
+        previous.splitlines(), actual.splitlines(), fromfile="pre_custom_tariff_cost",
+        tofile="custom_tariff_cost", lineterm="",
+    ))
+    return hashlib.sha256(diff.encode("utf-8")).hexdigest() == _CUSTOM_TARIFF_COST_DELTA
+
+
 # Upstream a89ee59e: only the public adapter verification and shared ownership
 # fence, not the unsupported Sungrow endpoints or charge-limit operations.
 _SOLAR_HOLD_RECOVERY_BASE = "91b055576aafee75d738cab3243a28281ce7921d"
@@ -1272,7 +1286,10 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
             assert _economic_mode_revision_diff_is_allowlisted(
                 _git_show(_OPTIONAL_REPLAN_RECOVERY_BASE, COORDINATOR), COORDINATOR,
             )
-            assert _optional_replan_recovery_diff_is_allowlisted(actual, COORDINATOR)
+            assert _optional_replan_recovery_diff_is_allowlisted(
+                _git_show(_CUSTOM_TARIFF_COST_BASE, COORDINATOR), COORDINATOR,
+            )
+            assert _custom_tariff_cost_diff_is_allowlisted(actual)
         elif relative_path == BATTERY_OPTIMIZER:
             # Preserve proof that e3c17217 itself contains only the earlier,
             # reviewed solar-refill and reachable-deadline changes before
@@ -1561,7 +1578,7 @@ def test_optional_replan_recovery_rejects_unreviewed_executability_changes():
         if path == BATTERY_OPTIMIZER:
             continuity = _deadline_without_no_idle_diff_is_allowlisted
         else:
-            continuity = lambda text: _optional_replan_recovery_diff_is_allowlisted(text, path)
+            continuity = _custom_tariff_cost_diff_is_allowlisted
         assert continuity(source)
         assert source.count(old) == 1
         assert not continuity(source.replace(old, new, 1))
@@ -1573,6 +1590,14 @@ def test_deadline_without_no_idle_rejects_unreviewed_retry_mutation():
     old = 'and result.lp_stats.get("status") == int(highspy.HighsModelStatus.kInfeasible)'
     assert source.count(old) == 1
     assert not _deadline_without_no_idle_diff_is_allowlisted(source.replace(old, "and True", 1))
+
+
+def test_custom_tariff_cost_allowlist_rejects_first_rate_mutation():
+    source = (ROOT / COORDINATOR).read_text(encoding="utf-8")
+    assert _custom_tariff_cost_diff_is_allowlisted(source)
+    old = "self._current_import_price_for_action(settlement_import, now)"
+    assert source.count(old) == 1
+    assert not _custom_tariff_cost_diff_is_allowlisted(source.replace(old, "settlement_import[0]", 1))
 
 
 def test_solar_hold_recovery_allowlist_rejects_ownership_mutation():

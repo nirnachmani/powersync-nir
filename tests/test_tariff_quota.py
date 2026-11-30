@@ -243,3 +243,47 @@ def test_exhausted_allowance_restores_post_cap_display_price() -> None:
     assert coordinator._last_import_bonus_caps_by_group == {
         "2026-08-01": pytest.approx(24.0),
     }
+
+
+@pytest.mark.parametrize("hour,minute,energy,pending,slot_price,expected", [
+    (18, 0, 2.0, 0.0, 0.35, 0.70),
+    (12, 0, 2.0, 1.5, 0.35, 0.04),
+    (14, 5, 1.0, 0.5, 0.35, 0.31),
+    (14, 5, 0.0, 0.5, 0.35, -0.04),
+    (18, 0, 2.0, 0.0, 0.00, 0.00),
+    (18, 0, 2.0, 0.0, None, 1.20),
+])
+def test_actual_custom_tariff_prices_the_timestamp_and_keeps_late_quota_credit(
+    hour, minute, energy, pending, slot_price, expected,
+):
+    rule = tariff_quota.custom_tariff_import_quota_rule({"import_quota": {
+        "daily_cap_kwh": 24, "base_price_c_per_kwh": 8, "bonus_price_c_per_kwh": 8,
+        "windows": [["11:00", "14:00"]],
+    }}, default_timezone="Australia/Brisbane")
+    assert rule is not None
+    now = datetime(2026, 7, 31, hour, minute, tzinfo=timezone(timedelta(hours=10)))
+    source = (COMPONENT_ROOT / "optimization" / "coordinator.py").read_text()
+    method = next(node for node in ast.walk(ast.parse(source))
+                  if isinstance(node, ast.FunctionDef) and node.name == "_track_actual_cost")
+    branch = next(node for node in ast.walk(method)
+                  if isinstance(node, ast.If) and ast.unparse(node.test) == "custom_runtime is not None")
+    raw = [0.08, slot_price]
+    display = [0.00, 0.60]
+
+    def rate(prices, when):
+        assert when == now
+        assert prices is raw
+        return prices[1]
+
+    self = SimpleNamespace(
+        _last_settlement_import_prices=raw,
+        _ensure_custom_tariff_quota_ledger=lambda **_: ({}, rule, None, "fixture"),
+        _pending_custom_tariff_quota_settlement=pending,
+        _settle_custom_tariff_quota_measurements=lambda *_: 0.0,
+        _current_import_price_for_action=rate,
+    )
+    ns = dict(self=self, custom_runtime=self._ensure_custom_tariff_quota_ledger(), now=now,
+              grid_import_kw=energy, grid_import_kwh=energy, import_price=display[1])
+    exec(compile(ast.Module(body=[branch], type_ignores=[]), "<custom-tariff-settlement>", "exec"), ns)
+    assert ns["actual_import_cost"] == pytest.approx(expected)
+    assert self._pending_custom_tariff_quota_settlement == 0
