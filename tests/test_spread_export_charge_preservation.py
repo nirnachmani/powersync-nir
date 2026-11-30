@@ -626,3 +626,44 @@ def test_spread_export_respects_different_confidence_values_across_source_interv
     spread = coordinator._spread_export_schedule(schedule, True, export_reserve_floor=0.2, export_prices=[10, 10, 5, 5])
     assert [a.power_w for a in spread.actions] == pytest.approx([4000, 4000, 1000, 1000], abs=0.1)
     assert sum(a.power_w for a in spread.actions) == pytest.approx(sum(a.power_w for a in actions), abs=0.1)
+
+
+@pytest.mark.parametrize("refill_action", ["charge", "self_consumption"])
+def test_sigenergy_spread_export_keeps_refill_backed_energy_before_refill(opt_module, refill_action):
+    coordinator = _coordinator(opt_module, "amber")
+    coordinator.battery_system = "sigenergy"
+    coordinator._config.spread_export_enabled = True
+    coordinator._config.max_discharge_w = 5000
+    coordinator._config.battery_capacity_wh = 18000
+    assert coordinator._should_spread_export_schedule()
+    start = datetime(2026, 11, 25, 0, 0, tzinfo=timezone.utc)
+    specs = [
+        ("self_consumption", 0, 0, 0),
+        ("export", 0, 4200, 0), ("export", 0, 4200, 0),
+        (refill_action, 4962, 0, 0), (refill_action, 4962, 0, 0),
+        ("self_consumption", 0, 0, 0), ("self_consumption", 0, 0, 0), ("self_consumption", 0, 0, 0),
+        ("self_consumption", 0, 0, 2400),  # Occupied by the adopted EV allocation.
+        ("export", 0, 5000, 0),  # Later premium feed-in.
+    ]
+    actions = []
+    soc = .998
+    for index, (label, charge, discharge, ev_w) in enumerate(specs):
+        soc += (charge * .92 - discharge / .92) / 12 / 18000
+        actions.append(opt_module.ScheduleAction(
+            timestamp=start + timedelta(minutes=5 * index), action=label, power_w=charge or discharge,
+            soc=soc, battery_charge_w=charge, battery_discharge_w=discharge, ev_charge_w=ev_w,
+        ))
+    schedule = opt_module.OptimizationSchedule(actions=actions, predicted_cost=0, predicted_savings=0)
+    result = coordinator._spread_export_schedule(
+        schedule, [False, True, True, True, True, True, True, True, False, True],
+        export_reserve_floor=[.48] * len(actions), export_prices=[.05] * 9 + [.35],
+    )
+
+    def export_kwh(slots):
+        return sum(action.power_w for action in slots if action.action == "export") / 12000
+
+    assert export_kwh(result.actions[5:8]) == pytest.approx(0.0)
+    assert export_kwh(result.actions[1:3]) == pytest.approx(.7, abs=1e-5)
+    assert result.actions[3:5] == actions[3:5]
+    assert result.actions[8] == actions[8]
+    assert result.actions[9].power_w == pytest.approx(5000)

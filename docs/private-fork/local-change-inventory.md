@@ -513,6 +513,13 @@ caller and port only the missing outcome; don't copy a second planning path.
   now shows no usable surplus; a fresh paired 2 kW EVAC sample contributes
   exactly once. No charger or dispatch behavior is changed.
 
+- Upstream `a8c326c4`: Spread export ends a same-price window at a planned
+  battery refill, including self-consumption slots with battery charging.
+  In an offline Sigenergy/Amber schedule with Spread enabled, 0.42 kWh moved
+  after the refill before the fix, versus none after it; 0.70 kWh remains
+  before the refill and the blocked 2.4 kW EV slot is preserved. The existing
+  adopted scheduling and dispatch checks remain in place.
+
 - Upstream `2710a118`: the standalone Solar fallback leaves an unshared
   Generic or EVAC charger to an enabled Smart Schedule while its live
   charge decision is fresh, even between Start retries. This does not

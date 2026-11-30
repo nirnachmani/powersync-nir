@@ -15248,8 +15248,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             available_wh = max(0.0, soc - floor) * capacity_wh
             return available_wh * max(efficiency, 0.001) / interval_hours
 
+        def _charges_battery(action: ScheduleAction) -> bool:
+            return getattr(action, "action", None) == "charge" or (
+                float(getattr(action, "battery_charge_w", 0.0) or 0.0) > 0
+            )
+
         while idx < n:
-            if not allowed[idx]:
+            # A refill separates export backed by pre-charge inventory from
+            # export backed by the battery's post-charge inventory.
+            if not allowed[idx] or _charges_battery(actions[idx]):
                 idx += 1
                 continue
 
@@ -15258,6 +15265,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             while (
                 idx < n
                 and allowed[idx]
+                and not _charges_battery(actions[idx])
                 and (
                     prices is None
                     or abs(prices[idx] - window_price) <= 1e-6
@@ -15294,10 +15302,6 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 pos
                 for pos in range(start, end)
                 if pos not in fixed_manual_positions
-                if getattr(actions[pos], "action", None) != "charge"
-                and not (
-                    float(getattr(actions[pos], "battery_charge_w", 0.0) or 0.0) > 0
-                )
             ]
             floor = self._reserve_ratio(window_floor, None)
             first_export_pos = next(
