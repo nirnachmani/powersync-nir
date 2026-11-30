@@ -304,6 +304,40 @@ def test_amber_tou_uses_refreshed_current_after_cached_boundary(monkeypatch, dur
     assert sell_rates["PERIOD_11_30"] != 0.47
 
 
+def test_amber_accuracy_matches_refresh_inputs_without_mutating_prices(monkeypatch):
+    from test_amber_forecast_accuracy import acc, actual_entry, forecast_entry, iso
+
+    now = datetime(2026, 5, 1, 3, tzinfo=timezone.utc)
+    period = now + timedelta(hours=1, minutes=30)
+    actual_start = now - timedelta(minutes=5)
+    actual = {**actual_entry(actual_start, 8), "nemTime": iso(now)}
+    forecast = forecast_entry(period, 42, nemTime=iso(period + timedelta(minutes=30)))
+    monkeypatch.setattr(coordinator.dt_util, "utcnow", lambda: now)
+
+    def refresh(tracker):
+        hass = _FakeHass()
+        hass.session = _SequenceSession([
+            _FakeResponse(200, payload=_current_price()),
+            _FakeResponse(200, payload=[actual]),
+            _FakeResponse(200, payload=[forecast]),
+        ])
+        prices = coordinator.AmberPriceCoordinator(hass, "fixture", "fixture")
+        prices.forecast_accuracy = tracker
+        return asyncio.run(prices._async_update_data()), hass.session.urls
+
+    baseline = refresh(None)
+    tracker = acc.AmberForecastAccuracyTracker()
+    assert refresh(tracker) == baseline
+    buckets = tracker.as_dict()["buckets"]
+    assert buckets[iso(period)]["f60"] == 0.42
+    assert buckets[iso(now - timedelta(minutes=30))]["a"] == {iso(actual_start): [0.08, 5.0]}
+
+    def broken_observer(*_):
+        raise ValueError("display only")
+
+    assert refresh(SimpleNamespace(observe=broken_observer)) == baseline
+
+
 def test_amber_extended_forecast_cache_reduces_rest_calls(monkeypatch):
     clock = {"now": datetime(2026, 5, 1, tzinfo=timezone.utc)}
     calls = []

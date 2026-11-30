@@ -21723,6 +21723,31 @@ def _sync_covau_withdrawn_plan_issue(
     )
 
 
+async def _attach_amber_forecast_accuracy(
+    hass: HomeAssistant, entry: ConfigEntry, amber_coordinator: AmberPriceCoordinator,
+) -> None:
+    """Load the local display history without affecting Amber price setup."""
+    from .amber_forecast_accuracy import STORE_VERSION, AmberForecastAccuracyTracker
+
+    try:
+        store = Store(hass, STORE_VERSION, f"{DOMAIN}.amber_forecast_accuracy.{entry.entry_id}")
+
+        def forecast_type() -> str:
+            return entry.options.get(
+                CONF_AMBER_FORECAST_TYPE, entry.data.get(CONF_AMBER_FORECAST_TYPE, "predicted"),
+            )
+
+        def schedule_save() -> None:
+            # Save before the next normal five-minute coordinator refresh.
+            store.async_delay_save(tracker.as_dict, 60)
+
+        tracker = AmberForecastAccuracyTracker(forecast_type=forecast_type, on_change=schedule_save)
+        tracker.load(await store.async_load())
+        amber_coordinator.forecast_accuracy = tracker
+    except Exception as err:
+        _LOGGER.warning("Amber forecast accuracy tracking unavailable: %s", type(err).__name__)
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up PowerSync from a config entry."""
     _LOGGER.info("=" * 60)
@@ -22662,6 +22687,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             amber_site_id,  # Use the active site ID
             ws_client=ws_client,  # Pass WebSocket client to coordinator
         )
+        await _attach_amber_forecast_accuracy(hass, entry, amber_coordinator)
 
     # Initialize Amber Usage coordinator for actual metered cost data
     amber_usage_coordinator = None

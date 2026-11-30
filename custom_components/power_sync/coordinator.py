@@ -61,6 +61,7 @@ from .const import (
     SIGENERGY_CHARGER_EVAC,
     SIGENERGY_CHARGER_EVDC,
 )
+from .amber_forecast_accuracy import AmberForecastAccuracyTracker
 from .sensitive_logging import obfuscate_log_arg, obfuscate_vin_tokens
 from .demand_charge_config import (
     normalize_demand_charge_billing_day,
@@ -2120,6 +2121,7 @@ class AmberPriceCoordinator(DataUpdateCoordinator):
         self._forecast_5min_fetched_at: datetime | None = None
         self._forecast_30min_cache: list[dict[str, Any]] | None = None
         self._forecast_30min_fetched_at: datetime | None = None
+        self.forecast_accuracy: AmberForecastAccuracyTracker | None = None
 
         super().__init__(
             hass,
@@ -2181,6 +2183,16 @@ class AmberPriceCoordinator(DataUpdateCoordinator):
         setattr(self, cache_attr, forecast or [])
         setattr(self, fetched_at_attr, now)
         return forecast or []
+
+    def _record_forecast_accuracy(self, forecast: list, settled: list) -> None:
+        """Feed the optional display tracker without failing a price refresh."""
+        tracker = self.forecast_accuracy
+        if tracker is None:
+            return
+        try:
+            tracker.observe(forecast, settled, dt_util.utcnow())
+        except Exception as err:
+            _LOGGER.debug("Could not record Amber forecast accuracy: %s", type(err).__name__)
 
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetch data from Amber API with WebSocket-first approach."""
@@ -2254,12 +2266,14 @@ class AmberPriceCoordinator(DataUpdateCoordinator):
                 fetched_at_attr="_forecast_30min_fetched_at",
             )
 
-            return {
+            result = {
                 "current": current_prices,
                 "forecast": _merge_amber_forecasts(forecast_5min, forecast_30min),
                 "forecast_5min": forecast_5min,  # Keep for TOU sync spike detection
                 "last_update": dt_util.utcnow(),
             }
+            self._record_forecast_accuracy(result["forecast"], forecast_5min)
+            return result
 
         except UpdateFailed:
             raise  # Re-raise UpdateFailed exceptions
