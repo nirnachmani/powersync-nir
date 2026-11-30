@@ -669,6 +669,61 @@ def test_guarded_smart_edits_check_latest_settings_inside_store_transaction(monk
     asyncio.run(run())
 
 
+def test_legacy_smart_battery_rule_writes_preserve_inheritance_and_rollback(monkeypatch):
+    from copy import deepcopy
+    from unittest.mock import AsyncMock
+
+    power_sync = _power_sync_module()
+    smart = importlib.import_module("power_sync.automations.ev_charging_planner")
+    entry = _shared_entry()
+    profile = "shared_ev_profile_a"
+    store = SimpleNamespace(async_save=AsyncMock())
+    hass = _Hass([], entry_data={"store": store}, config_entries=[entry])
+    executor = smart.AutoScheduleExecutor(hass, entry, smart.ChargingPlanner(hass, entry))
+    executor._regenerate_plan = AsyncMock()
+    hass.data["power_sync"][entry.entry_id]["auto_schedule_executor"] = executor
+    monkeypatch.setattr(power_sync.web, "json_response", lambda body, status=200: (status, body))
+    editor = power_sync.AutoScheduleSettingsView(hass, entry)
+
+    async def post(**patch):
+        return await editor.post(SimpleNamespace(json=AsyncMock(return_value={"vehicle_id": profile, **patch})))
+
+    async def run():
+        assert (await post(preserve_home_battery=True))[0] == 200
+        code, reply = await post(departure_consume_battery_level={"0": 30})
+        assert code == 200 and reply["settings"]["departure_preserve_home_battery"] == {"0": False}
+        before = deepcopy(executor.get_settings(profile).to_dict())
+        patch = {"departure_preserve_home_battery": {}, "max_grid_price_cents": -2}
+        code, reply = await post(**patch)
+        assert code == 400 and "Monday" in reply["error"]
+        assert executor.get_settings(profile).to_dict() == before
+        assert store.async_save.await_count == 2
+        with pytest.raises(ValueError, match="Monday"):
+            executor.update_settings(profile, patch)
+        assert executor.get_settings(profile).to_dict() == before
+        assert (await post(**patch, departure_consume_battery_level={}))[0] == 200
+
+        assert (await post(preserve_home_battery=False))[0] == 200
+        assert (await post(departure_consume_battery_level={"0": 30}))[0] == 200
+        assert (await post(departure_preserve_home_battery={}))[0] == 200
+        code, reply = await post(departure_consume_battery_level={"0": 30, "1": 25})
+        assert code == 200 and reply["settings"]["departure_preserve_home_battery"] == {"1": False}
+        assert (await post(preserve_home_battery=True))[0] == 400
+
+        legacy = smart.AutoScheduleSettings.from_dict({
+            "vehicle_id": profile, "preserve_home_battery": True,
+            "departure_consume_battery_level": {"0": 30, "1": 40},
+            "departure_preserve_home_battery": {"1": False},
+        })
+        executor._settings[profile] = legacy
+        assert legacy.get_effective_consume_battery_level(0) == 0
+        assert legacy.get_effective_consume_battery_level(1) == 40
+        assert (await post(max_grid_price_cents=-1))[0] == 200
+        assert legacy.to_dict()["departure_consume_battery_level"] == {"0": 30, "1": 40}
+
+    asyncio.run(run())
+
+
 def test_smart_settings_post_distinguishes_pending_draft_and_adopted_plan(monkeypatch):
     from datetime import datetime, timedelta, timezone
     from math import isclose

@@ -1864,17 +1864,18 @@ def test_solved_ev_series_keeps_exact_vehicle_zeroes_and_schedule_identity():
     assert coordinator._last_effective_ev_load_forecast_w == [1380.0, 230.0]
 
 
-@pytest.mark.parametrize("preserve,grid_cap_w,later_solar,disable_idle,grid_w", [
-    (False, 4000, False, False, 0),
-    (False, 4000, False, True, 0),
-    (False, 1000, False, True, 1000),
-    (True, 4000, False, False, 4000),
-    (True, 4000, False, True, 4000),
-    (True, 1000, True, True, 0),
-    (True, 1000, False, True, 0),
+@pytest.mark.parametrize("preserve,grid_cap_w,later_solar,disable_idle,grid_w,legacy_floor", [
+    (False, 4000, False, False, 0, 0),
+    (False, 4000, False, True, 0, 0),
+    (False, 1000, False, True, 1000, 0),
+    (True, 4000, False, False, 4000, 0),
+    (True, 4000, False, True, 4000, 0),
+    (True, 1000, True, True, 0, 0),
+    (True, 1000, False, True, 0, 0),
+    pytest.param(True, 4000, False, False, 4000, 60, id="legacy-inherited-preserve-wins"),
 ])
 def test_shared_smart_native_battery_supply_is_planned_only_when_permitted(
-    monkeypatch, preserve, grid_cap_w, later_solar, disable_idle, grid_w,
+    monkeypatch, preserve, grid_cap_w, later_solar, disable_idle, grid_w, legacy_floor,
 ):
     from test_shared_loadpoint_action_guard import _Entry, _Hass
 
@@ -1894,6 +1895,7 @@ def test_shared_smart_native_battery_supply_is_planned_only_when_permitted(
         enabled=True, vehicle_id=profile, max_grid_price_cents=25.,
         consume_battery_level=0, min_battery_to_start=0,
         preserve_home_battery=preserve, limit_grid_import=False,
+        departure_consume_battery_level={now.weekday(): legacy_floor} if legacy_floor else {},
     )
     departure = stamps[3] if later_solar else stamps[2]
     draft = ev_planner.ChargingPlan(profile, 50, 55, departure.isoformat(), demand, windows=[
@@ -1919,13 +1921,14 @@ def test_shared_smart_native_battery_supply_is_planned_only_when_permitted(
         max_grid_import_w=grid_cap_w, interval_minutes=5, horizon_hours=1)
     buy, zeros = [.05] * 4, [0.] * 4
     solar = [0., 0., 4. if later_solar else 0., 0.]
+    initial_soc = .35 if legacy_floor else .95
     result = optimizer.optimize(import_prices=buy, export_prices=zeros,
-        solar_forecast=solar, load_forecast=zeros, current_soc=.95,
+        solar_forecast=solar, load_forecast=zeros, current_soc=initial_soc,
         allow_grid_charge=False, allow_battery_export=False, ev_plan=[intent],
         schedule_timestamps=stamps, disable_idle=disable_idle)
     assert result.feasible and not result.degraded and result.solver_used == 'highs'
     final = optimizer.reconcile_result_with_schedule(result, result.schedule,
-        import_prices=buy, export_prices=zeros, solar=solar, load=zeros, initial_soc=.95)
+        import_prices=buy, export_prices=zeros, solar=solar, load=zeros, initial_soc=initial_soc)
     final.schedule.last_updated = now
     coordinator._current_schedule = final.schedule
     coordinator._pending_ev_charge_plan = [intent]
@@ -1933,6 +1936,8 @@ def test_shared_smart_native_battery_supply_is_planned_only_when_permitted(
     adopted = coordinator._adopted_smart_handover[profile]['plan']
     acted = final.schedule.actions[1]
     sources = coordinator._last_ev_source_by_vehicle_w[profile]
+    if legacy_floor:
+        assert (intent.battery_floor_soc[1], acted.ev_charge_w, sources['battery'][1]) == pytest.approx((0, 4000, 0))
     if preserve and grid_cap_w < 4000:
         assert acted.ev_charge_w == pytest.approx(0)
         assert not any(sources['battery'])

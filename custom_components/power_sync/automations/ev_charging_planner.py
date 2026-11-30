@@ -15,6 +15,7 @@ import statistics
 import time
 from contextvars import ContextVar
 from bisect import bisect_left, bisect_right
+from calendar import day_name
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, time as dt_time, timezone
@@ -4871,9 +4872,18 @@ class AutoScheduleSettings:
 
     def get_effective_consume_battery_level(self, weekday: int) -> int:
         """Get the effective consume_battery_level for a given weekday."""
-        if weekday in self.departure_consume_battery_level:
-            return self.departure_consume_battery_level[weekday]
-        return self.consume_battery_level
+        if self.get_effective_preserve_home_battery(weekday):
+            return 0
+        return self.departure_consume_battery_level.get(weekday, self.consume_battery_level)
+
+    def conflicting_battery_rules(self) -> dict[int, int]:
+        """Find stored floors that conflict with preserve after weekday inheritance."""
+        conflicts = {}
+        for day in range(7):
+            floor = _safe_int(self.departure_consume_battery_level.get(day, self.consume_battery_level))
+            if floor > 0 and self.get_effective_preserve_home_battery(day):
+                conflicts[day] = floor
+        return conflicts
 
     def get_effective_stop_at_battery_floor(self, weekday: int) -> bool:
         """Get the effective stop_at_battery_floor for a given weekday."""
@@ -6027,8 +6037,6 @@ class AutoScheduleExecutor:
                 check_smart_settings_precondition(original.to_dict(), updates)
                 patch = {key: value for key, value in updates.items() if key != "expected_settings"}
             self._apply_settings_update(candidate, patch, explicit_battery_rules=guarded)
-            if guarded:
-                self._check_edited_battery_rules(original, candidate)
             if guarded and previous is not None and candidate == original:
                 return previous, False
             self.resolve_vehicle_capacity(identifier, candidate)
@@ -6070,26 +6078,14 @@ class AutoScheduleExecutor:
 
         vehicle_id = self._settings_vehicle_id(vehicle_id)
         settings = self.get_settings(vehicle_id)
-        previous = deepcopy(settings)
-        self._apply_settings_update(settings, updates)
-        self.resolve_vehicle_capacity(vehicle_id, settings)
-        if settings != previous and self._shared_smart_optimizer(vehicle_id) is not None:
+        candidate = deepcopy(settings)
+        self._apply_settings_update(candidate, updates)
+        self.resolve_vehicle_capacity(vehicle_id, candidate)
+        changed = candidate != settings
+        vars(settings).update(vars(candidate))
+        if changed and self._shared_smart_optimizer(vehicle_id) is not None:
             self._invalidate_settings_plan(vehicle_id, self.get_state(vehicle_id))
         return settings
-
-    @staticmethod
-    def _check_edited_battery_rules(before: AutoScheduleSettings, after: AutoScheduleSettings) -> None:
-        """A guarded patch must describe its own battery changes, including inheritance."""
-        def validate(old, new, label):
-            if new != old and new[0] and new[1] > 0:
-                raise ValueError(f"Choose either keeping the home battery for the house or letting the car use it{label}, not both")
-
-        validate((before.preserve_home_battery, before.consume_battery_level),
-                 (after.preserve_home_battery, after.consume_battery_level), " by default")
-        for day in range(7):
-            validate((before.get_effective_preserve_home_battery(day), before.get_effective_consume_battery_level(day)),
-                     (after.get_effective_preserve_home_battery(day), after.get_effective_consume_battery_level(day)),
-                     f" on weekday {day + 1}")
 
     def _apply_settings_update(
         self, settings: AutoScheduleSettings, updates: dict, *, explicit_battery_rules: bool = False,
@@ -6102,6 +6098,11 @@ class AutoScheduleExecutor:
             updates["max_grid_price_cents"] = finite_price_cents(updates["max_grid_price_cents"], "max_grid_price_cents")
         if "departure_max_grid_price_cents" in updates:
             updates["departure_max_grid_price_cents"] = _departure_grid_prices(updates["departure_max_grid_price_cents"])
+        battery_edit = updates.keys() & {
+            "preserve_home_battery", "consume_battery_level",
+            "departure_preserve_home_battery", "departure_consume_battery_level",
+        }
+        previous_conflicts = settings.conflicting_battery_rules() if battery_edit else {}
 
         for key, value in updates.items():
             if key in (
@@ -6142,6 +6143,7 @@ class AutoScheduleExecutor:
                 key = "departure_min_battery_to_start"
                 value = {int(k): int(v) for k, v in value.items()}
             if key in AutoScheduleSettings.__dataclass_fields__:
+                previous_value = getattr(settings, key)
                 setattr(settings, key, value)
                 if explicit_battery_rules:
                     # Guarded editors should never rewrite a paired, unedited
@@ -6153,12 +6155,20 @@ class AutoScheduleExecutor:
                     settings.preserve_home_battery = False
                 elif key == "departure_preserve_home_battery" and isinstance(value, dict):
                     for day, preserve in value.items():
-                        if preserve:
+                        if preserve and previous_value.get(day) != preserve:
                             settings.departure_consume_battery_level[day] = 0
                 elif key == "departure_consume_battery_level" and isinstance(value, dict):
                     for day, consume_level in value.items():
-                        if consume_level > 0:
+                        if consume_level > 0 and previous_value.get(day) != consume_level:
                             settings.departure_preserve_home_battery[day] = False
+
+        if battery_edit:
+            for day, floor in settings.conflicting_battery_rules().items():
+                if previous_conflicts.get(day) != floor:
+                    raise ValueError(
+                        f"On {day_name[day]}, keep the home battery for the house or allow the car to use it. "
+                        "Change the conflicting weekday or vehicle default."
+                    )
 
         if "departure_times" not in updates and ("departure_time" in updates or "departure_days" in updates):
             settings.departure_times = (
