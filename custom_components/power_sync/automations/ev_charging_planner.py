@@ -29,7 +29,7 @@ from homeassistant.util import dt as dt_util
 from ..sensitive_logging import obfuscate_log_arg, obfuscate_vin_tokens
 from ..registry_compat import iter_device_entries
 from ..ev_load import is_current_ev_power_observation
-from ..ev_mode_settings import finite_price_cents
+from ..ev_mode_settings import charging_mode_settings, finite_price_cents
 from ..const import (
     CONF_SOLAR_FORECAST_PROVIDER,
     CONF_SOLCAST_ESTIMATE_TYPE,
@@ -11895,33 +11895,10 @@ class PriceLevelChargingExecutor:
         """Get price-level charging settings from store."""
         entry_data = self.hass.data.get(self._domain, {}).get(self.config_entry.entry_id, {})
         store = entry_data.get("automation_store")
-
-        defaults = {
-            "enabled": False,
-            "recovery_soc": 40,
-            "recovery_price_cents": 30,
-            "opportunity_price_cents": 10,
-            "preserve_home_battery": False,
-            "no_grid_import": False,
-            "min_battery_to_start": 20,  # Don't charge EV if home battery below this %
-            "home_battery_minimum": 20,  # Backward compat alias
-        }
-
-        if store:
-            stored_data = getattr(store, '_data', {}) or {}
-            settings = stored_data.get("price_level_charging", {})
-            _LOGGER.debug(
-                f"Price-level settings from store: {settings}, "
-                f"store._data keys: {list(stored_data.keys())}"
-            )
-            defaults.update(settings)
-        else:
-            _LOGGER.warning("Price-level charging: automation_store not found in entry_data")
-
-        if defaults.get("preserve_home_battery") and defaults.get("no_grid_import"):
-            defaults["no_grid_import"] = False
-
-        return defaults
+        stored = (getattr(store, "_data", None) or {}).get("price_level_charging")
+        settings = charging_mode_settings("price_level_charging", stored)
+        settings.setdefault("min_battery_to_start", 20)
+        return settings
 
     async def _get_home_battery_soc(self) -> Optional[float]:
         """Get home battery (Powerwall/Sigenergy/Sungrow) state of charge.
@@ -13824,25 +13801,8 @@ class ScheduledChargingExecutor:
         """Get scheduled charging settings from store."""
         entry_data = self.hass.data.get(self._domain, {}).get(self.config_entry.entry_id, {})
         store = entry_data.get("automation_store")
-
-        defaults = {
-            "enabled": False,
-            "start_time": "00:00",
-            "end_time": "06:00",
-            "max_price_cents": 30,
-            "preserve_home_battery": False,
-            "no_grid_import": False,
-        }
-
-        if store:
-            stored_data = getattr(store, '_data', {}) or {}
-            settings = stored_data.get("scheduled_charging", {})
-            defaults.update(settings)
-
-        if defaults.get("preserve_home_battery") and defaults.get("no_grid_import"):
-            defaults["no_grid_import"] = False
-
-        return defaults
+        stored = (getattr(store, "_data", None) or {}).get("scheduled_charging")
+        return charging_mode_settings("scheduled_charging", stored)
 
     def _set_preserve_home_battery_intent(self, reason: str) -> None:
         """Publish scheduled EV preserve intent for the optimiser to execute."""

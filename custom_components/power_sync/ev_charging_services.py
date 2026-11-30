@@ -13,37 +13,22 @@ from homeassistant.helpers import config_validation as cv
 from .const import DOMAIN
 from .automations.ev_store_lock import run_ev_store_transaction
 from .automations.shared_loadpoint import is_retired_shared_vehicle_id
+from .ev_mode_settings import charging_mode_settings
 from .solar_surplus_control import async_update_solar_surplus_config
 
 ACTION_MODES = ("solar_surplus", "scheduled", "price_level", "smart_schedule")
 
-MODE_DEFAULTS = {
-    "scheduled_charging": {
-        "enabled": False, "start_time": "00:00", "end_time": "06:00",
-        "max_price_cents": 30, "preserve_home_battery": False, "no_grid_import": False,
-    },
-    "price_level_charging": {
-        "enabled": False, "recovery_soc": 40, "recovery_price_cents": 30,
-        "opportunity_price_cents": 10, "preserve_home_battery": False,
-        "no_grid_import": False, "home_battery_minimum": 20,
-    },
-}
-
-
 async def async_update_charging_config(hass, entry, store, mode, updates):
     """Share serialized, durable app/action writes without resetting other options."""
+    if not isinstance(updates, dict):
+        raise ValueError("EV charging settings must be an object")
     if store is None or not isinstance(getattr(store, "_data", None), dict):
         raise HomeAssistantError("EV charging storage is not available")
     entry_data = hass.data[DOMAIN][entry.entry_id]
     lock = entry_data.setdefault(f"{mode}_config_lock", asyncio.Lock())
     async with lock:
         previous = store._data.get(mode)
-        settings = {**MODE_DEFAULTS[mode], **(previous or {})}
-        settings.update({k: v for k, v in updates.items() if k in MODE_DEFAULTS[mode]})
-        if settings.get("preserve_home_battery"):
-            settings["no_grid_import"] = False
-        elif settings.get("no_grid_import"):
-            settings["preserve_home_battery"] = False
+        settings = charging_mode_settings(mode, previous, updates)
         store._data[mode] = settings
         try:
             await store.async_save()

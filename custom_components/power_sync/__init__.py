@@ -20903,24 +20903,12 @@ class PriceLevelChargingSettingsView(HomeAssistantView):
 
     async def get(self, request):
         """Get price-level charging settings."""
+        from .ev_mode_settings import charging_mode_settings
+
         try:
             store = self._get_store()
-            settings = {
-                "enabled": False,
-                "recovery_soc": 40,
-                "recovery_price_cents": 30,
-                "opportunity_price_cents": 10,
-                "preserve_home_battery": False,
-                "no_grid_import": False,
-                "home_battery_minimum": 20,
-            }
-
-            if store:
-                stored_data = getattr(store, '_data', {}) or {}
-                stored_settings = stored_data.get("price_level_charging", {})
-                settings.update(stored_settings)
-            if settings.get("preserve_home_battery") and settings.get("no_grid_import"):
-                settings["no_grid_import"] = False
+            stored = (getattr(store, "_data", None) or {}).get("price_level_charging")
+            settings = charging_mode_settings("price_level_charging", stored)
 
             return web.json_response({
                 "success": True,
@@ -20967,6 +20955,8 @@ class PriceLevelChargingSettingsView(HomeAssistantView):
                 "settings": settings,
             })
 
+        except ValueError as err:
+            return web.json_response({"success": False, "error": str(err)}, status=400)
         except Exception as e:
             _LOGGER.error(f"Error updating price-level charging settings: {e}", exc_info=True)
             return web.json_response({
@@ -21039,23 +21029,12 @@ class ScheduledChargingSettingsView(HomeAssistantView):
 
     async def get(self, request):
         """Get scheduled charging settings."""
+        from .ev_mode_settings import charging_mode_settings
+
         try:
             store = self._get_store()
-            settings = {
-                "enabled": False,
-                "start_time": "00:00",
-                "end_time": "06:00",
-                "max_price_cents": 30,
-                "preserve_home_battery": False,
-                "no_grid_import": False,
-            }
-
-            if store:
-                stored_data = getattr(store, '_data', {}) or {}
-                stored_settings = stored_data.get("scheduled_charging", {})
-                settings.update(stored_settings)
-            if settings.get("preserve_home_battery") and settings.get("no_grid_import"):
-                settings["no_grid_import"] = False
+            stored = (getattr(store, "_data", None) or {}).get("scheduled_charging")
+            settings = charging_mode_settings("scheduled_charging", stored)
 
             return web.json_response({
                 "success": True,
@@ -21094,6 +21073,8 @@ class ScheduledChargingSettingsView(HomeAssistantView):
                 "settings": settings,
             })
 
+        except ValueError as err:
+            return web.json_response({"success": False, "error": str(err)}, status=400)
         except Exception as e:
             _LOGGER.error(f"Error updating scheduled charging settings: {e}", exc_info=True)
             return web.json_response({

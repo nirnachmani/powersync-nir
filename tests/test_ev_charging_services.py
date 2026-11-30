@@ -2,6 +2,7 @@
 
 import ast
 import asyncio
+import runpy
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -23,6 +24,7 @@ def actions():
         "SupportsResponse": SimpleNamespace(OPTIONAL="optional"),
         "cv": SimpleNamespace(string=str, boolean=vol.Boolean()),
         "async_update_solar_surplus_config": AsyncMock(return_value={"enabled": False}),
+        "charging_mode_settings": runpy.run_path(str(ROOT / "ev_mode_settings.py"))["charging_mode_settings"],
         "run_ev_store_transaction": transaction,
         "is_retired_shared_vehicle_id": lambda entry, vehicle_id: vehicle_id == "generic_ev",
     }
@@ -72,6 +74,33 @@ def test_save_failure_restores_original_and_does_not_refresh(actions, mode, prev
         asyncio.run(actions.async_update_charging_config(hass, entry, store, mode, {"enabled": False}))
     assert store._data.get(mode) == previous
     data["optimization_coordinator"]._schedule_settings_reoptimization.assert_not_called()
+
+
+@pytest.mark.parametrize("mode,field", [("scheduled_charging", "max_price_cents"),
+                                         ("price_level_charging", "opportunity_price_cents")])
+def test_mode_rejects_invalid_price_without_saving_other_edits(actions, mode, field):
+    hass, entry, store, _ = runtime()
+    previous = {"enabled": False, field: -3.25, "custom": 12}
+    store._data[mode] = previous.copy()
+    with pytest.raises(ValueError, match="finite number"):
+        asyncio.run(actions.async_update_charging_config(hass, entry, store, mode,
+                                                        {"enabled": True, field: float("inf")}))
+    assert store._data[mode] == previous
+    store.async_save.assert_not_awaited()
+
+
+def test_scheduled_enable_requires_repairing_corrupt_protection(actions):
+    hass, entry, store, _ = runtime()
+    mode = "scheduled_charging"
+    store._data[mode] = {"start_time": "24:00", "max_price_cents": "-2.5",
+                         "preserve_home_battery": True, "enabled": False}
+    with pytest.raises(ValueError, match="Repair invalid"):
+        asyncio.run(actions.async_set_charging_mode(hass, entry, "scheduled", True))
+    store.async_save.assert_not_awaited()
+    result = asyncio.run(actions.async_update_charging_config(hass, entry, store, mode,
+                         {"enabled": True, "start_time": "7:05", "no_grid_import": True}))
+    assert result["start_time"] == "07:05" and result["max_price_cents"] == -2.5
+    assert result["no_grid_import"] is True and result["preserve_home_battery"] is False
 
 
 def test_action_and_api_updates_serialize_and_keep_latest_options(actions):

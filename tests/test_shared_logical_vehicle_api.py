@@ -486,6 +486,30 @@ def test_charging_schedule_preview_uses_each_logical_evs_capacity(monkeypatch):
         )
 
 
+@pytest.mark.parametrize("mode,view_name,executor_name,corrupt,price_field", [
+    ("scheduled_charging", "ScheduledChargingSettingsView", "ScheduledChargingExecutor",
+     {"start_time": "24:00"}, "max_price_cents"),
+    ("price_level_charging", "PriceLevelChargingSettingsView", "PriceLevelChargingExecutor",
+     {"home_battery_minimum": -1}, "opportunity_price_cents"),
+])
+def test_corrupt_ev_mode_settings_read_the_same_in_http_and_executor(
+    monkeypatch, mode, view_name, executor_name, corrupt, price_field,
+):
+    power_sync = _power_sync_module()
+    planner = importlib.import_module("power_sync.automations.ev_charging_planner")
+    entry = _shared_entry(backend="evac")
+    raw = {"enabled": True, price_field: "invalid", **corrupt}
+    hass = _Hass([], entry_data={"automation_store": SimpleNamespace(_data={mode: raw})},
+                 config_entries=[entry])
+    runtime = getattr(planner, executor_name)(hass, entry)._get_settings()
+    monkeypatch.setattr(power_sync.web, "json_response", lambda body, **_kw: body)
+    response = asyncio.run(getattr(power_sync, view_name)(hass, entry).get(None))
+    assert response["success"] and response["settings"]["enabled"] is False
+    assert {key: runtime[key] for key in response["settings"]} == response["settings"]
+    assert runtime[price_field] == 0.0
+    assert raw["enabled"] is True and raw[price_field] == "invalid"
+
+
 @pytest.mark.parametrize("backend", ["generic", "evac"])
 @pytest.mark.parametrize("suppressed", [False, True])
 def test_failed_smart_settings_save_does_not_publish_candidate(monkeypatch, backend, suppressed):

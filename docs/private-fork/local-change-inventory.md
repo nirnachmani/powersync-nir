@@ -432,6 +432,16 @@ caller and port only the missing outcome; don't copy a second planning path.
   instead of dropping the plan, at zero grid import. The installed Amber/Sigenergy
   configuration uses the Cost goal, so this does not establish a live benefit.
 
+- Upstream `de38ef28`: Smart Schedule price ceilings can vary by departure
+  weekday per logical EV. A capped grid window needs a finite current tariff;
+  existing Time Critical, demand and physical limits remain separate. Preview,
+  site planning and live authorization read the same saved ceilings. A staged
+  settings edit invalidates old plans, but the API publishes the new policy
+  only after the owning store confirms the save. Both logical profiles, legacy
+  Android departure fields and the physical charger boundary are preserved.
+  Scheduled and Price-Level share price/protection validation without changing
+  Charge now or Optimize timing. No deployment or hardware testing was performed.
+
 ## Directly coupled files
 
 - `custom_components/power_sync/automations/shared_loadpoint.py`
