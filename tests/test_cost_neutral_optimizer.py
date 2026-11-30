@@ -1227,6 +1227,57 @@ def test_cost_neutral_final_projection_reattributes_shared_ev_to_available_solar
         assert not final.ev_charge_by_vehicle_w
 
 
+@pytest.mark.parametrize("grid_permission,site_cap,feasible", [
+    (True, 1.4, True), (False, 1.4, False), (True, 1.3, False),
+])
+@pytest.mark.parametrize("reverse", [True, False])
+def test_cost_neutral_reassigns_incumbent_solar_to_the_solar_only_lane(
+    optimizer_module, grid_permission, site_cap, feasible, reverse,
+):
+    module = optimizer_module
+    schedule = module.OptimizationSchedule(
+        actions=[module.ScheduleAction(timestamp=_timestamps(1)[0], action="charge", power_w=2_000,
+                 soc=0.5, battery_charge_w=2_000, ev_charge_w=3_400)],
+        predicted_cost=0.0, predicted_savings=0.0,
+    )
+    targets = [("flexible", [2.0]), ("solar_only", [1.4])]
+    sources = module._reconcile_ev_sources_to_schedule(
+        dict(reversed(targets) if reverse else targets),
+        {"flexible": {"solar": [1.6], "grid": [0.4]}, "solar_only": {"solar": [1.4]}},
+        schedule, [5.0], [1.0], [1.4],
+        grid_reallocation_allowed={"flexible": [grid_permission]},
+        solar_reallocation_allowed={"flexible": [True], "solar_only": [True]},
+        max_grid_import_kw=site_cap,
+    )
+    if feasible:
+        assert sources["flexible"] == {"solar": pytest.approx([0.6]), "grid": pytest.approx([1.4]), "battery": [0.0]}
+        assert sources["solar_only"] == {"solar": pytest.approx([1.4]), "grid": [0.0], "battery": [0.0]}
+    else:
+        assert sources is None
+
+
+@pytest.mark.parametrize("battery_permission", [True, False])
+def test_cost_neutral_ev_source_reassignment_can_use_a_residual_chain(optimizer_module, battery_permission):
+    module = optimizer_module
+    schedule = module.OptimizationSchedule(
+        actions=[module.ScheduleAction(timestamp=_timestamps(1)[0], action="self_consumption", power_w=0,
+                 soc=0.5, battery_discharge_w=1_000, ev_charge_w=3_000)],
+        predicted_cost=0.0, predicted_savings=0.0,
+    )
+    sources = module._reconcile_ev_sources_to_schedule(
+        {"a": [1.0], "b": [1.0], "solar_only": [1.0]},
+        {"a": {"solar": [1.0]}, "b": {"grid": [0.9], "battery": [0.1 if battery_permission else 0.0]},
+         "solar_only": {"solar": [1.0]}},
+        schedule, [2.0], [1.0], [1.0], grid_reallocation_allowed={"a": [True]}, max_grid_import_kw=1.0,
+    )
+    if battery_permission:
+        assert sources["solar_only"]["solar"] == pytest.approx([1.0])
+        assert sources["a"]["grid"] == pytest.approx([1.0])
+        assert sources["b"]["battery"] == pytest.approx([1.0])
+    else:
+        assert sources is None
+
+
 @pytest.mark.parametrize("allow_solar", [True, False], ids=["solar-allowed", "solar-blocked"])
 def test_cost_neutral_reserves_remaining_solar_for_the_grid_blocked_ev(
     optimizer_module, allow_solar,

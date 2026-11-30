@@ -19,6 +19,7 @@ from __future__ import annotations
 import logging
 import math
 import time
+from collections import deque
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import partial, wraps
@@ -251,6 +252,75 @@ def _fallback_ev_source_series(
     return sources
 
 
+def _allocate_ev_sources_for_slot(
+    targets: dict[str, float],
+    prior: dict[str, dict[str, float]],
+    limits: dict[str, dict[str, float]],
+    budgets: dict[str, float],
+) -> dict[str, dict[str, float]] | None:
+    """Keep incumbent allocations where possible, sharing only permitted power."""
+    vehicles = sorted(targets)
+    source_order = {
+        car: sorted(("solar", "battery", "grid"), key=prior[car].__getitem__, reverse=True)
+        for car in vehicles
+    }
+    assigned = {car: dict.fromkeys(budgets, 0.0) for car in vehicles}
+    remaining = dict(targets)
+    available = dict(budgets)
+    for car in vehicles:
+        for source in source_order[car]:
+            amount = min(remaining[car], available[source], prior[car][source], limits[car][source])
+            assigned[car][source] = amount
+            remaining[car] -= amount
+            available[source] -= amount
+
+    for car in vehicles:
+        while remaining[car] > 1e-9:
+            # Find spare capacity through the shortest residual path. A car
+            # can move off a scarce source only if another lane fits it.
+            search = deque([car])
+            previous_source: dict[str, str] = {}
+            previous_car: dict[str, str] = {}
+            free_source = None
+            while search and free_source is None:
+                current = search.popleft()
+                for source in source_order[current]:
+                    if source in previous_car or limits[current][source] - assigned[current][source] <= 1e-9:
+                        continue
+                    previous_car[source] = current
+                    if available[source] > 1e-9:
+                        free_source = source
+                        break
+                    for other in vehicles:
+                        if other != car and other not in previous_source and assigned[other][source] > 1e-9:
+                            previous_source[other] = source
+                            search.append(other)
+
+            if free_source is None:
+                break
+            path = []
+            amount = min(remaining[car], available[free_source])
+            source = free_source
+            while True:
+                current = previous_car[source]
+                amount = min(amount, limits[current][source] - assigned[current][source])
+                path.append((current, source))
+                if current == car:
+                    break
+                source = previous_source[current]
+                amount = min(amount, assigned[current][source])
+            for current, source in path:
+                assigned[current][source] += amount
+                if current != car:
+                    assigned[current][previous_source[current]] -= amount
+            available[free_source] -= amount
+            remaining[car] -= amount
+
+    if math.fsum(remaining.values()) > EV_SOURCE_ROUNDING_TOLERANCE_KW:
+        return None
+    return assigned
+
+
 def _reconcile_ev_sources_to_schedule(
     ev_charge_by_vehicle_kw: dict[str, list[float]],
     prior_sources_by_vehicle_kw: dict[str, dict[str, list[float]]],
@@ -296,7 +366,6 @@ def _reconcile_ev_sources_to_schedule(
         for vehicle_id in vehicle_ids
     }
     actions = schedule.actions or []
-    source_order = ("solar", "battery", "grid")
 
     for slot in range(n):
         target_by_vehicle = {
@@ -353,104 +422,35 @@ def _reconcile_ev_sources_to_schedule(
             "battery": battery_for_ev,
         }
 
-        remaining = dict(target_by_vehicle)
-        # First preserve the LP's selected source proportions, subject to the
-        # final physical budgets.  A later fill pass can move the clipped
-        # remainder to another source the LP had already selected.
-        for vehicle_id in vehicle_ids:
-            prior = prior_sources_by_vehicle_kw.get(vehicle_id, {}) or {}
-            ordered = sorted(
-                source_order,
-                key=lambda source: max(
-                    0.0,
-                    float(
-                        (prior.get(source) or [0.0] * n)[slot]
-                        if slot < len(prior.get(source) or [])
-                        else 0.0
-                    ),
-                ),
-                reverse=True,
-            )
-            for source in ordered:
-                if remaining[vehicle_id] <= 1e-9 or budgets[source] <= 1e-9:
-                    continue
-                requested = max(
-                    0.0,
-                    float(
-                        (prior.get(source) or [0.0] * n)[slot]
-                        if slot < len(prior.get(source) or [])
-                        else 0.0
-                    ),
-                )
-                allocated = min(remaining[vehicle_id], requested, budgets[source])
-                if allocated <= 0.0:
-                    continue
-                sources[vehicle_id][source][slot] += allocated
-                remaining[vehicle_id] -= allocated
-                budgets[source] -= allocated
-
-        # Prefer the sources the LP used when redistributing the settled draw.
-        for vehicle_id in vehicle_ids:
-            if remaining[vehicle_id] <= 1e-9:
-                continue
-            prior = prior_sources_by_vehicle_kw.get(vehicle_id, {}) or {}
-            ordered = sorted(
-                source_order,
-                key=lambda source: max(
-                    0.0,
-                    float(
-                        (prior.get(source) or [0.0] * n)[slot]
-                        if slot < len(prior.get(source) or [])
-                        else 0.0
-                    ),
-                ),
-                reverse=True,
-            )
-            for source in ordered:
-                if remaining[vehicle_id] <= 1e-9 or budgets[source] <= 1e-9:
-                    continue
-                prior_value = max(
-                    0.0,
-                    float(
-                        (prior.get(source) or [0.0] * n)[slot]
-                        if slot < len(prior.get(source) or [])
-                        else 0.0
-                    ),
-                )
-                if prior_value <= 1e-9:
-                    continue
-                allocated = min(remaining[vehicle_id], budgets[source])
-                sources[vehicle_id][source][slot] += allocated
-                remaining[vehicle_id] -= allocated
-                budgets[source] -= allocated
-
-        # Reuse unassigned solar or import, without creating new demand or
-        # changing the scheduled battery action. Give constrained cars first
-        # use of the remaining source they are permitted to use.
         within_import_limit = (
             max_grid_import_kw is None
             or grid_import <= max_grid_import_kw + EV_SOURCE_ROUNDING_TOLERANCE_KW
         )
-        permitted: dict[str, list[str]] = {}
-        for source, permissions in (
-            ("solar", solar_reallocation_allowed),
-            ("grid", grid_reallocation_allowed if within_import_limit else None),
-        ):
-            if budgets[source] <= 1e-9:
-                continue
-            for vehicle_id, allowed in (permissions or {}).items():
-                if (remaining.get(vehicle_id, 0.0) > 1e-9
-                        and slot < len(allowed) and allowed[slot]):
-                    permitted.setdefault(vehicle_id, []).append(source)
-        for vehicle_id, available in sorted(permitted.items(), key=lambda item: len(item[1])):
-            for source in available:
-                allocated = min(remaining[vehicle_id], budgets[source])
-                sources[vehicle_id][source][slot] += allocated
-                remaining[vehicle_id] -= allocated
-                budgets[source] -= allocated
+        if max_grid_import_kw is not None:
+            budgets["grid"] = min(grid_for_ev, max(0.0, max_grid_import_kw - grid_to_house - grid_to_battery))
 
-        if math.fsum(remaining.values()) > EV_SOURCE_ROUNDING_TOLERANCE_KW:
+        prior = {}
+        limits = {}
+        for car, target in target_by_vehicle.items():
+            incumbent = prior[car] = dict.fromkeys(budgets, 0.0)
+            for source, series in (prior_sources_by_vehicle_kw.get(car) or {}).items():
+                if source in budgets and series and slot < len(series):
+                    incumbent[source] = max(0.0, float(series[slot]))
+            grid_allowed = (grid_reallocation_allowed or {}).get(car, [])
+            solar_allowed = (solar_reallocation_allowed or {}).get(car, [])
+            can_add_grid = within_import_limit and slot < len(grid_allowed) and grid_allowed[slot]
+            can_use_solar = incumbent["solar"] > 1e-9 or (slot < len(solar_allowed) and solar_allowed[slot])
+            limits[car] = {
+                "grid": target if can_add_grid else incumbent["grid"],
+                "solar": target if can_use_solar else 0.0,
+                "battery": target if incumbent["battery"] > 1e-9 else 0.0,
+            }
+        allocated = _allocate_ev_sources_for_slot(target_by_vehicle, prior, limits, budgets)
+        if allocated is None:
             return None
+        for car, by_source in allocated.items():
+            for source, amount in by_source.items():
+                sources[car][source][slot] = amount
 
     return sources
 
