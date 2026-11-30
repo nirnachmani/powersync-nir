@@ -211,6 +211,46 @@ def test_missing_site_input_cannot_authorize_smart_start(monkeypatch, missing, e
     assert state.last_decision_reason == expected
 
 
+def test_smart_decision_logs_only_safe_selected_changes(monkeypatch, caplog):
+    a, b = "shared_ev_profile_a", "shared_ev_profile_b"
+    hass = _FakeHass(states={"sensor.connected_vehicle": "a"})
+    entry = _FakeConfigEntry()
+    entry.options = {
+        "generic_charger_enabled": True,
+        "shared_loadpoint_connected_vehicle_entity": "sensor.connected_vehicle",
+        "shared_loadpoint_profile_a_name": "A",
+        "shared_loadpoint_profile_a_state": "a",
+        "shared_loadpoint_profile_b_name": "B",
+        "shared_loadpoint_profile_b_state": "b",
+    }
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, ev_planner.ChargingPlanner(hass, entry))
+    for vehicle_id in (a, b, VIN):
+        executor._settings[vehicle_id] = ev_planner.AutoScheduleSettings(enabled=True, vehicle_id=vehicle_id)
+    clock = [0.0]
+    monkeypatch.setattr(ev_planner.time, "monotonic", lambda: clock[0])
+    requested = ["waiting", "Home Load unavailable"]
+
+    async def evaluate_vehicle(vehicle_id, *_):
+        state = executor.get_state(vehicle_id)
+        state.last_decision, state.last_decision_reason = requested
+
+    executor._evaluate_vehicle = evaluate_vehicle
+    with caplog.at_level(20, logger=ev_planner._LOGGER.name):
+        asyncio.run(executor.evaluate({}))
+        asyncio.run(executor.evaluate({}))
+        requested[:] = ["away", "Private location and entity ID"]
+        asyncio.run(executor.evaluate({}))
+        clock[0] += 900
+        asyncio.run(executor.evaluate({}))
+    messages = [record.getMessage() for record in caplog.records
+                if record.getMessage().startswith("EV decision: Smart Schedule")]
+    assert len(messages) == 3
+    assert "Home Load unavailable" in messages[0]
+    assert "away" in messages[1] and messages[1] == messages[2]
+    assert all(a in message and b not in message and VIN not in message
+               and "Private location" not in message for message in messages)
+
+
 @pytest.mark.parametrize("stop_succeeds", [False, True])
 def test_missing_import_price_owned_stop_status_and_retry(
     monkeypatch, stop_succeeds,

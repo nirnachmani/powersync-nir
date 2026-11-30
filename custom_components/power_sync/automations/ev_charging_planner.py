@@ -6954,6 +6954,7 @@ class AutoScheduleExecutor:
                 continue
             try:
                 await self._evaluate_vehicle(vehicle_id, settings, live_status, current_price_cents)
+                self._log_decision_change(vehicle_id)
             except Exception as e:
                 _LOGGER.error(f"Auto-schedule evaluation failed for {vehicle_id}: {e}")
 
@@ -6971,6 +6972,51 @@ class AutoScheduleExecutor:
                 await sm.cleanup_stale_sessions(timeout_minutes=30)
         except Exception as cleanup_err:
             _LOGGER.warning("Stale EV session cleanup failed: %s", cleanup_err)
+
+    def _log_decision_change(self, vehicle_id: str) -> None:
+        """Record a supported Smart decision without exposing dynamic reason text."""
+        from ..const import CONF_SIGENERGY_CHARGER_TYPE, SIGENERGY_CHARGER_EVAC
+        from .shared_loadpoint import canonical_shared_loadpoint_id, validate_shared_loadpoint_options
+
+        entry = self.config_entry
+        state = self._state.get(vehicle_id)
+        if entry is None or state is None:
+            return
+        shared, selected = _selected_shared_coordinated_vehicle(self.hass, entry)
+        if shared:
+            if vehicle_id != selected or not canonical_shared_loadpoint_id(entry, vehicle_id):
+                return
+        else:
+            options = {**entry.data, **entry.options}
+            charger_type = _configured_charger_type(options)
+            if (validate_shared_loadpoint_options(options) is not None
+                    or (charger_type, vehicle_id) not in {
+                        ("generic", "generic_ev"), ("sigenergy", "sigenergy_charger"),
+                    }
+                    or (charger_type == "sigenergy" and
+                        (options.get(CONF_SIGENERGY_CHARGER_TYPE) or SIGENERGY_CHARGER_EVAC) != SIGENERGY_CHARGER_EVAC)):
+                return
+        decision = state.last_decision
+        if decision not in {
+            "away", "charging", "complete", "disabled", "external", "forecast_ready",
+            "no_plan", "no_soc", "soc_unavailable", "stopped", "unplugged", "waiting",
+        }:
+            return
+        reason = state.last_decision_reason
+        if reason not in {
+            "Home Load unavailable", "Solar power unavailable", "No charging plan available",
+            "Current retail price unavailable", "Selected vehicle SOC unavailable",
+            "A timed Solar Surplus session controls charging",
+        }:
+            reason = decision
+        key = (decision, bool(state.is_charging), reason)
+        now = time.monotonic()
+        logged = self.__dict__.setdefault("_decision_log", {})
+        previous = logged.get(vehicle_id)
+        if previous is not None and previous[0] == key and now - previous[1] < 900:
+            return
+        logged[vehicle_id] = (key, now)
+        _LOGGER.info("EV decision: Smart Schedule %s -> %s (charging=%s): %s", vehicle_id, *key)
 
     def _sync_charger_params_from_vehicle_configs(
         self,
