@@ -191,7 +191,23 @@ _EVSE_PLANNING_PATHS = (COORDINATOR, OPTIMIZATION / "ev_load_plan.py")
 
 
 def _evse_planning_delta_is_allowlisted(actual: str, path: Path) -> bool:
-    return path in _EVSE_PLANNING_PATHS and actual == _git_show(_EVSE_PLANNING_SOURCE, path)
+    if path not in _EVSE_PLANNING_PATHS:
+        return False
+    previous = _git_show(_EVSE_PLANNING_SOURCE, path)
+    if path != COORDINATOR:
+        return actual == previous
+    # Only the reviewed departure-day policy overlay is allowed here.
+    changes = (
+        ("            get_auto_schedule_executor,\n            is_smart_schedule_grid_price_allowed,\n", "            _plan_policy_weekday,\n            get_auto_schedule_executor,\n            is_smart_schedule_grid_price_allowed,\n"),
+        ("                    priority_getter = getattr(\n", "                    pricing_weekday = _plan_policy_weekday(plan, local_weekday)\n                    priority_getter = getattr(\n"),
+        ("priority_getter(local_weekday)", "priority_getter(pricing_weekday)"),
+        ("max_price_getter(local_weekday)", "max_price_getter(pricing_weekday)"),
+    )
+    for before, after in changes:
+        if previous.count(before) != 1:
+            return False
+        previous = previous.replace(before, after, 1)
+    return actual == previous
 
 
 def _expected_battery_optimizer_source() -> str:
@@ -1212,6 +1228,10 @@ def test_price_projection_allowlist_rejects_unreviewed_changes():
     coordinator = (ROOT / COORDINATOR).read_text(encoding="utf-8")
     assert not _evse_planning_delta_is_allowlisted(
         coordinator.replace('and not solar_enabled:', ':', 1), COORDINATOR)
+    assert not _evse_planning_delta_is_allowlisted(
+        coordinator.replace('priority_getter(pricing_weekday)', 'priority_getter(local_weekday)', 1), COORDINATOR)
+    assert not _evse_planning_delta_is_allowlisted(
+        coordinator.replace('max_price_getter(pricing_weekday)', 'max_price_getter(local_weekday)', 1), COORDINATOR)
     ev_plan = (ROOT / _EVSE_PLANNING_PATHS[1]).read_text(encoding="utf-8")
     assert not _evse_planning_delta_is_allowlisted(
         ev_plan.replace('min(configured_kw, physical_kw)', 'configured_kw', 1), _EVSE_PLANNING_PATHS[1])
