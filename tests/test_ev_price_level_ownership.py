@@ -9708,6 +9708,54 @@ def test_mixed_tesla_ble_keeps_second_configured_vehicle_actionable(
 
 
 @pytest.mark.parametrize('backend, physical', [('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger')])
+@pytest.mark.parametrize('running, battery_soc, permitted, owner_mode, expect_stop', [
+    (False, None, True, None, False), (True, None, True, 'smart_schedule', False),
+    (True, 0, True, 'smart_schedule', True), (True, None, False, 'smart_schedule', True),
+    (True, None, True, 'smart_schedule_solar_surplus', True),
+])
+def test_smart_schedule_unknown_home_battery_preserves_only_allowed_charge(
+    monkeypatch, backend, physical, running, battery_soc, permitted, owner_mode, expect_stop,
+):
+    hass = _FakeHass()
+    entry = _FakeConfigEntry()
+    entry.options = {f'{backend}_charger_enabled': True, 'sigenergy_charger_type': 'evac'}
+    if owner_mode:
+        ownership = importlib.import_module('power_sync.automations.ev_ownership')
+        ownership.claim_ev_ownership(hass, entry, physical, owner_mode=owner_mode)
+    monkeypatch.setattr(ev_planner, 'get_ev_location', AsyncMock(return_value='home'))
+    monkeypatch.setattr(ev_planner, 'is_ev_plugged_in', AsyncMock(return_value=True))
+    planner = SimpleNamespace(
+        should_charge_now=AsyncMock(return_value=(permitted, 'price decision', 'grid_offpeak')),
+        _is_grid_charging_blocked_at=lambda *_: False,
+    )
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, planner=planner)
+    executor._get_vehicle_soc = AsyncMock(return_value=40)
+    executor._resolve_effective_charger_capability = AsyncMock(return_value=None)
+    start = AsyncMock(return_value=False)
+    stop = AsyncMock(return_value=True)
+    executor._start_charging = start
+    executor._stop_charging = stop
+    settings = executor.get_settings(physical)
+    settings.enabled = True
+    settings.consume_battery_level = 20
+    settings.stop_at_battery_floor = True
+    state = executor.get_state(physical)
+    state.is_charging = running
+    state.current_plan = SimpleNamespace(windows=[], target_time=None)
+    state.last_plan_update = ev_planner._ha_local_now_naive()
+    live = {'battery_soc': battery_soc, 'solar_power': 1200, 'load_power': 1700, 'grid_power': 500}
+    asyncio.run(executor._evaluate_vehicle(physical, settings, live, 18))
+    start.assert_not_awaited()
+    assert stop.await_count == int(expect_stop)
+    if not running:
+        assert state.last_decision_reason == 'Waiting for the home battery level (currently unknown)'
+        planner.should_charge_now.assert_not_awaited()
+    elif battery_soc is None:
+        planner.should_charge_now.assert_awaited_once()
+        assert planner.should_charge_now.await_args.kwargs['battery_soc'] is None
+
+
+@pytest.mark.parametrize('backend, physical', [('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger')])
 def test_standalone_solar_waits_for_fresh_unshared_smart_claim(monkeypatch, backend, physical):
     actions = importlib.import_module('power_sync.automations.actions')
     hass = _FakeHass()

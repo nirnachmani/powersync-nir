@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 from typing import Any
 import math
@@ -74,6 +75,17 @@ def _optional_kw_to_w(value: Any) -> float | None:
         return None
 
 
+def _known_battery_percent(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if 0 <= value <= 100 else None
+
+
+def known_home_battery_soc(live_status: Mapping[str, Any]) -> float | None:
+    """Read a valid home battery percent without inventing an empty battery."""
+    return _known_battery_percent(live_status.get("battery_soc"))
+
+
 def coordinator_data_to_ev_live_status(data: dict[str, Any]) -> dict[str, Any]:
     """Convert coordinator data into the EV automation live_status shape.
 
@@ -88,7 +100,7 @@ def coordinator_data_to_ev_live_status(data: dict[str, Any]) -> dict[str, Any]:
     )
     native_zero_export = _native_zero_export(data)
     return {
-        "battery_soc": data.get("battery_level", 0),
+        "battery_soc": _known_battery_percent(data.get("battery_level")),
         "grid_power": _kw_to_w(data.get("grid_power", 0)),
         "solar_power": (
             None if data.get("solar_power_valid") is False

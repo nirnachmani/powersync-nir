@@ -44,6 +44,42 @@ def rig(monkeypatch):
     actions._dynamic_ev_state.clear()
 
 
+@pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
+@pytest.mark.parametrize('running, soc, export_price', [
+    (True, None, 0), (False, None, 0), (True, 0, 0), (True, None, 50),
+])
+def test_unknown_home_battery_only_defers_new_solar_charge(rig, monkeypatch, backend, running, soc, export_price):
+    physical = 'generic_ev' if backend == 'generic' else 'sigenergy_charger'
+    if backend == 'sigenergy':
+        rig.entry.options = {**rig.entry.options, 'generic_charger_enabled': False,
+            'sigenergy_charger_enabled': True, 'sigenergy_charger_type': 'evac',
+            'sigenergy_charger_host': 'charger.invalid'}
+        ownership.release_ev_ownership(rig.hass, rig.entry, 'generic_ev', command='stop', success=True)
+        ownership.claim_ev_ownership(rig.hass, rig.entry, physical, owner_mode='solar_surplus',
+                                     extra={'active_profile_id': 'shared_ev_profile_a'})
+        actions._dynamic_ev_state[rig.entry.entry_id] = {physical: rig.runtime}
+        monkeypatch.setattr(actions, '_read_sigenergy_charger_power_kw', AsyncMock(return_value=1.4 if running else 0))
+    rig.runtime['params'].update(charger_type=backend, vehicle_id=physical, max_export_price_cents=10)
+    rig.runtime.update(charging_started=running, current_amps=6 if running else 0, target_amps=6 if running else 0)
+    rig.power.state = '1400' if running else '0'
+    rig.live.update(battery_soc=soc, solar_power=5200, grid_power=-3500, load_power=1700)
+    monkeypatch.setattr(actions, '_get_current_ev_export_price', lambda *_: export_price)
+    monkeypatch.setattr(actions, '_optimizer_planned_ev_charge_kw', lambda *_: 2.4)
+    write = AsyncMock(return_value=True)
+    monkeypatch.setattr(actions, '_set_vehicle_amps', write)
+    asyncio.run(actions._dynamic_ev_update_surplus(rig.hass, rig.entry, rig.entry.entry_id, physical))
+    rates = [call.args[3] for call in write.await_args_list]
+    if soc == 0 or export_price == 50:
+        assert rates == [0]
+    elif running:
+        assert rates == [10]  # The live surplus permits more, but the adopted limit does not.
+        assert not rig.runtime.get('paused')
+        assert 'Battery: unknown' in rig.runtime['reason']
+    else:
+        assert rates == []
+        assert rig.runtime['paused_reason'] == 'Waiting for the home battery level (currently unknown)'
+
+
 @pytest.mark.parametrize('restart', [False, True])
 @pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
 def test_headroom_shared_stop_records_receipt_and_releases_after_observation(rig, monkeypatch, backend, restart):

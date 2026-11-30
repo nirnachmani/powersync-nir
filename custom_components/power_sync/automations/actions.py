@@ -12686,7 +12686,9 @@ async def _dynamic_ev_update_surplus_impl(
         )
         return
 
-    battery_soc = live_status.get("battery_soc") or 0
+    from .live_status import known_home_battery_soc
+
+    battery_soc = known_home_battery_soc(live_status)
 
     # Battery priority check
     min_soc = get_solar_surplus_min_battery_soc(params)
@@ -13235,6 +13237,18 @@ async def _dynamic_ev_update_surplus_impl(
                 state["target_amps"] = 0
         return
 
+    if battery_soc is None:
+        stop_outcome = state.get("stop_outcome") or {}
+        if stop_outcome:
+            if stop_outcome.get("battery_floor"):
+                await _request_battery_floor_stop()
+            return  # Missing level cannot cancel or supersede a submitted stop.
+        if (not state.get("charging_started") or state.get("paused") or current_amps <= 0
+                or (current_vehicle_power_available and observed_current_power_kw <= _ACTIVE_EV_POWER_EPSILON_KW)):
+            reason = "Waiting for the home battery level (currently unknown)"
+            state.update(paused=True, paused_reason=reason, reason=reason, high_surplus_start=None)
+            return
+
     if state.pop("paused_by_export_price", False):
         state["paused"] = False
         state["paused_reason"] = None
@@ -13259,19 +13273,19 @@ async def _dynamic_ev_update_surplus_impl(
     grid_import_tolerance_kw = params.get("grid_import_tolerance_kw", 0.1)
     battery_charge_kw = max(0.0, -battery_power_kw)
     battery_discharge_kw = max(0.0, battery_power_kw)
-    strict_surplus_available = _solar_parallel_start_available(
+    strict_surplus_available = battery_soc is not None and _solar_parallel_start_available(
         allow_parallel=allow_parallel, battery_soc=battery_soc, min_soc=min_soc,
         battery_charge_kw=battery_charge_kw, battery_discharge_kw=battery_discharge_kw,
         grid_power_kw=grid_power_kw, grid_import_tolerance_kw=grid_import_tolerance_kw,
         raw_surplus_kw=raw_surplus_kw,
     )
     parallel_charging_available = (
-        allow_parallel and
+        allow_parallel and battery_soc is not None and
         battery_soc < min_soc and
         strict_surplus_available
     )
 
-    if allow_parallel and battery_soc < min_soc and state.get("charging_started"):
+    if allow_parallel and battery_soc is not None and battery_soc < min_soc and state.get("charging_started"):
         unsafe_reason = None
         if battery_discharge_kw > 0.05:
             unsafe_reason = (
@@ -13301,10 +13315,11 @@ async def _dynamic_ev_update_surplus_impl(
     # Don't start charging until battery reaches min_soc (unless strict solar surplus is available)
     external_generic_floor_stop = (
         bool(state.get("external_generic_session"))
+        and battery_soc is not None
         and battery_soc < min_soc
         and not parallel_charging_available
     )
-    if not state.get("charging_started") or external_generic_floor_stop:
+    if battery_soc is not None and (not state.get("charging_started") or external_generic_floor_stop):
         if battery_soc < min_soc:
             if parallel_charging_available:
                 state["paused"] = False
@@ -13337,7 +13352,7 @@ async def _dynamic_ev_update_surplus_impl(
 
     # Pause if battery drops below pause threshold. In parallel mode, a plain
     # loss of reserved surplus is handled by the stop-delay hysteresis below.
-    if state.get("charging_started") and battery_soc < pause_soc:
+    if battery_soc is not None and state.get("charging_started") and battery_soc < pause_soc:
         # In parallel mode, keep the session active long enough for the stop
         # delay to absorb short cloud dips when only reserved surplus is gone.
         if state.get("parallel_charging_mode"):
@@ -13391,7 +13406,7 @@ async def _dynamic_ev_update_surplus_impl(
             return
 
     # Resume logic
-    if state.get("paused"):
+    if battery_soc is not None and state.get("paused"):
         stop_at_floor = params.get("stop_at_battery_floor", True)
         can_resume = False
         if battery_soc >= min_soc:
@@ -13506,7 +13521,7 @@ async def _dynamic_ev_update_surplus_impl(
     started_at_target = False
     # Determine available surplus for EV. _calculate_solar_surplus already
     # applies the household buffer and any configured parallel battery reserve.
-    if state.get("parallel_charging_mode") and battery_soc < min_soc:
+    if battery_soc is not None and state.get("parallel_charging_mode") and battery_soc < min_soc:
         surplus_kw = raw_surplus_kw
         _LOGGER.debug(
             f"Solar surplus EV (parallel mode): available_after_battery_reserve={surplus_kw:.2f}kW"
@@ -13532,7 +13547,7 @@ async def _dynamic_ev_update_surplus_impl(
              (datetime.now() - low_since).total_seconds() < float(params.get("stop_delay_minutes", 5)) * 60)
     )
     competing_fresh = False
-    if (params.get("owner_mode") == "solar_surplus"
+    if (battery_soc is not None and params.get("owner_mode") == "solar_surplus"
             and params.get("shared_loadpoint_binding")
             and (available_amps >= min_amps or within_stop_delay)):
         from .shared_loadpoint import binding_for_entry, resolve_active_shared_profile
@@ -13636,7 +13651,7 @@ async def _dynamic_ev_update_surplus_impl(
                 return
             if headroom.lease is not lease or headroom.phase == "closing":
                 return  # Wait for a post-closure sample before another command.
-        elif (not lease and optimizer_ceiling_amps != 0
+        elif (battery_soc is not None and not lease and optimizer_ceiling_amps != 0
               and executable_available_amps < effective_current_amps + 1
               and (effective_current_amps == 0 or current_vehicle_power_available)
               and effective_current_amps < max_amps):
@@ -13666,7 +13681,7 @@ async def _dynamic_ev_update_surplus_impl(
         not get_stored_solar_surplus_config(entry_data).get("enabled", False)
         and headroom.lease is None and not headroom.saved.get("pending")
     )
-    if legacy_probe_allowed and optimizer_ceiling_amps != 0:
+    if battery_soc is not None and legacy_probe_allowed and optimizer_ceiling_amps != 0:
         from ..solar_ev_headroom import idle_load_probe
 
         def _schedule_load_probe(record, seconds):
@@ -13908,10 +13923,11 @@ async def _dynamic_ev_update_surplus_impl(
         pass
 
     # Store decision reason
+    battery_label = "unknown" if battery_soc is None else f"{battery_soc:.0f}%"
     state["allocated_surplus_kw"] = my_surplus_kw
     state["reason"] = (
         f"Surplus: {surplus_kw:.1f}kW, Allocated: {my_surplus_kw:.1f}kW, "
-        f"Battery: {battery_soc:.0f}%, Target: {new_amps}A"
+        f"Battery: {battery_label}, Target: {new_amps}A"
     )
     if load_probe_amps is not None:
         state["reason"] = "Bounded solar availability trial; " + state["reason"]
@@ -13933,7 +13949,7 @@ async def _dynamic_ev_update_surplus_impl(
                     is_solar=is_solar,
                     import_price_cents=import_price,
                     export_price_cents=export_price,
-                    battery_soc=int(battery_soc) if battery_soc else None,
+                    battery_soc=int(battery_soc) if battery_soc is not None else None,
                 )
         except Exception as e:
             _LOGGER.debug(f"Could not update session: {e}")
@@ -13949,7 +13965,7 @@ async def _dynamic_ev_update_surplus_impl(
                     return
         _LOGGER.info(
             f"⚡ Solar surplus EV: {effective_current_amps}A -> {new_amps}A "
-            f"(surplus={my_surplus_kw:.1f}kW, battery={battery_soc:.0f}%)"
+            f"(surplus={my_surplus_kw:.1f}kW, battery={battery_label})"
         )
         if new_amps == 0:
             state["stop_outcome"] = {

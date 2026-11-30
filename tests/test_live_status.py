@@ -111,6 +111,14 @@ def test_coordinator_data_to_ev_live_status_handles_missing_values():
     assert live_status["is_curtailed"] is False
 
 
+@pytest.mark.parametrize('data, expected', [
+    ({}, None), ({'battery_level': float('nan')}, None), ({'battery_level': True}, None),
+    ({'battery_level': 101}, None), ({'battery_level': 0}, 0), ({'battery_level': 73.5}, 73.5),
+])
+def test_unobserved_home_battery_is_not_an_empty_battery(data, expected):
+    assert coordinator_data_to_ev_live_status(data)['battery_soc'] == expected
+
+
 def test_unavailable_normalized_home_load_is_not_serialized_as_zero():
     live_status = coordinator_data_to_ev_live_status(
         {

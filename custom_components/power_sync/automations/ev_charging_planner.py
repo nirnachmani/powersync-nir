@@ -30,6 +30,7 @@ from homeassistant.util import dt as dt_util
 from ..sensitive_logging import obfuscate_log_arg, obfuscate_vin_tokens
 from ..registry_compat import iter_device_entries
 from ..ev_load import is_current_ev_power_observation
+from .live_status import known_home_battery_soc
 from ..ev_mode_settings import charging_mode_settings, finite_price_cents
 from ..const import (
     CONF_SOLAR_FORECAST_PROVIDER,
@@ -4592,7 +4593,7 @@ class ChargingPlanner:
         plan: ChargingPlan,
         current_surplus_kw: float,
         current_price_cents: Optional[float],
-        battery_soc: float,
+        battery_soc: float | None,
         current_export_price_cents: Optional[float] = None,
         min_battery_soc: int = DEFAULT_SOLAR_SURPLUS_MIN_BATTERY_SOC,
         is_time_critical: bool = False,
@@ -7033,6 +7034,7 @@ class AutoScheduleExecutor:
             "Home Load unavailable", "Solar power unavailable", "No charging plan available",
             "Current retail price unavailable", "Selected vehicle SOC unavailable",
             "A timed Solar Surplus session controls charging",
+            "Waiting for the home battery level (currently unknown)",
         }:
             reason = decision
         key = (decision, bool(state.is_charging), reason)
@@ -7506,7 +7508,24 @@ class AutoScheduleExecutor:
             return
 
         # Get current conditions
-        battery_soc = live_status.get("battery_soc", 0)
+        battery_soc = known_home_battery_soc(live_status)
+        if battery_soc is None and not state.is_charging:
+            from .actions import _dynamic_ev_state
+
+            runtime = (_dynamic_ev_state.get(self.config_entry.entry_id, {}).get(shared_owner_id, {})
+                       if shared_owner_id is not None else {})
+            continuing = (runtime.get("active_profile_id") == vehicle_id
+                          and runtime.get("active") and runtime.get("charging_started")
+                          and not runtime.get("paused") and not runtime.get("pending_stop")
+                          and not runtime.get("stop_outcome")
+                          and _matching_shared_mode_owner(self.hass, self.config_entry, vehicle_id, "smart_schedule"))
+            if not continuing:
+                state.last_decision = "waiting"
+                state.last_decision_reason = "Waiting for the home battery level (currently unknown)"
+                self._sync_active_charging_preserve_intent(
+                    vehicle_id, effective_preserve_home_battery, state, state.last_decision_reason,
+                )
+                return
         solar_power_kw = solar_power / 1000
         grid_power_kw = live_status.get("grid_power", 0) / 1000
         load_power_kw = load_power / 1000
@@ -7544,7 +7563,7 @@ class AutoScheduleExecutor:
         # battery is above the consume level. When battery hits the floor:
         # - stop_at_battery_floor=True: block charging entirely
         # - stop_at_battery_floor=False: allow grid charging (planner proceeds normally)
-        if effective_consume_level > 0 and battery_soc <= effective_consume_level:
+        if battery_soc is not None and effective_consume_level > 0 and battery_soc <= effective_consume_level:
             if effective_stop_at_floor:
                 reason = (
                     f"Battery {battery_soc:.0f}% at consume floor "
@@ -7718,7 +7737,7 @@ class AutoScheduleExecutor:
             max_battery_charge_kw = solar_config.get("max_battery_charge_rate_kw", 5.0)
 
             # Check if battery needs priority (battery below threshold)
-            if battery_soc < min_battery_for_ev:
+            if battery_soc is not None and battery_soc < min_battery_for_ev:
                 # Check if strict solar surplus is available after reserving the
                 # configured battery charge rate.
                 parallel_available = allow_parallel and current_surplus_kw > max_battery_charge_kw
@@ -7816,6 +7835,25 @@ class AutoScheduleExecutor:
                         reason,
                         vehicle_id,
                     )
+
+        # A running controller must follow the selected source. A source-family
+        # replacement is a new start; do not grant it with unknown battery SoC.
+        desired_owner_mode = (
+            "smart_schedule_solar_surplus" if source == "solar_surplus" else "smart_schedule"
+        )
+        active_owner_mode = None
+        switch_active_controller = False
+        if should_charge and (state.is_charging or battery_soc is None):
+            from .ev_ownership import get_active_ev_owner_mode
+
+            active_owner_mode = get_active_ev_owner_mode(self.hass, self.config_entry, owner_lookup_id)
+            switch_active_controller = (
+                active_owner_mode in {"smart_schedule", "smart_schedule_solar_surplus"}
+                and active_owner_mode != desired_owner_mode
+            )
+            if switch_active_controller and battery_soc is None:
+                should_charge = False
+                reason = "Waiting for the home battery level before changing charging source"
 
         # Record the post-policy decision and the operands actually consumed.
         try:
@@ -7935,35 +7973,8 @@ class AutoScheduleExecutor:
             f"reason={reason}, source={source}, is_charging={state.is_charging}"
         )
 
-        # A running Smart Schedule controller must follow the newly selected
-        # source family. Reusing a grid ``battery_target`` session after the
-        # planner moves to live solar surplus can keep drawing against grid
-        # headroom; the inverse transition leaves the solar-only controller in
-        # charge. Re-enter the shared start path only when the active ownership
-        # mode proves that one of those transitions occurred.
-        desired_owner_mode = (
-            "smart_schedule_solar_surplus"
-            if source == "solar_surplus"
-            else "smart_schedule"
-        )
-        active_owner_mode = None
-        switch_active_controller = False
-        if should_charge and state.is_charging:
-            from .ev_ownership import get_active_ev_owner_mode
-
-            active_owner_mode = get_active_ev_owner_mode(
-                self.hass,
-                self.config_entry,
-                owner_lookup_id,
-            )
-            switch_active_controller = (
-                active_owner_mode
-                in {"smart_schedule", "smart_schedule_solar_surplus"}
-                and active_owner_mode != desired_owner_mode
-            )
-
         # Take action
-        if should_charge and (not state.is_charging or switch_active_controller):
+        if should_charge and battery_soc is not None and (not state.is_charging or switch_active_controller):
             if self.get_execution_plan(vehicle_id, state) is not execution_plan:
                 return
             started = await self._start_charging(

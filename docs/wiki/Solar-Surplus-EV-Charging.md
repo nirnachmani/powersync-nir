@@ -19,6 +19,12 @@ If the PV reading shows almost no generation, such as at night, it instead
 says **No solar generation right now**. This message does not change the
 charging rules or confirm that a stop has completed.
 
+When the home battery level is unavailable, Solar Surplus and Smart Schedule
+wait before starting or resuming. A running session can continue if its other
+conditions still allow charging. A real 0% reading still applies the configured
+battery floors; price, surplus, site limits, and pending Stops remain in force
+even when the battery level is unknown.
+
 The setting survives restarts and stays synchronized with app changes. It is
 off by default on installations without a saved Solar Surplus setting and is
 unavailable while automation storage is not ready. Configure your EVs and
