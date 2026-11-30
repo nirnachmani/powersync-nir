@@ -9,6 +9,7 @@ import types
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
 
 ROOT = Path(__file__).resolve().parent.parent / "custom_components" / "power_sync"
 
@@ -700,6 +701,53 @@ def test_override_policy_keeps_only_provisional_stop_settling_lease():
         observed_at=observed_at + timedelta(seconds=1),
     )
     assert ev_ownership.get_ev_ownership(hass, _Entry(), vehicle_id) == (None, None)
+
+
+@pytest.mark.parametrize("loadpoint, options", [
+    ("generic_ev", {"generic_charger_enabled": True}),
+    ("sigenergy_charger", {"sigenergy_charger_enabled": True, "sigenergy_charger_type": "evac"}),
+])
+@pytest.mark.parametrize("mode, expiry, allowed", [
+    ("solar_surplus", -1, True),
+    ("manual", 60, True),
+    ("boost", 60, True),
+    ("smart_schedule", 60, False),
+])
+def test_unshared_provisional_stop_lease_is_bounded(loadpoint, options, mode, expiry, allowed):
+    hass, entry = _Hass(), _Entry()
+    hass.async_create_task = lambda coro: coro.close()
+    entry.options = options
+    command = ev_ownership.record_ev_command(hass, entry, loadpoint, command="stop", success=True)
+    assert ev_ownership.ensure_external_ev_ownership(
+        hass, entry, loadpoint, observed_at=datetime.fromisoformat(command["at"]) + timedelta(seconds=1),
+    )
+    _, lease = ev_ownership.get_ev_ownership(hass, entry, loadpoint)
+    assert lease["stop_settling"] is True
+    lease["stop_settling_expires_at"] = (datetime.now(timezone.utc) + timedelta(seconds=expiry)).isoformat()
+    assert ev_ownership.can_claim_ev_ownership(hass, entry, loadpoint, owner_mode=mode)[0] is allowed
+    assert ev_ownership.get_ev_ownership(hass, entry, loadpoint)[1] is (None if allowed else lease)
+
+
+def test_provisional_stop_timeout_cannot_clear_shared_lease():
+    shared = importlib.import_module("power_sync.automations.shared_loadpoint")
+    hass, entry = _Hass(), _Entry()
+    hass.async_create_task = lambda coro: coro.close()
+    entry.options = {
+        "generic_charger_enabled": True,
+        "shared_loadpoint_connected_vehicle_entity": "input_select.connected_ev",
+        "shared_loadpoint_profile_a_name": "A",
+        "shared_loadpoint_profile_a_state": "A",
+        "shared_loadpoint_profile_b_name": "B",
+        "shared_loadpoint_profile_b_state": "B",
+    }
+    assert shared.binding_for_entry(entry) is not None
+    lease = ev_ownership.claim_ev_ownership(
+        hass, entry, "generic_ev", owner="external", owner_mode="external",
+        extra={"stop_settling": True, "active_profile_id": "shared_ev_profile_a",
+               "stop_settling_expires_at": (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()},
+    )
+    assert ev_ownership.can_claim_ev_ownership(hass, entry, "generic_ev", owner_mode="manual")[0] is False
+    assert ev_ownership.get_ev_ownership(hass, entry, "generic_ev")[1] is lease
 
 
 def test_external_start_after_confirmed_powersync_stop_is_sticky():

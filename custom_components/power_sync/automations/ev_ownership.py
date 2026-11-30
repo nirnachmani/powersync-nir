@@ -952,6 +952,34 @@ def can_claim_ev_ownership(
     if lease is None:
         return True, None, None, None
 
+    if (lease.get("owner") == EXTERNAL_OWNER_MODE and lease.get("stop_settling")
+            and lease_id == normalize_vehicle_id(vehicle_id)
+            and lease_id in {"generic_ev", "sigenergy_charger"}):
+        from ..const import (
+            CONF_GENERIC_CHARGER_ENABLED, CONF_SIGENERGY_CHARGER_ENABLED,
+            CONF_SIGENERGY_CHARGER_TYPE, SIGENERGY_CHARGER_EVAC,
+        )
+        from .shared_loadpoint import binding_for_entry, validate_shared_loadpoint_options
+
+        options = {**getattr(config_entry, "data", {}), **getattr(config_entry, "options", {})}
+        supported = (bool(options.get(CONF_GENERIC_CHARGER_ENABLED)) if lease_id == "generic_ev" else
+                     bool(options.get(CONF_SIGENERGY_CHARGER_ENABLED))
+                     and (options.get(CONF_SIGENERGY_CHARGER_TYPE) or SIGENERGY_CHARGER_EVAC) == SIGENERGY_CHARGER_EVAC)
+        # A legacy provisional attribution window is not the shared physical
+        # stop transaction. Never discard the latter on timeout or user intent.
+        if (supported and not lease.get("active_profile_id") and binding_for_entry(config_entry) is None
+                and validate_shared_loadpoint_options(options) is None):
+            expires_at = _as_utc_datetime(lease.get("stop_settling_expires_at"))
+            expired = expires_at is not None and datetime.now(timezone.utc) >= expires_at
+            if expired or owner_family(owner_mode) in {"manual", "boost"}:
+                release_ev_ownership(
+                    hass, config_entry, lease_id,
+                    reason=("PowerSync stop-settling window expired" if expired
+                            else "Explicit user command superseded the provisional stop window"),
+                    command="external_policy_override", source="powersync",
+                )
+                return True, None, None, None
+
     if (
         lease.get("owner") == EXTERNAL_OWNER_MODE
         and get_external_control_policy(hass, config_entry, vehicle_id)
