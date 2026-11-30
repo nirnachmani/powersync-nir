@@ -141,6 +141,7 @@ FULL_EV_SOC = 100
 EXTERNAL_SCHEDULED_STOP_SUPPRESS_SECONDS = 15 * 60
 EXTERNAL_SMART_SCHEDULE_STOP_SUPPRESS_SECONDS = 15 * 60
 AUTO_SCHEDULE_START_RETRY_BASE_SECONDS = 30
+SMART_SCHEDULE_CLAIM_MAX_AGE_SECONDS = 120.0
 AUTO_SCHEDULE_START_RETRY_MAX_SECONDS = 15 * 60
 # Logical profile telemetry is only a forecast input while it is recent enough
 # to remain attributable to that same vehicle. It never authorizes control.
@@ -5293,6 +5294,7 @@ class AutoScheduleState:
     last_soc_update: Optional[datetime] = None
     settings_revision: int = 0
     settings_write_pending: bool = False
+    unshared_charge_intent_at: Optional[float] = None
 
     def to_dict(self) -> dict:
         """Convert to dictionary for API."""
@@ -6011,6 +6013,28 @@ class AutoScheduleExecutor:
         settings = self._settings.get(self._settings_vehicle_id(vehicle_id))
         return settings.target_soc if settings is not None and settings.enabled else None
 
+    def claims_unshared_solar_candidate(self, vehicle_id: str | None, charger_type: str | None) -> bool:
+        """Leave the exact unshared charger to a fresh Smart start decision."""
+        from .shared_loadpoint import validate_shared_loadpoint_options
+
+        if vehicle_id is None or (charger_type, vehicle_id) not in {
+            ("generic", "generic_ev"), ("sigenergy", "sigenergy_charger"),
+        }:
+            return False
+        entry = self.config_entry
+        opts = {**entry.data, **entry.options}
+        if (validate_shared_loadpoint_options(opts) is not None
+                or _configured_charger_type(opts) != charger_type
+                or (charger_type == "sigenergy"
+                    and str(opts.get("sigenergy_charger_type") or "evac").lower() != "evac")):
+            return False
+        settings = self._settings.get(vehicle_id)
+        state = self._state.get(vehicle_id)
+        if (settings is None or not settings.enabled or state is None
+                or state.settings_write_pending or state.unshared_charge_intent_at is None):
+            return False
+        return 0 <= time.monotonic() - state.unshared_charge_intent_at <= SMART_SCHEDULE_CLAIM_MAX_AGE_SECONDS
+
     def get_settings(self, vehicle_id: str) -> AutoScheduleSettings:
         """Get settings for a vehicle, creating defaults if needed."""
         vehicle_id = self._settings_vehicle_id(vehicle_id)
@@ -6191,6 +6215,7 @@ class AutoScheduleExecutor:
         # An awaited write or forecast must not leave the old draft authorized.
         # Keep an active session's bookkeeping for its existing controller.
         state.settings_revision += 1
+        state.unshared_charge_intent_at = None
         state.current_plan = None
         state.last_plan_update = None
         if not state.is_charging:
@@ -7266,6 +7291,7 @@ class AutoScheduleExecutor:
         self._sync_charger_params_from_vehicle_configs(vehicle_id, settings)
 
         state = self.get_state(vehicle_id)
+        state.unshared_charge_intent_at = None
         if not self._reconcile_shared_profile_plan_eligibility(vehicle_id):
             return
         now = datetime.now()
@@ -7827,6 +7853,11 @@ class AutoScheduleExecutor:
             settings,
             opts,
         )
+        if should_charge and (effective_charger_type, vehicle_id) in {
+            ("generic", "generic_ev"), ("sigenergy", "sigenergy_charger"),
+        }:
+            # This defers the standalone Solar candidate, not a dispatch decision.
+            state.unshared_charge_intent_at = time.monotonic()
         if (
             effective_charger_type == "generic"
             or (
@@ -10560,6 +10591,7 @@ async def get_solar_surplus_start_configs(
     """Select plugged-in Solar Surplus vehicles in configured priority order."""
     configs_to_start: list[dict[str, Any]] = []
     entry_data = hass.data.get(DOMAIN, {}).get(getattr(config_entry, "entry_id", None), {})
+    executor = entry_data.get("auto_schedule_executor")
     for config in sorted(
         vehicle_configs,
         key=lambda candidate: candidate.get("priority", 999),
@@ -10598,13 +10630,17 @@ async def get_solar_surplus_start_configs(
                     config.get("display_name") or vehicle_id,
                 )
                 continue
-        if vehicle_id and entry_data.get("auto_schedule_executor") is not None:
+        if vehicle_id and executor is not None:
             from .actions import _solar_surplus_target_reason
 
             if await _solar_surplus_target_reason(
                 hass, config_entry, vehicle_id, {**config, "owner_mode": "solar_surplus"},
             ):
                 continue
+        if isinstance(executor, AutoScheduleExecutor) and executor.claims_unshared_solar_candidate(
+            vehicle_id, config.get("charger_type"),
+        ):
+            continue
         configs_to_start.append(config)
         if not allow_parallel:
             break

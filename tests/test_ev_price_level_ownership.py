@@ -9685,6 +9685,60 @@ def test_mixed_tesla_ble_keeps_second_configured_vehicle_actionable(
     assert started_vins == {VIN, second_ble_vin}
 
 
+@pytest.mark.parametrize('backend, physical', [('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger')])
+def test_standalone_solar_waits_for_fresh_unshared_smart_claim(monkeypatch, backend, physical):
+    actions = importlib.import_module('power_sync.automations.actions')
+    hass = _FakeHass()
+    entry = _FakeConfigEntry()
+    entry.options = {f'{backend}_charger_enabled': True, 'sigenergy_charger_type': 'evac'}
+    clock = SimpleNamespace(value=1000.0)
+    monkeypatch.setattr(ev_planner, 'time', SimpleNamespace(monotonic=lambda: clock.value, time=ev_planner.time.time))
+    monkeypatch.setattr(ev_planner, 'get_ev_location', AsyncMock(return_value='home'))
+    monkeypatch.setattr(ev_planner, 'is_ev_plugged_in', AsyncMock(return_value=True))
+    monkeypatch.setattr(actions, '_solar_surplus_target_reason', AsyncMock(return_value=None))
+    planner = SimpleNamespace(should_charge_now=AsyncMock(return_value=(True, 'Free grid power', 'grid_free')),
+                              _is_grid_charging_blocked_at=lambda *_: False)
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, planner=planner)
+    executor._get_vehicle_soc = AsyncMock(return_value=40)
+    executor._resolve_effective_charger_capability = AsyncMock(return_value=None)
+    executor._start_charging = AsyncMock(return_value=False)
+    hass.data['power_sync'][entry.entry_id]['auto_schedule_executor'] = executor
+    settings = executor.get_settings(physical)
+    settings.enabled = True
+    settings.charger_type = backend
+    state = executor.get_state(physical)
+    state.current_plan = SimpleNamespace(windows=[], target_time=None)
+    state.last_plan_update = ev_planner._ha_local_now_naive()
+    live = {'battery_soc': 82, 'solar_power': 1100, 'load_power': 1800, 'grid_power': 700}
+    config = {'vehicle_id': physical, 'charger_type': backend}
+
+    async def candidates():
+        return await ev_planner.get_solar_surplus_start_configs(hass, entry, [config], set(), allow_parallel=False)
+
+    async def scenario():
+        assert await candidates() == [config]
+        await executor._evaluate_vehicle(physical, settings, live, 0)
+        executor._start_charging.assert_awaited_once()
+        assert not state.is_charging  # An attempted start is not delivery or a lease.
+        assert await candidates() == []
+        if backend == 'sigenergy':
+            entry.options['sigenergy_charger_type'] = 'evdc'
+            assert await candidates() == [config]
+            entry.options['sigenergy_charger_type'] = 'evac'
+        settings.enabled = False
+        assert await candidates() == [config]
+        settings.enabled = True
+        clock.value += 121
+        assert await candidates() == [config]
+        await executor._evaluate_vehicle(physical, settings, live, 0)
+        assert await candidates() == []
+        executor._get_vehicle_soc.return_value = None
+        await executor._evaluate_vehicle(physical, settings, live, 0)
+        assert await candidates() == [config]
+
+    asyncio.run(scenario())
+
+
 def test_solar_surplus_skips_unplugged_priority_vehicle(monkeypatch):
     plugged_vin = "XP7YGCEL7NB001704"
     unplugged_vin = "LRWYHCEKXTC687964"

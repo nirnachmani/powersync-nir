@@ -430,6 +430,12 @@ caller and port only the missing outcome; don't copy a second planning path.
   review the source delta and behavior before extending the exact protected
   lineage, never as a shortcut to make a failed gate pass.
 
+- Upstream `2710a118`: the standalone Solar fallback leaves an unshared
+  Generic or EVAC charger to an enabled Smart Schedule while its live
+  charge decision is fresh, even between Start retries. This does not
+  authorize dispatch. Shared profiles retain their existing selected-profile
+  intent, adopted allocation and stop fences.
+
 - Upstream `13cec1b9`: Cost Neutral settlement can reassign the unchanged
   planned EV draw to spare solar only when the solved charging lanes permit
   it. Retain the current grid-import limit and reject unverified source splits.
