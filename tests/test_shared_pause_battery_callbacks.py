@@ -773,6 +773,77 @@ def test_solar_opt_out_uses_selected_profile_and_fenced_stop(rig):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
+@pytest.mark.parametrize('soc,blocked', [('69', False), ('70', True), ('unavailable', True)])
+def test_solar_uses_selected_smart_target_at_admission_and_fenced_stop(rig, monkeypatch, backend, soc, blocked):
+    from test_ev_price_level_ownership import ev_planner as planner
+
+    profile = 'shared_ev_profile_a'
+    physical = 'generic_ev' if backend == 'generic' else 'sigenergy_charger'
+    if backend == 'sigenergy':
+        rig.entry.options = {**rig.entry.options, 'generic_charger_enabled': False,
+            'sigenergy_charger_enabled': True, 'sigenergy_charger_type': 'evac',
+            'sigenergy_charger_host': 'charger.invalid'}
+        rig.runtime['params'].update(charger_type='sigenergy', sigenergy_charger_type='evac', vehicle_id=physical)
+        actions._dynamic_ev_state[rig.entry.entry_id] = {physical: rig.runtime}
+        ownership.release_ev_ownership(rig.hass, rig.entry, 'generic_ev', command='stop', success=True)
+        ownership.claim_ev_ownership(rig.hass, rig.entry, physical, owner_mode='solar_surplus',
+                                     extra={'active_profile_id': profile})
+        controller = SimpleNamespace(connect=AsyncMock(return_value=True), read_state=AsyncMock(return_value=None),
+            stop_charging=AsyncMock(return_value=False), disconnect=AsyncMock(), _read_input_registers=AsyncMock(return_value=None))
+        monkeypatch.setattr(actions, '_new_sigenergy_charger', lambda config: controller)
+    selected = SimpleNamespace(state=soc)
+    sibling = SimpleNamespace(state='100')
+    original_get = rig.hass.states.get
+    rig.entry.options = {**rig.entry.options, 'shared_loadpoint_profile_a_soc_entity': 'sensor.current_ev_soc',
+        'shared_loadpoint_profile_b_soc_entity': 'sensor.other_ev_soc'}
+    rig.hass.states.get = lambda key: {'sensor.current_ev_soc': selected, 'sensor.other_ev_soc': sibling}.get(key) or original_get(key)
+    executor = planner.AutoScheduleExecutor(rig.hass, rig.entry, planner=None)
+    executor._settings[profile] = planner.AutoScheduleSettings(vehicle_id=profile, enabled=True, target_soc=70)
+    executor._settings['shared_ev_profile_b'] = planner.AutoScheduleSettings(vehicle_id='shared_ev_profile_b', enabled=True, target_soc=40)
+    data = rig.hass.data['power_sync'][rig.entry.entry_id]
+    data['auto_schedule_executor'] = executor
+    data['automation_store']._data['solar_surplus_config'] = {'enabled': True}
+    data['automation_store']._data['vehicle_charging_configs'] = [{'vehicle_id': profile, 'charger_type': backend}]
+    data['_shared_loadpoint_cycle_context'] = {'active_profile_id': profile, 'binding_id': physical, 'physical_active': True}
+    rig.hass.states.get('sensor.connected_vehicle').last_changed = datetime.now(timezone.utc)
+    rig.live.update(battery_soc=80, solar_power=5000, grid_power=-3000, load_power=2000)
+    monkeypatch.setattr(planner, 'is_ev_plugged_in', AsyncMock(return_value=True))
+    monkeypatch.setattr(actions, '_get_observed_ev_power_reading_kw', AsyncMock(return_value=(1.4, True)))
+    if backend == 'sigenergy':
+        monkeypatch.setattr(actions, '_read_sigenergy_charger_power_kw', AsyncMock(return_value=1.4))
+
+    async def scenario():
+        configs = data['automation_store']._data['vehicle_charging_configs']
+        candidates = await planner.get_solar_surplus_start_configs(
+            rig.hass, rig.entry, configs, set(), allow_parallel=False,
+        )
+        candidate = await actions._evaluate_shared_solar_candidate(rig.hass, rig.entry, rig.runtime['params'])
+        assert candidate is not None
+        assert bool(candidates) == (not blocked)
+        assert candidate['eligible'] is (not blocked)
+        guard = actions._shared_positive_write_guard(rig.hass, rig.entry, rig.runtime['params'])
+        assert guard() is (not blocked)
+        if not blocked:
+            selected.state = '70'
+            assert not guard()  # Recheck immediately before an already-prepared write.
+            assert await actions._solar_surplus_target_reason(
+                rig.hass, rig.entry, physical, {**rig.runtime['params'], 'owner_mode': 'smart_schedule_solar_surplus'},
+            ) is None
+            executor._settings[profile].enabled = False
+            assert guard()
+        if blocked:
+            _, lease = ownership.get_ev_ownership(rig.hass, rig.entry, physical)
+            await actions._dynamic_ev_update_surplus(rig.hass, rig.entry, rig.entry.entry_id, physical)
+            pending = rig.runtime['pending_stop']
+            assert pending['selected_profile'] == profile
+            assert pending['lease'] is lease
+            assert '70%' in pending['params']['stop_reason']
+            assert not rig.push.await_count
+
+    asyncio.run(scenario())
+
+
 def test_solar_dip_resets_start_delay_for_shared_vehicle(rig):
     async def scenario():
         rig.runtime['params']['sustained_surplus_minutes'] = 3

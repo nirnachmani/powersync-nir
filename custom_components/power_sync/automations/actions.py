@@ -1720,13 +1720,63 @@ async def _ev_session_soc(hass, config_entry, vehicle_id: str, params: dict) -> 
     return int(level) if level is not None and math.isfinite(level) and 0 <= level <= 100 else None
 
 
+def _solar_surplus_target_soc(hass, config_entry, vehicle_id, params) -> int | None:
+    """Only standalone Solar on supported EVSEs inherits the enabled Smart target."""
+    mode = params.get("owner_mode") or params.get("dynamic_mode")
+    charger = params.get("charger_type")
+    if mode != "solar_surplus" or charger not in ("generic", "sigenergy"):
+        return None
+    if charger == "sigenergy" and (
+        params.get("sigenergy_charger_type") or config_entry.options.get(
+            "sigenergy_charger_type", config_entry.data.get("sigenergy_charger_type", "evac")
+        )
+    ) != "evac":
+        return None
+    executor = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {}).get("auto_schedule_executor")
+    read_target = getattr(executor, "enabled_target_soc", None)
+    return read_target(vehicle_id) if read_target is not None else None
+
+
+def _solar_target_reason_for_soc(soc: float | None, target: int) -> str | None:
+    if soc is None or not math.isfinite(soc) or not 0 <= soc <= 100:
+        return f"EV battery level unavailable for Solar Surplus ceiling {target:g}%"
+    if soc >= target:
+        return f"EV {soc:g}% reached Solar Surplus ceiling {target:g}%"
+    return None
+
+
+def _shared_solar_target_reason(hass, config_entry, profile, target) -> str | None:
+    from .shared_loadpoint import resolve_active_shared_profile, resolve_shared_profile_soc
+
+    if target is None or resolve_active_shared_profile(hass, config_entry) != profile:
+        return None  # The command/ownership fence handles absent or changed selection.
+    sample = resolve_shared_profile_soc(hass, config_entry, profile)
+    return _solar_target_reason_for_soc(sample.value if sample else None, target)
+
+
+async def _solar_surplus_target_reason(hass, config_entry, vehicle_id, params) -> str | None:
+    from .shared_loadpoint import binding_for_entry
+
+    profile = params.get("active_logical_vehicle_id") or params.get("logical_vehicle_id") or vehicle_id
+    target = _solar_surplus_target_soc(hass, config_entry, profile, params)
+    if target is None:
+        return None
+    if binding_for_entry(config_entry) is not None:
+        return _shared_solar_target_reason(hass, config_entry, profile, target)
+    soc = await _get_dynamic_ev_battery_level(hass, config_entry, vehicle_id, params)
+    return _solar_target_reason_for_soc(soc, target)
+
+
 async def _dynamic_ev_full_soc_reason(
     hass: HomeAssistant,
     config_entry: ConfigEntry,
     vehicle_id: str,
     params: Dict[str, Any],
 ) -> Optional[str]:
-    """Return a stop/block reason if the target EV is already full."""
+    """Return the stop/block reason at the applicable SoC ceiling."""
+    profile = params.get("active_logical_vehicle_id") or params.get("logical_vehicle_id") or vehicle_id
+    if _solar_surplus_target_soc(hass, config_entry, profile, params) is not None:
+        return await _solar_surplus_target_reason(hass, config_entry, vehicle_id, params)
     ev_soc = await _get_dynamic_ev_battery_level(
         hass,
         config_entry,
@@ -3538,6 +3588,10 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None):
                     and (paired is None or amps is None or amps <= (
                         _shared_opportunity_ceiling_amps(hass, config_entry, physical, params) or 0))
                     and _shared_economic_write_allowed(hass, config_entry, physical, params)
+                    and not _shared_solar_target_reason(
+                        hass, config_entry, profile,
+                        _solar_surplus_target_soc(hass, config_entry, profile, params),
+                    )
                     and ((params.get("owner_mode") or params.get("dynamic_mode")) != "smart_schedule"
                          or resolve_shared_profile_soc(hass, config_entry, profile) is not None))
     return checked
@@ -5639,6 +5693,11 @@ async def _action_start_ev_charging(
         stop_outside_window: If True, schedule charging to stop at end of time window
     """
     charger_type = params.get("charger_type", "tesla")
+    vehicle_id = params.get("vehicle_vin") or params.get("vehicle_id") or DEFAULT_VEHICLE_ID
+    reason = await _solar_surplus_target_reason(hass, config_entry, vehicle_id, params)
+    if reason:
+        _LOGGER.info("Solar Surplus start blocked for %s: %s", vehicle_id, reason)
+        return False
     _physical_vehicle_id = None
 
     if str(charger_type).strip().lower() in ("generic", "sigenergy"):
@@ -6972,8 +7031,10 @@ async def _evaluate_shared_solar_candidate(hass, config_entry, params):
         return {'eligible': False, 'reason': admission.get('reason')}
     solar_params = _refresh_solar_surplus_runtime_params(
         hass, config_entry.entry_id, {**params, 'owner_mode': 'solar_surplus'})
-    if await _dynamic_ev_full_soc_reason(hass, config_entry, params['vehicle_id'], solar_params):
-        return {'eligible': False, 'reason': 'vehicle_full'} if selection_unchanged() else None
+    soc_reason = await _dynamic_ev_full_soc_reason(hass, config_entry, params['vehicle_id'], solar_params)
+    if soc_reason:
+        reason = 'vehicle_full' if soc_reason.endswith('already full') else soc_reason
+        return {'eligible': False, 'reason': reason} if selection_unchanged() else None
     live = await _get_tesla_live_status(hass, config_entry)
     if not selection_unchanged() or not isinstance(live, dict):
         return None
@@ -12525,6 +12586,8 @@ async def _dynamic_ev_update_surplus_impl(
     if unplugged or _session_was_replaced("plug-state check"):
         return
 
+    profile = params.get("active_logical_vehicle_id") or params.get("logical_vehicle_id") or vehicle_id
+    has_solar_target = _solar_surplus_target_soc(hass, config_entry, profile, params) is not None
     full_soc_reason = await _dynamic_ev_full_soc_reason(
         hass,
         config_entry,
@@ -12534,16 +12597,20 @@ async def _dynamic_ev_update_surplus_impl(
     if _session_was_replaced("charge-limit check"):
         return
     if full_soc_reason:
+        stop_params = {"vehicle_id": vehicle_id, "stop_charging": True, "stop_reason": "already full"}
+        if has_solar_target:
+            from .ev_ownership import get_ev_ownership
+
+            _, lease = get_ev_ownership(hass, config_entry, vehicle_id)
+            if state.get("external_manual_override") or (lease and lease.get("owner") != "powersync"):
+                state["reason"] = full_soc_reason
+                return
+            stop_params = {
+                **params, **stop_params, "stop_reason": full_soc_reason,
+                "_expected_state": state, "_expected_solar_stop_lease": lease,
+            }
         _LOGGER.info("⚡ Solar surplus EV: Stopping - %s", full_soc_reason)
-        await _action_stop_ev_charging_dynamic(
-            hass,
-            config_entry,
-            {
-                "vehicle_id": vehicle_id,
-                "stop_charging": True,
-                "stop_reason": "already full",
-            },
-        )
+        await _action_stop_ev_charging_dynamic(hass, config_entry, stop_params)
         return
 
     # Get live status
@@ -18648,6 +18715,22 @@ async def _action_stop_ev_charging_dynamic_locked(
             for candidate_id in vehicle_ids_to_stop
             if vehicles.get(candidate_id) is expected_state
         ]
+    if "_expected_solar_stop_lease" in params:
+        from .ev_ownership import get_ev_ownership
+        from .shared_loadpoint import resolve_active_shared_profile
+
+        if len(vehicle_ids_to_stop) != 1:
+            return False
+        vid = vehicle_ids_to_stop[0]
+        _, lease = get_ev_ownership(hass, config_entry, vid)
+        if (lease is not params["_expected_solar_stop_lease"]
+                or vehicles[vid].get("external_manual_override")
+                or (lease and (lease.get("owner") != "powersync" or lease.get("owner_mode") != "solar_surplus"))
+                or (params.get("shared_loadpoint_binding") and (
+                    not lease or lease.get("active_profile_id") != params.get("active_logical_vehicle_id")
+                    or resolve_active_shared_profile(hass, config_entry) != lease.get("active_profile_id")
+                ))):
+            return False
 
     if params.get("_confirm_price_evac_unplug"):
         from .ev_ownership import get_ev_ownership, owner_family

@@ -6005,6 +6005,11 @@ class AutoScheduleExecutor:
             getattr(self, "_resolved_ble_prefixes", ()),
         )
 
+    def enabled_target_soc(self, vehicle_id: str) -> int | None:
+        """Read the vehicle's saved enabled target without creating settings."""
+        settings = self._settings.get(self._settings_vehicle_id(vehicle_id))
+        return settings.target_soc if settings is not None and settings.enabled else None
+
     def get_settings(self, vehicle_id: str) -> AutoScheduleSettings:
         """Get settings for a vehicle, creating defaults if needed."""
         vehicle_id = self._settings_vehicle_id(vehicle_id)
@@ -10502,6 +10507,7 @@ async def get_solar_surplus_start_configs(
 ) -> list[dict[str, Any]]:
     """Select plugged-in Solar Surplus vehicles in configured priority order."""
     configs_to_start: list[dict[str, Any]] = []
+    entry_data = hass.data.get(DOMAIN, {}).get(getattr(config_entry, "entry_id", None), {})
     for config in sorted(
         vehicle_configs,
         key=lambda candidate: candidate.get("priority", 999),
@@ -10539,6 +10545,13 @@ async def get_solar_surplus_start_configs(
                     "Solar surplus skipping %s because charging is complete",
                     config.get("display_name") or vehicle_id,
                 )
+                continue
+        if vehicle_id and entry_data.get("auto_schedule_executor") is not None:
+            from .actions import _solar_surplus_target_reason
+
+            if await _solar_surplus_target_reason(
+                hass, config_entry, vehicle_id, {**config, "owner_mode": "solar_surplus"},
+            ):
                 continue
         configs_to_start.append(config)
         if not allow_parallel:

@@ -478,6 +478,14 @@ caller and port only the missing outcome; don't copy a second planning path.
   selected EV allocation and started when both fit. No plan creation, EVAC
   control, or Android contract changed; this is mocked dispatch evidence.
 
+- Upstream `236f6c21`: standalone Solar Surplus on Generic and EVAC respects
+  that EV's enabled Smart Schedule SoC target. Both ordinary admission and
+  the shared solar opportunity reject an at-target or unavailable reading;
+  the physical write rechecks the selected EV's own reading. Active shared
+  sessions use the existing stop fence with the captured runtime and lease.
+  Smart Schedule solar windows, disabled targets, and Tesla limits are not
+  changed. No new planner or Android fields were introduced.
+
 ## Directly coupled files
 
 - `custom_components/power_sync/automations/shared_loadpoint.py`
