@@ -460,6 +460,13 @@ caller and port only the missing outcome; don't copy a second planning path.
   start floor, including fallback from a solar window. The existing consume
   floor, Solar parallel exception, source checks and stop/readback are kept.
 
+- Upstream `87249937`: ordinary shared Generic/EVAC teardown can settle its
+  own native zero-export discovery. Bind the original trial ID to the
+  durable Stop transaction; release discovery only after the same Stop's
+  fresh physical idle receipt and native-limit restoration. A dispatch ack,
+  stale observation, disappeared runtime or replacement owner is not proof.
+  Standalone teardown without a matching physical receipt stays fail-closed.
+
 - Upstream `2710a118`: the standalone Solar fallback leaves an unshared
   Generic or EVAC charger to an enabled Smart Schedule while its live
   charge decision is fresh, even between Start retries. This does not

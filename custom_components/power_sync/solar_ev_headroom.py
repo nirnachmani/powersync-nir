@@ -242,6 +242,23 @@ class SolarEVHeadroom:
             self._diagnostic('headroom_opened')
             return True
 
+    def abort_id_for_session_stop(self, vehicle_id, state) -> str | None:
+        """Bind the original trial to an independently verified physical Stop."""
+        candidate = (self.lease or {}).get("candidate")
+        abort_id = self.saved.get("ev_abort_id")
+        if (not candidate or candidate[0] != vehicle_id or candidate[1] is not state
+                or candidate[2] != candidate_token(state)
+                or not self.current() or self.saved.get("identity") != self.identity
+                or not self.saved.get("pending") or not self.saved.get("ev_abort_pending")
+                or self.saved.get("vehicle_id") != vehicle_id
+                or tuple(self.saved.get("owner_token") or ()) != candidate[2]
+                or not isinstance(abort_id, str) or not abort_id):
+            return None
+        # Revoke further discovery now; the existing close path still restores
+        # the native limit and waits for the matching physical Stop receipt.
+        self.phase = "closing"
+        return abort_id
+
     async def command_started(self, candidate, target_power_kw=None):
         """Persist trial cleanup before the existing EV executor may submit."""
         async with self.lock:

@@ -151,7 +151,8 @@ def test_solar_continuation_gap_never_dispatches_positive_and_expires(rig, monke
 
 @pytest.mark.parametrize('restart', [False, True])
 @pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
-def test_headroom_shared_stop_records_receipt_and_releases_after_observation(rig, monkeypatch, backend, restart):
+@pytest.mark.parametrize('teardown', [False, True])
+def test_headroom_shared_stop_records_receipt_and_releases_after_observation(rig, monkeypatch, backend, restart, teardown):
     from power_sync.solar_ev_headroom import SolarEVHeadroom, candidate_token
     physical = 'generic_ev' if backend == 'generic' else 'sigenergy_charger'
     if backend == 'sigenergy':
@@ -199,8 +200,14 @@ def test_headroom_shared_stop_records_receipt_and_releases_after_observation(rig
             .get('ev_abort_verified') == saved.get('ev_abort_id'))
         status = {'battery_soc':100, 'solar_power':1000, 'grid_power':0,
                   'battery_power':0, 'native_zero_export':True, 'site_observed_at':clock}
+        rig.hass.data['power_sync'][rig.entry.entry_id]['solar_ev_headroom'] = runtime
         assert await runtime.request(candidate, status)
         assert await runtime.command_started(candidate)
+        if teardown:
+            assert await actions._action_stop_ev_charging_dynamic(rig.hass, rig.entry, {
+                'vehicle_id': physical, 'stop_charging': True, '_expected_state': state,
+                'active_logical_vehicle_id': 'shared_ev_profile_a', 'owner_mode': 'solar_surplus',
+            }) is False  # Request alone cannot retire the original owner's trial.
         await runtime.close()
         assert runtime.saved['pending']
         pending = state['pending_stop']
@@ -235,7 +242,7 @@ def test_headroom_shared_stop_records_receipt_and_releases_after_observation(rig
         if backend == 'sigenergy':
             controller._read_input_registers.return_value = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         await actions.async_reconcile_pending_shared_stops(rig.hass, rig.entry)
-        if restart:
+        if restart or teardown:
             assert physical not in actions._dynamic_ev_state.get(rig.entry.entry_id, {})
         else:
             assert not state.get('pending_stop')

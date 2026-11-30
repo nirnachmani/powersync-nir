@@ -188,9 +188,7 @@ def test_native_closure_requires_fresh_register_readback(sample_age, aware, limi
     tree = ast.parse(source)
     callback = next(node for node in ast.walk(tree)
                     if isinstance(node, ast.AsyncFunctionDef) and node.name == "_headroom_reconcile")
-    live_spec = importlib.util.spec_from_file_location("headroom_live_status", PATH.parent / "automations/live_status.py")
-    live = importlib.util.module_from_spec(live_spec)
-    live_spec.loader.exec_module(live)
+    live = importlib.import_module("test_live_status")._live_status
     observed_at = site.utcnow() - timedelta(seconds=sample_age)
     if not aware:
         observed_at = observed_at.replace(tzinfo=None)
@@ -271,6 +269,25 @@ def test_failed_closure_survives_restart_without_resuming_permission():
         assert site.saved["pending"] is False
 
     asyncio.run(scenario())
+
+
+def test_trial_abort_id_is_never_transferred_to_a_replacement_session():
+    async def run():
+        site = Site()
+        assert await site.runtime.request(site.candidate, site.status())
+        assert await site.runtime.command_started(site.candidate)
+        assert site.runtime.abort_id_for_session_stop('EV-B', site.state) is None
+        assert site.runtime.abort_id_for_session_stop('EV-A', dict(site.state)) is None
+        site.state['params']['owner_mode'] = 'scheduled'
+        assert site.runtime.abort_id_for_session_stop('EV-A', site.state) is None
+        site.state['params'].pop('owner_mode')
+        assert site.runtime.permits()
+        assert site.saved is not None
+        assert site.runtime.abort_id_for_session_stop('EV-A', site.state) == site.saved['ev_abort_id']
+        assert not site.runtime.permits()
+        assert site.saved['pending'] and site.saved['ev_abort_pending']
+
+    asyncio.run(run())
 
 
 def test_matching_receipt_retires_pending_abort_after_restart_without_stop():

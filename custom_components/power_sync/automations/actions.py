@@ -19059,8 +19059,14 @@ async def _action_stop_ev_charging_dynamic_locked(
                   "first_attempt_at": now, "last_attempt_at": now, "attempt_count": 1,
                   "last_status": "pending", "parameters": durable_params, "alerted": False,
                   "binding_snapshot": _shared_stop_binding_snapshot(config_entry), "dispatch_at": None}
-        if params.get("_headroom_abort_id"):
-            record["headroom_abort_id"] = params["_headroom_abort_id"]
+        abort_id = params.get("_headroom_abort_id")
+        if not abort_id and lease.get("owner") == "powersync":
+            headroom = hass.data.get(DOMAIN, {}).get(entry_id, {}).get("solar_ev_headroom")
+            bind_abort = getattr(headroom, "abort_id_for_session_stop", None)
+            if callable(bind_abort):
+                abort_id = bind_abort(vid, state)
+        if abort_id:
+            record["headroom_abort_id"] = abort_id
         pending["generation"] = record["generation"]
         if lease.get("owner") == "external":
             direct_request = _direct_shared_stop_owner.get()
