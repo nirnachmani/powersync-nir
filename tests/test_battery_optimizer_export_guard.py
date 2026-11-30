@@ -5868,3 +5868,56 @@ def test_home_import_hold_requires_planned_higher_value_discharge(
     )
     expected = "idle" if later_discharge and later_price > 0.1285 else "self_consumption"
     assert schedule.actions[0].action == expected
+
+
+@pytest.mark.parametrize("joint,cap,known_zero,allow_charge", [
+    (False, 30, False, True), (True, 30, True, True),
+    (True, 1, True, True), (True, 30, True, False),
+])
+def test_below_reserve_recovery_uses_only_backed_import_credit(
+    battery_optimizer_module, joint, cap, known_zero, allow_charge,
+):
+    module = battery_optimizer_module
+    if not module.HIGHS_AVAILABLE:
+        pytest.skip("Requires HiGHS")
+    optimizer = module.BatteryOptimizer(
+        capacity_wh=18_000, max_charge_w=5_000, max_discharge_w=5_000,
+        backup_reserve=0.53, interval_minutes=5, horizon_hours=24,
+    )
+    n = 288
+    free_window = range(12, 48)
+    export_window = range(84, 120)
+    import_prices = [0.165 if t >= 144 else 0.463 if t in range(60, 120) else 0.385 for t in range(n)]
+    imports = [import_prices[t] if t in free_window else 0.0 for t in range(n)]
+    exports = [t in export_window for t in range(n)]
+    # A second day's outstanding quota must not authorize use on this day.
+    optimizer.set_quota_bonus_groups(
+        import_group_ids=["today" if t < 200 else "tomorrow" for t in range(n)],
+        import_caps_by_group={"today": cap, "tomorrow": 100},
+        export_group_ids=None, export_caps_by_group=None,
+    )
+    ev = module.EVChargePlan(
+        vehicle_id="shared_ev_profile_a", max_power_kw=tuple(1.0 if t in free_window else 0.0 for t in range(n)),
+        energy_needed_kwh=1.0, charge_efficiency=1.0, allow_grid=tuple(t in free_window for t in range(n)),
+        allow_solar=(False,) * n, allow_battery=(False,) * n, min_power_kw=0.5,
+    ) if joint else None
+    result = optimizer.optimize(
+        import_prices=import_prices, export_prices=[0.05] * n,
+        solar_forecast=[0.0] * n, load_forecast=[0.3] * n, current_soc=0.35,
+        acquisition_cost_kwh=0.0, acquisition_cost_known_zero=known_zero,
+        allow_battery_export=[allowed or t in free_window for t, allowed in enumerate(exports)],
+        block_battery_charge=exports,
+        grid_charge_allowed=[allow_charge or t not in free_window for t in range(n)],
+        export_bonus_prices=[0.10 if allowed else 0.0 for allowed in exports],
+        export_bonus_cap_kwh=10.0, import_bonus_prices=imports, import_bonus_cap_kwh=cap + 100,
+        ev_plan=ev,
+    )
+    assert result.feasible
+    exported_kwh = sum(result.grid_export_w[t] for t in export_window) * optimizer.dt_hours / 1000
+    if cap == 1 or not allow_charge:
+        assert exported_kwh == pytest.approx(0.0, abs=1e-6)
+    else:
+        assert exported_kwh > 1.0
+        assert min(action.soc for action in result.schedule.actions if action.action == "export") >= 0.53 - 1e-4
+    if joint:
+        assert sum(result.ev_charge_by_vehicle_w["shared_ev_profile_a"]) * optimizer.dt_hours / 1000 == pytest.approx(1.0)

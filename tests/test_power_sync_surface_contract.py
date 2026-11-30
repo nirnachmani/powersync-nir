@@ -327,6 +327,20 @@ def _custom_tariff_cost_diff_is_allowlisted(actual: str) -> bool:
     return hashlib.sha256(diff.encode("utf-8")).hexdigest() == _CUSTOM_TARIFF_COST_DELTA
 
 
+# Upstream 2489da3e: count only tariff-day credit in the below-reserve screen.
+_RESERVE_CREDIT_BASE = "8011af946aede43211ab47a8fc84cbbc2b7e6092"
+_RESERVE_CREDIT_DELTA = "ef0525877b1ba57dda5502d07685f0cd81bf3a667f1f7c3a124e844b06267fcf"
+
+
+def _reserve_credit_diff_is_allowlisted(actual: str) -> bool:
+    previous = _git_show(_RESERVE_CREDIT_BASE, BATTERY_OPTIMIZER)
+    diff = "\n".join(difflib.unified_diff(
+        previous.splitlines(), actual.splitlines(), fromfile="pre_reserve_credit",
+        tofile="reserve_credit", lineterm="",
+    ))
+    return hashlib.sha256(diff.encode("utf-8")).hexdigest() == _RESERVE_CREDIT_DELTA
+
+
 # Upstream a89ee59e: only the public adapter verification and shared ownership
 # fence, not the unsupported Sungrow endpoints or charge-limit operations.
 _SOLAR_HOLD_RECOVERY_BASE = "91b055576aafee75d738cab3243a28281ce7921d"
@@ -1362,7 +1376,8 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
             assert _economic_mode_revision_diff_is_allowlisted(
                 _git_show(_OPTIONAL_REPLAN_RECOVERY_BASE, BATTERY_OPTIMIZER), BATTERY_OPTIMIZER,
             )
-            assert _deadline_without_no_idle_diff_is_allowlisted(actual)
+            assert _deadline_without_no_idle_diff_is_allowlisted(_git_show(_RESERVE_CREDIT_BASE, BATTERY_OPTIMIZER))
+            assert _reserve_credit_diff_is_allowlisted(actual)
         elif relative_path == OPTIMIZATION / "battery_efficiency.py":
             assert _git_show(_REVIEWED_CYCLE_BASE, relative_path) == expected
             assert _reviewed_cycle_diff_is_allowlisted(_git_show(_REVIEWED_MAINTENANCE_BASE, relative_path), relative_path)
@@ -1576,7 +1591,7 @@ def test_optional_replan_recovery_rejects_unreviewed_executability_changes():
     ):
         source = (ROOT / path).read_text(encoding="utf-8")
         if path == BATTERY_OPTIMIZER:
-            continuity = _deadline_without_no_idle_diff_is_allowlisted
+            continuity = _reserve_credit_diff_is_allowlisted
         else:
             continuity = _custom_tariff_cost_diff_is_allowlisted
         assert continuity(source)
@@ -1585,11 +1600,22 @@ def test_optional_replan_recovery_rejects_unreviewed_executability_changes():
 
 
 def test_deadline_without_no_idle_rejects_unreviewed_retry_mutation():
-    source = (ROOT / BATTERY_OPTIMIZER).read_text(encoding="utf-8")
+    source = _git_show(_RESERVE_CREDIT_BASE, BATTERY_OPTIMIZER)
     assert _deadline_without_no_idle_diff_is_allowlisted(source)
     old = 'and result.lp_stats.get("status") == int(highspy.HighsModelStatus.kInfeasible)'
     assert source.count(old) == 1
     assert not _deadline_without_no_idle_diff_is_allowlisted(source.replace(old, "and True", 1))
+
+
+def test_reserve_credit_allowlist_rejects_unreviewed_quota_and_export_mutations():
+    source = (ROOT / BATTERY_OPTIMIZER).read_text(encoding="utf-8")
+    assert _reserve_credit_diff_is_allowlisted(source)
+    for old, new in (
+        ("charge_kw += credited_charge_kw[idx]", "charge_kw = self.max_charge_kw"),
+        ("and reachable_soc >= slot_export_floor - 1e-6", "and True"),
+    ):
+        assert source.count(old) == 1
+        assert not _reserve_credit_diff_is_allowlisted(source.replace(old, new, 1))
 
 
 def test_custom_tariff_cost_allowlist_rejects_first_rate_mutation():

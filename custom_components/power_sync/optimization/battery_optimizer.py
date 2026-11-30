@@ -3284,6 +3284,8 @@ class BatteryOptimizer:
                 acquisition_cost_kwh,
                 export_bonus_prices or [0.0] * n,
                 priority_export_slots,
+                import_bonus_prices,
+                import_bonus_cap_kwh,
             )
 
         try:
@@ -3524,6 +3526,8 @@ class BatteryOptimizer:
         acquisition_cost_kwh: float,
         export_bonus_prices: list[float],
         priority_export_slots: list[bool],
+        import_bonus_prices: list[float],
+        import_bonus_cap_kwh: float | None,
     ) -> list[bool]:
         """Allow export slots only after charge headroom can recover SOC."""
         if soc_0 >= export_floor:
@@ -3538,6 +3542,46 @@ class BatteryOptimizer:
             acquisition_cost_kwh,
             grid_charge_allowed,
         )
+        # Budget only the credited part of plausible battery charge headroom, after
+        # forecast house import, using the same chronological tariff-day caps
+        # as replay. This is a reachability screen, not an allocation: the
+        # joint LP still settles credit, EV draw and reserve on the final plan.
+        credited_charge_kw = [0.0] * len(import_prices)
+        if allow_grid_charge and any(price > 0 for price in import_bonus_prices):
+            home_import_kw = [max(0.0, house - pv) for house, pv in zip(load, solar)]
+            potential_import_kw = list(home_import_kw)
+            for idx, (house, pv) in enumerate(zip(load, solar)):
+                if (
+                    grid_charge_allowed[idx] and not block_battery_charge[idx]
+                    and not priority_export_slots[idx]
+                ):
+                    potential_import_kw[idx] += (
+                        self._charge_limit_kw(house, pv, True) - self._charge_limit_kw(house, pv, False)
+                    )
+            credited_import_kw = self._allocate_capped_bonus(
+                potential_import_kw, import_bonus_prices, import_bonus_cap_kwh,
+                self._quota_import_group_ids, self._quota_import_caps_by_group,
+            )
+            credited_charge_kw = [
+                max(0.0, credited - house) for credited, house in zip(credited_import_kw, home_import_kw)
+            ]
+
+        prior_credit_cost = [float("inf")] * len(import_prices)
+        best_credit_cost = float("inf")
+        for idx, credit_kw in enumerate(credited_charge_kw):
+            prior_credit_cost[idx] = best_credit_cost
+            if credit_kw > 1e-9:
+                best_credit_cost = min(best_credit_cost, import_prices[idx] - import_bonus_prices[idx])
+
+        def profitable(idx: int, price: float) -> bool:
+            # A slot with quota-backed recovery headroom is for refilling,
+            # not non-priority export at the ordinary rate.
+            if credited_charge_kw[idx] > 1e-9:
+                return False
+            return self._is_export_profitable(
+                price, import_prices[idx], acquisition_cost_kwh, effective_acquisition_costs[idx],
+            ) or (price > 0.001 and price * round_trip_eff >= prior_credit_cost[idx] - 1e-9)
+
         future_recovery_prices = [0.0] * len(allow_battery_export)
         best_future_export = 0.0
         for idx in range(len(allow_battery_export) - 1, -1, -1):
@@ -3550,12 +3594,7 @@ class BatteryOptimizer:
             export_profitable = (
                 bool(allow_battery_export[idx])
                 and idx < len(import_prices)
-                and self._is_export_profitable(
-                    effective_export_price,
-                    import_prices[idx],
-                    acquisition_cost_kwh,
-                    effective_acquisition_costs[idx],
-                )
+                and profitable(idx, effective_export_price)
             )
             priority_export = (
                 bool(allow_battery_export[idx])
@@ -3579,12 +3618,7 @@ class BatteryOptimizer:
             export_profitable = (
                 bool(allowed)
                 and idx < len(import_prices)
-                and self._is_export_profitable(
-                    effective_export_price,
-                    import_prices[idx],
-                    acquisition_cost_kwh,
-                    effective_acquisition_costs[idx],
-                )
+                and profitable(idx, effective_export_price)
             )
             priority_export = (
                 bool(allowed)
@@ -3641,6 +3675,12 @@ class BatteryOptimizer:
                     and import_price <= future_export_value * round_trip_eff + 1e-9
                 ):
                     charge_kw = self._charge_limit_kw(load[idx], solar[idx], True)
+                elif (
+                    import_price is not None and future_export_value > 0.001
+                    and credited_charge_kw[idx] > 1e-9
+                    and import_price - import_bonus_prices[idx] <= future_export_value * round_trip_eff + 1e-9
+                ):
+                    charge_kw += credited_charge_kw[idx]
             if charge_kw <= 0:
                 continue
             reachable_soc = min(
