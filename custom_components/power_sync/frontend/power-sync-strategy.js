@@ -5228,6 +5228,7 @@ class PowerSyncEVPanel extends HTMLElement {
     this._policy = 'solar_only';
     this._modesExpanded = true;
     this._settingDrafts = new Map();
+    this._loadGeneration = 0;
   }
 
   setConfig(config) {
@@ -5305,7 +5306,7 @@ class PowerSyncEVPanel extends HTMLElement {
   _maybeLoadData(force) {
     if (!this._hass || typeof this._hass.callApi !== 'function') return;
     const now = Date.now();
-    if (this._loading) return;
+    if (this._loading || this._savingKey) return;
     if (!force && this._data && now - this._lastRequestStartedAt < EV_PANEL_FETCH_INTERVAL_MS) return;
     if (!force && this._restoreCachedData()) {
       this._scheduleRender();
@@ -5323,28 +5324,32 @@ class PowerSyncEVPanel extends HTMLElement {
   }
 
   _adoptLoadPromise(cacheKey, promise) {
+    const generation = ++this._loadGeneration;
     this._loading = true;
     promise
       .then((data) => {
-        if (cacheKey !== this._cacheKey()) return;
+        if (cacheKey !== this._cacheKey() || generation !== this._loadGeneration) return;
         const cached = EV_PANEL_CACHE.get(cacheKey);
-        this._data = data;
+        if (!cached || (cached.promise && cached.promise !== promise)) return;
+        this._data = cached.data && !cached.promise ? cached.data : data;
         this._error = null;
         this._lastFetch = cached?.fetchedAt || Date.now();
         this._lastRequestStartedAt = cached?.startedAt ?? this._lastFetch;
         this._syncSelectedLoadpoint();
       })
       .catch((err) => {
-        if (cacheKey !== this._cacheKey()) return;
+        if (cacheKey !== this._cacheKey() || generation !== this._loadGeneration) return;
         this._error = err?.message || 'EV API unavailable';
       })
       .finally(() => {
+        if (generation !== this._loadGeneration) return;
         this._loading = false;
         this._scheduleRender();
       });
   }
 
   async _loadData(cacheKey = this._cacheKey()) {
+    const generation = ++this._loadGeneration;
     this._loading = true;
     // The timer and request cadence both start before the API round trip.
     // Completion time remains available for the displayed update timestamp.
@@ -5354,6 +5359,7 @@ class PowerSyncEVPanel extends HTMLElement {
     EV_PANEL_CACHE.set(cacheKey, { ...(previous || {}), promise: request });
     try {
       const data = await request;
+      if (generation !== this._loadGeneration || cacheKey !== this._cacheKey() || EV_PANEL_CACHE.get(cacheKey)?.promise !== request) return;
       this._data = data;
       this._error = null;
       this._lastFetch = Date.now();
@@ -5365,6 +5371,7 @@ class PowerSyncEVPanel extends HTMLElement {
         startedAt,
       });
     } catch (err) {
+      if (generation !== this._loadGeneration) return;
       this._error = err?.message || 'EV API unavailable';
       const cached = EV_PANEL_CACHE.get(cacheKey);
       if (cached?.promise === request) {
@@ -5375,8 +5382,10 @@ class PowerSyncEVPanel extends HTMLElement {
         }
       }
     } finally {
-      this._loading = false;
-      this._scheduleRender();
+      if (generation === this._loadGeneration) {
+        this._loading = false;
+        this._scheduleRender();
+      }
     }
   }
 
@@ -5386,13 +5395,14 @@ class PowerSyncEVPanel extends HTMLElement {
       throw new Error(status.error || 'EV status API unavailable');
     }
 
-    const [solar, price, scheduled, autoStatus, vehicleConfig, vehicles] = await Promise.allSettled([
+    const [solar, price, scheduled, autoStatus, vehicleConfig, vehicles, autoSettings] = await Promise.allSettled([
       this._hass.callApi('GET', EV_PANEL_PATHS.solar),
       this._hass.callApi('GET', EV_PANEL_PATHS.price),
       this._hass.callApi('GET', EV_PANEL_PATHS.scheduled),
       this._hass.callApi('GET', EV_PANEL_PATHS.autoStatus),
       this._hass.callApi('GET', EV_PANEL_PATHS.vehicleConfig),
       this._hass.callApi('GET', EV_PANEL_PATHS.vehicles),
+      this._hass.callApi('GET', EV_PANEL_PATHS.autoSettings),
     ]);
 
     const modeErrors = [];
@@ -5423,6 +5433,7 @@ class PowerSyncEVPanel extends HTMLElement {
       priceSettings: unwrap(price, 'settings', {}),
       scheduledSettings: unwrap(scheduled, 'settings', {}),
       autoStatus: autoScheduleStatus,
+      autoSettings: unwrap(autoSettings, 'settings', null),
       vehicleConfigs: unwrap(vehicleConfig, 'configs', []),
       vehicles: unwrap(vehicles, 'vehicles', []),
       modeErrors,
@@ -6078,6 +6089,7 @@ class PowerSyncEVPanel extends HTMLElement {
         ${!hasApi ? this._noticeHtml('error', 'Home Assistant API access is unavailable for this dashboard card.') : ''}
         ${this._error ? this._noticeHtml('error', this._error) : ''}
         ${this._notice ? this._noticeHtml(this._notice.type, this._notice.message) : ''}
+        ${this._notice?.conflicts?.length ? '<button class="command" data-discard-conflict>Discard conflicting edits and refresh</button>' : ''}
         ${this._data?.modeErrors?.length ? this._noticeHtml('warn', this._data.modeErrors.join(' | ')) : ''}
         ${this._loading && !this._data ? this._noticeHtml('', 'Loading EV status...') : ''}
         ${loadpoints.length === 0 && this._data ? this._noticeHtml('warn', 'No EV loadpoints detected. Configure EV charging in PowerSync options or the mobile app.') : ''}
@@ -6312,8 +6324,8 @@ class PowerSyncEVPanel extends HTMLElement {
           this._data.solarConfig,
           [
             { key: 'enabled', label: 'Enabled', type: 'checkbox' },
-            { key: 'household_buffer_kw', label: 'Buffer kW', type: 'number', step: '0.1' },
-            { key: 'max_export_price_cents', label: 'Max Export c/kWh', type: 'number', step: '0.1' },
+            { key: 'household_buffer_kw', label: 'Buffer kW', type: 'number', step: 'any' },
+            { key: 'max_export_price_cents', label: 'Max Export c/kWh', type: 'number', step: 'any' },
             { key: 'home_battery_minimum', label: 'Home SOC %', type: 'number', step: '1' },
             { key: 'sustained_surplus_minutes', label: 'Start Delay', type: 'number', step: '1' },
             { key: 'stop_delay_minutes', label: 'Stop Delay', type: 'number', step: '1' },
@@ -6327,8 +6339,8 @@ class PowerSyncEVPanel extends HTMLElement {
           [
             { key: 'enabled', label: 'Enabled', type: 'checkbox' },
             { key: 'recovery_soc', label: 'Recovery SOC %', type: 'number', step: '1' },
-            { key: 'recovery_price_cents', label: 'Recovery c/kWh', type: 'number', step: '0.1' },
-            { key: 'opportunity_price_cents', label: 'Opportunity c/kWh', type: 'number', step: '0.1' },
+            { key: 'recovery_price_cents', label: 'Recovery c/kWh', type: 'number', step: 'any' },
+            { key: 'opportunity_price_cents', label: 'Opportunity c/kWh', type: 'number', step: 'any' },
           ],
           'Upcoming eligible windows appear in the 24-hour optimiser plan. They are projections only; the live controller rechecks price, SOC, location, plug state, ownership, and safety before charging.',
         )}
@@ -6341,7 +6353,7 @@ class PowerSyncEVPanel extends HTMLElement {
             { key: 'enabled', label: 'Enabled', type: 'checkbox' },
             { key: 'start_time', label: 'Start', type: 'time' },
             { key: 'end_time', label: 'End', type: 'time' },
-            { key: 'max_price_cents', label: 'Max c/kWh', type: 'number', step: '0.1' },
+            { key: 'max_price_cents', label: 'Max c/kWh', type: 'number', step: 'any' },
           ],
         )}
         ${this._evValueSettings()}
@@ -6405,7 +6417,7 @@ class PowerSyncEVPanel extends HTMLElement {
   }
 
   _visibleSmartScheduleEntries() {
-    const settings = this._data?.autoStatus?.settings || {};
+    const settings = this._data?.autoSettings ?? this._data?.autoStatus?.settings ?? {};
     const backends = this._data?.status?.enabled_charger_backends;
     const boundId = this._data?.status?.shared_loadpoint_id;
     return Object.entries(settings).filter(([vehicleId, vehicle]) => {
@@ -6529,7 +6541,7 @@ class PowerSyncEVPanel extends HTMLElement {
             </div>
             <div class="capacity-editor">
               <label>Capacity override (kWh)
-                <input type="number" min="1" max="250" step="0.1" inputmode="decimal" data-capacity-input="${this._escAttr(vehicleId)}" value="${this._escAttr(manualCapacity)}" placeholder="Automatic">
+                <input type="number" min="1" max="250" step="any" inputmode="decimal" data-capacity-input="${this._escAttr(vehicleId)}" value="${this._escAttr(manualCapacity)}" placeholder="Automatic">
               </label>
               <button class="command" data-capacity-save="${this._escAttr(vehicleId)}" ${this._savingKey ? 'disabled' : ''}>Save</button>
               <button class="command" data-capacity-clear="${this._escAttr(vehicleId)}" ${this._savingKey || manualCapacity === '' ? 'disabled' : ''}>Clear</button>
@@ -6628,6 +6640,12 @@ class PowerSyncEVPanel extends HTMLElement {
   }
 
   _attachEvents() {
+    this.shadowRoot.querySelector('[data-discard-conflict]')?.addEventListener('click', () => {
+      for (const [key, draft] of this._notice?.conflicts || []) {
+        if (this._settingDrafts.get(key) === draft) this._settingDrafts.delete(key);
+      }
+      this._refresh();
+    });
     this.shadowRoot.querySelectorAll('[data-ev-value-profile]').forEach(row => {
       const vehicleId = row.dataset.evValueProfile;
       row.addEventListener('input', () => {
@@ -6669,29 +6687,38 @@ class PowerSyncEVPanel extends HTMLElement {
       button.addEventListener('click', () => this._saveMode(button.dataset.saveMode));
     });
     this.shadowRoot.querySelectorAll('[data-smart-toggle]').forEach((button) => {
-      button.addEventListener('click', () => this._toggleSmartSchedule(button.dataset.smartToggle, button.dataset.enabled === 'true'));
+      const opened = this._smartSettings(button.dataset.smartToggle);
+      button.addEventListener('click', () => this._toggleSmartSchedule(button.dataset.smartToggle, button.dataset.enabled === 'true', opened));
     });
     this.shadowRoot.querySelectorAll('[data-target-save]').forEach((button) => {
+      const vehicleId = button.dataset.targetSave;
+      const opened = this._smartSettings(vehicleId);
       button.addEventListener('click', () => {
-        const vehicleId = button.dataset.targetSave;
-        const raw = this.shadowRoot.querySelector(`[data-target-input="${CSS.escape(vehicleId)}"]`)?.value;
-        const target = Number(raw);
-        if (!raw || !Number.isInteger(target) || target < 1 || target > 100) return;
-        this._runCommand(`target:${vehicleId}`, EV_PANEL_PATHS.autoSettings,
-          { vehicle_id: vehicleId, target_soc: target }, 'Charge target updated');
+        const input = this.shadowRoot.querySelector(`[data-target-input="${CSS.escape(vehicleId)}"]`);
+        const draft = this._settingDrafts.get(input?._evFieldKey);
+        const target = Number(input?.value || NaN);
+        if (draft?.invalid || !this._validSmartValue('target_soc', target)) {
+          return this._settingError('Charge target must be a whole percentage between 1 and 100.');
+        }
+        this._writeSmartSettings(vehicleId, draft?.opened ?? opened, { target_soc: target },
+          { message: 'Charge target updated', drafts: draft ? [[input._evFieldKey, draft]] : [] });
       });
     });
     this.shadowRoot.querySelectorAll('[data-capacity-save]').forEach((button) => {
-      button.addEventListener('click', () => this._saveVehicleCapacity(button.dataset.capacitySave, false));
+      const opened = this._data?.vehicleConfigs?.find(row => row.vehicle_id === button.dataset.capacitySave);
+      button.addEventListener('click', () => this._saveVehicleCapacity(button.dataset.capacitySave, false, opened));
     });
     this.shadowRoot.querySelectorAll('[data-capacity-clear]').forEach((button) => {
-      button.addEventListener('click', () => this._saveVehicleCapacity(button.dataset.capacityClear, true));
+      const opened = this._data?.vehicleConfigs?.find(row => row.vehicle_id === button.dataset.capacityClear);
+      button.addEventListener('click', () => this._saveVehicleCapacity(button.dataset.capacityClear, true, opened));
     });
     this.shadowRoot.querySelectorAll('[data-departure-save]').forEach((button) => {
-      button.addEventListener('click', () => this._saveDepartureTimes(button.dataset.departureSave, false));
+      const opened = this._smartSettings(button.dataset.departureSave);
+      button.addEventListener('click', () => this._saveDepartureTimes(button.dataset.departureSave, false, opened));
     });
     this.shadowRoot.querySelectorAll('[data-departure-clear]').forEach((button) => {
-      button.addEventListener('click', () => this._saveDepartureTimes(button.dataset.departureClear, true));
+      const opened = this._smartSettings(button.dataset.departureClear);
+      button.addEventListener('click', () => this._saveDepartureTimes(button.dataset.departureClear, true, opened));
     });
   }
 
@@ -6757,74 +6784,211 @@ class PowerSyncEVPanel extends HTMLElement {
   }
 
   async _saveMode(kind) {
-    const paths = {
-      solar: EV_PANEL_PATHS.solar,
-      price: EV_PANEL_PATHS.price,
-      scheduled: EV_PANEL_PATHS.scheduled,
-    };
-    const path = paths[kind];
-    if (!path) return;
-    const payload = this._collectModePayload(kind);
-    await this._runCommand(`mode:${kind}`, path, payload, 'Settings saved');
-  }
-
-  async _toggleSmartSchedule(vehicleId, enabled) {
-    await this._runCommand(
-      `smart:${vehicleId}`,
-      EV_PANEL_PATHS.autoToggle,
-      { vehicle_id: vehicleId, enabled },
-      'Smart schedule updated',
-    );
-  }
-
-  async _saveVehicleCapacity(vehicleId, clear) {
-    const input = this.shadowRoot.querySelector(`[data-capacity-input="${CSS.escape(vehicleId)}"]`);
-    const value = clear ? null : Number(input?.value);
-    if (!clear && (!Number.isFinite(value) || value < 1 || value > 250)) {
-      this._notice = { type: 'error', message: 'Capacity must be between 1 and 250 kWh' };
-      this._scheduleRender();
-      return;
-    }
-    await this._runCommand(
-      `capacity:${vehicleId}`,
-      EV_PANEL_PATHS.vehicleConfig,
-      { vehicle_id: vehicleId, battery_capacity_kwh: value },
-      clear ? 'Capacity override cleared' : 'Capacity updated',
-    );
-  }
-
-  async _saveDepartureTimes(vehicleId, clear) {
-    const departureTimes = {};
-    if (!clear) {
-      this.shadowRoot.querySelectorAll(`[data-departure-time="${CSS.escape(vehicleId)}"]`).forEach((input) => {
-        if (input.value) {
-          departureTimes[input.dataset.departureDay] = input.value;
+    const path = { solar: EV_PANEL_PATHS.solar, price: EV_PANEL_PATHS.price, scheduled: EV_PANEL_PATHS.scheduled }[kind];
+    const drafts = [...this._settingDrafts].filter(([, draft]) => draft.scope === kind);
+    if (!path || !drafts.length) return false;
+    const member = kind === 'solar' ? 'config' : 'settings';
+    return this._settingsWrite(`mode:${kind}`, 'Settings saved', async request => {
+      const patch = {};
+      for (const input of this.shadowRoot.querySelectorAll(`[data-setting^="${kind}:"]`)) {
+        const draft = this._settingDrafts.get(input._evFieldKey);
+        if (!draft) continue;
+        let value = draft.value;
+        if (input.type === 'number') {
+          value = Number(value);
+          if (draft.invalid || !String(draft.value).trim() || !Number.isFinite(value) ||
+              (input.step === '1' && !Number.isInteger(value)) || (input.min && value < Number(input.min)) ||
+              (input.max && value > Number(input.max))) throw new Error('Enter a valid number for ' + draft.field.replaceAll('_', ' ') + '.');
+        } else if (input.type === 'time' && !this._validLocalTime(value)) {
+          throw new Error('Enter a valid local time.');
         }
-      });
-    }
-    await this._runCommand(
-      `departure:${vehicleId}`,
-      EV_PANEL_PATHS.autoSettings,
-      { vehicle_id: vehicleId, departure_times: departureTimes },
-      clear ? 'Departure times cleared' : 'Departure times updated',
-    );
+        patch[draft.field] = value;
+      }
+      const latest = (await request('GET', path))[member];
+      for (const [, draft] of drafts) {
+        if (!Object.hasOwn(latest || {}, draft.field) || !Object.hasOwn(draft.opened || {}, draft.field) || !Object.hasOwn(patch, draft.field)) {
+          throw new Error('These settings are unavailable. Refresh before editing.');
+        }
+        this._checkSetting(draft.opened[draft.field], latest[draft.field], patch[draft.field], draft.field);
+      }
+      this._requirePatch((await request('POST', path, patch))[member], patch);
+      const confirmed = (await request('GET', path))[member];
+      this._requirePatch(confirmed, patch);
+      return confirmed;
+    }, drafts);
   }
 
-  _collectModePayload(kind) {
-    const payload = {};
-    this.shadowRoot.querySelectorAll(`[data-setting^="${kind}:"]`).forEach((input) => {
-      const key = input.dataset.setting.split(':')[1];
-      if (!key) return;
-      if (input.type === 'checkbox') {
-        payload[key] = input.checked;
-      } else if (input.type === 'number') {
-        const value = Number(input.value);
-        if (Number.isFinite(value)) payload[key] = value;
-      } else {
-        payload[key] = input.value;
+  async _toggleSmartSchedule(vehicleId, enabled, opened = this._smartSettings(vehicleId)) {
+    return this._writeSmartSettings(vehicleId, opened, { enabled }, { toggle: true, message: 'Smart Schedule updated' });
+  }
+
+  async _saveVehicleCapacity(vehicleId, clear, openedAtRender) {
+    const input = this.shadowRoot.querySelector(`[data-capacity-input="${CSS.escape(vehicleId)}"]`);
+    const draft = this._settingDrafts.get(input?._evFieldKey);
+    const value = clear ? null : Number(input?.value || NaN);
+    if (!clear && (draft?.invalid || !Number.isFinite(value) || value < 1 || value > 250)) {
+      return this._settingError('Capacity must be between 1 and 250 kWh.');
+    }
+    const local = row => row?.battery_capacity_kwh ?? row?.charger_fallback_battery_capacity_kwh ?? null;
+    const opened = draft?.opened ?? openedAtRender;
+    const path = EV_PANEL_PATHS.vehicleConfig;
+    return this._settingsWrite(`capacity:${vehicleId}`, clear ? 'Capacity override cleared' : 'Capacity updated', async request => {
+      const read = async () => (await request('GET', path)).configs?.find(row => row.vehicle_id === vehicleId);
+      const latest = await read();
+      if (!latest) {
+        if (opened || clear) throw new Error('The vehicle capacity is unavailable.');
+        const known = (await request('GET', EV_PANEL_PATHS.autoSettings)).settings?.[vehicleId]?.vehicle_id === vehicleId;
+        const listed = known ? [] : (await request('GET', EV_PANEL_PATHS.vehicles)).vehicles || [];
+        if (!known && !listed.some(row => row.vehicle_id === vehicleId || row.id === vehicleId)) {
+          throw new Error('The vehicle is no longer available.');
+        }
       }
-    });
-    return payload;
+      this._checkSetting(local(opened), local(latest), value, 'battery_capacity_kwh');
+      const ack = (await request('POST', path, { vehicle_id: vehicleId, battery_capacity_kwh: value })).config;
+      const confirmed = await read();
+      for (const row of [ack, confirmed]) {
+        if (row?.vehicle_id !== vehicleId || !Number.isFinite(row.effective_battery_capacity_kwh) || local(row) !== value) {
+          throw new Error('The vehicle capacity update could not be confirmed.');
+        }
+      }
+      return confirmed;
+    }, draft ? [[input._evFieldKey, draft]] : []);
+  }
+
+  async _saveDepartureTimes(vehicleId, clear, source = this._smartSettings(vehicleId)) {
+    if (!source) return this._settingError('The vehicle schedule is unavailable.');
+    const drafts = [...this._settingDrafts].filter(([, draft]) => draft.scope === `smart:${vehicleId}` && draft.field.startsWith('day:'));
+    if (!clear && !drafts.length) return false;
+    const opened = { ...source, departure_times: { ...source.departure_times } };
+    const desired = clear ? {} : { ...opened.departure_times };
+    for (const [, draft] of drafts) {
+      const day = draft.field.slice(4);
+      const original = draft.opened?.departure_times?.[day];
+      if (original == null) delete opened.departure_times[day];
+      else opened.departure_times[day] = original;
+      if (!clear && (draft.invalid || (draft.value && !this._validLocalTime(draft.value)))) return this._settingError('Enter a valid local departure time.');
+      if (!clear && draft.value) desired[day] = draft.value;
+      else delete desired[day];
+    }
+    return this._writeSmartSettings(vehicleId, opened, { departure_times: desired },
+      { message: clear ? 'Departure times cleared' : 'Departure times updated', drafts });
+  }
+
+  _validLocalTime(value) {
+    return typeof value === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(value);
+  }
+
+  _validSmartValue(key, value) {
+    if (key === 'departure_times') return this._validLocalTime(value);
+    const field = key.replace(/^departure_/, '');
+    if (field === 'priority' || field === 'priorities') return ['solar_only', 'solar_preferred', 'cost_optimized', 'time_critical'].includes(value);
+    if (field === 'max_grid_price_cents') return Number.isFinite(value);
+    if (['target_soc', 'min_battery_to_start', 'consume_battery_level'].includes(field)) {
+      return Number.isInteger(value) && value >= (field === 'target_soc' ? 1 : 0) && value <= 100;
+    }
+    return ['enabled', 'stop_at_battery_floor', 'limit_grid_import', 'preserve_home_battery'].includes(field) && typeof value === 'boolean';
+  }
+
+  async _writeSmartSettings(vehicleId, opened, changes, { toggle = false, message = 'Smart Schedule settings saved', drafts = [] } = {}) {
+    return this._settingsWrite(`smart:${vehicleId}`, message, async request => {
+      const path = EV_PANEL_PATHS.autoSettings;
+      const read = async () => {
+        const row = (await request('GET', path)).settings?.[vehicleId];
+        if (opened?.vehicle_id !== vehicleId || row?.vehicle_id !== vehicleId) {
+          throw new Error('The vehicle profile changed or is unavailable. Reopen its settings.');
+        }
+        return row;
+      };
+      const current = await read(), patch = {};
+      if (toggle && (typeof changes.enabled !== 'boolean' || Object.keys(changes).length !== 1)) throw new Error('Invalid schedule toggle.');
+      for (const [key, desired] of Object.entries(changes)) {
+        if (!Object.hasOwn(opened, key) || !Object.hasOwn(current, key)) throw new Error('This setting is unavailable on the installed integration.');
+        if (key.startsWith('departure_')) {
+          if (!desired || typeof desired !== 'object' || Array.isArray(desired)) throw new Error('Enter weekday settings.');
+          const before = opened[key] || {}, merged = { ...current[key] };
+          for (const day of new Set([...Object.keys(before), ...Object.keys(desired)])) {
+            if (this._equalSetting(before[day], desired[day])) continue;
+            if (!/^[0-6]$/.test(day) || (Object.hasOwn(desired, day) && !this._validSmartValue(key, desired[day]))) {
+              throw new Error('Enter a valid weekday setting.');
+            }
+            this._checkSetting(before[day], current[key]?.[day], desired[day], `day:${day}`);
+            if (Object.hasOwn(desired, day)) merged[day] = desired[day];
+            else delete merged[day];
+          }
+          if (!this._equalSetting(current[key], merged)) patch[key] = merged;
+        } else {
+          if (!this._validSmartValue(key, desired)) throw new Error('Enter a valid value for ' + key.replaceAll('_', ' ') + '.');
+          this._checkSetting(opened[key], current[key], desired, key);
+          if (!this._equalSetting(current[key], desired)) patch[key] = desired;
+        }
+      }
+      if (!Object.keys(patch).length) return current;
+      const payload = { vehicle_id: vehicleId, ...patch };
+      const reply = await request('POST', toggle ? EV_PANEL_PATHS.autoToggle : path, payload);
+      this._requirePatch(toggle ? reply : reply.settings, payload);
+      const confirmed = await read();
+      this._requirePatch(confirmed, patch);
+      return confirmed;
+    }, drafts);
+  }
+
+  _equalSetting(a, b) {
+    if (a === b) return true;
+    if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+    return Object.keys(a).length === Object.keys(b).length &&
+      Object.keys(a).every(key => Object.hasOwn(b, key) && this._equalSetting(a[key], b[key]));
+  }
+
+  _checkSetting(opened, current, desired, field) {
+    if (!this._equalSetting(current, opened) && !this._equalSetting(current, desired)) {
+      const error = new Error('This setting changed while you were editing. Review its saved value.');
+      error.field = field;
+      throw error;
+    }
+  }
+
+  _requirePatch(record, patch) {
+    if (!record || !Object.entries(patch).every(([key, value]) => this._equalSetting(record[key], value))) {
+      throw new Error('Home Assistant did not confirm the requested settings. Refresh and check the saved values.');
+    }
+  }
+
+  _settingError(message, conflicts) {
+    this._notice = { type: 'error', message, conflicts };
+    this._scheduleRender();
+    return false;
+  }
+
+  async _settingsWrite(savingKey, message, write, drafts = []) {
+    if (this._savingKey) return false;
+    if (typeof this._hass?.callApi !== 'function') return this._settingError('Home Assistant is unavailable.');
+    this._savingKey = savingKey;
+    this._notice = { type: '', message: 'Checking and saving settings…' };
+    this._scheduleRender();
+    const hass = this._hass;
+    const request = async (method, path, payload) => {
+      const reply = await hass.callApi(method, path, payload);
+      if (reply?.success !== true) throw new Error(reply?.error || 'Home Assistant did not confirm the request.');
+      return reply;
+    };
+    try {
+      const confirmed = await write(request);
+      for (const [key, sent] of drafts) {
+        const draft = this._settingDrafts.get(key);
+        if (draft === sent) this._settingDrafts.delete(key);
+        else if (draft) this._settingDrafts.set(key, { ...draft, opened: confirmed });
+      }
+      this._notice = { type: '', message };
+      EV_PANEL_CACHE.delete(this._cacheKey());
+      await this._loadData(this._cacheKey());
+      return true;
+    } catch (err) {
+      return this._settingError(err?.body?.error || err?.message || 'Could not confirm the saved settings.',
+        err?.field ? drafts.filter(([, draft]) => draft.field === err.field) : undefined);
+    } finally {
+      this._savingKey = null;
+      this._scheduleRender();
+    }
   }
 
   async _runCommand(savingKey, path, payload, successMessage, onSaved = null) {

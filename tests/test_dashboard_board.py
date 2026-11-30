@@ -51,8 +51,9 @@ BROWSER_STUBS = r"""
 
 def _run(script: str) -> dict:
     result = subprocess.run(
-        ["node", "-e", script], check=True, capture_output=True, text=True
+        ["node", "-e", script], capture_output=True, text=True
     )
+    assert result.returncode == 0, result.stderr
     return json.loads(result.stdout.strip().splitlines()[-1])
 
 
@@ -767,6 +768,117 @@ def test_settings_editor_patch_preserves_other_values_and_encodes_one_percent():
         "expected": {"charge_by_time_target_soc": 1},
     }
     assert out["grid"]["patch"] == {"max_grid_export_w": None, "allow_grid_charge": False}
+
+
+def test_ev_panel_confirms_partial_settings_for_the_exact_logical_profile():
+    result = _run(
+        "const fs = require('node:fs'); const vm = require('node:vm');"
+        + BROWSER_STUBS
+        + f"const strategy = {json.dumps(str(STRATEGY_PATH))};"
+        + r"""
+        const assert = require('node:assert/strict');
+        context.CSS = {escape: x => x};
+        vm.createContext(context);
+        vm.runInContext(fs.readFileSync(strategy, 'utf8'), context);
+        const Panel = vm.runInContext('PowerSyncEVPanel', context);
+        const api = vm.runInContext('EV_PANEL_PATHS', context);
+        const a = 'shared_ev_profile_a', b = 'shared_ev_profile_b';
+        const copy = x => JSON.parse(JSON.stringify(x));
+        const tick = () => new Promise(resolve => setImmediate(resolve));
+        function setup(scenario) {
+          const panel = new Panel(), writes = [];
+          let price = {recovery_price_cents: 12.5, recovery_soc: 30, opportunity_price_cents: 3};
+          let profile = {vehicle_id: a, enabled: false, target_soc: 80, departure_times: {'0': '07:00'}};
+          const sibling = {vehicle_id: b, enabled: false, target_soc: 65, departure_times: {'0': '08:00'}};
+          let capacity = {vehicle_id: a, battery_capacity_kwh: 58, effective_battery_capacity_kwh: 58};
+          const opened = copy(profile);
+          panel._data = {priceSettings: copy(price), autoSettings: {[a]: copy(profile), [b]: copy(sibling)}, vehicleConfigs: [copy(capacity)]};
+          panel._scheduleRender = () => {};
+          panel._loadData = async () => {};
+          function control(dataset, type, value, step) {
+            return {dataset, type, value, step, validity: {}, listeners: {}, closest: () => null,
+              addEventListener(name, fn) { this.listeners[name] = fn; },
+              edit(next) { this.value = next; this.listeners.input(); }};
+          }
+          const cents = control({setting: 'price:recovery_price_cents'}, 'number', '12.5', 'any');
+          const soc = control({setting: 'price:recovery_soc'}, 'number', '30', '1');
+          const departure = control({departureTime: a, departureDay: '0'}, 'time', '07:00');
+          const cap = control({capacityInput: a}, 'number', '58', 'any');
+          panel.shadowRoot.querySelectorAll = selector => selector.startsWith('[data-setting^=') ? [cents, soc] : [cents, soc, departure, cap];
+          panel.shadowRoot.querySelector = () => cap;
+          panel._bindSettingDrafts();
+          let resume;
+          const pause = scenario === 'new-edit' ? new Promise(done => {resume = done;}) : null;
+          panel._hass = {callApi: async (verb, path, payload) => {
+            if (verb === 'GET') {
+              if (path === api.price) return {success: true, settings: copy(scenario === 'stale' && writes.length ? panel._data.priceSettings : price)};
+              if (path === api.autoSettings) return {success: true, settings: {[a]: copy(scenario === 'wrong-profile' ? sibling : profile), [b]: copy(sibling)}};
+              if (path === api.vehicleConfig) return {success: true, configs: [copy(capacity)]};
+            }
+            assert.equal(verb, 'POST');
+            writes.push(copy(payload));
+            if (pause) await pause;
+            if (path === api.price) {
+              price = {...price, ...payload};
+              return {success: true, settings: scenario === 'wrong-ack' ? {} : copy(price)};
+            }
+            assert.equal(payload.vehicle_id, a);
+            if (path === api.autoSettings || path === api.autoToggle) {
+              profile = {...profile, ...payload};
+              return path === api.autoToggle ? {success: true, vehicle_id: a, enabled: profile.enabled} : {success: true, settings: copy(profile)};
+            }
+            assert.equal(path, api.vehicleConfig);
+            capacity = {...capacity, ...payload, effective_battery_capacity_kwh: payload.battery_capacity_kwh ?? 60};
+            return {success: true, config: {...capacity, vehicle_id: scenario === 'wrong-capacity-ack' ? b : a}};
+          }};
+          return {panel, cents, soc, departure, cap, writes, opened, sibling, price: () => price,
+            profile: () => profile, capacity: () => capacity, resume};
+        }
+        (async () => {
+          for (const scenario of ['ok','blank','fractional-soc','stale','wrong-ack','conflict','new-edit']) {
+            const p = setup(scenario);
+            if (scenario === 'fractional-soc') p.soc.edit('25.9');
+            else p.cents.edit(scenario === 'blank' ? '' : '-2.125');
+            p.price().opportunity_price_cents = 8;
+            if (scenario === 'conflict') p.price().recovery_price_cents = 11;
+            const save = p.panel._saveMode('price');
+            if (p.resume) {
+              await tick(); p.cents.edit('-3'); p.resume();
+            }
+            const confirmed = await save;
+            assert.deepEqual(p.writes, ['blank', 'fractional-soc', 'conflict'].includes(scenario) ? [] : [{recovery_price_cents: -2.125}]);
+            assert.equal(p.price().opportunity_price_cents, 8);
+            assert.equal(confirmed, ['ok', 'new-edit'].includes(scenario), scenario);
+            assert.equal(p.panel._settingDrafts.size, scenario === 'ok' ? 0 : 1);
+            if (scenario === 'new-edit') {
+              const [draft] = p.panel._settingDrafts.values();
+              assert.equal(draft.value, '-3');
+              assert.equal(draft.opened.recovery_price_cents, -2.125);
+            }
+          }
+          const p = setup();
+          p.departure.edit('06:30'); p.profile().departure_times['1'] = '10:00';
+          assert.equal(await p.panel._saveDepartureTimes(a, false), true);
+          assert.deepEqual(p.writes[0], {vehicle_id: a, departure_times: {'0': '06:30', '1': '10:00'}});
+          assert.equal(await p.panel._writeSmartSettings(a, p.opened, {target_soc: 92}), true);
+          assert.equal(await p.panel._toggleSmartSchedule(a, true, p.opened), true);
+          assert.equal(p.sibling.target_soc, 65);
+          const wrong = setup('wrong-profile');
+          assert.equal(await wrong.panel._writeSmartSettings(a, wrong.opened, {target_soc: 91}), false);
+          assert.deepEqual(wrong.writes, []);
+          p.cap.edit('60.125');
+          assert.equal(await p.panel._saveVehicleCapacity(a, false), true);
+          assert.equal(p.capacity().battery_capacity_kwh, 60.125);
+          assert.equal(await p.panel._saveVehicleCapacity(a, true, copy(p.capacity())), true);
+          assert.equal(p.capacity().battery_capacity_kwh, null);
+          const cap = setup('wrong-capacity-ack'); cap.cap.edit('61');
+          assert.equal(await cap.panel._saveVehicleCapacity(a, false), false);
+          assert.equal(cap.panel._settingDrafts.size, 1);
+          console.log(JSON.stringify({ok: true}));
+        })().catch(err => {console.error(err); process.exit(1);});
+        """
+    )
+    assert result == {"ok": True}
 
 
 def test_ev_panel_restores_unsaved_logical_profile_edit_on_rerender():
