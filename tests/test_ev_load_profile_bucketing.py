@@ -1955,14 +1955,14 @@ def test_shared_smart_native_battery_supply_is_planned_only_when_permitted(
     assert sources['battery'][1] == pytest.approx(acted.battery_discharge_w)
 
 
-@pytest.mark.parametrize('opportunity_value', [None, .05, .35])
-def test_real_smart_solve_drives_the_display_and_live_window(monkeypatch, opportunity_value):
+@pytest.mark.parametrize('opportunity_value,weekday_cap', [(None, None), (.05, None), (.35, None), (None, 10.0)])
+def test_real_smart_solve_drives_the_display_and_live_window(monkeypatch, opportunity_value, weekday_cap):
     from unittest.mock import AsyncMock
     from test_shared_loadpoint_action_guard import _Entry, _Hass
 
     from power_sync.optimization.battery_optimizer import BatteryOptimizer
 
-    now = datetime(2026, 8, 21, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 8, 21, 22 if weekday_cap is not None else 0, tzinfo=timezone.utc)
     monkeypatch.setattr(_ha_dt, "now", lambda: now)
     monkeypatch.setattr(_ha_dt, "parse_datetime", datetime.fromisoformat, raising=False)
     monkeypatch.setattr(_ha_dt, "UTC", timezone.utc, raising=False)
@@ -1977,7 +1977,11 @@ def test_real_smart_solve_drives_the_display_and_live_window(monkeypatch, opport
     draft.charger_power_kw = 2.0
     planner = ev_planner.ChargingPlanner(hass, entry)
     executor = ev_planner.AutoScheduleExecutor(hass, entry, planner)
-    settings = ev_planner.AutoScheduleSettings(enabled=True, vehicle_id=profile, max_grid_price_cents=25.)
+    settings = ev_planner.AutoScheduleSettings.from_dict({
+        "enabled": True, "vehicle_id": profile, "max_grid_price_cents": 25.,
+        **({"departure_max_grid_price_cents": {str(stamps[3].weekday()): weekday_cap}}
+           if weekday_cap is not None else {}),
+    })
     executor._settings[profile] = settings
     state = executor.get_state(profile)
     state.current_plan = draft
@@ -1986,11 +1990,15 @@ def test_real_smart_solve_drives_the_display_and_live_window(monkeypatch, opport
          _enabled=True, _config=SimpleNamespace(interval_minutes=60),
          _last_display_import_prices=[.25, .12, .25, .25],
          _last_planned_ev_load_forecast_w=None, _last_effective_ev_load_forecast_w=None)
-    [intent] = _extract_coordinator_method("_build_ev_charge_plan")(
+    intents = _extract_coordinator_method("_build_ev_charge_plan")(
         coordinator, stamps, retail_import_prices=coordinator._last_display_import_prices,
     )
-    assert intent.smart_optimizer_only_slots == (False, True, True, False)
+    intent = intents[0] if intents else None
+    if weekday_cap is None:
+        assert intent is not None
+        assert intent.smart_optimizer_only_slots == (False, True, True, False)
     if opportunity_value is not None:
+        assert intent is not None
         ev_load = importlib.import_module('power_sync.optimization.ev_load_plan')
         price = type(intent)(vehicle_id=profile, max_power_kw=(0., 4., 0., 0.),
             energy_needed_kwh=0., charge_efficiency=1., optional_capacity_kwh=8.,
@@ -2000,9 +2008,12 @@ def test_real_smart_solve_drives_the_display_and_live_window(monkeypatch, opport
     optimizer = BatteryOptimizer(interval_minutes=60, horizon_hours=4, max_discharge_w=0)
     result = optimizer.optimize(import_prices=[.25, .08, .25, .25], export_prices=[0.] * 4,
         solar_forecast=[0.] * 4, load_forecast=[0.] * 4, current_soc=1.,
-        allow_grid_charge=False, allow_battery_export=False, ev_plan=[intent],
+        allow_grid_charge=False, allow_battery_export=False, ev_plan=intent,
         schedule_timestamps=stamps)
     assert result.feasible and not result.degraded and result.solver_used == "highs"
+    if weekday_cap is not None:
+        assert not any(result.ev_charge_by_vehicle_w.get(profile, []))
+        return
     price_wins = opportunity_value == .35
     assert result.ev_charge_by_vehicle_w[profile] == pytest.approx(
         [0, 4000 if price_wins else 2000, 0, 0], abs=1,

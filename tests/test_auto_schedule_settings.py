@@ -75,6 +75,19 @@ sys.modules.pop("power_sync.const", None)
 ev_planner = importlib.import_module("power_sync.automations.ev_charging_planner")
 
 
+def test_weekday_grid_caps_round_trip_without_broadening_other_days_or_profiles():
+    a = ev_planner.AutoScheduleSettings.from_dict({
+        "vehicle_id": "shared_ev_profile_a", "max_grid_price_cents": 35,
+        "departure_max_grid_price_cents": {"1": -2.5, "4": "bad"},
+    })
+    b = ev_planner.AutoScheduleSettings.from_dict({"vehicle_id": "shared_ev_profile_b"})
+    restored = ev_planner.AutoScheduleSettings.from_dict(a.to_dict())
+    assert restored.get_effective_max_grid_price(1) == -2.5
+    assert restored.get_effective_max_grid_price(4) == 0.0
+    assert restored.get_effective_max_grid_price(0) == 35.0
+    assert b.get_effective_max_grid_price(1) == 25.0
+
+
 def test_optimizer_battery_params_do_not_snapshot_grid_import_limit():
     config = types.SimpleNamespace(
         max_charge_w=7160,

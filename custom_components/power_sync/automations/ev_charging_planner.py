@@ -29,6 +29,7 @@ from homeassistant.util import dt as dt_util
 from ..sensitive_logging import obfuscate_log_arg, obfuscate_vin_tokens
 from ..registry_compat import iter_device_entries
 from ..ev_load import is_current_ev_power_observation
+from ..ev_mode_settings import finite_price_cents
 from ..const import (
     CONF_SOLAR_FORECAST_PROVIDER,
     CONF_SOLCAST_ESTIMATE_TYPE,
@@ -145,6 +146,7 @@ SHARED_PROFILE_SOC_CACHE_MAX_AGE = timedelta(hours=24)
 PRICE_LEVEL_START_RETRY_BASE_SECONDS = 30
 PRICE_LEVEL_START_RETRY_MAX_SECONDS = 15 * 60
 FREE_GRID_PRICE_EPSILON_CENTS = 0.001
+DEFAULT_MAX_GRID_PRICE_CENTS = 25.0
 # The optimizer's fixed schedule interval is five minutes.  EPEX schedules
 # normally carry the next timestamp explicitly, but the final returned slot
 # needs this fallback to keep its duration bounded as well.
@@ -154,6 +156,29 @@ EPEX_FORECAST_INTERVAL = timedelta(minutes=5)
 # Their plans are retained to protect future demand, so any consumer that
 # models *present* demand must exclude them.
 AWAY_EV_DECISIONS = frozenset({"away", "unplugged"})
+
+
+def _departure_grid_prices(values: Any, *, legacy_fallback: float | None = None) -> dict[int, float]:
+    """Normalize weekdays without letting a malformed cap authorize paid grid."""
+    if not isinstance(values, dict):
+        if legacy_fallback is not None:
+            return dict.fromkeys(range(7), legacy_fallback)
+        raise ValueError("departure_max_grid_price_cents must map weekdays 0 through 6 to prices")
+    prices = {}
+    for key, value in values.items():
+        if str(key) not in {"0", "1", "2", "3", "4", "5", "6"}:
+            if legacy_fallback is not None:
+                continue
+            raise ValueError("departure_max_grid_price_cents weekday must be 0 through 6")
+        try:
+            prices[int(key)] = finite_price_cents(
+                value, "departure_max_grid_price_cents", legacy=legacy_fallback is not None,
+            )
+        except ValueError:
+            if legacy_fallback is None:
+                raise
+            prices[int(key)] = legacy_fallback
+    return prices
 
 
 def is_smart_schedule_grid_price_allowed(
@@ -170,13 +195,15 @@ def is_smart_schedule_grid_price_allowed(
     priority_value = getattr(priority, "value", priority)
     if str(priority_value or "").lower() == "time_critical":
         return True
-    if max_grid_price_cents is None or price_cents is None:
+    if max_grid_price_cents is None:
         return True
 
     try:
-        return float(price_cents) <= float(max_grid_price_cents)
-    except (TypeError, ValueError):
-        return True
+        return finite_price_cents(price_cents, "price_cents", legacy=True) <= finite_price_cents(
+            max_grid_price_cents, "max_grid_price_cents", legacy=True,
+        )
+    except ValueError:
+        return False
 
 
 def _format_price_log_value(price_cents: Optional[float]) -> str:
@@ -4791,7 +4818,8 @@ class AutoScheduleSettings:
     stop_at_battery_floor: bool = True  # When battery hits consume level, stop EV (no grid fallback)
     limit_grid_import: bool = False  # Dynamically adjust EV charge amps to match inverter capacity
     preserve_home_battery: bool = False  # Request no-discharge mode while Smart Schedule is charging
-    max_grid_price_cents: float = 25.0  # Don't charge from grid above this price (backend only, not in mobile UI)
+    max_grid_price_cents: float = DEFAULT_MAX_GRID_PRICE_CENTS
+    departure_max_grid_price_cents: Dict[int, float] = field(default_factory=dict)
 
     # Per-day constraint overrides (days without entries fall back to global settings above)
     departure_min_battery_to_start: Dict[int, int] = field(default_factory=dict)  # {day_index: percent}
@@ -4861,7 +4889,7 @@ class AutoScheduleSettings:
 
     def get_effective_max_grid_price(self, weekday: int) -> float:
         """Get the effective max_grid_price_cents for a given weekday."""
-        return self.max_grid_price_cents
+        return self.departure_max_grid_price_cents.get(weekday, self.max_grid_price_cents)
 
     # Optional entity overrides for generic chargers
     charger_switch_entity: Optional[str] = None
@@ -4937,6 +4965,7 @@ class AutoScheduleSettings:
             "departure_time": legacy_departure_time,
             "departure_days": legacy_departure_days,
             "departure_times": {str(k): v for k, v in self.departure_times.items()},
+            "departure_max_grid_price_cents": {str(k): v for k, v in self.departure_max_grid_price_cents.items()},
             "departure_priorities": {str(k): v for k, v in self.departure_priorities.items()},
             "departure_min_battery_to_start": {str(k): v for k, v in self.departure_min_battery_to_start.items()},
             "departure_consume_battery_level": {str(k): v for k, v in self.departure_consume_battery_level.items()},
@@ -4997,6 +5026,16 @@ class AutoScheduleSettings:
         preserve_home_battery = data.get("preserve_home_battery", False)
         if preserve_home_battery and consume_battery_level:
             consume_battery_level = 0
+
+        try:
+            max_grid_price = finite_price_cents(
+                data.get("max_grid_price_cents", DEFAULT_MAX_GRID_PRICE_CENTS), "max_grid_price_cents", legacy=True,
+            )
+        except ValueError:
+            max_grid_price = 0.0
+        departure_grid_prices = _departure_grid_prices(
+            data.get("departure_max_grid_price_cents", {}), legacy_fallback=min(0.0, max_grid_price),
+        )
 
         # Handle departure_priorities (per-day strategy overrides)
         departure_priorities: Dict[int, str] = {}
@@ -5093,7 +5132,8 @@ class AutoScheduleSettings:
             stop_at_battery_floor=stop_at_battery_floor,
             limit_grid_import=limit_grid_import,
             preserve_home_battery=preserve_home_battery,
-            max_grid_price_cents=data.get("max_grid_price_cents", 25.0),
+            max_grid_price_cents=max_grid_price,
+            departure_max_grid_price_cents=departure_grid_prices,
             charger_type=data.get("charger_type", "tesla"),
             min_charge_amps=data.get("min_charge_amps", 5),
             max_charge_amps=data.get("max_charge_amps", 32),
@@ -5964,6 +6004,12 @@ class AutoScheduleExecutor:
     def update_settings(self, vehicle_id: str, updates: dict) -> AutoScheduleSettings:
         """Update settings for a vehicle."""
         from copy import deepcopy
+
+        updates = dict(updates)
+        if "max_grid_price_cents" in updates:
+            updates["max_grid_price_cents"] = finite_price_cents(updates["max_grid_price_cents"], "max_grid_price_cents")
+        if "departure_max_grid_price_cents" in updates:
+            updates["departure_max_grid_price_cents"] = _departure_grid_prices(updates["departure_max_grid_price_cents"])
 
         vehicle_id = _canonical_auto_schedule_vehicle_id(
             getattr(self, "hass", None),
@@ -7293,6 +7339,10 @@ class AutoScheduleExecutor:
         # Use price from parameter or estimate
         if current_price_cents is None:
             current_price_cents = await self._get_current_price()
+        try:
+            current_price_cents = finite_price_cents(current_price_cents, "price_cents", legacy=True)
+        except ValueError:
+            current_price_cents = None
 
         # Note: min_battery_soc affects surplus calculation (prevents discharge),
         # but does NOT block EV charging from solar or grid.
@@ -7401,18 +7451,22 @@ class AutoScheduleExecutor:
         # Apply additional constraints based on priority mode
         if should_charge and source.startswith("grid"):
             # Check price constraint (but not for time_critical - deadline takes priority)
-            if (execution_plan is not state.current_plan and source != "grid_free"
-                    and not is_time_critical and current_price_cents is None):
-                should_charge = False
-                reason = "Current retail price unavailable"
-            elif not is_smart_schedule_grid_price_allowed(
+            if not is_smart_schedule_grid_price_allowed(
                 source=source,
                 price_cents=current_price_cents,
                 max_grid_price_cents=effective_max_price,
                 priority=effective_priority,
             ):
                 should_charge = False
-                reason = f"Grid price {current_price_cents:.0f}c > max {effective_max_price:.0f}c"
+                if current_price_cents is None:
+                    reason = "Current retail price unavailable"
+                else:
+                    try:
+                        cap = finite_price_cents(effective_max_price, "max_grid_price_cents", legacy=True)
+                    except ValueError:
+                        reason = "Smart Schedule grid price limit is invalid"
+                    else:
+                        reason = f"Grid price {current_price_cents:g}c > max {cap:g}c"
 
             # Solar-only blocks paid grid energy; the explicit free-grid
             # policy applies across every Smart Schedule strategy.

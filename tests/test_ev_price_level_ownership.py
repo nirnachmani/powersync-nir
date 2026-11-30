@@ -334,7 +334,8 @@ def test_auto_schedule_runtime_uses_plan_departure_policy_across_midnight(
     assert "Grid price" not in state.last_decision_reason
 
 
-def test_smart_schedule_lowered_price_cap_blocks_stale_plan_grid_start(monkeypatch):
+@pytest.mark.parametrize("live_price", [24.0, None, float("nan"), "bad"])
+def test_smart_schedule_lowered_price_cap_blocks_stale_plan_grid_start(monkeypatch, live_price):
     """An old plan must not override a newly saved, stricter user ceiling."""
     now = datetime(2026, 10, 5, 12, tzinfo=timezone.utc)
     monkeypatch.setattr(ev_planner.dt_util, "now", lambda: now)
@@ -350,6 +351,7 @@ def test_smart_schedule_lowered_price_cap_blocks_stale_plan_grid_start(monkeypat
     executor = ev_planner.AutoScheduleExecutor(_FakeHass(), _FakeConfigEntry(), Planner())
     executor._get_vehicle_soc = AsyncMock(return_value=45)
     executor._start_charging = AsyncMock(return_value=True)
+    executor._get_current_price = AsyncMock(return_value=None)
     settings = ev_planner.AutoScheduleSettings(
         enabled=True, vehicle_id=VIN, target_soc=80, max_grid_price_cents=20.0,
     )
@@ -361,9 +363,9 @@ def test_smart_schedule_lowered_price_cap_blocks_stale_plan_grid_start(monkeypat
     )
     state.last_plan_update = now.replace(tzinfo=None)
     live = {"battery_soc": 100, "solar_power": 0, "load_power": 1000, "grid_power": 1000}
-    asyncio.run(executor._evaluate_vehicle(VIN, settings, live, current_price_cents=24.0))
+    asyncio.run(executor._evaluate_vehicle(VIN, settings, live, current_price_cents=live_price))
     executor._start_charging.assert_not_awaited()
-    assert "max 20c" in state.last_decision_reason
+    assert ("max 20c" if live_price == 24.0 else "price unavailable") in state.last_decision_reason
 
 
 def test_price_log_value_formats_unknown_without_cents_suffix():
