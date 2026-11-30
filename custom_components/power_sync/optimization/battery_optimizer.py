@@ -796,7 +796,7 @@ def _effective_feasibility_tolerance(h, integer_indices):
 
 def _solve_lp_highs(
     c, A_ub, b_ub, A_eq, b_eq, bounds, time_limit, integer_indices=None,
-    *, solve_role="primary", initial_solution=None,
+    *, solve_role="primary", initial_solution=None, allow_cost_neutral_gap=False,
 ):
     """Solve the complete model, accepting feasible limited incumbents too."""
     work = OPTIMIZATION_RUN.get()
@@ -823,6 +823,11 @@ def _solve_lp_highs(
             # These objectives are kWh, not dollars. A feasible incumbent
             # inside the default relative gap need not be the smallest charge.
             _check_highs_status(h.setOptionValue("mip_abs_gap", 1e-7))
+            _check_highs_status(h.setOptionValue("mip_rel_gap", 0.0))
+        elif integers and solve_role == "primary" and allow_cost_neutral_gap:
+            # Bound the early stop in major currency units, rather than a
+            # relative percentage of the whole horizon's objective.
+            _check_highs_status(h.setOptionValue("mip_abs_gap", COST_NEUTRAL_MIP_ABS_GAP))
             _check_highs_status(h.setOptionValue("mip_rel_gap", 0.0))
         benchmark = _SOLVER_BENCHMARK.get()
         if benchmark is not None:
@@ -870,7 +875,7 @@ def _solve_lp_highs(
                     # a partial or stale solution as the current model's result.
                     return _solve_lp_highs(c, A_ub, b_ub, A_eq, b_eq, bounds,
                         time_limit, integer_indices=integer_indices,
-                        solve_role=solve_role)
+                        solve_role=solve_role, allow_cost_neutral_gap=allow_cost_neutral_gap)
         native_started = time.monotonic()
         if deadline is not None:
             remaining = deadline - native_started
@@ -940,6 +945,7 @@ DEFAULT_EFFICIENCY = DEFAULT_ONE_WAY_EFFICIENCY
 
 # HiGHS can legitimately need more than 10s for 48h/5min plans on HA hardware.
 LP_SOLVER_TIME_LIMIT_SECONDS = 30.0
+COST_NEUTRAL_MIP_ABS_GAP = 0.005
 
 # Internal tiered period aggregation. The public schedule remains fixed at
 # `interval_minutes`; only the LP model coarsens the far horizon.
@@ -7442,8 +7448,13 @@ class BatteryOptimizer:
         primary_options = {"integer_indices": integer_indices} if integer_indices else {}
         primary_budget = (max(1e-3, solve_time_limit - (time.monotonic() - solver_start))
                           if independent else solve_time_limit)
+        # Joint EV economics use the primary result as reference evidence for
+        # optional dispatch decisions. Do not relax that reference or the
+        # separately verified Smart deadline/minimum-excess stages.
+        primary_gap = {"allow_cost_neutral_gap": True} if cost_neutral_active and not ev_source_tracking_requested else {}
         result = _solve_lp_highs(
-            c, A_ub, b_ub, A_eq, b_eq, bounds, time_limit=primary_budget, **primary_options,
+            c, A_ub, b_ub, A_eq, b_eq, bounds, time_limit=primary_budget,
+            **primary_options, **primary_gap,
         )
         primary_optimal = result.success and result.status == int(highspy.HighsModelStatus.kOptimal)
         # A future recovery forecast assumes the car will still be below its

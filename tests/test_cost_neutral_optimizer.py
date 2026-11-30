@@ -634,6 +634,40 @@ def test_only_current_cost_neutral_settlement_day_needs_base_periods(optimizer_m
     assert {p.end for p in periods} >= {midnight, next_midnight, quota_change, blackout, ev_start, ev_end, deadline}
 
 
+def test_cost_neutral_gap_is_bounded_and_does_not_change_joint_reference(optimizer_module, monkeypatch):
+    module = optimizer_module
+    options = []
+    real_highs = module.highspy.Highs
+
+    class RecordingHighs(real_highs):
+        def setOptionValue(self, name, value):
+            options.append((name, value))
+            return super().setOptionValue(name, value)
+
+    monkeypatch.setattr(module.highspy, "Highs", RecordingHighs)
+    ev = module.EVChargePlan(
+        vehicle_id="shared_ev_profile_a", max_power_kw=(0., 0., 1., 0.),
+        energy_needed_kwh=1., charge_efficiency=1., allow_grid=(False, False, True, False),
+        allow_solar=(False,) * 4, allow_battery=(False,) * 4, min_power_kw=0.5,
+    )
+    for use_ev in (False, True):
+        options.clear()
+        result = _optimizer(module).optimize(
+            import_prices=[0.31] * 4, export_prices=[0.25, 0.25, 0.05, 0.05],
+            solar_forecast=[0.0] * 4, load_forecast=[0.5] * 4, current_soc=0.8,
+            allow_battery_export=True, schedule_timestamps=_timestamps(4),
+            cost_neutral_earnings_cap=0.2, cost_neutral_slots=[True] * 4,
+            ev_plan=ev if use_ev else None,
+        )
+        assert result.solver_used == "highs" and result.feasible
+        if use_ev:
+            assert ("mip_abs_gap", 0.005) not in options
+            assert result.ev_charge_by_vehicle_w["shared_ev_profile_a"] == pytest.approx([0, 0, 1000, 0], abs=1)
+        else:
+            assert ("mip_abs_gap", 0.005) in options
+            assert ("mip_rel_gap", 0.0) in options
+
+
 @pytest.mark.parametrize("warm_start_seconds", [2.75, 3.25])
 def test_rejected_free_preference_start_cannot_reset_deadline(
     optimizer_module, monkeypatch, warm_start_seconds,

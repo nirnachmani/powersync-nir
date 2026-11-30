@@ -394,6 +394,20 @@ def _premium_refill_diff_is_allowlisted(actual: str) -> bool:
     return hashlib.sha256(diff.encode("utf-8")).hexdigest() == _PREMIUM_REFILL_DELTA
 
 
+# Upstream c68e7072: Cost Neutral timing only; joint EV proof remains unchanged.
+_COST_NEUTRAL_TIMING_BASE = "6e71a1172fb89208b9514d25bd6b9142631be33b"
+_COST_NEUTRAL_TIMING_DELTA = "1c174ad25340188103b3b43ed2e8f2907500283ec56963c4502b237d0c57a274"
+
+
+def _cost_neutral_timing_diff_is_allowlisted(actual: str) -> bool:
+    previous = _git_show(_COST_NEUTRAL_TIMING_BASE, BATTERY_OPTIMIZER)
+    diff = "\n".join(difflib.unified_diff(
+        previous.splitlines(), actual.splitlines(), fromfile="pre_cost_neutral_timing",
+        tofile="cost_neutral_timing", lineterm="",
+    ))
+    return hashlib.sha256(diff.encode("utf-8")).hexdigest() == _COST_NEUTRAL_TIMING_DELTA
+
+
 # Upstream a89ee59e: only the public adapter verification and shared ownership
 # fence, not the unsupported Sungrow endpoints or charge-limit operations.
 _SOLAR_HOLD_RECOVERY_BASE = "91b055576aafee75d738cab3243a28281ce7921d"
@@ -1433,7 +1447,8 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
             assert _deadline_without_no_idle_diff_is_allowlisted(_git_show(_RESERVE_CREDIT_BASE, BATTERY_OPTIMIZER))
             assert _reserve_credit_diff_is_allowlisted(_git_show(_DEADLINE_DRIFT_BASE, BATTERY_OPTIMIZER))
             assert _deadline_drift_diff_is_allowlisted(_git_show(_PREMIUM_REFILL_BASE, BATTERY_OPTIMIZER))
-            assert _premium_refill_diff_is_allowlisted(actual)
+            assert _premium_refill_diff_is_allowlisted(_git_show(_COST_NEUTRAL_TIMING_BASE, BATTERY_OPTIMIZER))
+            assert _cost_neutral_timing_diff_is_allowlisted(actual)
         elif relative_path == OPTIMIZATION / "battery_efficiency.py":
             assert _git_show(_REVIEWED_CYCLE_BASE, relative_path) == expected
             assert _reviewed_cycle_diff_is_allowlisted(_git_show(_REVIEWED_MAINTENANCE_BASE, relative_path), relative_path)
@@ -1649,7 +1664,7 @@ def test_optional_replan_recovery_rejects_unreviewed_executability_changes():
     ):
         source = (ROOT / path).read_text(encoding="utf-8")
         if path == BATTERY_OPTIMIZER:
-            continuity = _premium_refill_diff_is_allowlisted
+            continuity = _cost_neutral_timing_diff_is_allowlisted
         else:
             continuity = _command_failure_diff_is_allowlisted
         assert continuity(source)
@@ -1685,7 +1700,7 @@ def test_deadline_drift_allowlist_rejects_unverified_retention():
 
 
 def test_premium_refill_allowlist_rejects_uncredited_or_future_refill():
-    source = (ROOT / BATTERY_OPTIMIZER).read_text(encoding="utf-8")
+    source = _git_show(_COST_NEUTRAL_TIMING_BASE, BATTERY_OPTIMIZER)
     assert _premium_refill_diff_is_allowlisted(source)
     for old, new in (
         ('refill_pairs.append((t, prior, "rebate"))', 'refill_pairs.append((t, prior, "grid"))'),
@@ -1693,6 +1708,17 @@ def test_premium_refill_allowlist_rejects_uncredited_or_future_refill():
     ):
         assert source.count(old) == 1
         assert not _premium_refill_diff_is_allowlisted(source.replace(old, new, 1))
+
+
+def test_cost_neutral_timing_allowlist_rejects_broader_gap_or_early_coarsening():
+    source = (ROOT / BATTERY_OPTIMIZER).read_text(encoding="utf-8")
+    assert _cost_neutral_timing_diff_is_allowlisted(source)
+    for old, new in (
+        ("if cost_neutral_active and not ev_source_tracking_requested else {}", "if cost_neutral_active else {}"),
+        ("or cost_neutral_day_ids[idx] == cost_neutral_current_day", "or False"),
+    ):
+        assert source.count(old) == 1
+        assert not _cost_neutral_timing_diff_is_allowlisted(source.replace(old, new, 1))
 
 
 def test_custom_tariff_cost_allowlist_rejects_first_rate_mutation():

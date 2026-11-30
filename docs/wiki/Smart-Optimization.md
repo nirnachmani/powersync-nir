@@ -244,6 +244,21 @@ There is no writable network-limit, override or bypass endpoint. The certified
 controller remains authoritative and must continue enforcing the connection
 agreement when Home Assistant or PowerSync is offline.
 
+## Cost Neutral solver timing
+
+Cost Neutral keeps the current settlement day's internal periods at the base
+resolution. Future days use the regular tiered periods and are replanned when
+they become current. Tariff days, quota groups, EV eligibility changes and
+deadlines remain boundaries; the public schedule still uses the base interval.
+
+The battery-only Cost Neutral mixed-integer primary solve can stop when the
+whole-horizon objective is within 0.005 major currency units of its proven
+bound. Joint EV reference and Smart completion checks keep their existing
+solver tolerances. The free-charge and fewer-export-slots preferences share
+the same 12-second allowance per scheduling cycle, with up to three seconds
+per attempt. If a preference cannot produce a verified result, the primary
+plan remains subject to the normal schedule checks.
+
 ## Advanced optimizer controls
 
 Advanced controls change the LP solver's decision boundaries. Leave them at their
