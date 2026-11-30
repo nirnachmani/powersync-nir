@@ -13,6 +13,12 @@ immediately requests a stop for Solar Surplus sessions; other charging modes
 keep their own controls. A failed charger stop is logged, so an off switch is
 not confirmation that the physical charger stopped.
 
+When the Solar Surplus export-price limit pauses a session, the status shows
+the export value and limit, or reports that the export price is unavailable.
+If the PV reading shows almost no generation, such as at night, it instead
+says **No solar generation right now**. This message does not change the
+charging rules or confirm that a stop has completed.
+
 The setting survives restarts and stays synchronized with app changes. It is
 off by default on installations without a saved Solar Surplus setting and is
 unavailable while automation storage is not ready. Configure your EVs and
