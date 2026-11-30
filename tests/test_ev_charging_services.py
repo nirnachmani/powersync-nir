@@ -19,10 +19,12 @@ def actions():
         return await operation()
 
     namespace = {
+        "__package__": "power_sync",
         "asyncio": asyncio, "vol": vol, "DOMAIN": "power_sync",
         "HomeAssistantError": RuntimeError,
         "SupportsResponse": SimpleNamespace(OPTIONAL="optional"),
-        "cv": SimpleNamespace(string=str, boolean=vol.Boolean()),
+        "cv": SimpleNamespace(string=str, boolean=vol.Boolean(), datetime=lambda value: value),
+        "RETURN_MODES": ("auto", "not_home", "home_at"),
         "async_update_solar_surplus_config": AsyncMock(return_value={"enabled": False}),
         "charging_mode_settings": runpy.run_path(str(ROOT / "ev_mode_settings.py"))["charging_mode_settings"],
         "run_ev_store_transaction": transaction,
@@ -182,7 +184,8 @@ def test_registered_actions_validate_entry_and_route_each_mode(actions):
     hass.config_entries = SimpleNamespace(async_get_entry=lambda eid: entry if eid == "one" else None)
     actions.register_services(hass)
     actions.register_services(hass)
-    assert len(registered) == 4
+    assert set(registered) == {"set_scheduled_charging", "set_price_level_charging",
+                               "set_solar_surplus_charging", "set_smart_schedule_charging", "set_ev_return"}
     for mode in ("scheduled", "price_level", "solar_surplus"):
         handler, schema = registered[f"set_{mode}_charging"]
         asyncio.run(handler(SimpleNamespace(data=schema({"entry_id": "one", "enabled": False}))))
@@ -196,6 +199,75 @@ def test_registered_actions_validate_entry_and_route_each_mode(actions):
     _, schema = registered["set_scheduled_charging"]
     with pytest.raises(vol.Invalid):
         schema({"entry_id": "one", "enabled": "not a boolean"})
+
+
+def test_return_action_uses_exact_vehicle_and_committed_entry_store(actions, monkeypatch):
+    from datetime import datetime, timedelta
+    from importlib import import_module
+    from zoneinfo import ZoneInfo
+    from test_ev_price_level_ownership import ev_planner
+
+    module = import_module("power_sync.optimization.ev_return")
+    lock = import_module("power_sync.automations.ev_store_lock")
+    monkeypatch.setitem(actions.async_set_ev_return.__globals__, "run_ev_store_transaction", lock.run_ev_store_transaction)
+    zone = ZoneInfo("Australia/Adelaide")
+    now = datetime(2026, 11, 20, 19, tzinfo=zone)
+    monkeypatch.setattr(ev_planner.dt_util, "now", lambda: now)
+    monkeypatch.setattr(ev_planner.dt_util, "DEFAULT_TIME_ZONE", zone, raising=False)
+    hass, entry, _, data = runtime()
+    profile = "shared_ev_profile_a"
+    store = SimpleNamespace(async_load=AsyncMock(return_value={}), async_save=AsyncMock())
+    answers = module.ReturnAnswers(store)
+    sibling_store = module.ReturnAnswers(SimpleNamespace(async_load=AsyncMock(return_value={}), async_save=AsyncMock()))
+    data["ev_return_answers"] = answers
+    hass.data["power_sync"]["two"] = {"ev_return_answers": sibling_store}
+    data["auto_schedule_executor"] = SimpleNamespace(
+        _settings={profile: SimpleNamespace(enabled=True), "generic_ev": SimpleNamespace(enabled=True)},
+        _settings_vehicle_id=lambda key: key,
+    )
+    refresh = Mock()
+    data["optimization_coordinator"] = SimpleNamespace(_schedule_settings_reoptimization=refresh)
+    monkeypatch.setattr(module, "supported_vehicle_sources", lambda _hass, _entry, ids: {key: object() for key in ids})
+    registered = {}
+    hass.services = SimpleNamespace(
+        has_service=lambda _domain, name: name in registered,
+        async_register=lambda _domain, name, handler, **kwargs: registered.update({name: (handler, kwargs["schema"])}),
+        async_call=AsyncMock(),
+    )
+    hass.config_entries = SimpleNamespace(async_get_entry=lambda key: entry if key == entry.entry_id else None)
+    actions.register_services(hass)
+    handle, schema = registered["set_ev_return"]
+
+    async def submit(mode, vehicle=profile, **extra):
+        return await handle(SimpleNamespace(data=schema(dict(entry_id=entry.entry_id, vehicle_id=vehicle, mode=mode, **extra))))
+
+    async def scenario():
+        with pytest.raises(RuntimeError, match="own location tracker"):
+            await submit("not_home", vehicle="generic_ev")
+        store.async_save.assert_not_awaited()
+        reply = await submit("not_home")
+        expected = (now + timedelta(days=1)).replace(hour=10).isoformat()
+        assert reply == {"vehicle_id": profile, "mode": "not_home", "until": expected}
+        disk = store.async_save.await_args.args[0]
+        assert disk[profile]["until"] == expected
+        restarted = module.ReturnAnswers(SimpleNamespace(async_load=AsyncMock(return_value=disk)))
+        assert (await restarted.snapshot()) == await answers.snapshot()
+        assert await sibling_store.snapshot() == {}
+        store.async_save.side_effect = OSError("test write failure")
+        with pytest.raises(RuntimeError, match="could not be saved"):
+            await submit("auto")
+        assert (await answers.snapshot())[profile].until.isoformat() == expected
+        refresh.assert_called_once_with()
+        store.async_save.side_effect = None
+        old = await answers.snapshot()
+        await submit("home_at", time=now.replace(hour=23, tzinfo=None))
+        await answers.retire(old)
+        assert (await answers.snapshot())[profile].mode == "home_at"
+        await submit("auto")
+        assert await answers.snapshot() == {}
+        hass.services.async_call.assert_not_awaited()
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("existing,hidden_by", [(False, None), (True, None), (True, "user")])
@@ -235,11 +307,12 @@ def test_actions_unregister_and_register_again_after_reload(actions):
         async_remove=lambda domain, name: registered.pop(name),
     ))
     actions.register_services(hass)
-    assert len(registered) == 4
+    expected = set(registered)
+    assert "set_ev_return" in expected
     actions.unregister_services(hass)
     assert registered == {}
     actions.register_services(hass)
-    assert len(registered) == 4
+    assert set(registered) == expected
 
 
 def test_smart_action_waits_for_ev_transaction_and_rechecks_profile(actions):

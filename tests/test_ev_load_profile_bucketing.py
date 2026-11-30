@@ -2111,6 +2111,151 @@ def test_shared_smart_native_battery_supply_is_planned_only_when_permitted(
     assert sources['battery'][1] == pytest.approx(acted.battery_discharge_w)
 
 
+@pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
+def test_return_answer_shapes_one_forecast_without_adopting_an_away_ev(monkeypatch, backend):
+    from unittest.mock import AsyncMock
+    from test_ev_price_level_ownership import _FakeHass, _FakeConfigEntry
+
+    battery = importlib.import_module('power_sync.optimization.battery_optimizer')
+    ev_return = importlib.import_module('power_sync.optimization.ev_return')
+
+    now = datetime(2026, 11, 20, 12, tzinfo=timezone.utc)
+    monkeypatch.setattr(_ha_dt, 'now', lambda: now)
+    monkeypatch.setattr(_ha_dt, 'parse_datetime', datetime.fromisoformat, raising=False)
+    monkeypatch.setattr(_ha_dt, 'UTC', timezone.utc, raising=False)
+    monkeypatch.setattr(_ha_dt, 'DEFAULT_TIME_ZONE', timezone.utc, raising=False)
+    times = [now + timedelta(hours=index) for index in range(4)]
+    a, b = 'shared_ev_profile_a', 'shared_ev_profile_b'
+    hass = _FakeHass(states={
+        'sensor.selector': 'a', 'sensor.a_soc': '50', 'sensor.b_soc': '40',
+        'device_tracker.a': 'work', 'device_tracker.b': 'home',
+    })
+    hass.entity_registry.entities = {
+        name: SimpleNamespace(entity_id=name, device_id=device) for name, device in (
+            ('sensor.a_soc', 'a'), ('device_tracker.a', 'a'),
+            ('sensor.b_soc', 'b'), ('device_tracker.b', 'b'),
+        )
+    }
+    selector = hass.states.get('sensor.selector')
+    assert selector is not None
+    selector.last_changed = now - timedelta(minutes=1)
+    entry = _FakeConfigEntry()
+    entry.options = {
+        f'{backend}_charger_enabled': True, 'sigenergy_charger_type': 'evac',
+        'shared_loadpoint_connected_vehicle_entity': 'sensor.selector',
+        'shared_loadpoint_profile_a_name': 'A', 'shared_loadpoint_profile_a_state': 'a',
+        'shared_loadpoint_profile_b_name': 'B', 'shared_loadpoint_profile_b_state': 'b',
+        'shared_loadpoint_profile_a_soc_entity': 'sensor.a_soc',
+        'shared_loadpoint_profile_b_soc_entity': 'sensor.b_soc',
+    }
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, ev_planner.ChargingPlanner(hass, entry))
+    for key in (a, b):
+        executor._settings[key] = ev_planner.AutoScheduleSettings(
+            enabled=True, vehicle_id=key, min_battery_to_start=0, max_grid_price_cents=25,
+            max_charge_amps=16, charger_type=backend,
+        )
+    monkeypatch.setattr(ev_planner, 'get_auto_schedule_executor', lambda: executor)
+    monkeypatch.setattr(executor.planner, '_is_grid_charging_blocked_at', lambda _: False)
+
+    def plan(key, start, available_from=None):
+        result = ev_planner.ChargingPlan(
+            key, 50, 55, times[3].isoformat(), 2.4, windows=[ev_planner.PlannedChargingWindow(
+                start.isoformat(), times[3].isoformat(), 'grid_offpeak', 2.4, 2.4, 10., 'test window',
+            )],
+        )
+        result.charger_power_kw = 2.4
+        result.available_from = available_from
+        return result
+
+    original = plan(a, times[0])
+    executor.get_state(a).current_plan = original
+    executor.get_state(b).current_plan = plan(b, times[0])
+
+    async def forecast(key, cfg, detached, *, current_soc, charger_capability, available_from):
+        assert key == a and current_soc == 50 and available_from == times[2]
+        assert detached is not executor.get_state(key) and not charger_capability['capability_known']
+        detached.current_plan = plan(key, available_from, available_from)
+
+    monkeypatch.setattr(executor, '_regenerate_plan', forecast)
+    data = hass.data['power_sync'][entry.entry_id]
+    answers = ev_return.ReturnAnswers(SimpleNamespace(async_load=AsyncMock(return_value={}), async_save=AsyncMock()))
+    data.update(ev_return_answers=answers, auto_schedule_executor=executor)
+    coordinator = SimpleNamespace(
+        hass=hass, _entry=entry, config_entry=entry, _ev_integration_enabled=True, _enabled=True,
+        _config=SimpleNamespace(horizon_hours=4, interval_minutes=60),
+        _last_planned_ev_load_forecast_w=None, _last_effective_ev_load_forecast_w=None,
+        _price_timestamps=lambda n: times[:n], _get_planned_ev_load_forecast=lambda _: None,
+    )
+    refresh = _extract_coordinator_method('_refresh_ev_return_demand')
+    charge_plan = _extract_coordinator_method('_build_ev_charge_plan')
+    overlay = _extract_coordinator_method('_get_ev_planned_load_components')
+    adopt = _extract_coordinator_method('_adopt_solved_ev_series')
+
+    async def scenario():
+        # Before the return decision, the fork considered the current plan
+        # eligible from slot zero even though the car was known to be away.
+        [baseline] = charge_plan(coordinator, times)
+        assert baseline.vehicle_id == a and not baseline.forecast_only
+        assert baseline.max_power_kw[0] == 2.4
+        await refresh(coordinator)
+        assert not charge_plan(coordinator, times)
+        assert overlay(coordinator, len(times)) == {}
+        assert coordinator._ev_return_status[a]['source'] == 'no_return_evidence'
+        assert b not in coordinator._ev_return_status
+
+        coordinator._use_historical_ev_data = True
+        coordinator._historical_ev_plans = {a: plan(a, times[1], times[1])}
+        await refresh(coordinator)
+        [learned] = charge_plan(coordinator, times)
+        assert learned.forecast_only and learned.max_power_kw[:2] == (0, 2.4)
+        await answers.set(a, ev_return.build_answer('not_home', times[3], now))
+        await refresh(coordinator)
+        assert not charge_plan(coordinator, times)
+        assert overlay(coordinator, len(times)) == {}
+
+        await answers.set(a, ev_return.build_answer('home_at', times[2], now))
+        await refresh(coordinator)
+        [expected] = charge_plan(coordinator, times)
+        assert expected.forecast_only and expected.vehicle_id == a
+        assert expected.max_power_kw[:3] == (0, 0, 2.4)
+        assert overlay(coordinator, len(times)) == {a: [0, 0, 2400, 0]}
+        optimizer = battery.BatteryOptimizer(capacity_wh=10000, max_grid_import_w=3000,
+                                             interval_minutes=60, horizon_hours=4)
+        def solve(intent):
+            return optimizer.optimize(
+                import_prices=[.01, .2, .2, .2], export_prices=[0] * 4,
+                solar_forecast=[0] * 4, load_forecast=[0] * 4, current_soc=.05,
+                schedule_timestamps=times, ev_plan=[intent],
+                allow_grid_charge=False, allow_battery_export=False,
+            )
+        normal, shifted = solve(baseline), solve(expected)
+        assert normal.feasible and shifted.feasible
+        assert normal.ev_charge_by_vehicle_w[a][:3] == pytest.approx([2400, 0, 0], abs=1)
+        assert shifted.ev_charge_by_vehicle_w[a][:3] == pytest.approx([0, 0, 2400], abs=1)
+        coordinator._current_schedule = shifted.schedule
+        coordinator._pending_ev_charge_plan = [expected]
+        adopt(coordinator, shifted)
+        assert coordinator._adopted_smart_handover == {}
+        assert a not in coordinator._pending_smart_plan_refs
+        assert executor.get_state(a).current_plan is original
+
+        tracker = hass.states.get('device_tracker.a')
+        assert tracker is not None
+        tracker.state = 'unknown'
+        await refresh(coordinator)
+        assert coordinator._ev_return_status == {}
+        assert a in await answers.snapshot()  # Unknown is not proof of arrival.
+        tracker.state = 'home'
+        coordinator._historical_ev_plans = {}  # The existing recorder retires its estimate on arrival.
+        await refresh(coordinator)
+        assert await answers.snapshot() == {}
+        [home] = charge_plan(coordinator, times)
+        assert not home.forecast_only and home.vehicle_id == a
+        hass.services.async_call.assert_not_awaited()
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize('opportunity_value,weekday_cap', [(None, None), (.05, None), (.35, None), (None, 10.0)])
 def test_real_smart_solve_drives_the_display_and_live_window(monkeypatch, opportunity_value, weekday_cap):
     from unittest.mock import AsyncMock

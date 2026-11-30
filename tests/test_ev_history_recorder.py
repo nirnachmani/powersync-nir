@@ -163,26 +163,26 @@ def test_shared_history_never_aliases_sibling_or_physical_loadpoint(monkeypatch)
     assert lookup(coordinator, shared.PROFILE_A_ID) is None
 
 
-@pytest.mark.parametrize('changed', [False, True])
+@pytest.mark.parametrize('changed', [None, 'historical', 'owner_answer'])
 def test_return_or_setting_change_during_solve_cannot_publish_old_visit(changed):
     tree = ast.parse((ROOT / 'coordinator.py').read_text())
     run = next(node for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef)
                and node.name == '_run_optimization')
     guard = next(node for node in ast.walk(run) if isinstance(node, ast.If)
-                 and isinstance(node.test, ast.Compare)
-                 and isinstance(node.test.left, ast.Name)
-                 and node.test.left.id == 'historical_ev_generation')
+                 and {'historical_ev_generation', 'smart_availability_generation'}
+                 <= {sub.id for sub in ast.walk(node.test) if isinstance(sub, ast.Name)})
     commit = next(node for node in ast.walk(run) if isinstance(node, ast.Assign)
                   and any(isinstance(target, ast.Attribute) and target.attr == '_current_schedule'
                           for target in node.targets))
-    probe = ast.parse('async def probe(self, historical_ev_generation, result):\n    pass\n').body[0]
+    probe = ast.parse('async def probe(self, historical_ev_generation, smart_availability_generation, reserve_inputs, result):\n    pass\n').body[0]
     probe.body = [guard, commit, ast.Return(value=ast.Constant(True))]
     namespace = {}
     exec(compile(ast.fix_missing_locations(ast.Module(body=[probe], type_ignores=[])), '<solve publication>', 'exec'), namespace)
     queued = []
-    coordinator = types.SimpleNamespace(_historical_ev_generation=int(changed),
+    coordinator = types.SimpleNamespace(_historical_ev_generation=int(changed == 'historical'),
+        _smart_availability_generation=int(changed == 'owner_answer'), _auto_reserve_inputs=lambda: (),
         _current_schedule='previous', _schedule_settings_reoptimization=lambda: queued.append(True))
-    result = asyncio.run(namespace['probe'](coordinator, 0, types.SimpleNamespace(schedule='candidate')))
+    result = asyncio.run(namespace['probe'](coordinator, 0, 0, (), types.SimpleNamespace(schedule='candidate')))
     assert result is (not changed)
     assert coordinator._current_schedule == ('previous' if changed else 'candidate')
     assert queued == ([True] if changed else [])

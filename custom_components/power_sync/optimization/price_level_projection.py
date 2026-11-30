@@ -449,7 +449,10 @@ def build_price_level_projection(
                               # and the independent capacity/power/ownership gates remain.
                               observation_quality="high" if vehicle.ev_soc_percent is not None else vehicle.observation_quality,
                               location="home", plugged_in=True,
-                              assumptions=(*vehicle.assumptions, "Weekday trip history; live data takes over on return"))
+                              assumptions=(*vehicle.assumptions,
+                                           "Owner's expected return; live data takes over on return"
+                                           if getattr(arrival, "source", None) == "owner_home_at"
+                                           else "Weekday trip history; live data takes over on return"))
         else:
             arrival = None
         if not vehicle.loadpoint_id:

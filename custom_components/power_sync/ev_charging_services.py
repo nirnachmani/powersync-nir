@@ -14,9 +14,47 @@ from .const import DOMAIN
 from .automations.ev_store_lock import run_ev_store_transaction
 from .automations.shared_loadpoint import is_retired_shared_vehicle_id
 from .ev_mode_settings import charging_mode_settings
+from .optimization.ev_return import RETURN_MODES
 from .solar_surplus_control import async_update_solar_surplus_config
 
 ACTION_MODES = ("solar_surplus", "scheduled", "price_level", "smart_schedule")
+EV_RETURN_SERVICE = "set_ev_return"
+
+
+async def async_set_ev_return(hass, entry, vehicle_id, mode, when=None):
+    """Persist a forecast input for one exact vehicle, not a charger command."""
+    from homeassistant.util import dt as dt_util
+    from .optimization.ev_return import answers_for_entry, build_answer, supported_vehicle_sources
+
+    entry_data = hass.data[DOMAIN][entry.entry_id]
+    executor = entry_data.get("auto_schedule_executor")
+    settings = (getattr(executor, "_settings", None) or {}).get(vehicle_id)
+    if (settings is None or is_retired_shared_vehicle_id(entry, vehicle_id)
+            or executor._settings_vehicle_id(vehicle_id) != vehicle_id
+            or (mode != "auto" and not supported_vehicle_sources(hass, entry, (vehicle_id,)))):
+        raise HomeAssistantError("Select a Smart Schedule vehicle with its own location tracker")
+
+    now = dt_util.now()
+    if when is not None and when.tzinfo is None:
+        when = when.replace(tzinfo=dt_util.DEFAULT_TIME_ZONE)
+    try:
+        answer = build_answer(mode, when, now)
+    except ValueError as err:
+        raise HomeAssistantError(str(err)) from err
+    store = answers_for_entry(hass, entry)
+
+    async def save_and_notify():
+        await store.set(vehicle_id, answer)
+        if hass.data[DOMAIN].get(entry.entry_id) is not entry_data:
+            return
+        coordinator = entry_data.get("optimization_coordinator")
+        if coordinator is not None:
+            coordinator._smart_availability_generation = getattr(coordinator, "_smart_availability_generation", 0) + 1
+            coordinator._schedule_settings_reoptimization()
+
+    await run_ev_store_transaction(store, save_and_notify)
+    return {"vehicle_id": vehicle_id, "mode": mode, "until": answer.until.isoformat() if answer else None}
+
 
 async def async_update_charging_config(hass, entry, store, mode, updates):
     """Share serialized, durable app/action writes without resetting other options."""
@@ -108,8 +146,36 @@ def register_services(hass):
             supports_response=SupportsResponse.OPTIONAL,
         )
 
+    if not hass.services.has_service(DOMAIN, EV_RETURN_SERVICE):
+        async def handle_return(call):
+            entry_id = call.data["entry_id"]
+            entry = hass.config_entries.async_get_entry(entry_id)
+            if (entry is None or entry.domain != DOMAIN
+                    or entry_id not in hass.data.get(DOMAIN, {})):
+                raise HomeAssistantError("Select a loaded PowerSync integration")
+            try:
+                return await async_set_ev_return(
+                    hass, entry, call.data["vehicle_id"], call.data["mode"], call.data.get("time"),
+                )
+            except HomeAssistantError:
+                raise
+            except Exception as err:
+                raise HomeAssistantError("EV return answer could not be saved") from err
+
+        hass.services.async_register(
+            DOMAIN, EV_RETURN_SERVICE, handle_return,
+            schema=vol.Schema({
+                vol.Required("entry_id"): cv.string,
+                vol.Required("vehicle_id"): cv.string,
+                vol.Required("mode"): vol.In(RETURN_MODES),
+                vol.Optional("time"): cv.datetime,
+            }),
+            supports_response=SupportsResponse.OPTIONAL,
+        )
+
 
 def unregister_services(hass):
     """Remove actions after the last PowerSync entry has unloaded."""
     for mode in ACTION_MODES:
         hass.services.async_remove(DOMAIN, f"set_{mode}_charging")
+    hass.services.async_remove(DOMAIN, EV_RETURN_SERVICE)

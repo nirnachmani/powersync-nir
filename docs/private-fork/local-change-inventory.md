@@ -476,6 +476,19 @@ caller and port only the missing outcome; don't copy a second planning path.
   example keeps its 2.4 kW solar window; the update adds no allocation or
   write authority when site optimisation is enabled. No live energy was measured.
 
+- Upstream `8b088c5f`: expected-return answers are local to an entry and
+  exact Smart Schedule vehicle ID. The fork uses one unambiguous tracker on
+  the configured vehicle SoC device; a plug, the shared selector, unknown
+  location, or another vehicle's tracker does not establish absence. No
+  Tesla navigation, range or native charging schedule inputs are added.
+  Confirmed-away demand without a return estimate is excluded. An owner
+  answer can suppress a learned estimate or move forecast demand to the
+  expected return; confirmed home clears the answer. In the offline Generic
+  and EVAC example, 2.4 kWh moved from the first slot to the expected-return
+  slot, or was omitted with no return evidence. That forecast is not adopted
+  as an executable EV plan, cannot reserve the other logical profile, and
+  does not touch external overlays or hardware. No new Android command route.
+
 - Upstream `2710a118`: the standalone Solar fallback leaves an unshared
   Generic or EVAC charger to an enabled Smart Schedule while its live
   charge decision is fresh, even between Start retries. This does not

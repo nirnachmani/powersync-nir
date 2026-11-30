@@ -46,6 +46,21 @@ _HISTORICAL_EV_MODULES = {
     OPTIMIZATION / "ev_history.py": "4cf0de5b1fa59943a36418913253d5116aa735540696b97057d9af01c86eee3a",
     OPTIMIZATION / "ev_history_recorder.py": "c0fd9a4d24742eb36a4438a0e94bebc164191a1865cafaa04c49f269fa0f050d",
 }
+_EV_RETURN_MODULE = OPTIMIZATION / "ev_return.py"
+_EV_RETURN_SHA256 = "49d007a81a52e9bd2cc29eacb01c51480c4846b112383af2b2d8490f20d3fec0"
+_EV_RETURN_PROJECTION = OPTIMIZATION / "price_level_projection.py"
+_EV_RETURN_BASE = "f478b9954f8d7a8a12dcb7dc6ed5365aa653c85c"
+_EV_RETURN_PROJECTION_DELTA = "3e1a4aff66df8856bdabc6ab17431d0bcf6df6fa7c446e5148d35b096082f052"
+
+
+def _ev_return_projection_diff_is_allowlisted(actual: str) -> bool:
+    expected = _git_show(_EV_RETURN_BASE, _EV_RETURN_PROJECTION)
+    diff = "\n".join(difflib.unified_diff(
+        expected.splitlines(), actual.splitlines(), fromfile="before", tofile="after", lineterm="",
+    ))
+    return hashlib.sha256(diff.encode("utf-8")).hexdigest() == _EV_RETURN_PROJECTION_DELTA
+
+
 _SOLAR_SITE_MODULES = {
     OPTIMIZATION / "solar_forecast_monitor.py": "f4cbf5b4af8a6618f145e13ff414d550eb69bfe9cbe9107874a3761cd2aee904",
     OPTIMIZATION / "solar_site_model.py": "8a12f640bb2f55132aa8c9912bafba65ddd6878c949d7d2322662ff3d94bb5b4",
@@ -343,12 +358,14 @@ def _command_failure_diff_is_allowlisted(actual: str) -> bool:
 
 # Exact coordinator lineage after the sanitized command-failure projection:
 # stepped discharge provenance, synthetic tariff tail, passive efficiency
-# observations, then the configured Smart forecast solar margin.
+# observations, the configured Smart forecast solar margin, and the
+# forecast-only away-vehicle demand selector.
 _COORDINATOR_FOLLOWUP_DELTAS = (
     ("97fbaa03659fee96f2f45ecb8093643738e0ab16", "650dde554e76b9d51c0980a7645f7df98cfce264cdff0405e720a2caeec67d3a"),
     ("c66e21b1bc82555642a42e79a47cb742e0845712", "b4e67e1dcf0967eee9cdfb19d6b97fb8d732f991b9d0489692b7a83612398b14"),
     ("c05ff2947056d088df4495139238ae364130ab41", "426bb0a0a204988ecef0b31e4d51519befd5b7f7f10b9a70c4703d3e9a311903"),
     ("272e612cb75fb3101d91a4dab5e8bd2dc9fa6ebf", "98ae0a343da1edc3177cb826d4a4d29c8d6503175822bcb88e6fa1e8370cffa5"),
+    ("f478b9954f8d7a8a12dcb7dc6ed5365aa653c85c", "17ad12e0aa72c8c7005c1b03e52a019e8ffad8fe1b0e627c94ae07d1dfe48b03"),
 )
 
 
@@ -1300,6 +1317,7 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
         and path.relative_to(ROOT) != _AMBER_FORECAST_CONFIDENCE_MODULE
         and path.relative_to(ROOT) != _BOUNDED_ACCOUNTING_STORE_MODULE
         and path.relative_to(ROOT) not in _HISTORICAL_EV_MODULES
+        and path.relative_to(ROOT) != _EV_RETURN_MODULE
         and path.relative_to(ROOT) not in _SOLAR_SITE_MODULES
         and path.relative_to(ROOT) != _PLANNING_RUN_MODULE
     )
@@ -1318,6 +1336,7 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
     ).hexdigest() == _BOUNDED_ACCOUNTING_STORE_SHA256
     for module, digest in _HISTORICAL_EV_MODULES.items():
         assert hashlib.sha256((ROOT / module).read_bytes()).hexdigest() == digest
+    assert hashlib.sha256((ROOT / _EV_RETURN_MODULE).read_bytes()).hexdigest() == _EV_RETURN_SHA256
     for module, digest in _SOLAR_SITE_MODULES.items():
         assert hashlib.sha256((ROOT / module).read_bytes()).hexdigest() == digest
     assert hashlib.sha256((ROOT / OPTIMIZATION / "solar_site_model_data.json").read_bytes()).hexdigest() == _SOLAR_SITE_MODEL_DATA_SHA256
@@ -1484,6 +1503,9 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
                 if relative_path in _EVSE_PLANNING_PATHS:
                     assert _unified_ev_diff_is_allowlisted(_git_show(_EVSE_PLANNING_BASE, relative_path), relative_path)
                     assert _evse_planning_delta_is_allowlisted(actual, relative_path)
+                elif relative_path == _EV_RETURN_PROJECTION:
+                    assert _unified_ev_diff_is_allowlisted(_git_show(_EV_RETURN_BASE, relative_path), relative_path)
+                    assert _ev_return_projection_diff_is_allowlisted(actual)
                 else:
                     assert _unified_ev_diff_is_allowlisted(actual, relative_path)
             else:
@@ -1578,9 +1600,18 @@ def test_unified_ev_allowlist_rejects_unreviewed_changes():
         source = (_git_show(_SHUTDOWN_BASE, path) if path == COORDINATOR
                   else _git_show(_EV_SOLAR_SETTLEMENT_BASE, path) if path == BATTERY_OPTIMIZER
                   else _git_show(_EVSE_PLANNING_BASE, path) if path in _EVSE_PLANNING_PATHS
+                  else _git_show(_EV_RETURN_BASE, path) if path == _EV_RETURN_PROJECTION
                   else (ROOT / path).read_text(encoding="utf-8"))
         assert _unified_ev_diff_is_allowlisted(source, path)
         assert not _unified_ev_diff_is_allowlisted(source + "\n# unreviewed change\n", path)
+
+
+def test_ev_return_projection_rejects_ev_load_before_expected_arrival():
+    source = (ROOT / _EV_RETURN_PROJECTION).read_text(encoding="utf-8")
+    assert _ev_return_projection_diff_is_allowlisted(source)
+    guard = "if arrival is not None and start < arrival.arrival:"
+    assert source.count(guard) == 1
+    assert not _ev_return_projection_diff_is_allowlisted(source.replace(guard, "if False:", 1))
 
 
 def test_ev_solar_settlement_allowlist_rejects_unreviewed_changes():
@@ -1770,6 +1801,7 @@ def test_coordinator_followups_reject_mutated_smart_solar_or_tariff_authority():
     for old, new in (
         ("pv / 1000, house / 1000, solar_surplus_config,", "pv / 1000, 0.0, solar_surplus_config,"),
         ("priced_mask[pos] = True", "priced_mask[:] = [True] * len(priced_mask)"),
+        ("forecast_only=forecast_only,", "forecast_only=False,"),
     ):
         assert old in source
         assert not _coordinator_followups_are_allowlisted(source.replace(old, new, 1))

@@ -7636,6 +7636,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self._refresh_historical_ev_forecasts()
             historical_ev_generation = getattr(self, "_historical_ev_generation", 0)
             smart_availability_generation = getattr(self, "_smart_availability_generation", 0)
+            await self._refresh_ev_return_demand()
 
             # Collect forecast data
             self._last_export_boost_allowed_slots = []
@@ -10212,6 +10213,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             hass = getattr(self, "hass", None)
             selector = hass.states.get(selector_entity) if hass is not None and selector_entity else None
             selector_changed = getattr(selector, "last_changed", None)
+            from .ev_return import select_home_demand_plan
+
+            away_demand = getattr(self, "_ev_away_demand", {})
             for vehicle_id, state in (getattr(executor, "_state", {}) or {}).items():
                 if (
                     shared_binding is not None
@@ -10230,13 +10234,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     continue
                 historical_plan = ((getattr(self, "_historical_ev_plans", {}) or {}).get(vehicle_id)
                                    if getattr(self, "_use_historical_ev_data", False) else None)
-                charging_plan = historical_plan or getattr(state, "current_plan", None)
+                charging_plan, forecast_only = select_home_demand_plan(
+                    vehicle_id, getattr(state, "current_plan", None), historical_plan, away_demand,
+                )
                 if charging_plan is None:
                     continue
                 settings = (getattr(executor, "_settings", {}) or {}).get(vehicle_id)
                 if settings is None or not getattr(settings, "enabled", True):
                     continue
-                if historical_plan is None:
+                if not forecast_only:
                     pending_plan_refs[str(vehicle_id)] = charging_plan
 
                 deadline = None
@@ -10293,7 +10299,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     available_from = available_from.astimezone(dt_util.UTC)
                 deadline_utc = deadline.astimezone(dt_util.UTC) if deadline is not None else None
                 rolled_starts = ()
-                if historical_plan is None and vehicle_id == selected_shared_profile:
+                if not forecast_only and vehicle_id == selected_shared_profile:
                     adopted = (getattr(self, "_adopted_smart_handover", None) or {}).get(vehicle_id) or {}
                     if (adopted.get("optimizer_only_starts")
                             and executor.get_execution_plan(vehicle_id, state) is adopted.get("plan")):
@@ -10406,7 +10412,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         price_cents = getattr(active_window, "price_cents_kwh", None)
                         reprice_grid = (
                             active_window is not None and source.startswith("grid")
-                            and historical_plan is None and vehicle_id == selected_shared_profile
+                            and not forecast_only and vehicle_id == selected_shared_profile
                             and (retail_import_prices is not None or priced_slots is not None)
                         )
                         if reprice_grid:
@@ -10465,7 +10471,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         # slot rolls into slot zero. Reprice it below and leave
                         # live ownership and stop/start authorization to the arbiter.
                         roll_current = i == 0 and is_current and slot_start_utc in rolled_starts
-                        if (active_window is None and historical_plan is None
+                        if (active_window is None and not forecast_only
                                 and vehicle_id == selected_shared_profile
                                 and strategy in {"cost_optimized", "solar_preferred", "solar_only", "time_critical"}
                                 and (roll_current or (i > 0 and slot_start_utc > now_utc))
@@ -10730,7 +10736,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         initially_charging=bool(
                             getattr(state, "is_charging", False)
                         ),
-                        forecast_only=historical_plan is not None,
+                        forecast_only=forecast_only,
                         physical_energy_cap_kwh=physical_energy_cap_kwh,
                         smart_solar_preference_per_kwh=smart_solar_preference_by_slot,
                         smart_optimizer_only_slots=(optimizer_only_slots if any(optimizer_only_slots) else ()),
@@ -19374,6 +19380,30 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._historical_ev_status = {"source": "unavailable", "reason": "Local EV history unavailable; using existing forecasts"}
             _LOGGER.debug("Historical EV forecast unavailable: %s", err)
 
+    async def _refresh_ev_return_demand(self) -> None:
+        self._ev_away_demand = {}
+        self._ev_return_status = {}
+        entry = getattr(self, "_entry", None)
+        if entry is None or not self._ev_integration_enabled:
+            return
+        if getattr(getattr(self, "_load_estimator", None), "away_mode", False):
+            return
+        horizon = self._config.horizon_hours * 60 // self._config.interval_minutes
+        if self._get_planned_ev_load_forecast(horizon) is not None:
+            return  # An external EV forecast remains authoritative.
+        runtime = self.hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+        executor = runtime.get("auto_schedule_executor")
+        if executor is None or executor.config_entry is not entry:
+            return
+        from .ev_return import collect_away_demand
+
+        try:
+            self._ev_away_demand, self._ev_return_status = await collect_away_demand(
+                self.hass, entry, executor, getattr(self, "_historical_ev_plans", {}), dt_util.now(),
+            )
+        except Exception:
+            _LOGGER.debug("EV return forecast unavailable; keeping existing demand assumptions")
+
     def _historical_ev_forecast_for(self, identifier):
         forecasts = getattr(self, "_historical_ev_forecasts", {}) or {}
         if not getattr(self, "_use_historical_ev_data", False):
@@ -19648,11 +19678,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         binding = binding_for_entry(entry) if entry is not None else None
         selected = resolve_active_shared_profile(self.hass, entry) if binding else None
         physical = canonical_shared_loadpoint_id(entry, PROFILE_A_ID) if binding else None
+        from .ev_return import select_home_demand_plan
+
+        away_demand = getattr(self, "_ev_away_demand", {})
         for vehicle_id, state in states.items():
             if binding and vehicle_id in (PROFILE_A_ID, PROFILE_B_ID, physical) and vehicle_id != selected:
                 continue
-            plan = ((getattr(self, "_historical_ev_plans", {}) or {}).get(vehicle_id)
-                    if getattr(self, "_use_historical_ev_data", False) else None) or state.current_plan
+            historical_plan = ((getattr(self, "_historical_ev_plans", {}) or {}).get(vehicle_id)
+                               if getattr(self, "_use_historical_ev_data", False) else None)
+            plan, _forecast_only = select_home_demand_plan(vehicle_id, state.current_plan, historical_plan, away_demand)
             if not plan or not plan.windows:
                 continue
             try:
@@ -19974,6 +20008,16 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 executor.is_grid_charging_blocked_at(timestamp)
                 for timestamp in timestamps
             ]
+            away_demand = getattr(self, "_ev_away_demand", {})
+            historical_arrivals = {}
+            for snapshot in snapshots:
+                decision = away_demand.get(snapshot.vehicle_id) or away_demand.get(snapshot.loadpoint_id)
+                if decision is not None and not decision.use_learned:
+                    forecast = decision.arrival
+                else:
+                    forecast = getattr(self, "_historical_ev_forecast_for", lambda _: None)(snapshot.loadpoint_id)
+                if forecast is not None:
+                    historical_arrivals[snapshot.loadpoint_id] = forecast
             projection = build_price_level_projection(
                 timestamps=timestamps,
                 prices_cents=prices_cents,
@@ -19996,9 +20040,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 demand_blocked=demand_blocked,
                 valid_price_slots=valid_slots,
                 interval_minutes=self._config.interval_minutes,
-                historical_arrivals={snapshot.loadpoint_id: forecast
-                                     for snapshot in snapshots
-                                     if (forecast := getattr(self, "_historical_ev_forecast_for", lambda _: None)(snapshot.loadpoint_id)) is not None},
+                historical_arrivals=historical_arrivals,
             )
             # Forecasts do not grant current authority. Slot zero stays off
             # until the regular shared arbiter supplies live intent.
@@ -23017,6 +23059,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         data = {
             "success": True,
             "historical_ev_data": dict(getattr(self, "_historical_ev_status", {"source": "disabled"})),
+            "ev_return": dict(getattr(self, "_ev_return_status", {})),
             "solar_forecast_status": dict(getattr(
                 getattr(self, "_solar_forecaster", None), "forecast_status", {}
             )),

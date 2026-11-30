@@ -578,3 +578,40 @@ set_smart_schedule_charging:
       required: true
       selector:
         text:
+
+set_ev_return:
+  name: Set when an away car is coming home
+  description: >-
+    Set the expected return for a Smart Schedule vehicle with its own location
+    tracker. Not home excludes demand until the given time (by default 10:00
+    local the next morning). Home at estimates demand from that time. Automatic
+    clears the answer. This action never starts or stops a charger.
+  fields:
+    entry_id:
+      name: PowerSync integration
+      required: true
+      selector:
+        config_entry:
+          integration: power_sync
+    vehicle_id:
+      name: Smart Schedule vehicle ID
+      required: true
+      selector:
+        text:
+    mode:
+      name: Answer
+      required: true
+      selector:
+        select:
+          options:
+            - label: Automatic
+              value: auto
+            - label: Not home until
+              value: not_home
+            - label: Home at
+              value: home_at
+    time:
+      name: Return time
+      description: Required for Home at; optional for Not home until.
+      selector:
+        datetime:
