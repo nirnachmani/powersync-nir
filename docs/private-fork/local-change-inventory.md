@@ -565,6 +565,15 @@ caller and port only the missing outcome; don't copy a second planning path.
   daytime readings keep the real price reason. The pause, stop and retry
   behavior, price authorization, and economic allocation are unchanged.
 
+- Upstream `5bdfd2d7`: after valid data, the exact running Generic/EVAC session
+  can coast for up to 15 minutes through missing EV SoC or tariff inputs used
+  by Solar Surplus, Smart Schedule, Price-Level, or Scheduled charging. Cached
+  logical EV SoC is not live proof. This hold neither starts nor resumes a
+  charger, changes its positive current, nor authorizes a new plan or source.
+  A changed lease, selector, or applicable policy ends that hold; independent
+  demand, availability, allocation, and stop guards still apply. Android
+  request and response fields are unchanged.
+
 ## Directly coupled files
 
 - `custom_components/power_sync/automations/shared_loadpoint.py`

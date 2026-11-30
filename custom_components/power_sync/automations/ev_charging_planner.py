@@ -31,6 +31,7 @@ from ..sensitive_logging import obfuscate_log_arg, obfuscate_vin_tokens
 from ..registry_compat import iter_device_entries
 from ..ev_load import is_current_ev_power_observation
 from .live_status import known_home_battery_soc
+from .stale_data import continuation_minutes
 from ..ev_mode_settings import charging_mode_settings, finite_price_cents
 from ..const import (
     CONF_SOLAR_FORECAST_PROVIDER,
@@ -7304,7 +7305,7 @@ class AutoScheduleExecutor:
         # Resolve sequential vehicle_id to actual VIN/BLE identifier
         # so per-vehicle checks work correctly for multi-vehicle setups
         vehicle_vin = self._resolve_vehicle_vin(vehicle_id)
-        from .shared_loadpoint import canonical_shared_loadpoint_id
+        from .shared_loadpoint import canonical_shared_loadpoint_id, resolve_shared_profile_soc
         shared_owner_id = canonical_shared_loadpoint_id(self.config_entry, vehicle_id)
         owner_lookup_id = shared_owner_id or vehicle_vin or vehicle_id
         charger_capability = await self._resolve_effective_charger_capability(
@@ -7341,13 +7342,26 @@ class AutoScheduleExecutor:
 
         # Keep the plan fresh before checking availability.
         ev_soc = await self._get_vehicle_soc(vehicle_id)
-        if ev_soc is None:
+        gap_runtime, gap_scope = _running_policy_gap_scope(self.hass, self.config_entry, vehicle_id, "smart_schedule")
+        if shared_owner_id is not None and gap_scope is not None:
+            # A cached level remains useful to forecasts, but does not end a
+            # running session's live-data gap or renew charger authority.
+            sample = resolve_shared_profile_soc(self.hass, self.config_entry, vehicle_id)
+            ev_soc = int(sample.value) if sample is not None else None
+        soc_hold = _policy_data_gap(
+            gap_runtime, "smart_soc", gap_scope, (settings.target_soc, state.settings_revision),
+            missing=ev_soc is None, valid=ev_soc is not None and ev_soc < settings.target_soc,
+            label="EV battery level unavailable",
+        )
+        if ev_soc is None and soc_hold is None:
             state.current_plan = None
             state.current_window = None
             state.last_decision = "no_soc"
             state.last_decision_reason = (
                 "No valid live or fresh profile-scoped SoC available"
             )
+            if gap_scope is not None:
+                await self._stop_charging(vehicle_id, settings, state, reason=state.last_decision_reason)
             self._sync_active_charging_preserve_intent(
                 vehicle_id,
                 effective_preserve_home_battery,
@@ -7355,7 +7369,7 @@ class AutoScheduleExecutor:
                 state.last_decision_reason,
             )
             return
-        if ev_soc >= settings.target_soc:
+        if ev_soc is not None and ev_soc >= settings.target_soc:
             # A previously generated plan is no longer needed. Clear it before
             # any availability gate returns, otherwise the optimiser may keep
             # reserving EV load from a stale plan.
@@ -7366,7 +7380,7 @@ class AutoScheduleExecutor:
         # this plan as forecast load, so an away/unplugged EV with a deadline can
         # still protect future charging demand without issuing charger commands.
         if (
-            ev_soc < settings.target_soc and
+            ev_soc is not None and ev_soc < settings.target_soc and
             (
                 state.current_plan is None or
                 state.last_plan_update is None or
@@ -7418,7 +7432,7 @@ class AutoScheduleExecutor:
             return
 
         # Check if EV has reached target SoC
-        if ev_soc >= settings.target_soc:
+        if ev_soc is not None and ev_soc >= settings.target_soc:
             # Stop charging if still charging
             if state.is_charging or _matching_shared_mode_owner(
                 self.hass, self.config_entry, vehicle_id, "smart_schedule"
@@ -7646,14 +7660,29 @@ class AutoScheduleExecutor:
                           f"usable solar surplus is {available_surplus_kw:.1f} kW")
 
         # Apply additional constraints based on priority mode
+        price_hold = None
+        checks_running_grid_price = False
+        demand_blocked = False
         if should_charge and source.startswith("grid"):
             # Check price constraint (but not for time_critical - deadline takes priority)
-            if not is_smart_schedule_grid_price_allowed(
+            price_allowed = is_smart_schedule_grid_price_allowed(
                 source=source,
                 price_cents=current_price_cents,
                 max_grid_price_cents=effective_max_price,
                 priority=effective_priority,
-            ):
+            )
+            if source not in {"grid_free", "grid_opportunistic"} and effective_priority not in {
+                ChargingPriority.SOLAR_ONLY, ChargingPriority.TIME_CRITICAL,
+            }:
+                checks_running_grid_price = True
+                price_scope = gap_scope if (gap_runtime and gap_runtime.get("params", {}).get("owner_mode") == "smart_schedule") else None
+                price_hold = _policy_data_gap(
+                    gap_runtime, "smart_price", price_scope,
+                    (state.settings_revision, effective_max_price, effective_priority, id(execution_plan), source),
+                    missing=current_price_cents is None and not price_allowed, valid=price_allowed and current_price_cents is not None,
+                    label="Current retail price unavailable",
+                )
+            if not price_allowed and price_hold is None:
                 should_charge = False
                 if current_price_cents is None:
                     reason = "Current retail price unavailable"
@@ -7681,7 +7710,10 @@ class AutoScheduleExecutor:
             # charging (HA service calls, switch presses) bypasses this path.
             elif self.planner._is_grid_charging_blocked_at(dt_util.now()):
                 should_charge = False
+                demand_blocked = True
                 reason = "In demand peak period - grid charging blocked (toggle 'Allow grid charging during demand windows' to override)"
+        if not checks_running_grid_price or demand_blocked:
+            _policy_data_gap(gap_runtime, "smart_price", None, (), missing=False, valid=False, label="")
 
         # For opportunistic grid charging, defer to price-level policy if configured.
         # The plan's cheapest window (e.g. 30c) can make even 12c look "opportunistic",
@@ -7843,7 +7875,8 @@ class AutoScheduleExecutor:
         )
         active_owner_mode = None
         switch_active_controller = False
-        if should_charge and (state.is_charging or battery_soc is None):
+        data_hold = soc_hold is not None or price_hold is not None
+        if should_charge and (state.is_charging or battery_soc is None or data_hold):
             from .ev_ownership import get_active_ev_owner_mode
 
             active_owner_mode = get_active_ev_owner_mode(self.hass, self.config_entry, owner_lookup_id)
@@ -7851,9 +7884,21 @@ class AutoScheduleExecutor:
                 active_owner_mode in {"smart_schedule", "smart_schedule_solar_surplus"}
                 and active_owner_mode != desired_owner_mode
             )
-            if switch_active_controller and battery_soc is None:
+            if switch_active_controller and (battery_soc is None or data_hold):
                 should_charge = False
-                reason = "Waiting for the home battery level before changing charging source"
+                reason = "Waiting for missing data before changing charging source" if data_hold else (
+                    "Waiting for the home battery level before changing charging source"
+                )
+        if should_charge and data_hold:
+            current_runtime, current_scope = _running_policy_gap_scope(
+                self.hass, self.config_entry, vehicle_id, "smart_schedule",
+            )
+            if (current_runtime is not gap_runtime or current_scope != gap_scope
+                    or self.get_execution_plan(vehicle_id, state) is not execution_plan):
+                return
+            state.last_decision = "charging"
+            state.last_decision_reason = "; ".join(note for note in (soc_hold, price_hold) if note is not None)
+            return  # No new authorization, plan, start, or source change from grace.
 
         # Record the post-policy decision and the operands actually consumed.
         try:
@@ -9862,6 +9907,78 @@ def _restore_active_smart_preserve(hass: Any, config_entry: Any, state: dict) ->
     entry_data = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {})
     _notify_ev_preserve_transition(entry_data, was_active)
     return True
+
+
+def _running_policy_gap_scope(hass, entry, vehicle_id, family):
+    """Read the exact existing runtime and lease; never create a session."""
+    from . import actions
+    from .ev_ownership import owner_family
+    from .shared_loadpoint import canonical_shared_loadpoint_id
+
+    shared, selected = _selected_shared_coordinated_vehicle(hass, entry)
+    if shared:
+        if not selected or vehicle_id not in (None, selected):
+            return None, None
+        physical = canonical_shared_loadpoint_id(entry, selected)
+    else:
+        charger = _configured_charger_type({**entry.data, **entry.options})
+        physical = {"generic": "generic_ev", "sigenergy": "sigenergy_charger"}.get(charger)
+        if physical is None or vehicle_id not in (None, physical):
+            return None, None
+    runtime = getattr(actions, "_dynamic_ev_state", {}).get(entry.entry_id, {}).get(physical)
+    params = (runtime or {}).get("params") or {}
+    if runtime is None or owner_family(params.get("owner_mode")) != family:
+        return None, None
+    if physical == "sigenergy_charger" and params.get("sigenergy_charger_type") != "evac":
+        return None, None
+    resolver = getattr(actions, "_running_ev_gap_scope", None)
+    return runtime, resolver(hass, entry, physical, params, runtime) if resolver is not None else None
+
+
+def _policy_data_gap(runtime, key, scope, policy, *, missing, valid, label):
+    if runtime is None:
+        return None
+    minutes = continuation_minutes(
+        runtime.setdefault("_live_data_gaps", {}), key,
+        scope=(*scope, policy) if scope and (valid or missing) else None, missing=missing,
+    )
+    gaps = runtime.setdefault("_policy_input_gaps", {})
+    if missing:
+        gaps[key] = f"{label}; continuing for up to {minutes} min while it returns" if minutes else label
+    else:
+        gaps.pop(key, None)
+    return gaps[key] if minutes is not None else None
+
+
+async def _hold_coordinated_import_gap(executor, vehicle_id, family, decision):
+    """Check an already-running lease, without turning a policy refusal into a start."""
+    runtime, scope = _running_policy_gap_scope(executor.hass, executor.config_entry, vehicle_id, family)
+    if runtime is None:
+        return None
+    allowed, reason, mode = decision
+    settings = executor._get_settings()
+    owner_mode = runtime["params"].get("owner_mode")
+    if family == "scheduled":
+        start, end = settings.get("start_time", "00:00"), settings.get("end_time", "06:00")
+        policy = (start, end, settings.get("max_price_cents", 30))
+        missing = not allowed and reason == f"Scheduled: {start}-{end}, current retail price unavailable"
+        valid = allowed and mode == "scheduled"
+    else:
+        policy = tuple(settings.get(key, default) for key, default in (
+            ("recovery_soc", 40), ("recovery_price_cents", 30), ("opportunity_price_cents", 10),
+            ("home_battery_minimum", 20),
+        )) + (executor._optimize_price_level_timing(),)
+        missing = not allowed and reason == "No price data available"
+        valid = allowed and mode == owner_mode
+        if missing and scope is not None and owner_mode == "price_level_recovery":
+            # A known transition out of recovery cannot retain the old cap.
+            soc = await executor._get_ev_soc()
+            current_runtime, current_scope = _running_policy_gap_scope(executor.hass, executor.config_entry, vehicle_id, family)
+            if current_runtime is not runtime or current_scope != scope:
+                return None
+            if soc is not None and soc >= policy[0]:
+                scope = None
+    return _policy_data_gap(runtime, family, scope, policy, missing=missing, valid=valid, label=reason)
 
 
 def _matching_shared_mode_owner(hass: Any, config_entry: Any, profile: str, family: str) -> bool:
@@ -13274,7 +13391,13 @@ class PriceLevelChargingExecutor:
             # default start/stop would be rejected by the shared command gate.
             await self.evaluate_all_vehicles(current_price_cents)
             return
-        should_charge, reason, mode = await self.get_charging_decision(current_price_cents)
+        decision = await self.get_charging_decision(current_price_cents)
+        should_charge, reason, mode = decision
+        hold = await _hold_coordinated_import_gap(self, None, "price_level", decision)
+        if hold is not None:
+            self._state.last_decision = "charging"
+            self._state.last_decision_reason = hold
+            return
 
         # Take action
         if should_charge and not self._state.is_charging:
@@ -13496,6 +13619,15 @@ class PriceLevelChargingExecutor:
                 should_charge, reason, mode = decision
                 pseudo_vin = selected or "sigenergy_charger"
                 results[pseudo_vin] = decision
+                hold = await _hold_coordinated_import_gap(self, pseudo_vin, "price_level", decision)
+                if shared and _selected_shared_coordinated_vehicle(self.hass, self.config_entry)[1] != selected:
+                    return results
+                if hold is not None:
+                    vehicle_state = self._get_or_create_vehicle_state(pseudo_vin)
+                    vehicle_state.last_decision = "charging"
+                    vehicle_state.last_decision_reason = hold
+                    results[pseudo_vin] = (False, hold, "")
+                    return results
                 opportunity = (await _select_shared_price_opportunity(
                     self, selected, decision, current_price_cents
                 ) if shared else None)
@@ -13577,6 +13709,15 @@ class PriceLevelChargingExecutor:
                 should_charge, reason, mode = decision
                 pseudo_vin = selected or "generic_ev"
                 results[pseudo_vin] = decision
+                hold = await _hold_coordinated_import_gap(self, pseudo_vin, "price_level", decision)
+                if shared and _selected_shared_coordinated_vehicle(self.hass, self.config_entry)[1] != selected:
+                    return results
+                if hold is not None:
+                    vehicle_state = self._get_or_create_vehicle_state(pseudo_vin)
+                    vehicle_state.last_decision = "charging"
+                    vehicle_state.last_decision_reason = hold
+                    results[pseudo_vin] = (False, hold, "")
+                    return results
                 opportunity = (await _select_shared_price_opportunity(
                     self, selected, decision, current_price_cents
                 ) if shared else None)
@@ -14459,7 +14600,13 @@ class ScheduledChargingExecutor:
         For coordinated mode, use get_charging_decision() instead.
         """
         shared, selected = _selected_shared_coordinated_vehicle(self.hass, self.config_entry)
-        should_charge, reason, mode = await self.get_charging_decision(current_price_cents)
+        decision = await self.get_charging_decision(current_price_cents)
+        should_charge, reason, mode = decision
+        hold = await _hold_coordinated_import_gap(self, selected, "scheduled", decision)
+        if hold is not None:
+            self._state.last_decision = "charging"
+            self._state.last_decision_reason = hold
+            return
 
         # Take action
         if should_charge and (not self._state.is_charging or _configured_charger_type(
@@ -14858,6 +15005,11 @@ class EVChargingModeCoordinator:
                 self.hass, self.config_entry,
             )
             wants_charge, reason, _source = await scheduled_exec.get_charging_decision(current_price_cents)
+            scheduled_hold = None
+            if _selected_shared_coordinated_vehicle(self.hass, self.config_entry) == (shared_before, selected_before):
+                scheduled_hold = await _hold_coordinated_import_gap(
+                    scheduled_exec, selected_before, "scheduled", (wants_charge, reason, _source),
+                )
             try:
                 from .actions import _record_automated_shared_loadpoint_decision
 
@@ -14878,7 +15030,11 @@ class EVChargingModeCoordinator:
                     and scheduled_exec._state.last_decision not in ("away", "unplugged")
                     and _matching_shared_mode_owner(self.hass, self.config_entry, selected_before, "scheduled"))
             )
-            if wants_charge:
+            if scheduled_hold is not None:
+                scheduled_active = True
+                scheduled_exec._state.last_decision = "charging"
+                scheduled_exec._state.last_decision_reason = scheduled_hold
+            elif wants_charge:
                 is_tesla = _configured_charger_type(
                     {**self.config_entry.data, **self.config_entry.options}
                 ) == "tesla"

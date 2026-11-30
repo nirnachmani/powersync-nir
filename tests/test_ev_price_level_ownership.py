@@ -9,7 +9,7 @@ import types
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -9753,6 +9753,205 @@ def test_smart_schedule_unknown_home_battery_preserves_only_allowed_charge(
     elif battery_soc is None:
         planner.should_charge_now.assert_awaited_once()
         assert planner.should_charge_now.await_args.kwargs['battery_soc'] is None
+
+
+@pytest.mark.parametrize('backend, physical', [('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger')])
+@pytest.mark.parametrize('gap, demand_cutoff', [('soc', False), ('price', False), ('price', True)])
+@pytest.mark.parametrize('shared', [False, True])
+def test_smart_running_data_gap_does_not_refresh_dispatch(monkeypatch, backend, physical, gap, demand_cutoff, shared):
+    actions = importlib.import_module('power_sync.automations.actions')
+    ownership = importlib.import_module('power_sync.automations.ev_ownership')
+    stale_data = importlib.import_module('power_sync.automations.stale_data')
+    clock = SimpleNamespace(now=1000.0)
+    now = datetime(2026, 9, 17, 12, tzinfo=timezone.utc)
+    monkeypatch.setattr(ev_planner.dt_util, 'now', lambda: now)
+    monkeypatch.setattr(stale_data, 'monotonic', lambda: clock.now)
+    hass = _FakeHass(states={'sensor.selected': 'a', 'sensor.soc_a': '40', 'sensor.soc_b': '60'})
+    entry = _FakeConfigEntry()
+    entry.options = {f'{backend}_charger_enabled': True, 'sigenergy_charger_type': 'evac'}
+    vehicle = physical
+    lease_fields = {}
+    params = {'charger_type': backend, 'vehicle_id': physical, 'sigenergy_charger_type': 'evac', 'owner_mode': 'smart_schedule'}
+    if shared:
+        entry.options.update({
+            'shared_loadpoint_connected_vehicle_entity': 'sensor.selected',
+            'shared_loadpoint_profile_a_name': 'A', 'shared_loadpoint_profile_a_state': 'a',
+            'shared_loadpoint_profile_b_name': 'B', 'shared_loadpoint_profile_b_state': 'b',
+            'shared_loadpoint_profile_a_soc_entity': 'sensor.soc_a',
+            'shared_loadpoint_profile_b_soc_entity': 'sensor.soc_b',
+        })
+        selector = hass.states.get('sensor.selected')
+        assert selector is not None
+        selector.last_changed = now - timedelta(minutes=1)
+        vehicle = 'shared_ev_profile_a'
+        lease_fields['active_profile_id'] = vehicle
+        params.update(shared_loadpoint_binding=True, active_logical_vehicle_id=vehicle)
+    ownership.claim_ev_ownership(hass, entry, physical, owner_mode='smart_schedule', session_id='running', extra=lease_fields)
+    runtime = {'active': True, 'charging_started': True, 'current_amps': 6, 'params': params,
+               'session_id': 'running', **lease_fields}
+    monkeypatch.setitem(actions._dynamic_ev_state, entry.entry_id, {physical: runtime})
+    monkeypatch.setattr(ev_planner, 'get_ev_location', AsyncMock(return_value='home'))
+    monkeypatch.setattr(ev_planner, 'is_ev_plugged_in', AsyncMock(return_value=True))
+    planner = ev_planner.ChargingPlanner(hass, entry)
+    planner._get_solar_surplus_config = AsyncMock(return_value={})
+    monkeypatch.setattr(planner, '_is_grid_charging_blocked_at', Mock(return_value=False))
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, planner=planner)
+    executor._resolve_effective_charger_capability = AsyncMock(return_value=None)
+    soc = AsyncMock(return_value=40)
+    executor._get_vehicle_soc = soc
+    executor._get_current_price = AsyncMock(return_value=None)
+    stop = AsyncMock(return_value=True)
+    start = AsyncMock(return_value=False)
+    executor._stop_charging, executor._start_charging = stop, start
+    publish = Mock()
+    monkeypatch.setattr(actions, 'record_smart_schedule_effective_authorization', publish)
+    set_amps_io = AsyncMock()
+    monkeypatch.setattr(actions, '_set_vehicle_amps_io', set_amps_io)
+    state = executor.get_state(vehicle)
+    state.is_charging = True
+    state.current_plan = SimpleNamespace(windows=[SimpleNamespace(
+        start_time='2026-09-17T11:00:00', end_time='2026-09-17T13:00:00',
+        source='grid_offpeak', price_cents_kwh=10,
+    )], target_time=None)
+    state.last_plan_update = now.replace(tzinfo=None)
+    settings = ev_planner.AutoScheduleSettings(enabled=True, vehicle_id=vehicle, target_soc=80, max_grid_price_cents=20)
+    live = {'battery_soc': 80, 'solar_power': 1200, 'load_power': 1700, 'grid_power': 500}
+    if shared:
+        accepted = SimpleNamespace(windows=state.current_plan.windows, target_time=None)
+        hass.data['power_sync'][entry.entry_id]['optimization_coordinator'] = SimpleNamespace(
+            _enabled=True, _current_schedule=SimpleNamespace(last_updated=now),
+            _adopted_smart_handover={vehicle: {'schedule_updated': now, 'input_plan': state.current_plan, 'plan': accepted}},
+        )
+        assert executor.get_execution_plan(vehicle, state) is accepted
+
+    async def scenario():
+        await executor._evaluate_vehicle(vehicle, settings, live, 10)
+        publish.assert_called_once()
+        if gap == 'soc':
+            if shared:
+                # The sibling and A's forecast cache are not live SoC proof.
+                sample = hass.states.get('sensor.soc_a')
+                assert sample is not None
+                sample.state = 'unavailable'
+            else:
+                soc.return_value = None
+        await executor._evaluate_vehicle(vehicle, settings, live, None if gap == 'price' else 10)
+        stop.assert_not_awaited()
+        publish.assert_called_once()
+        assert '15 min' in state.last_decision_reason
+        assert not actions._shared_positive_write_guard(hass, entry, params)()
+        assert await actions._set_vehicle_amps(hass, entry, physical, 7, params) is False
+        set_amps_io.assert_not_awaited()
+        if demand_cutoff:
+            planner._is_grid_charging_blocked_at.return_value = True
+        else:
+            clock.now += stale_data.STALE_DATA_GRACE_SECONDS
+        await executor._evaluate_vehicle(vehicle, settings, live, None if gap == 'price' else 10)
+        start.assert_not_awaited()
+        stop.assert_awaited_once()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('backend, physical', [('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger')])
+@pytest.mark.parametrize('cutoff', ['expired', 'demand', 'replacement'])
+def test_price_level_retail_gap_holds_owned_session_without_eligibility(monkeypatch, backend, physical, cutoff):
+    actions = importlib.import_module('power_sync.automations.actions')
+    ownership = importlib.import_module('power_sync.automations.ev_ownership')
+    stale_data = importlib.import_module('power_sync.automations.stale_data')
+    hass, entry = _FakeHass(), _FakeConfigEntry()
+    entry.options = {f'{backend}_charger_enabled': True, 'sigenergy_charger_type': 'evac'}
+    hass.data['power_sync'][entry.entry_id]['automation_store']._data['price_level_charging'] = {
+        'enabled': True, 'recovery_soc': 40, 'opportunity_price_cents': 10,
+    }
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(stale_data, 'monotonic', lambda: clock.now)
+    owner_mode = 'price_level_opportunity'
+    ownership.claim_ev_ownership(hass, entry, physical, owner_mode=owner_mode)
+    params = {'charger_type': backend, 'vehicle_id': physical, 'sigenergy_charger_type': 'evac', 'owner_mode': owner_mode}
+    runtime = {'active': True, 'charging_started': True, 'current_amps': 6, 'params': params, 'session_id': 'first'}
+    monkeypatch.setitem(actions._dynamic_ev_state, entry.entry_id, {physical: runtime})
+    monkeypatch.setattr(ev_planner, 'get_ev_location', AsyncMock(return_value='home'))
+    monkeypatch.setattr(ev_planner, 'is_ev_plugged_in', AsyncMock(return_value=True))
+    monkeypatch.setattr(ev_planner, 'discover_all_tesla_vehicles', AsyncMock(return_value=[]))
+    executor = ev_planner.PriceLevelChargingExecutor(hass, entry)
+    executor._get_home_battery_soc = AsyncMock(return_value=80)
+    executor._get_ev_soc = AsyncMock(return_value=55)
+    executor._start_charging = AsyncMock(return_value=False)
+    executor._stop_charging = AsyncMock(return_value=True)
+    executor.apply_preserve_home_battery = AsyncMock()
+    monkeypatch.setattr(executor, '_is_grid_charging_blocked_now', Mock(return_value=False))
+    state = executor._get_or_create_vehicle_state(physical)
+    state.is_charging = True
+    state.charging_mode = owner_mode
+
+    async def scenario():
+        assert (await executor.evaluate_all_vehicles(5))[physical][0] is True
+        result = (await executor.evaluate_all_vehicles(None))[physical]
+        assert result[0] is False and '15 min' in result[1]
+        assert (await executor.get_charging_decision(None)) == (False, 'No price data available', '')
+        executor._stop_charging.assert_not_awaited()
+        assert not actions._shared_positive_write_guard(hass, entry, params)()
+        if cutoff == 'expired':
+            clock.now += stale_data.STALE_DATA_GRACE_SECONDS
+        elif cutoff == 'demand':
+            executor._is_grid_charging_blocked_now.return_value = True
+        else:
+            runtime['session_id'] = 'replacement'
+        await executor.evaluate_all_vehicles(None)
+        executor._start_charging.assert_not_awaited()
+        executor._stop_charging.assert_awaited_once()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('backend, physical', [('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger')])
+@pytest.mark.parametrize('cutoff', ['expired', 'window-ended', 'expensive'])
+def test_scheduled_retail_gap_holds_only_inside_the_owned_window(monkeypatch, backend, physical, cutoff):
+    actions = importlib.import_module('power_sync.automations.actions')
+    ownership = importlib.import_module('power_sync.automations.ev_ownership')
+    stale_data = importlib.import_module('power_sync.automations.stale_data')
+    hass, entry = _FakeHass(), _FakeConfigEntry()
+    entry.options = {f'{backend}_charger_enabled': True, 'sigenergy_charger_type': 'evac'}
+    hass.data['power_sync'][entry.entry_id]['automation_store']._data['scheduled_charging'] = {
+        'enabled': True, 'start_time': '11:00', 'end_time': '13:00', 'max_price_cents': 20,
+    }
+    clock = SimpleNamespace(now=1000.0, wall=datetime(2026, 9, 17, 12, tzinfo=timezone.utc))
+    monkeypatch.setattr(stale_data, 'monotonic', lambda: clock.now)
+    monkeypatch.setattr(ev_planner.dt_util, 'now', lambda: clock.wall)
+    monkeypatch.setattr(ev_planner, 'get_ev_location', AsyncMock(return_value='home'))
+    monkeypatch.setattr(ev_planner, 'is_ev_plugged_in', AsyncMock(return_value=True))
+    monkeypatch.setattr(ev_pricing, 'get_current_retail_price', lambda *_: None)
+    ownership.claim_ev_ownership(hass, entry, physical, owner_mode='scheduled')
+    params = {'charger_type': backend, 'vehicle_id': physical, 'sigenergy_charger_type': 'evac', 'owner_mode': 'scheduled'}
+    runtime = {'active': True, 'charging_started': True, 'current_amps': 6, 'params': params, 'session_id': 'scheduled'}
+    monkeypatch.setitem(actions._dynamic_ev_state, entry.entry_id, {physical: runtime})
+    executor = ev_planner.ScheduledChargingExecutor(hass, entry)
+    executor.update_charging_state(True)
+    executor._start_charging = AsyncMock(return_value=False)
+    executor._stop_charging = AsyncMock(return_value=True)
+    executor.apply_preserve_home_battery = AsyncMock()
+    monkeypatch.setattr(ev_planner, 'get_scheduled_charging_executor', lambda: executor)
+    monkeypatch.setattr(ev_planner, 'get_price_level_executor', lambda: None)
+    coordinator = ev_planner.EVChargingModeCoordinator(hass, entry)
+
+    async def scenario():
+        await coordinator.evaluate({}, 10)
+        assert coordinator.get_state()['is_charging']
+        await coordinator.evaluate({}, None)
+        assert '15 min' in coordinator.get_state()['last_reason']
+        assert not (await executor.get_charging_decision(None))[0]
+        executor._stop_charging.assert_not_awaited()
+        assert not actions._shared_positive_write_guard(hass, entry, params)()
+        if cutoff == 'expired':
+            clock.now += stale_data.STALE_DATA_GRACE_SECONDS
+        elif cutoff == 'window-ended':
+            clock.wall = clock.wall.replace(hour=13)
+        await coordinator.evaluate({}, 21 if cutoff == 'expensive' else None)
+        executor._start_charging.assert_not_awaited()
+        executor._stop_charging.assert_awaited_once()
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize('backend, physical', [('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger')])

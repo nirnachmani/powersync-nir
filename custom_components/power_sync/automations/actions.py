@@ -3566,11 +3566,17 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None):
     """Capture exact shared authority for rechecking at each write boundary."""
     preserve_ready = params.get("_price_preserve_ready", lambda: True)
     boost_ready = params.get("_evac_smart_boost_start_ready", lambda: True)
+    physical = str(params.get("vehicle_id") or "")
+
+    def policy_data_ready():
+        runtime = _dynamic_ev_state.get(config_entry.entry_id, {}).get(physical) if config_entry is not None else None
+        return not (runtime and runtime.get("_policy_input_gaps")
+                    and (runtime.get("params") or {}).get("owner_mode") == params.get("owner_mode"))
+
     if not params.get("shared_loadpoint_binding"):
-        return preserve_ready
+        return lambda: preserve_ready() and policy_data_ready()
     from .ev_ownership import get_ev_ownership
     from .shared_loadpoint import resolve_shared_loadpoint_command, resolve_shared_profile_soc
-    physical = str(params.get("vehicle_id") or "")
     profile = str(params.get("active_logical_vehicle_id") or params.get("logical_vehicle_id") or "")
     lease = get_ev_ownership(hass, config_entry, physical)[1]
     runtime = _dynamic_ev_state.get(config_entry.entry_id, {}).get(physical)
@@ -3583,7 +3589,7 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None):
         # SoC is required only for Smart Schedule positive commands.
         resolved = resolve_shared_loadpoint_command(hass, config_entry, profile, params)
         current = _dynamic_ev_state.get(config_entry.entry_id, {}).get(physical)
-        return bool(preserve_ready() and boost_ready() and _shared_callback_authorized(config_entry, physical)
+        return bool(preserve_ready() and boost_ready() and policy_data_ready() and _shared_callback_authorized(config_entry, physical)
                     and lease is not None and get_ev_ownership(hass, config_entry, physical)[1] is lease
                     and current is runtime and (current is None or current.get("session_id") == session)
                     and not is_shared_stop_fenced(hass, config_entry, physical)
@@ -9497,6 +9503,11 @@ async def _set_vehicle_amps(
     # Each rate request must derive its own applied limit; a previous phase
     # cap must not be mistaken for the result of a later uncapped command.
     params.pop("_phase_load_management_applied_amps", None)
+    if amps > 0 and config_entry is not None:
+        runtime = _dynamic_ev_state.get(config_entry.entry_id, {}).get(vehicle_id)
+        if (runtime and runtime.get("_policy_input_gaps")
+                and (runtime.get("params") or {}).get("owner_mode") == params.get("owner_mode")):
+            return False
     if (amps == 0 and config_entry is not None
             and params.get("shared_loadpoint_binding")
             and _shared_stop_dispatch.get() is None):
@@ -12673,7 +12684,7 @@ async def _dynamic_ev_update_surplus_impl(
     from .stale_data import continuation_minutes
 
     gaps = state.setdefault("_live_data_gaps", {})
-    gap_reason = None
+    gap_reason = next(iter((state.get("_policy_input_gaps") or {}).values()), None)
     missing_soc = bool(full_soc_reason and full_soc_reason.startswith(_SOLAR_TARGET_SOC_UNAVAILABLE))
     gap_scope = _running_ev_gap_scope(hass, config_entry, vehicle_id, params, state) if has_solar_target else None
     minutes = continuation_minutes(
@@ -15664,6 +15675,8 @@ async def _dynamic_ev_update(
 
     if fixed_charge_amps:
         fixed_amps = max(min_amps, min(max_amps, fixed_charge_amps))
+        if state.get("_policy_input_gaps"):
+            fixed_amps = current_amps if fixed_amps >= current_amps else 0
         state["target_amps"] = fixed_amps
         if abs(fixed_amps - current_amps) >= 1:
             if (
@@ -16028,6 +16041,9 @@ async def _dynamic_ev_update(
             if prioritise_ev:
                 full_rate_fits = full_rate_fits and raw_new_amps + 1e-9 >= uncapped_max_amps
             new_amps = uncapped_max_amps if full_rate_fits else 0
+
+    if state.get("_policy_input_gaps"):
+        new_amps = current_amps if new_amps >= current_amps else 0
 
     try:
         observer = hass.data.get('power_sync', {}).get(entry_id, {}).get('decision_diagnostics')
