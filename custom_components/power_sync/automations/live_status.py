@@ -2,8 +2,43 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 from typing import Any
 import math
+
+from ..ev_load import EvLoadQuality, ObservedEvLoadSnapshot, is_current_ev_power_observation
+
+
+def measured_ev_draw_for_surplus(
+    site: dict[str, Any], observation: ObservedEvLoadSnapshot | None, *, now: datetime,
+) -> float:
+    """Return measured draw near the site sample, never a charger command."""
+    site_at = site.get("last_update")
+    if not is_current_ev_power_observation(site_at, at=now):
+        return 0.0
+    for key in ("grid_power", "battery_power"):
+        value = site.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            return 0.0
+
+    def paired(at: datetime | None) -> bool:
+        skew = timedelta(seconds=15)
+        return is_current_ev_power_observation(at, at=now) and (
+            is_current_ev_power_observation(at, at=site_at, max_age=skew)
+            or is_current_ev_power_observation(site_at, at=at, max_age=skew)
+        )
+
+    # Sigenergy's native sample is already pinned to the plant meter read.
+    # Do not add an independently collected copy of the same loadpoint to it.
+    evac_kw = site.get("evac_power_at_site_sample")
+    if (isinstance(evac_kw, (int, float)) and not isinstance(evac_kw, bool)
+            and math.isfinite(evac_kw) and evac_kw > 0 and paired(site.get("evac_site_observed_at"))):
+        return float(evac_kw)
+    if (isinstance(observation, ObservedEvLoadSnapshot) and observation.quality == EvLoadQuality.COMPLETE
+            and observation.components and paired(observation.observed_at)
+            and all(paired(component.observed_at) for component in observation.components)):
+        return max(0.0, observation.power_kw) if math.isfinite(observation.power_kw) else 0.0
+    return 0.0
 
 
 def _native_zero_export(data: dict[str, Any]) -> bool:

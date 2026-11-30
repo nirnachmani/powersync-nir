@@ -17164,6 +17164,7 @@ class SolarSurplusStatusView(HomeAssistantView):
         """Handle GET request for solar surplus status."""
         try:
             from .automations.actions import _dynamic_ev_state, _calculate_solar_surplus
+            from .automations.live_status import measured_ev_draw_for_surplus
             from .solar_surplus_config import get_stored_solar_surplus_config
 
             # Get config entry
@@ -17189,9 +17190,11 @@ class SolarSurplusStatusView(HomeAssistantView):
             sigenergy_coordinator = entry_data.get("sigenergy_coordinator")
             sungrow_coordinator = entry_data.get("sungrow_coordinator")
             foxess_coordinator = entry_data.get("foxess_coordinator")
+            site_data = {}
 
             if tesla_coordinator and tesla_coordinator.data:
                 # Tesla coordinator stores values in kW
+                site_data = tesla_coordinator.data
                 solar_power_kw = tesla_coordinator.data.get("solar_power", 0)
                 grid_power_kw = tesla_coordinator.data.get("grid_power", 0)
                 battery_power_kw = tesla_coordinator.data.get("battery_power", 0)
@@ -17199,6 +17202,7 @@ class SolarSurplusStatusView(HomeAssistantView):
                 battery_soc = tesla_coordinator.data.get("battery_level", 0)
                 _LOGGER.debug(f"Solar surplus status from tesla_coordinator: battery_soc={battery_soc}%")
             elif sigenergy_coordinator and sigenergy_coordinator.data:
+                site_data = sigenergy_coordinator.data
                 solar_power_kw = sigenergy_coordinator.data.get("solar_power", 0)
                 grid_power_kw = sigenergy_coordinator.data.get("grid_power", 0)
                 battery_power_kw = sigenergy_coordinator.data.get("battery_power", 0)
@@ -17206,6 +17210,7 @@ class SolarSurplusStatusView(HomeAssistantView):
                 battery_soc = sigenergy_coordinator.data.get("battery_level", 0)
                 _LOGGER.debug(f"Solar surplus status from sigenergy_coordinator: battery_soc={battery_soc}%")
             elif sungrow_coordinator and sungrow_coordinator.data:
+                site_data = sungrow_coordinator.data
                 solar_power_kw = sungrow_coordinator.data.get("solar_power", 0)
                 grid_power_kw = sungrow_coordinator.data.get("grid_power", 0)
                 battery_power_kw = sungrow_coordinator.data.get("battery_power", 0)
@@ -17213,6 +17218,7 @@ class SolarSurplusStatusView(HomeAssistantView):
                 battery_soc = sungrow_coordinator.data.get("battery_level", 0)
                 _LOGGER.debug(f"Solar surplus status from sungrow_coordinator: battery_soc={battery_soc}%")
             elif foxess_coordinator and foxess_coordinator.data:
+                site_data = foxess_coordinator.data
                 solar_power_kw = foxess_coordinator.data.get("solar_power", 0)
                 grid_power_kw = foxess_coordinator.data.get("grid_power", 0)
                 battery_power_kw = foxess_coordinator.data.get("battery_power", 0)
@@ -17228,9 +17234,13 @@ class SolarSurplusStatusView(HomeAssistantView):
                 "battery_power": None if battery_power_kw is None else battery_power_kw * 1000,
                 "load_power": None if load_power_kw is None else load_power_kw * 1000,
                 "battery_soc": battery_soc,
+                "home_load_basis": site_data.get("home_load_basis"),
             }
             solar_config = get_stored_solar_surplus_config(entry_data)
-            surplus_kw = _calculate_solar_surplus(live_status, 0, solar_config)
+            ev_draw_kw = measured_ev_draw_for_surplus(
+                site_data, entry_data.get("observed_ev_load_snapshot"), now=dt_util.utcnow(),
+            )
+            surplus_kw = _calculate_solar_surplus(live_status, ev_draw_kw, solar_config)
 
             # Get per-vehicle states
             vehicles_state = []
@@ -20369,6 +20379,7 @@ class PriceRecommendationView(HomeAssistantView):
                 get_price_recommendation,
                 _calculate_solar_surplus,
             )
+            from .automations.live_status import measured_ev_draw_for_surplus
             from .solar_surplus_config import (
                 get_solar_surplus_min_battery_soc,
                 get_stored_solar_surplus_config,
@@ -20388,26 +20399,31 @@ class PriceRecommendationView(HomeAssistantView):
             sigenergy_coordinator = entry_data.get("sigenergy_coordinator")
             sungrow_coordinator = entry_data.get("sungrow_coordinator")
             foxess_coordinator = entry_data.get("foxess_coordinator")
+            site_data = {}
 
             if tesla_coordinator and tesla_coordinator.data:
+                site_data = tesla_coordinator.data
                 solar_power_kw = tesla_coordinator.data.get("solar_power", 0)
                 grid_power_kw = tesla_coordinator.data.get("grid_power", 0)
                 battery_power_kw = tesla_coordinator.data.get("battery_power", 0)
                 load_power_kw = tesla_coordinator.data.get("load_power", 0)
                 battery_soc = tesla_coordinator.data.get("battery_level", 0)
             elif sigenergy_coordinator and sigenergy_coordinator.data:
+                site_data = sigenergy_coordinator.data
                 solar_power_kw = sigenergy_coordinator.data.get("solar_power", 0)
                 grid_power_kw = sigenergy_coordinator.data.get("grid_power", 0)
                 battery_power_kw = sigenergy_coordinator.data.get("battery_power", 0)
                 load_power_kw = sigenergy_coordinator.data.get("load_power", 0)
                 battery_soc = sigenergy_coordinator.data.get("battery_level", 0)
             elif sungrow_coordinator and sungrow_coordinator.data:
+                site_data = sungrow_coordinator.data
                 solar_power_kw = sungrow_coordinator.data.get("solar_power", 0)
                 grid_power_kw = sungrow_coordinator.data.get("grid_power", 0)
                 battery_power_kw = sungrow_coordinator.data.get("battery_power", 0)
                 load_power_kw = sungrow_coordinator.data.get("load_power", 0)
                 battery_soc = sungrow_coordinator.data.get("battery_level", 0)
             elif foxess_coordinator and foxess_coordinator.data:
+                site_data = foxess_coordinator.data
                 solar_power_kw = foxess_coordinator.data.get("solar_power", 0)
                 grid_power_kw = foxess_coordinator.data.get("grid_power", 0)
                 battery_power_kw = foxess_coordinator.data.get("battery_power", 0)
@@ -20419,14 +20435,18 @@ class PriceRecommendationView(HomeAssistantView):
 
             # Build live_status dict for surplus calculation (expects watts)
             live_status = {
-                "solar_power": solar_power_kw * 1000,
-                "grid_power": grid_power_kw * 1000,
-                "battery_power": battery_power_kw * 1000,
-                "load_power": load_power_kw * 1000,
+                "solar_power": None if solar_power_kw is None else solar_power_kw * 1000,
+                "grid_power": None if grid_power_kw is None else grid_power_kw * 1000,
+                "battery_power": None if battery_power_kw is None else battery_power_kw * 1000,
+                "load_power": None if load_power_kw is None else load_power_kw * 1000,
                 "battery_soc": battery_soc,
+                "home_load_basis": site_data.get("home_load_basis"),
             }
 
-            surplus_kw = _calculate_solar_surplus(live_status, 0, solar_config)
+            ev_draw_kw = measured_ev_draw_for_surplus(
+                site_data, entry_data.get("observed_ev_load_snapshot"), now=dt_util.utcnow(),
+            )
+            surplus_kw = _calculate_solar_surplus(live_status, ev_draw_kw, solar_config)
 
             # Get current prices based on electricity provider
             import_price_cents = 30.0  # Default

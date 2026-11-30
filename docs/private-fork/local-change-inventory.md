@@ -546,6 +546,13 @@ caller and port only the missing outcome; don't copy a second planning path.
   logical slot or supported physical type; they include no raw vehicle ID,
   location, or exception. They have no command authority or remote delivery.
 
+- Upstream `063d6ed6`: the legacy Solar Surplus status and price
+  recommendation use measured EV draw near the site sample, never a requested
+  current or the legacy display power fallback. The direct method preserves
+  EV-exclusive Home Load and declines unavailable readings. Identical Generic
+  and EVAC fixtures changed the displayed surplus from 0 to 3.0 kW, without
+  changing API fields or charging control.
+
 ## Directly coupled files
 
 - `custom_components/power_sync/automations/shared_loadpoint.py`

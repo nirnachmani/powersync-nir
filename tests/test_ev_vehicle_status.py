@@ -237,6 +237,41 @@ class _Hass:
         )
 
 
+@pytest.mark.parametrize("measurement, method, home_kw, expected", [
+    ("evac", "grid_based", 1.5, 3.0), ("generic", "grid_based", 1.5, 3.0),
+    ("stale", "grid_based", 1.5, 0.0), ("evac", "direct", 1.5, 3.0),
+    ("evac", "direct", None, 0.0),
+])
+def test_ev_surplus_views_credit_only_nearby_measured_draw(monkeypatch, measurement, method, home_kw, expected):
+    ps = _power_sync_module()
+    ev_load = importlib.import_module("power_sync.ev_load")
+    now = datetime.now(timezone.utc)
+    entry = _Entry()
+    data = {"solar_power": 5.0, "grid_power": 0.25, "battery_power": 0.0,
+            "load_power": home_kw, "home_load_basis": "excludes_ev", "battery_level": 100,
+            "last_update": now}
+    entry_data = {"sigenergy_coordinator": SimpleNamespace(data=data),
+                  "solar_surplus_config": {"surplus_calculation": method}}
+    if measurement == "evac":
+        data.update(evac_power_at_site_sample=3.75, evac_site_observed_at=now, ev_power=7.0)
+    else:
+        sample = now if measurement == "generic" else now - timedelta(seconds=40)
+        reading = ev_load.EvLoadObservation("generic:meter", "meter", 3.75, sample, True)
+        entry_data["observed_ev_load_snapshot"] = ev_load.aggregate_ev_load([reading], at=now)
+    hass = _Hass([], entry_data=entry_data, config_entries=[entry])
+    monkeypatch.setattr(ps.dt_util, "utcnow", lambda: now)
+    monkeypatch.setattr(ps.web, "json_response", lambda body, **kwargs: body)
+    monkeypatch.setattr(ps, "_get_ev_vehicle_status", lambda *args: {"ev_power_kw": 7.0, "ev_soc": 70})
+    for view in (ps.SolarSurplusStatusView(hass), ps.PriceRecommendationView(hass, entry)):
+        payload = asyncio.run(view.get(None))
+        assert payload["success"] is True, payload
+        assert payload["surplus_kw"] == expected
+        if "recommendation" in payload:
+            assert payload["recommendation"] == ("charge" if expected else "wait")
+        else:
+            assert payload["ev_power_kw"] == 7.0  # Preserve the legacy display field.
+
+
 def _fake_site_snapshot(hass) -> dict:
     """Mirror ``EVLoadpointStatusView._site_snapshot`` for the stub views.
 
