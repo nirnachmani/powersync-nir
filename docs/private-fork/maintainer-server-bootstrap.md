@@ -6,7 +6,7 @@ structured report described in the installed skill. Keep the existing
 candidate and resume pending review or finalization with a single verified
 successor when authorized. Do not enable a paused recurring job as a side
 effect of catch-up. Surface evidenced blockers and repeated exits without
-ledger progress rather than retrying indefinitely.
+new verified behavior or ledger progress rather than retrying indefinitely.
 
 This guide prepares a dedicated Hermes profile on the separate always-on
 maintainer server. It is a manual procedure; this repository does not create a
@@ -78,7 +78,8 @@ gates first; this bootstrap does not add one.
 ## Install the tracked skill
 
 Run the repository script from a reviewed checkout, supplying the full named
-profile path explicitly. The script copies one tracked `SKILL.md` locally. It
+profile path explicitly. The script copies the tracked `SKILL.md`,
+`maintainer_progress.py` and `maintainer_catchup_monitor.py` locally. It
 performs no network operation and makes no cron, Home Assistant, Git remote, or
 deployment change.
 
@@ -99,13 +100,16 @@ PROFILE_HOME="$HOME/.hermes/profiles/powersync-maintainer"
 test -f "$PROFILE_HOME/skills/powersync-private-updates/SKILL.md"
 cmp docs/private-fork/hermes-skill/powersync-private-updates/SKILL.md \
   "$PROFILE_HOME/skills/powersync-private-updates/SKILL.md"
+for helper in maintainer_progress.py maintainer_catchup_monitor.py; do
+  cmp "scripts/private-fork/$helper" "$PROFILE_HOME/scripts/$helper"
+done
 hermes profile show powersync-maintainer
 python scripts/private-fork/validate_local_architecture.py
 scripts/private-fork/run_private_tests.sh
 ```
 
-The first two commands verify the installed skill is exactly the repository
-source. The remaining commands verify profile identity and local source gates;
+The file comparisons verify the installed policy and helpers are exactly the
+repository source. The remaining commands verify profile identity and local source gates;
 they do not authorise a candidate merge, push, release, or deployment. Review
 `docs/private-fork/hermes-skill/powersync-private-updates/SKILL.md` before any
 maintenance run. Deployment remains prohibited until a separate operator

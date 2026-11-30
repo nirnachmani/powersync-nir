@@ -64,7 +64,10 @@ integration cycle must use `maintainer_ledger.py next`, `record`, and `summary`
 against `maintainer_ledger.json` in strictly oldest to newest order. The ledger
 is authoritative rather than a freeform last_reviewed_upstream checkpoint.
 
-## Reusable Hermes prompt
+## Historical triage prompt (not the installed integration job)
+
+Use the current `install_maintainer_cron.sh` prompt and installed skill for
+integration and publication. The triage-only example below must not replace it.
 
 ```text
 You are running the PowerSync upstream maintenance cycle in the
@@ -104,4 +107,6 @@ paths outside the supplied checkout/profile boundaries, a missing installed
 skill, an origin that `gh` cannot verify as private, and an existing active job
 with the fixed name `powersync-private-upstream-review`. It never resumes the
 job. Its prompt requires `maintainer_ledger.py` with the explicit repository,
-state, and report locations and forbids delivery to origin.
+state, and report locations and forbids delivery to origin. For large mixed
+commits it uses the installed `maintainer_progress.py` to resume the next
+unfinished behavior and save test evidence without moving the ledger.
