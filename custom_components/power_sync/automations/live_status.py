@@ -29,6 +29,20 @@ SITE_LIVE_STATUS_COORDINATOR_KEYS = (
 )
 
 
+def _snapshot_max_age(coordinator: Any) -> timedelta:
+    interval = getattr(coordinator, "update_interval", None)
+    return max(interval * 4 if interval is not None else timedelta(seconds=120),
+               timedelta(seconds=60))
+
+
+def _snapshot_age(now: datetime, observed_at: datetime) -> timedelta:
+    if now.tzinfo is None and observed_at.tzinfo is not None:
+        now = now.replace(tzinfo=observed_at.tzinfo)
+    elif now.tzinfo is not None and observed_at.tzinfo is None:
+        observed_at = observed_at.replace(tzinfo=now.tzinfo)
+    return now - observed_at
+
+
 def coordinator_snapshot_is_usable(coordinator: Any, now: datetime) -> bool:
     """Validate a cached normalized snapshot before relying on its power."""
     if getattr(coordinator, "last_update_success", None) is not True:
@@ -41,23 +55,34 @@ def coordinator_snapshot_is_usable(coordinator: Any, now: datetime) -> bool:
         value = data.get(key)
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
             return False
-    interval = getattr(coordinator, "update_interval", None)
     try:
-        stale_after = max(interval * 4 if interval is not None else timedelta(seconds=120),
-                          timedelta(seconds=60))
+        stale_after = _snapshot_max_age(coordinator)
         for observed_at in (getattr(coordinator, "last_update_success_time", None), data.get("last_update")):
-            if observed_at is None:
-                continue
-            aligned_now = now
-            if aligned_now.tzinfo is None and observed_at.tzinfo is not None:
-                aligned_now = aligned_now.replace(tzinfo=observed_at.tzinfo)
-            elif aligned_now.tzinfo is not None and observed_at.tzinfo is None:
-                observed_at = observed_at.replace(tzinfo=aligned_now.tzinfo)
-            if not -timedelta(seconds=5) <= aligned_now - observed_at <= stale_after:
+            if (observed_at is not None
+                    and not -timedelta(seconds=5) <= _snapshot_age(now, observed_at) <= stale_after):
                 return False
     except (AttributeError, TypeError, ValueError, OverflowError):
         return False
     return True
+
+
+def _fronius_source_is_fresh(coordinator: Any, site: dict[str, Any], now: datetime) -> bool:
+    """Retained Fronius source values cannot steer existing load-following."""
+    if site.get("telemetry_ready") is not True:
+        return False
+    observed = site.get("telemetry_observed_at")
+    if observed is None:
+        return True  # Compatibility with older bridge snapshots.
+    if not isinstance(observed, dict):
+        return False
+    try:
+        max_age = _snapshot_max_age(coordinator)
+        return all(
+            -timedelta(seconds=5) <= _snapshot_age(now, observed[key]) <= max_age
+            for key in ("load_power", "grid_power", "battery_power")
+        )
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        return False
 
 
 def site_live_status(
@@ -73,6 +98,8 @@ def site_live_status(
         if not coordinator_snapshot_is_usable(coordinator, now):
             continue
         site = coordinator.data
+        if key == "fronius_reserva_coordinator" and not _fronius_source_is_fresh(coordinator, site, now):
+            continue
         status = coordinator_data_to_ev_live_status(site)
         # Normal external AC production cannot erase the hybrid's own limit.
         if entry_data.get("inverter_last_state") == "curtailed":

@@ -444,6 +444,15 @@ caller and port only the missing outcome; don't copy a second planning path.
   floor, taper/full-battery handling, and the adopted plan's ownership and
   command checks remain authoritative. No live delivery was exercised.
 
+- Upstream `2f48b2af`: EV/automation periodic control and legacy surplus
+  advice share one validated cached site snapshot. Retained Sigenergy data
+  that previously advertised 2.75 kW now contributes no surplus; Smart still
+  gets its stop-only pass and independent retail price. The first physical
+  write retains its separate fresh-snapshot checks. Generic/EVAC advice
+  retains the paired meter (3.75 kW in the test, not the separately displayed
+  7 kW), with no new command-based add-back or API fields. Native site-export
+  readback is still independent of an external AC inverter's state.
+
 - Upstream `2710a118`: the standalone Solar fallback leaves an unshared
   Generic or EVAC charger to an enabled Smart Schedule while its live
   charge decision is fresh, even between Start retries. This does not

@@ -182,15 +182,19 @@ def test_ev_headroom_does_not_survive_session_change_during_read(change_at, chan
 
 
 def test_curtailment_cached_status_preserves_native_zero_export_with_normal_ac():
+    site_live_status = importlib.import_module("test_live_status").site_live_status
     namespace = {
         "DOMAIN": "power_sync", "Any": object,
         "hass": SimpleNamespace(data={"power_sync": {"entry-id": {
-            "sigenergy_coordinator": SimpleNamespace(data={"is_curtailed": True}),
+            "sigenergy_coordinator": SimpleNamespace(last_update_success=True, data={
+                "is_curtailed": True, "solar_power": 1., "battery_power": 0., "grid_power": 0.,
+            }),
             "inverter_last_state": "normal",
         }}}),
         "entry": SimpleNamespace(entry_id="entry-id"),
         "_LOGGER": SimpleNamespace(debug=lambda *a: None),
-        "coordinator_data_to_ev_live_status": lambda data: dict(data),
+        "dt_util": SimpleNamespace(utcnow=lambda: datetime.now(timezone.utc)),
+        "site_live_status": site_live_status,
     }
     tree = ast.parse(textwrap.dedent(_function_source("_get_cached_live_status")))
 
@@ -199,15 +203,18 @@ def test_curtailment_cached_status_preserves_native_zero_export_with_normal_ac()
             return ast.copy_location(ast.Pass(), node)
 
     exec(compile(ast.fix_missing_locations(StripImports().visit(tree)), "<cached-status>", "exec"), namespace)
-    assert namespace["_get_cached_live_status"]()["is_curtailed"] is True
+    status, configured = namespace["_get_cached_live_status"]()
+    assert configured and status["is_curtailed"] is True
 
 
 def test_ev_live_status_does_not_force_cached_sungrow_curtailment_state():
     source = _actions_function_source("_get_tesla_live_status")
 
-    assert "sungrow_curtailment_state" not in source
-    assert 'entry_data.get("inverter_last_state") == "curtailed"' in source
-    assert 'live_status["is_curtailed"] = True' in source
+    assert "site_live_status(entry_data," in source
+    builder = (ACTIONS_PATH.parent / "live_status.py").read_text()
+    assert "sungrow_curtailment_state" not in builder
+    assert 'entry_data.get("inverter_last_state") == "curtailed"' in builder
+    assert 'status["is_curtailed"] = True' in builder
 
 
 def test_inverter_status_api_uses_ac_inverter_state_not_native_sungrow_state():
@@ -770,6 +777,7 @@ def _cached_fronius_live_status(
             "load_power": 1.2,
             "grid_power": -0.4,
             "battery_power": 0.0,
+            "solar_power": 2.0,
         },
         last_update_success=last_update_success,
         last_update_success_time=updated_at,
@@ -786,8 +794,9 @@ def _cached_fronius_live_status(
         }
     )
     entry = SimpleNamespace(entry_id=entry_id)
+    site_live_status = importlib.import_module("test_live_status").site_live_status
     source = _function_source("_get_cached_live_status").replace(
-        "            from .automations.live_status import coordinator_data_to_ev_live_status\n\n",
+        "        from .automations.live_status import site_live_status\n\n",
         "",
     )
     namespace = {
@@ -801,14 +810,12 @@ def _cached_fronius_live_status(
             debug=lambda *args, **kwargs: None,
             warning=lambda *args, **kwargs: None,
         ),
-        "coordinator_data_to_ev_live_status": lambda data: {
-            "load_power": data["load_power"] * 1000,
-            "grid_power": data["grid_power"] * 1000,
-            "battery_power": data["battery_power"] * 1000,
-        },
+        "site_live_status": site_live_status,
     }
     exec(textwrap.dedent(source), namespace)
-    return namespace["_get_cached_live_status"]()
+    status, configured = namespace["_get_cached_live_status"]()
+    assert configured
+    return status
 
 
 def test_fronius_load_following_rejects_failed_not_ready_or_stale_snapshot():
@@ -1218,16 +1225,32 @@ def test_ac_curtailment_live_status_uses_non_tesla_coordinator_before_api():
     helper = _function_source("_get_cached_live_status")
     live_status = _function_source("get_live_status")
 
-    assert "coordinator_data_to_ev_live_status" in helper
-    assert '"fronius_reserva_coordinator"' in helper
-    assert '"goodwe_coordinator"' in helper
-    assert '"solaredge_coordinator"' in helper
-    assert 'live_status["is_curtailed"] = True' in helper
-    assert "cached_status = _get_cached_live_status()" in live_status
+    assert "site_live_status(entry_data," in helper
+    site_live_status = importlib.import_module("test_live_status").site_live_status
+    for key in ("fronius_reserva_coordinator", "goodwe_coordinator", "solaredge_coordinator"):
+        coordinator = SimpleNamespace(last_update_success=True, data={
+            "telemetry_ready": True, "solar_power": 1., "grid_power": -0.5, "battery_power": 0.,
+        })
+        status, _, configured = site_live_status({key: coordinator, "inverter_last_state": "curtailed"},
+                                                  datetime.now(timezone.utc))
+        assert configured and status is not None and status["is_curtailed"] is True
+    assert "cached_status, coordinator_configured = _get_cached_live_status()" in live_status
     assert "if not callable(token_getter):" in live_status
-    assert live_status.index("cached_status = _get_cached_live_status()") < live_status.index(
+    assert live_status.index("if coordinator_configured:") < live_status.index(
         "if not callable(token_getter):"
     )
+
+
+def test_configured_unusable_site_never_falls_back_to_raw_provider():
+    calls = []
+    namespace = {
+        "_get_cached_live_status": lambda: (None, True),
+        "token_getter": lambda: calls.append("raw lookup") or (None, None),
+        "_LOGGER": SimpleNamespace(debug=lambda *args: None),
+    }
+    exec(textwrap.dedent(_function_source("get_live_status")), namespace)
+    assert asyncio.run(namespace["get_live_status"]()) is None
+    assert calls == []
 
 
 def test_ac_coupled_curtails_zero_export_when_exporting_and_battery_not_absorbing():

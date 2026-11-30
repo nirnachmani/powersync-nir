@@ -6,7 +6,9 @@ import sys
 import types
 import ast
 import asyncio
+import importlib
 import pytest
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from pathlib import Path
 
@@ -20,7 +22,9 @@ _automations = types.ModuleType("power_sync.automations")
 _automations.__path__ = [str(ROOT / "automations")]
 sys.modules["power_sync.automations"] = _automations
 
-from power_sync.automations.live_status import coordinator_data_to_ev_live_status  # noqa: E402
+_live_status = importlib.import_module("power_sync.automations.live_status")
+coordinator_data_to_ev_live_status = _live_status.coordinator_data_to_ev_live_status
+site_live_status = _live_status.site_live_status
 
 
 def test_coordinator_data_to_ev_live_status_converts_kw_to_watts():
@@ -157,7 +161,7 @@ def test_normal_ac_inverter_does_not_hide_native_zero_export_from_ev_controller(
         def visit_ImportFrom(self, node):
             return ast.copy_location(ast.Pass(), node)
 
-    coordinator = SimpleNamespace(data={
+    coordinator = SimpleNamespace(last_update_success=True, data={
         "battery_level": 100, "is_curtailed": True,
         "grid_power": 0, "solar_power": 1.2, "battery_power": 0,
     })
@@ -168,9 +172,8 @@ def test_normal_ac_inverter_does_not_hide_native_zero_export_from_ev_controller(
         "HomeAssistant": object, "ConfigEntry": object,
         "Optional": __import__("typing").Optional, "Dict": dict,
         "Any": object, "DOMAIN": "power_sync",
-        "EV_LIVE_STATUS_COORDINATOR_KEYS": ("sigenergy_coordinator",),
-        "_coordinator_has_normalized_ev_live_data": lambda _coord: True,
-        "coordinator_data_to_ev_live_status": coordinator_data_to_ev_live_status,
+        "dt_util": SimpleNamespace(utcnow=lambda: datetime.now(timezone.utc)),
+        "site_live_status": site_live_status,
     }
     unit = ast.Module(body=[StripImports().visit(node)], type_ignores=[])
     exec(compile(ast.fix_missing_locations(unit), "<ev-live-status>", "exec"), namespace)

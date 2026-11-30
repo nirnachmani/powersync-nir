@@ -2,32 +2,23 @@
 
 from __future__ import annotations
 
-import ast
-import textwrap
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from types import SimpleNamespace
 
 
-INIT_PATH = Path(__file__).resolve().parent.parent / "custom_components" / "power_sync" / "__init__.py"
-
-
 def _fronius_snapshot_is_fresh():
-    """Load the nested Fronius guard without importing the integration."""
-    source = INIT_PATH.read_text()
-    module = ast.parse(source)
-    node = next(
-        candidate
-        for candidate in ast.walk(module)
-        if isinstance(candidate, ast.FunctionDef)
-        and candidate.name == "_fronius_snapshot_is_fresh"
-    )
-    namespace = {
-        "timedelta": timedelta,
-        "dt_util": SimpleNamespace(utcnow=lambda: datetime.now(timezone.utc)),
-    }
-    exec(textwrap.dedent(ast.get_source_segment(source, node) or ""), namespace)
-    return namespace["_fronius_snapshot_is_fresh"]
+    """Exercise the Fronius gate through the actual site snapshot selector."""
+    from test_live_status import site_live_status
+
+    def is_fresh(coordinator, data):
+        coordinator.data = {"solar_power": 2.0, "grid_power": -0.4, "battery_power": 0.0, **data}
+        status, _, configured = site_live_status(
+            {"fronius_reserva_coordinator": coordinator}, datetime.now(timezone.utc),
+        )
+        assert configured
+        return status is not None
+
+    return is_fresh
 
 
 def test_fronius_successful_ready_snapshot_without_optional_timestamp_is_usable():

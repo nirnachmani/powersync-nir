@@ -24902,128 +24902,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 err,
             )
 
-    def _get_cached_live_status() -> dict | None:
-        """Get live status from the active site coordinator when available."""
-        def _fronius_snapshot_is_fresh(coordinator: Any, data: Any) -> bool:
-            """Keep Fronius load-following writes behind current site telemetry.
+    def _get_cached_live_status() -> tuple[dict | None, bool]:
+        """Use the same validated site snapshot as the EV controllers."""
+        from .automations.live_status import site_live_status
 
-            The Fronius coordinator deliberately retains its last useful
-            payload when its upstream integration is unavailable.  That is
-            useful for display, but a retained load value must never become a
-            new inverter power-limit target.
-            """
-            if (
-                getattr(coordinator, "last_update_success", False) is not True
-                or not isinstance(data, dict)
-                or data.get("telemetry_ready") is not True
-            ):
-                return False
-
-            last_update = getattr(coordinator, "last_update_success_time", None)
-            update_interval = getattr(coordinator, "update_interval", None)
-            try:
-                stale_after = max(
-                    update_interval * 4
-                    if update_interval is not None
-                    else timedelta(seconds=120),
-                    timedelta(seconds=60),
-                )
-                now = dt_util.utcnow()
-                if (
-                    getattr(now, "tzinfo", None) is None
-                    and getattr(last_update, "tzinfo", None) is not None
-                ):
-                    now = now.replace(tzinfo=last_update.tzinfo)
-                elif (
-                    last_update is not None
-                    and getattr(now, "tzinfo", None) is not None
-                    and getattr(last_update, "tzinfo", None) is None
-                ):
-                    last_update = last_update.replace(tzinfo=now.tzinfo)
-                if last_update is not None and (now - last_update) > stale_after:
-                    return False
-
-                # New Fronius bridge snapshots retain the source entity
-                # observation times. A successful PowerSync refresh must not
-                # renew an unchanged upstream value, and all power fields
-                # used for a target or physical convergence verdict must be
-                # current together. Snapshots from older bridge versions do
-                # not have this field and retain coordinator-only compatibility
-                # behavior until the next bridge refresh.
-                observed_at = data.get("telemetry_observed_at")
-                if observed_at is None:
-                    return True
-                if not isinstance(observed_at, dict):
-                    return False
-
-                for key in ("load_power", "grid_power", "battery_power"):
-                    source_at = observed_at.get(key)
-                    if source_at is None:
-                        return False
-                    source_now = now
-                    if (
-                        getattr(source_now, "tzinfo", None) is None
-                        and getattr(source_at, "tzinfo", None) is not None
-                    ):
-                        source_now = source_now.replace(tzinfo=source_at.tzinfo)
-                    elif (
-                        getattr(source_now, "tzinfo", None) is not None
-                        and getattr(source_at, "tzinfo", None) is None
-                    ):
-                        source_at = source_at.replace(tzinfo=source_now.tzinfo)
-                    source_age = source_now - source_at
-                    if source_age > stale_after or source_age < -timedelta(seconds=5):
-                        return False
-
-                return True
-            except Exception:
-                return False
-
-        try:
-            from .automations.live_status import coordinator_data_to_ev_live_status
-
-            entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
-            for coord_key in (
-                "tesla_coordinator",
-                "sigenergy_coordinator",
-                "sungrow_coordinator",
-                "foxess_coordinator",
-                "goodwe_coordinator",
-                "alphaess_coordinator",
-                "solax_coordinator",
-                "saj_h2_coordinator",
-                "fronius_reserva_coordinator",
-                "neovolt_coordinator",
-                "solaredge_coordinator",
-                "anker_solix_coordinator",
-            ):
-                coordinator = entry_data.get(coord_key)
-                data = getattr(coordinator, "data", None)
-                if not data:
-                    continue
-                if (
-                    coord_key == "fronius_reserva_coordinator"
-                    and not _fronius_snapshot_is_fresh(coordinator, data)
-                ):
-                    _LOGGER.warning(
-                        "Skipping Fronius load-following telemetry because "
-                        "the coordinator snapshot is not fresh"
-                    )
-                    return None
-
-                live_status = coordinator_data_to_ev_live_status(data)
-                inverter_last_state = entry_data.get("inverter_last_state")
-                if inverter_last_state == "curtailed":
-                    live_status["is_curtailed"] = True
-                    live_status["ac_production_curtailed"] = True
-                # External AC production and the hybrid's native export limit
-                # are independent; normal AC must not erase native readback.
-                _LOGGER.debug("Live status from %s", coord_key)
-                return live_status
-        except Exception as e:
-            _LOGGER.debug("Error getting cached coordinator live status: %s", e)
-
-        return None
+        entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+        status, _, configured = site_live_status(entry_data, dt_util.utcnow())
+        return status, configured
 
     # Helper function to get live status from the active coordinator or Tesla API
     async def get_live_status() -> dict | None:
@@ -25033,9 +24918,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             Dict with battery_soc, grid_power, solar_power, etc. or None if unavailable
             grid_power: Negative = exporting to grid, Positive = importing from grid
         """
-        cached_status = _get_cached_live_status()
-        if cached_status:
+        cached_status, coordinator_configured = _get_cached_live_status()
+        if cached_status is not None:
             return cached_status
+        if coordinator_configured:
+            return None
 
         if not callable(token_getter):
             _LOGGER.debug("No Tesla API token getter available for live status check")
@@ -44297,37 +44184,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 get_auto_schedule_executor,
                 get_ev_charging_coordinator,
             )
-            from .automations.live_status import coordinator_data_to_ev_live_status
+            from .automations.live_status import site_live_status
 
-            # Get live status from coordinator (more reliable than API calls)
             entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
-            tesla_coordinator = entry_data.get("tesla_coordinator")
-            sigenergy_coordinator = entry_data.get("sigenergy_coordinator")
-            sungrow_coordinator = entry_data.get("sungrow_coordinator")
-
-            live_status = {}
-            if tesla_coordinator and tesla_coordinator.data:
-                live_status = coordinator_data_to_ev_live_status(tesla_coordinator.data)
-            else:
-                # Coordinators store power in kW; convert to watts so EV planner
-                # calculations use one unit convention.
-                _kw_coord = None
-                if sigenergy_coordinator and sigenergy_coordinator.data:
-                    _kw_coord = sigenergy_coordinator
-                elif sungrow_coordinator and sungrow_coordinator.data:
-                    _kw_coord = sungrow_coordinator
-                else:
-                    for _key in ("foxess_coordinator", "goodwe_coordinator",
-                                 "alphaess_coordinator", "solax_coordinator",
-                                 "saj_h2_coordinator", "fronius_reserva_coordinator",
-                                 "neovolt_coordinator", "solaredge_coordinator",
-                                 "anker_solix_coordinator"):
-                        _c = entry_data.get(_key)
-                        if _c and _c.data:
-                            _kw_coord = _c
-                            break
-                if _kw_coord:
-                    live_status = coordinator_data_to_ev_live_status(_kw_coord.data)
+            cached_status, _, _ = site_live_status(entry_data, dt_util.utcnow())
+            live_status = cached_status or {}
 
             # The same source selection is used to recheck an opportunity
             # immediately before a shared charger handover.

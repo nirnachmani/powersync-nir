@@ -47,6 +47,8 @@ def _install_ha_stubs() -> None:
     helpers.event = event
     helpers.entity_registry = entity_registry
     helpers.device_registry = device_registry
+    vars(util_dt).setdefault("now", lambda: datetime.now(timezone.utc))
+    vars(util_dt).setdefault("utcnow", lambda: datetime.now(timezone.utc))
     util.dt = util_dt
     ha.helpers = helpers
     ha.util = util
