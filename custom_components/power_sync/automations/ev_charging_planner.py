@@ -7673,27 +7673,49 @@ class AutoScheduleExecutor:
             if price_hold is not None:
                 should_charge, source = True, "grid_free"
 
+        opts = {**self.config_entry.data, **self.config_entry.options}
+        effective_charger_type = _effective_auto_schedule_charger_type(settings, opts)
+        coordinator = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id, {}).get(
+            "optimization_coordinator"
+        )
+        # A standalone forecast window does not need to throttle to live
+        # solar when grid is free. Do not broaden the adopted site's source
+        # allocation or change modes on a running-data grace period.
+        standalone_free_grid = (
+            not getattr(coordinator, "_enabled", False)
+            and (shared_owner_id or vehicle_id, effective_charger_type) in {
+                ("generic_ev", "generic"), ("sigenergy_charger", "sigenergy"),
+            }
+            and (effective_charger_type != "sigenergy"
+                 or str(opts.get("sigenergy_charger_type") or "evac").lower() == "evac")
+            and battery_soc is not None and battery_soc >= effective_home_min
+            and soc_hold is None and availability.reason is None
+        )
         if (
             should_charge and price_hold is None
             and source == "solar_surplus"
-            and effective_priority == ChargingPriority.SOLAR_PREFERRED
+            and (standalone_free_grid or effective_priority == ChargingPriority.SOLAR_PREFERRED)
             and current_price_cents is not None
             and current_price_cents <= FREE_GRID_PRICE_EPSILON_CENTS
             and not effective_limit_grid
             and not self.planner._is_grid_charging_blocked_at(ha_now)
         ):
-            from .actions import _calculate_solar_surplus
-
-            solar_config = await self._get_solar_surplus_config()
-            solar_config["min_battery_soc"] = effective_home_min
-            available_surplus_kw = _calculate_solar_surplus(
-                live_status, (live_status.get("ev_power") or 0) / 1000,
-                solar_config, self.hass,
-            )
-            if available_surplus_kw < settings.get_min_surplus_kw():
+            if standalone_free_grid:
                 source = "grid_free"
-                reason = (f"Free grid power ({current_price_cents:.1f}c/kWh); "
-                          f"usable solar surplus is {available_surplus_kw:.1f} kW")
+                reason = f"Free grid power ({current_price_cents:.1f}c/kWh) during a planned solar window"
+            else:
+                from .actions import _calculate_solar_surplus
+
+                solar_config = await self._get_solar_surplus_config()
+                solar_config["min_battery_soc"] = effective_home_min
+                available_surplus_kw = _calculate_solar_surplus(
+                    live_status, (live_status.get("ev_power") or 0) / 1000,
+                    solar_config, self.hass,
+                )
+                if available_surplus_kw < settings.get_min_surplus_kw():
+                    source = "grid_free"
+                    reason = (f"Free grid power ({current_price_cents:.1f}c/kWh); "
+                              f"usable solar surplus is {available_surplus_kw:.1f} kW")
 
         # Apply additional constraints based on priority mode
         checks_running_grid_price = False
@@ -7972,11 +7994,6 @@ class AutoScheduleExecutor:
         # Publish the effective, post-policy decision separately from the
         # stored optimizer envelope. A bounded exact-VIN free-grid signal is
         # the only authority dynamic control may use to disregard an LP zero.
-        opts = {**self.config_entry.data, **self.config_entry.options}
-        effective_charger_type = _effective_auto_schedule_charger_type(
-            settings,
-            opts,
-        )
         if should_charge and (effective_charger_type, vehicle_id) in {
             ("generic", "generic_ev"), ("sigenergy", "sigenergy_charger"),
         }:

@@ -11505,18 +11505,26 @@ def test_preserve_mode_handoff_does_not_release_battery():
         ev_planner.set_scheduled_charging_executor(previous_scheduled)
 
 
+@pytest.mark.parametrize("backend", ["generic", "sigenergy"])
+@pytest.mark.parametrize("priority", list(ev_planner.ChargingPriority))
 @pytest.mark.parametrize(
-    ("price", "grid_import_limited", "demand_blocked", "battery_power", "grid_power", "source"),
+    ("route", "price", "grid_import_limited", "demand_blocked", "source"),
     (
-        (0, False, False, -16000, 7500, "grid_free"),
-        (0, False, False, -2000, -6500, "solar_surplus"),
-        (15, False, False, -16000, 7500, "solar_surplus"),
-        (0, True, False, -16000, 7500, "solar_surplus"),
-        (0, False, True, -16000, 7500, "solar_surplus"),
+        ("standalone", 0, False, False, "grid_free"),
+        ("standalone", 15, False, False, "solar_surplus"),
+        ("standalone", None, False, False, "solar_surplus"),
+        ("standalone", 0, True, False, "solar_surplus"),
+        ("standalone", 0, False, True, "solar_surplus"),
+        ("adopted", 0, False, False, "solar_surplus"),
+        ("no-adoption", 0, False, False, "solar_surplus"),
+        ("low-surplus", 0, False, False, "grid_free"),
+        ("low-surplus", 15, False, False, "solar_surplus"),
+        ("low-surplus", 0, True, False, "solar_surplus"),
+        ("low-surplus", 0, False, True, "solar_surplus"),
     ),
 )
-def test_solar_preferred_uses_free_grid_if_battery_leaves_no_ev_surplus(
-    monkeypatch, price, grid_import_limited, demand_blocked, battery_power, grid_power, source,
+def test_smart_schedule_free_grid_preserves_adopted_solar(
+    monkeypatch, backend, priority, route, price, grid_import_limited, demand_blocked, source,
 ):
     now = datetime(2026, 11, 21, 12, 46, tzinfo=timezone.utc)
     monkeypatch.setattr(ev_planner, "_ha_local_now_naive", lambda: now.replace(tzinfo=None))
@@ -11525,7 +11533,7 @@ def test_solar_preferred_uses_free_grid_if_battery_leaves_no_ev_surplus(
     monkeypatch.setattr(ev_planner, "is_ev_plugged_in", AsyncMock(return_value=True))
     monkeypatch.setattr(ev_pricing, "get_current_export_price", lambda *_: 0)
 
-    hass = _FakeHass()
+    hass = _FakeHass(states={"sensor.selected": "a"})
     hass.data["power_sync"]["entry-1"]["automation_store"]._data["solar_surplus_config"] = {
         "enabled": True,
         "household_buffer_kw": 2.0,
@@ -11533,11 +11541,30 @@ def test_solar_preferred_uses_free_grid_if_battery_leaves_no_ev_surplus(
         "max_battery_charge_rate_kw": 15.0,
     }
     entry = _FakeConfigEntry()
+    entry.options = {f"{backend}_charger_enabled": True, "sigenergy_charger_type": "evac"}
+    vehicle = {"generic": "generic_ev", "sigenergy": "sigenergy_charger"}[backend]
+    entry_data = hass.data["power_sync"][entry.entry_id]
+    if route in {"adopted", "no-adoption"}:
+        entry_data["optimization_coordinator"] = SimpleNamespace(
+            _enabled=True, _current_schedule=SimpleNamespace(last_updated=now),
+            _adopted_smart_handover={},
+        )
+    if route == "adopted":
+        vehicle = "shared_ev_profile_a"
+        entry.options.update({
+            "shared_loadpoint_connected_vehicle_entity": "sensor.selected",
+            "shared_loadpoint_profile_a_name": "A", "shared_loadpoint_profile_a_state": "a",
+            "shared_loadpoint_profile_b_name": "B", "shared_loadpoint_profile_b_state": "b",
+        })
+        selector = hass.states.get("sensor.selected")
+        assert selector is not None
+        selector.last_changed = now - timedelta(minutes=5)
     planner = ev_planner.ChargingPlanner(hass, entry)
     monkeypatch.setattr(planner, "_is_grid_charging_blocked_at", lambda _: demand_blocked)
     executor = ev_planner.AutoScheduleExecutor(hass, entry, planner=planner)
     executor._get_vehicle_soc = AsyncMock(return_value=65)
     executor._resolve_effective_charger_capability = AsyncMock(return_value=None)
+    executor._get_current_price = AsyncMock(return_value=None)
 
     async def mark_started(vehicle_id, settings, state, source, force_max_rate=False):
         state.is_charging = True
@@ -11545,17 +11572,18 @@ def test_solar_preferred_uses_free_grid_if_battery_leaves_no_ev_surplus(
 
     executor._start_charging = AsyncMock(side_effect=mark_started)
     settings = ev_planner.AutoScheduleSettings(
-        vehicle_id=VIN,
-        display_name="Test Tesla",
+        enabled=True,
+        vehicle_id=vehicle,
+        display_name="Test EV",
         target_soc=70,
-        priority=ev_planner.ChargingPriority.SOLAR_PREFERRED,
+        priority=priority,
         limit_grid_import=grid_import_limited,
         min_charge_amps=1,
     )
-    state = executor.get_state(VIN)
+    state = executor.get_state(vehicle)
     state.last_plan_update = now.replace(tzinfo=None)
-    state.current_plan = ev_planner.ChargingPlan(
-        vehicle_id=VIN,
+    draft = state.current_plan = ev_planner.ChargingPlan(
+        vehicle_id=vehicle,
         current_soc=65,
         target_soc=70,
         target_time=(now + timedelta(hours=17)).isoformat(),
@@ -11571,18 +11599,32 @@ def test_solar_preferred_uses_free_grid_if_battery_leaves_no_ev_surplus(
         )],
     )
 
-    asyncio.run(executor._evaluate_vehicle(VIN, settings, {
-        "battery_soc": 100 if battery_power == -2000 else 87,
+    if route == "adopted":
+        from dataclasses import replace
+
+        plan = replace(draft, windows=[replace(draft.windows[0], reason="optimizer", estimated_power_kw=2.4)])
+        entry_data["optimization_coordinator"]._adopted_smart_handover[vehicle] = {
+            "schedule_updated": now, "input_plan": draft, "plan": plan,
+        }
+        assert executor.get_execution_plan(vehicle, state) is plan
+    else:
+        assert executor.get_execution_plan(vehicle, state) is draft
+
+    low_surplus = route == "low-surplus"
+    asyncio.run(executor._evaluate_vehicle(vehicle, settings, {
+        "battery_soc": 87 if low_surplus else 100,
         "solar_power": 11600,
         "load_power": 3100,
-        "battery_power": battery_power,
-        "grid_power": grid_power,
+        "battery_power": -16000 if low_surplus else -2000,
+        "grid_power": 7500 if low_surplus else -6500,
         "ev_power": 0,
     }, current_price_cents=price))
 
-    executor._start_charging.assert_awaited_once_with(
-        VIN, settings, state, source, force_max_rate=False
-    )
+    executor._start_charging.assert_awaited_once()
+    call = executor._start_charging.await_args
+    assert call is not None
+    assert (call.args[0], call.args[3], call.kwargs["force_max_rate"]) == (vehicle, source, False)
+    assert draft.windows[0].source == "solar_surplus"
     assert state.last_decision == "started"
 
 

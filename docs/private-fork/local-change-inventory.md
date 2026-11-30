@@ -467,6 +467,15 @@ caller and port only the missing outcome; don't copy a second planning path.
   stale observation, disappeared runtime or replacement owner is not proof.
   Standalone teardown without a matching physical receipt stays fail-closed.
 
+- Upstream `82b25118`: with site optimisation disabled, Smart Schedule can
+  use its existing headroom-limited free-grid controller during a forecast
+  solar window. At a live 0c/kWh and 6.5 kW of export, the offline Generic
+  and EVAC decision changed from solar tracking to free grid in all four
+  strategies, without forcing maximum current. Paid, unknown-price,
+  import-limited and demand-blocked cases keep the solar path. The adopted
+  example keeps its 2.4 kW solar window; the update adds no allocation or
+  write authority when site optimisation is enabled. No live energy was measured.
+
 - Upstream `2710a118`: the standalone Solar fallback leaves an unshared
   Generic or EVAC charger to an enabled Smart Schedule while its live
   charge decision is fresh, even between Start retries. This does not
