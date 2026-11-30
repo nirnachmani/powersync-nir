@@ -3304,6 +3304,7 @@ class BatteryOptimizer:
             deadline_slot = self.pre_window_slot
             requested_deadline_target: float | None = None
             projected_deadline_soc_limit: float | None = None
+            deadline_limit_plan: OptimizerResult | None = None
             for iteration in range(MODE_PROJECTION_MAX_ITERATIONS):
                 solve = partial(
                     self._solve_lp_inner,
@@ -3387,6 +3388,7 @@ class BatteryOptimizer:
                                 0.0, last_result.schedule.actions[deadline_slot - 1].soc
                                 - MODE_PROJECTION_DEADLINE_TOLERANCE_SOC,
                             )
+                            deadline_limit_plan = last_result
                             continue
                         _LOGGER.warning(
                             "Optimizer command-mode projection became infeasible on "
@@ -3441,6 +3443,31 @@ class BatteryOptimizer:
                     if projected_deadline_soc_limit is not None and not self._schedule_meets_effective_deadline(
                         result.schedule, result.lp_stats,
                     ):
+                        # The reduced row was feasible, but its base-slot
+                        # projection slipped. Keep the earlier rendered plan
+                        # only if its site and joint EV draw remain executable.
+                        retained = deadline_limit_plan
+                        if (
+                            retained is not None
+                            and retained.feasible and not retained.degraded
+                            and deadline_slot is not None
+                            and self._schedule_meets_effective_deadline(
+                                retained.schedule,
+                                {"pre_window_effective_target": projected_deadline_soc_limit},
+                            )
+                            and self._verify_retained_deadline_plan(retained, solar, load)
+                        ):
+                            retained.lp_stats.update({
+                                "mode_iterations": iteration + 1,
+                                "mode_converged": False,
+                                "fallback_reason": "mode_projection_deadline_retry_projected_highs",
+                                "pre_window_effective_target": projected_deadline_soc_limit,
+                                "pre_window_requested_effective_target": requested_deadline_target,
+                                "pre_window_projected_deadline_soc_limit": projected_deadline_soc_limit,
+                                "deadline_retry_projected_soc": float(result.schedule.actions[deadline_slot - 1].soc),
+                                "deadline_unmet_after_mode_projection": True,
+                            })
+                            return retained
                         result.feasible = False
                         result.reserve_recommendation = {}
                     return result
@@ -3510,6 +3537,44 @@ class BatteryOptimizer:
         finally:
             if _soc_below_reserve:
                 self._below_reserve_recovery_target = None
+
+    def _verify_retained_deadline_plan(
+        self, result: OptimizerResult, solar: list[float], load: list[float],
+    ) -> bool:
+        """Verify final base-slot import and EV flows, not the LP incumbent."""
+        if self.max_grid_import_w is not None and any(
+            power > self.max_grid_import_w + 1e-3 for power in result.grid_import_w
+        ):
+            return False
+        if not result.ev_charge_by_vehicle_w:
+            return True
+        draw = result.ev_charge_by_vehicle_w
+        for slot, action in enumerate(result.schedule.actions):
+            if abs(action.ev_charge_w - sum(power[slot] for power in draw.values())) > 1e-3:
+                return False
+        sources = _reconcile_ev_sources_to_schedule(
+            {vehicle: [power / 1000 for power in series] for vehicle, series in draw.items()},
+            {
+                vehicle: {
+                    source: [power / 1000 for power in series]
+                    for source, series in by_source.items()
+                }
+                for vehicle, by_source in result.ev_source_by_vehicle_w.items()
+            },
+            result.schedule, solar, load, [power / 1000 for power in result.grid_import_w],
+            grid_reallocation_allowed=result.ev_grid_reallocation_allowed,
+            solar_reallocation_allowed=result.ev_solar_reallocation_allowed,
+            max_grid_import_kw=self.max_grid_import_kw,
+            battery_grid_charge_allowed=result.battery_grid_charge_allowed,
+        )
+        if sources is None:
+            return False
+        result.ev_source_by_vehicle_w = {
+            vehicle: {source: [power * 1000 for power in series] for source, series in by_source.items()}
+            for vehicle, by_source in sources.items()
+        }
+        result.lp_stats["ev_sources_reconciled_to_schedule"] = True
+        return True
 
     def _export_allowed_after_reserve_recovery(
         self,

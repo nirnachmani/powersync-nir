@@ -1451,6 +1451,85 @@ def test_charge_by_time_keeps_plan_when_command_modes_miss_deadline_without_disa
         assert result.grid_import_w[2] == pytest.approx(1000, abs=1)
 
 
+@pytest.mark.parametrize("with_ev,unverified_ev", [(False, False), (True, False), (True, True)])
+def test_reduced_deadline_projection_drift_uses_a_physically_verified_plan(
+    battery_optimizer_module, monkeypatch, with_ev, unverified_ev,
+):
+    import math
+
+    module = battery_optimizer_module
+    _select_backend(module, monkeypatch, "highs")
+    n = 24 * 12
+    hours = [(23.25 + idx / 12.0) % 24.0 for idx in range(n)]
+    solar = [2.5 * max(0.0, math.sin(math.pi * (h - 6) / 13.5)) ** 1.5
+             if 6 <= h <= 19.5 else 0.0 for h in hours]
+    load = [1.0 + (1.6 if 17 <= h < 22 else 0.0) + (0.6 if 6 <= h < 9 else 0.0)
+            - (0.3 if h < 6 else 0.0) for h in hours]
+    optimizer = module.BatteryOptimizer(
+        capacity_wh=54_000, max_charge_w=20_000, max_discharge_w=20_000,
+        efficiency=0.92, backup_reserve=0.15, hardware_reserve=0.05,
+        interval_minutes=5, horizon_hours=24, terminal_weight=0.0,
+    )
+    optimizer.allow_greedy_fallback = False
+    deadline = 213
+    optimizer.pre_window_slot = deadline
+    optimizer.pre_window_soc_target = 0.98
+    ev_slots = tuple(22 <= h < 23 for h in hours)
+    ev = module.EVChargePlan(
+        vehicle_id="shared_ev_profile_a", max_power_kw=tuple(float(v) for v in ev_slots),
+        energy_needed_kwh=1.0, charge_efficiency=1.0, allow_grid=ev_slots,
+        allow_solar=(False,) * n, allow_battery=(False,) * n, min_power_kw=0.5,
+    ) if with_ev else None
+    passes = []
+    solve = optimizer._solve_lp_inner
+
+    def record(*args, **kwargs):
+        result = solve(*args, **kwargs)
+        if not passes and unverified_ev:
+            # Keep the first plan's EV draw but remove proof it can use grid.
+            result.ev_source_by_vehicle_w.clear()
+            result.ev_grid_reallocation_allowed.clear()
+        passes.append((kwargs.get("projected_deadline_soc_limit"), result.solver_used,
+                       result.schedule.actions[deadline - 1].soc))
+        return result
+
+    monkeypatch.setattr(optimizer, "_solve_lp_inner", record)
+    allowed = [not 15 <= h < 21 for h in hours]
+    result = optimizer.optimize(
+        import_prices=[0.16 + (0.03 if 17 <= h < 21 else 0.0) - (0.015 if 10 <= h < 15 else 0.0) for h in hours],
+        export_prices=[0.10 + (0.05 if 17 <= h < 21 else 0.0) for h in hours],
+        solar_forecast=solar, load_forecast=load, current_soc=0.30,
+        allow_battery_export=[True] * n, allow_grid_charge=True, grid_charge_allowed=allowed,
+        disable_idle=True, export_reserve_floor=0.15, ev_plan=ev,
+    )
+    retried = [(limit, solver, soc) for limit, solver, soc in passes if limit is not None]
+    limit, solver, projected_soc = retried[-1]
+    assert solver == "highs" and projected_soc < limit - module.MODE_PROJECTION_DEADLINE_TOLERANCE_SOC
+    if unverified_ev:
+        assert result.solver_used == "self_consumption_hold" and result.degraded
+        assert not any(any(series) for series in result.ev_charge_by_vehicle_w.values())
+        return
+    assert result.solver_used == "highs" and result.feasible and not result.degraded
+    assert result.lp_stats["fallback_reason"] == "mode_projection_deadline_retry_projected_highs"
+    assert result.lp_stats["deadline_unmet_after_mode_projection"] is True
+    assert result.lp_stats["pre_window_requested_effective_target"] > 0.97
+    actions = result.schedule.actions
+    assert any(a.action == "charge" for a in actions[:deadline])
+    assert all(a.action != "idle" for a in actions)
+    assert actions[deadline - 1].soc >= limit - 1e-9
+    assert actions[deadline - 1].soc > 0.75
+    assert min(a.soc for a in actions) >= 0.05 - 1e-6
+    assert all(a.soc >= 0.15 - 1e-6 for a in actions if a.action == "export")
+    assert all(ok or a.action != "charge" for a, ok in zip(actions, allowed))
+    if with_ev:
+        vehicle = "shared_ev_profile_a"
+        ev_w = result.ev_charge_by_vehicle_w[vehicle]
+        assert sum(ev_w) * optimizer.dt_hours / 1000 == pytest.approx(1.0, abs=1e-3)
+        assert all(ok or w == 0 for ok, w in zip(ev_slots, ev_w))
+        assert result.ev_source_by_vehicle_w[vehicle]["grid"] == pytest.approx(ev_w, abs=1)
+        assert result.lp_stats["ev_sources_reconciled_to_schedule"] is True
+
+
 @pytest.mark.parametrize("cost_neutral_enabled", [False, True])
 def test_disable_idle_deadline_projection_uses_effective_runtime_action(
     battery_optimizer_module,
