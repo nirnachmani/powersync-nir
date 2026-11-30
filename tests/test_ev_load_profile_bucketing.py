@@ -2355,6 +2355,65 @@ def test_internal_ev_forecast_applies_per_day_policy_across_midnight():
     assert components["ev"][6:] == pytest.approx([0.0] * 6)
 
 
+
+def test_internal_ev_forecast_uses_departure_day_before_midnight():
+    """A real departure uses its policy day on both sides of midnight."""
+    now = datetime(2026, 8, 17, 23, 30, tzinfo=timezone(LOCAL_OFFSET))
+    old_now = _ha_dt.now
+    old_executor = ev_planner.get_auto_schedule_executor()
+    _ha_dt.now = lambda: now
+
+    plan = ev_planner.ChargingPlan(
+        vehicle_id="ev",
+        current_soc=60,
+        target_soc=80,
+        target_time=(now + timedelta(hours=1)).isoformat(),
+        energy_needed_kwh=2.3,
+        windows=[
+            ev_planner.PlannedChargingWindow(
+                start_time=now.isoformat(),
+                end_time=(now + timedelta(hours=1)).isoformat(),
+                source="grid_peak",
+                estimated_power_kw=2.3,
+                estimated_energy_kwh=2.3,
+                price_cents_kwh=30.0,
+                reason="cross_midnight",
+            )
+        ],
+        priority="cost_optimized",
+    )
+    settings = SimpleNamespace(
+        enabled=True,
+        max_charge_amps=10,
+        voltage=230,
+        phases=1,
+        get_effective_priority=lambda _weekday: "cost_optimized",
+        get_effective_max_grid_price=lambda weekday: 40.0 if weekday == 0 else 20.0,
+    )
+    executor = SimpleNamespace(
+        _state={"ev": SimpleNamespace(current_plan=plan)},
+        _settings={"ev": settings},
+        _sync_charger_params_from_vehicle_configs=lambda *_args: None,
+    )
+    ev_planner.set_auto_schedule_executor(executor)
+
+    try:
+        coordinator = SimpleNamespace(
+            _config=SimpleNamespace(interval_minutes=5),
+            _price_timestamps=lambda count: [
+                now + timedelta(minutes=5 * index) for index in range(count)
+            ],
+        )
+        components = _extract_coordinator_method(
+            "_get_ev_planned_load_components"
+        )(coordinator, 12)
+    finally:
+        _ha_dt.now = old_now
+        ev_planner.set_auto_schedule_executor(old_executor)
+
+    assert components == {}  # all 12 slots are excluded by departure policy
+
+
 def test_internal_ev_forecast_suppresses_grid_slots_blocked_by_demand_window():
     brisbane_tz = timezone(timedelta(hours=10))
     now = datetime(2026, 8, 18, 16, 0, tzinfo=brisbane_tz)

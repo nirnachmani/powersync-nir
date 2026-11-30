@@ -1676,6 +1676,10 @@ def build_ev_charge_plan():
         },
     }
     planner.get_auto_schedule_executor = lambda: holder["executor"]
+    planner._plan_policy_weekday = lambda plan, fallback: (
+        datetime.fromisoformat(plan.target_time).astimezone(dt.DEFAULT_TIME_ZONE).weekday()
+        if getattr(plan, "target_time", None) else fallback
+    )
     planner.FREE_GRID_PRICE_EPSILON_CENTS = .001
     planner.is_smart_schedule_grid_price_allowed = (
         lambda *, source, price_cents, max_grid_price_cents, priority: (

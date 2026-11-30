@@ -19446,6 +19446,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             Mapping of loadpoint id to Watts per interval.
         """
         from ..automations.ev_charging_planner import (
+            _plan_policy_weekday,
             get_auto_schedule_executor,
             is_smart_schedule_grid_price_allowed,
         )
@@ -19542,13 +19543,14 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     local_weekday = interval_start.astimezone(
                         dt_util.DEFAULT_TIME_ZONE
                     ).weekday()
+                    pricing_weekday = _plan_policy_weekday(plan, local_weekday)
                     priority_getter = getattr(
                         settings,
                         "get_effective_priority",
                         None,
                     )
                     slot_priority = (
-                        priority_getter(local_weekday)
+                        priority_getter(pricing_weekday)
                         if callable(priority_getter)
                         else getattr(
                             settings,
@@ -19562,7 +19564,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         None,
                     )
                     slot_max_grid_price_cents = (
-                        max_price_getter(local_weekday)
+                        max_price_getter(pricing_weekday)
                         if callable(max_price_getter)
                         else getattr(
                             settings,
