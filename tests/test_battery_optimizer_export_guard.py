@@ -5415,6 +5415,70 @@ def test_acquisition_cost_block_is_reported_separately_from_future_reservation(
     assert guard["acquisition_blocked_periods"] > 0
 
 
+@pytest.mark.parametrize("source", ["grid", "solar"])
+@pytest.mark.parametrize("with_ev", [False, True])
+def test_profit_max_joint_below_cost_export_requires_unspent_affordable_refill(
+    battery_optimizer_module, source, with_ev,
+):
+    module = battery_optimizer_module
+    solar = source == "solar"
+    ev = module.EVChargePlan(
+        vehicle_id="shared_ev_profile_a", max_power_kw=(0.0, 0.0, 1.0),
+        energy_needed_kwh=1.0, allow_solar=(False, False, solar),
+        allow_grid=(False, False, not solar), allow_battery=(False, False, False),
+        min_power_kw=0.5,
+    ) if with_ev else None
+    scenario = dict(
+        import_prices=[0.51, 0.31, 0.31 if solar else 0.02],
+        export_prices=[0.10, 0.0, 0.0],
+        solar_forecast=[0.0, 0.0, 2.5 if solar else 0.0],
+        load_forecast=[0.0, 0.5, 0.5 if solar else 0.0],
+        current_soc=0.65, acquisition_cost_kwh=0.107,
+        allow_battery_export=[True, False, False], allow_grid_charge=not solar, ev_plan=ev,
+    )
+
+    def solve(**changes):
+        return module.BatteryOptimizer(
+            capacity_wh=10000, max_charge_w=2000, max_discharge_w=5000,
+            max_grid_import_w=2000, max_grid_export_w=5000, backup_reserve=0.05,
+            hardware_reserve=0.0, interval_minutes=60, horizon_hours=3,
+            terminal_weight=0.3, allow_greedy_fallback=False,
+        ).optimize(**(scenario | changes))
+
+    result = solve()
+    assert result.solver_used == "highs"
+    assert result.battery_to_grid_w[0] == pytest.approx((1000 if with_ev else 2000) * 0.92**2, abs=1)
+    assert result.schedule.actions[0].soc >= 0.05
+    if with_ev:
+        assert result.ev_charge_by_vehicle_w["shared_ev_profile_a"][2] == pytest.approx(1000, abs=1)
+    if solar:
+        assert result.grid_import_w[2] == pytest.approx(0, abs=1)
+    else:
+        assert result.grid_import_w[2] <= 2000 + 1e-6
+    for changes in (
+        {"price_valid_slots": [True, True, False]},
+        {"block_battery_charge": [False, False, True]},
+        {"allow_battery_export": False},
+        {"export_prices": [0.10, 0.0, 0.10]} if solar else {"import_prices": [0.51, 0.31, 0.10]},
+    ):
+        assert solve(**changes).battery_to_grid_w[0] == pytest.approx(0, abs=1)
+
+
+def test_profit_max_refill_does_not_spend_the_same_kwh_on_two_exports(battery_optimizer_module):
+    result = battery_optimizer_module.BatteryOptimizer(
+        capacity_wh=20000, max_charge_w=2000, max_discharge_w=7000,
+        max_grid_import_w=2000, max_grid_export_w=5000, backup_reserve=0.05,
+        hardware_reserve=0.0, interval_minutes=60, horizon_hours=4, terminal_weight=0.3,
+    ).optimize(
+        import_prices=[0.50, 0.50, 0.0, 0.0], export_prices=[0.14, 0.10, 0.0, 0.0],
+        solar_forecast=[0.0] * 4, load_forecast=[0.0, 0.0, 0.0, 2.0], current_soc=0.70,
+        acquisition_cost_kwh=0.16, allow_battery_export=[True, True, False, False],
+    )
+    assert result.solver_used == "highs"
+    assert result.battery_to_grid_w[0] >= 1000
+    assert sum(result.battery_to_grid_w[:2]) == pytest.approx(2000 * 0.92**2, abs=1)
+
+
 def _planned_export_window_optimizer(module):
     """Optimizer for the #334 planned-evening-export-window regressions."""
     return module.BatteryOptimizer(

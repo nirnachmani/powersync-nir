@@ -4171,12 +4171,54 @@ class BatteryOptimizer:
                 ]
                 if earlier_solar or t in initial_solar_slots:
                     solar_backed_priority_exports[t] = earlier_solar
+
+        # Match ordinary below-acquisition Profit Max export to actual later
+        # refill, in delivered kWh. The LP owns both battery and EV lanes.
+        refill_pairs: list[tuple[int, int, str]] = []
+        if self.terminal_weight == 0.3 and acquisition_cost_kwh > 0:
+            refill_costs = [(math.inf, math.inf)] * p_n
+            for t in range(p_n):
+                if (not p_price_valid_slots[t] or p_block_charge[t] or p_manual_control[t]
+                        or p_priority_export[t] or p_mode[t] not in (None, "charge", "self_use")):
+                    continue
+                grid_cost = max(0.0, p_import[t]) if allow_grid_charge and p_grid_charge_allowed[t] else math.inf
+                solar_cost = (max(0.0, p_export[t] + p_export_bonus[t])
+                              if p_solar[t] > p_load[t] + 1e-9 else math.inf)
+                refill_costs[t] = grid_cost, solar_cost
+            for t in range(p_n):
+                if (not p_allow_export[t] or not p_price_valid_slots[t] or p_manual_control[t]
+                        or _cost_neutral_export_slot(t) or _priority_export_slot(t)
+                        or p_mode[t] not in (None, "export")
+                        or not 0.001 < p_export[t] < p_effective_acquisition[t]):
+                    continue
+                limit = p_export[t] * self.economic_round_trip_efficiency
+                for future in range(t + 1, p_n):
+                    grid_cost, solar_cost = refill_costs[future]
+                    if grid_cost < limit:
+                        refill_pairs.append((t, future, "grid"))
+                    elif (bonus_import_active and p_import_bonus[future] > 0
+                          and max(0.0, grid_cost - p_import_bonus[future]) < limit):
+                        refill_pairs.append((t, future, "rebate"))
+                    if solar_cost < limit:
+                        refill_pairs.append((t, future, "solar"))
+        refill_by_export: dict[int, list[int]] = {}
+        refill_by_charge: dict[int, list[int]] = {}
+        solar_refill: dict[int, list[int]] = {}
+        grid_refill: dict[int, list[int]] = {}
+        rebate_refill: dict[int, list[int]] = {}
+        for index, (export, charge, source) in enumerate(refill_pairs):
+            refill_by_export.setdefault(export, []).append(index)
+            refill_by_charge.setdefault(charge, []).append(index)
+            (solar_refill if source == "solar" else grid_refill).setdefault(charge, []).append(index)
+            if source == "rebate":
+                rebate_refill.setdefault(charge, []).append(index)
         battery_to_grid_active = (
             cost_neutral_active
             or economic_adjustment_active
             or future_reservation_active
             or ev_source_tracking_requested
             or bool(solar_backed_priority_exports)
+            or bool(refill_pairs)
         )
         battery_to_grid_offset = next_offset
         if battery_to_grid_active:
@@ -4574,6 +4616,8 @@ class BatteryOptimizer:
             for i, vehicle in enumerate(sorted(overlap_by_vehicle.keys() | mixed_priority))
         }
         next_offset += len(smart_used_columns)
+        refill_pair_offset = next_offset
+        next_offset += len(refill_pairs)
         energy_offset = next_offset
         num_vars = energy_offset + p_n + 1
 
@@ -5138,6 +5182,11 @@ class BatteryOptimizer:
         if paired_priority_recharge_periods:
             A_ub_rows += len(paired_priority_recharge_periods) + 1
         A_ub_rows += len(solar_backed_priority_exports)
+        refill_requires_source_split = not (ev_charge_active or grid_charge_cap_active)
+        A_ub_rows += (len(refill_by_export) + len(refill_by_charge) + 2 * len(solar_refill)
+                      + len(grid_refill) + len(rebate_refill))
+        if refill_requires_source_split:
+            A_ub_rows += 3 * len(refill_by_charge)
         if future_reservation_active:
             A_ub_rows += 2 * sum(future_reservation_periods)
         if battery_to_grid_active:
@@ -6027,6 +6076,54 @@ class BatteryOptimizer:
                             )
                 b_ub.append(fixed_cost_allowance)
 
+        for t, pairs in refill_by_export.items():
+            A_ub[len(b_ub), battery_to_grid_var(t)] = p_dt[t]
+            for pair in pairs:
+                A_ub[len(b_ub), refill_pair_offset + pair] = -1.0
+            b_ub.append(0.0)
+
+        for t, pairs in refill_by_charge.items():
+            conversion = eff * eff * p_dt[t]
+            A_ub[len(b_ub), charge_var(t)] = -conversion
+            for pair in pairs:
+                A_ub[len(b_ub), refill_pair_offset + pair] = 1.0
+            b_ub.append(0.0)
+            if refill_requires_source_split:
+                A_ub[len(b_ub), grid_charge_var(t)] = 1.0
+                A_ub[len(b_ub), grid_import_var(t)] = -1.0
+                b_ub.append(0.0)
+                A_ub[len(b_ub), grid_charge_var(t)] = 1.0
+                A_ub[len(b_ub), charge_var(t)] = -1.0
+                b_ub.append(0.0)
+                A_ub[len(b_ub), charge_var(t)] = 1.0
+                A_ub[len(b_ub), grid_charge_var(t)] = -1.0
+                A_ub[len(b_ub), grid_export_var(t)] = 1.0
+                A_ub[len(b_ub), battery_to_grid_var(t)] = -1.0
+                A_ub[len(b_ub), curtail_var(t)] = 1.0
+                b_ub.append(max(0.0, p_solar[t]))
+
+            solar_pairs = solar_refill.get(t, ())
+            if solar_pairs:
+                A_ub[len(b_ub), charge_var(t)] = -conversion
+                A_ub[len(b_ub), grid_charge_var(t)] = conversion
+                for pair in solar_pairs:
+                    A_ub[len(b_ub), refill_pair_offset + pair] = 1.0
+                b_ub.append(0.0)
+                for pair in solar_pairs:
+                    A_ub[len(b_ub), refill_pair_offset + pair] = 1.0
+                for vehicle in range(n_ev_vehicles):
+                    A_ub[len(b_ub), ev_solar_source_var(vehicle, t)] = conversion
+                b_ub.append(max(0.0, p_solar[t] - p_load[t]) * conversion)
+            for source_pairs, source_var in (
+                (grid_refill.get(t, ()), grid_charge_var),
+                (rebate_refill.get(t, ()), bonus_import_var),
+            ):
+                if source_pairs:
+                    A_ub[len(b_ub), source_var(t)] = -conversion
+                    for pair in source_pairs:
+                        A_ub[len(b_ub), refill_pair_offset + pair] = 1.0
+                    b_ub.append(0.0)
+
         if paired_priority_recharge_periods:
             # Per-period pairing prevents a cheap slot before a later export
             # from being counted as its replacement.
@@ -6038,6 +6135,8 @@ class BatteryOptimizer:
                     A_ub[len(b_ub), charge_var(recharge_idx)] = (
                         -eff * eff * p_dt[recharge_idx]
                     )
+                    for pair in refill_by_charge.get(recharge_idx, ()):
+                        A_ub[len(b_ub), refill_pair_offset + pair] = 1.0
                 b_ub.append(
                     max(0.0, p_load[export_idx] - p_solar[export_idx])
                     * p_dt[export_idx]
@@ -6060,6 +6159,8 @@ class BatteryOptimizer:
                 A_ub[len(b_ub), charge_var(recharge_idx)] = (
                     -eff * eff * p_dt[recharge_idx]
                 )
+                for pair in refill_by_charge.get(recharge_idx, ()):
+                    A_ub[len(b_ub), refill_pair_offset + pair] = 1.0
             b_ub.append(paired_home_kwh)
 
         if bonus_export_active:
@@ -6270,6 +6371,7 @@ class BatteryOptimizer:
             if p_allow_export[t]
             and not _cost_neutral_export_slot(t)
             and t not in solar_backed_priority_exports
+            and t not in refill_by_export
             and acquisition_cost_kwh > 0
             and (p_export[t] + p_export_bonus[t])
             < _export_acquisition_threshold(t)
@@ -6587,6 +6689,7 @@ class BatteryOptimizer:
                     or (
                         not _cost_neutral_export_slot(t)
                         and t not in solar_backed_priority_exports
+                        and t not in refill_by_export
                         and acquisition_cost_kwh > 0
                         and (p_export[t] + p_export_bonus[t])
                         < _export_acquisition_threshold(t)
@@ -6624,7 +6727,7 @@ class BatteryOptimizer:
                 bounds.append((0, self.max_discharge_kw))  # battery_discharge
 
         for t in range(p_n):
-            if not grid_charge_cap_active and not ev_charge_active:
+            if refill_requires_source_split and t not in refill_by_charge:
                 bounds.append((0, 0.0))
                 continue
             if p_manual_control[t] and p_mode[t] == "charge":
@@ -6803,6 +6906,7 @@ class BatteryOptimizer:
         # an exact cap, even when importing more would improve the bill.
         bounds.extend((0.0, 0.0) for _ in smart_excess_columns)
         bounds.extend((0.0, 1.0) for _ in smart_used_columns)
+        bounds.extend((0.0, None) for _ in refill_pairs)
 
         bounds.append((soc_0 * cap, soc_0 * cap))
         for t in range(1, p_n + 1):
