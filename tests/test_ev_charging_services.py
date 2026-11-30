@@ -199,6 +199,15 @@ def test_registered_actions_validate_entry_and_route_each_mode(actions):
     _, schema = registered["set_scheduled_charging"]
     with pytest.raises(vol.Invalid):
         schema({"entry_id": "one", "enabled": "not a boolean"})
+    handler, schema = registered["set_ev_return"]
+    request = {"entry_id": "one", "vehicle_id": "shared_ev_profile_a", "mode": "not_home"}
+    assert schema(request) == request
+    with pytest.raises(vol.Invalid):
+        schema({**request, "mode": "tomorrow"})
+    with pytest.raises(vol.Invalid):
+        schema({"entry_id": "one", "mode": "auto"})
+    with pytest.raises(RuntimeError, match="loaded PowerSync"):
+        asyncio.run(handler(SimpleNamespace(data={**request, "entry_id": "other"})))
 
 
 def test_return_action_uses_exact_vehicle_and_committed_entry_store(actions, monkeypatch):
@@ -268,6 +277,23 @@ def test_return_action_uses_exact_vehicle_and_committed_entry_store(actions, mon
         hass.services.async_call.assert_not_awaited()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("hour,minute,days", [(18, 0, 1), (6, 0, 0), (9, 30, 1)])
+def test_default_not_home_expiry_uses_next_eligible_local_morning(hour, minute, days):
+    from datetime import datetime, timedelta
+    from importlib import import_module
+    from zoneinfo import ZoneInfo
+    from test_ev_price_level_ownership import ev_planner  # Load the integration package stubs.
+
+    module = import_module("power_sync.optimization.ev_return")
+    zone = ZoneInfo("Australia/Adelaide")
+    now = datetime(2026, 10, 3, hour, minute, tzinfo=zone)
+    answer = module.build_answer("not_home", None, now)
+    expected = (now + timedelta(days=days)).replace(hour=10, minute=0)
+    assert answer.until.isoformat() == expected.isoformat()
+    assert answer.active(expected - timedelta(seconds=1))
+    assert not answer.active(expected)
 
 
 @pytest.mark.parametrize("existing,hidden_by", [(False, None), (True, None), (True, "user")])
