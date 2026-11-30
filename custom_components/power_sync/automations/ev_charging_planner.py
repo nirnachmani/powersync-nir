@@ -14511,21 +14511,34 @@ async def _can_stop_external_scheduled_session(
     config_entry: "ConfigEntry",
 ) -> Tuple[bool, str]:
     """Return whether Scheduled Charging may stop an external session."""
+    opts = {**getattr(config_entry, "data", {}), **getattr(config_entry, "options", {})}
+    charger_type = _configured_charger_type(opts)
     try:
         from .actions import DEFAULT_VEHICLE_ID
-        from .ev_ownership import get_active_ev_owner_mode, owner_family
+        from .ev_ownership import EXTERNAL_OWNER_MODE, get_active_ev_owner_mode, get_ev_ownership, owner_family
 
         active_mode = (
             _get_active_dynamic_ev_mode(hass, config_entry, DEFAULT_VEHICLE_ID)
             or get_active_ev_owner_mode(hass, config_entry, DEFAULT_VEHICLE_ID)
         )
         if active_mode and owner_family(active_mode) != owner_family("scheduled"):
+            if active_mode == EXTERNAL_OWNER_MODE and (
+                charger_type == "generic" or (
+                    charger_type == "sigenergy" and str(opts.get("sigenergy_charger_type") or "evac").lower() == "evac"
+                )
+            ):
+                physical = "generic_ev" if charger_type == "generic" else "sigenergy_charger"
+                try:
+                    lease_id, lease = get_ev_ownership(hass, config_entry, DEFAULT_VEHICLE_ID)
+                    if (lease_id in (physical, DEFAULT_VEHICLE_ID) and lease
+                            and lease.get("owner") == EXTERNAL_OWNER_MODE and lease.get("stop_settling")):
+                        return False, "awaiting vehicle confirmation of PowerSync's Stop"
+                except Exception:
+                    pass  # An unavailable description must not turn refusal into permission.
             return False, f"{active_mode} owns the active loadpoint"
     except Exception as err:
         _LOGGER.debug("Scheduled external-stop ownership guard failed: %s", err)
 
-    opts = {**getattr(config_entry, "data", {}), **getattr(config_entry, "options", {})}
-    charger_type = _configured_charger_type(opts)
     if charger_type in ("generic", "ocpp", "sigenergy", "zaptec"):
         return True, f"configured {charger_type} home charger"
 

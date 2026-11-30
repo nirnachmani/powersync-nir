@@ -5917,6 +5917,28 @@ def test_mapped_ble_plug_state_does_not_borrow_another_vehicle(monkeypatch):
     )
 
 
+@pytest.mark.parametrize('backend, physical', [('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger')])
+@pytest.mark.parametrize('settling', [True, False])
+def test_scheduled_guard_distinguishes_own_unconfirmed_stop(monkeypatch, backend, physical, settling):
+    hass = _FakeHass()
+    entry = _FakeConfigEntry()
+    entry.options = {f'{backend}_charger_enabled': True, 'sigenergy_charger_type': 'evac'}
+    _set_external_policy(hass, physical)
+    lease = {'owner': 'external', 'owner_mode': 'external', 'observed': True}
+    if settling:
+        lease['stop_settling'] = True
+    leases = {physical: lease}
+    monkeypatch.setitem(hass.data['power_sync'][entry.entry_id], 'ev_ownership', leases)
+    active = AsyncMock(return_value=True)
+    monkeypatch.setattr(ev_planner, 'is_ev_actively_charging', active)
+    monkeypatch.setattr(ev_planner, '_get_active_dynamic_ev_mode', lambda *_: None)
+    result = asyncio.run(ev_planner._find_external_scheduled_charging_vehicle(hass, entry))
+    assert result == (None, False, "awaiting vehicle confirmation of PowerSync's Stop"
+                      if settling else 'external owns the active loadpoint')
+    assert leases[physical] is lease
+    active.assert_not_awaited()
+
+
 def test_external_scheduled_guard_does_not_report_away_vehicle_when_home_vehicle_seen(
     monkeypatch,
     fake_actions,
