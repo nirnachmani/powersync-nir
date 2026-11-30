@@ -5479,6 +5479,49 @@ def test_profit_max_refill_does_not_spend_the_same_kwh_on_two_exports(battery_op
     assert sum(result.battery_to_grid_w[:2]) == pytest.approx(2000 * 0.92**2, abs=1)
 
 
+@pytest.mark.parametrize("source", ["grid", "solar", "rebate"])
+def test_greedy_profit_max_refill_respects_source_and_export_reserves(
+    battery_optimizer_module, monkeypatch, source,
+):
+    module = battery_optimizer_module
+    monkeypatch.setattr(module, "HIGHS_AVAILABLE", False)
+    solar = source == "solar"
+    rebate = source == "rebate"
+    scenario = dict(
+        import_prices=[0.51, 0.31, 0.25 if rebate else (0.31 if solar else 0.02)],
+        export_prices=[0.10, 0.0, 0.0],
+        solar_forecast=[0.0, 0.0, 2.5 if solar else 0.0],
+        load_forecast=[0.0, 0.5, 0.5 if solar else 0.0], current_soc=0.65,
+        acquisition_cost_kwh=0.107,
+        allow_battery_export=[True, False, False], allow_grid_charge=not solar,
+        import_bonus_prices=[0.0, 0.0, 0.25 if rebate else 0.0],
+        import_bonus_cap_kwh=1.0 if rebate else None,
+    )
+
+    def solve(**changes):
+        return module.BatteryOptimizer(
+            capacity_wh=10000, max_charge_w=2000, max_discharge_w=5000,
+            max_grid_import_w=2000, max_grid_export_w=5000, backup_reserve=0.05,
+            hardware_reserve=0.0, interval_minutes=60, horizon_hours=3, terminal_weight=0.3,
+        ).optimize(**(scenario | changes))
+
+    result = solve()
+    assert result.solver_used == "greedy"
+    assert result.battery_to_grid_w[0] == pytest.approx((1000 if rebate else 2000) * 0.92**2, abs=1)
+    assert result.schedule.actions[0].soc >= 0.05
+    if solar:
+        assert result.grid_import_w[2] == pytest.approx(0, abs=1)
+    if rebate:
+        assert result.grid_import_w[2] <= 1001
+    for changes in (
+        {"price_valid_slots": [True, True, False]},
+        {"block_battery_charge": [False, False, True]},
+        {"current_soc": 0.05},
+        {"allow_battery_export": False},
+    ):
+        assert solve(**changes).battery_to_grid_w[0] == pytest.approx(0, abs=1)
+
+
 def _planned_export_window_optimizer(module):
     """Optimizer for the #334 planned-evening-export-window regressions."""
     return module.BatteryOptimizer(

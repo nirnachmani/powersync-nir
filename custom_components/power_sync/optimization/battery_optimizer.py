@@ -1670,6 +1670,10 @@ class BatteryOptimizer:
                 )
             return result
 
+        cycle = _SOLVER_CYCLE.get()
+        if cycle is not None and self.terminal_weight == 0.3:
+            # Preserve exact base-slot price validity through LP-to-greedy fallback.
+            cycle["profit_max_refill_valid_slots"] = tuple(price_valid_slots)
         try:
             if HIGHS_AVAILABLE:
                 try:
@@ -9527,14 +9531,24 @@ class BatteryOptimizer:
                     idx,
                     existing_grid_export_kw * dt,
                 )
+        cycle = _SOLVER_CYCLE.get() or {}
+        refill_valid_slots = cycle.get("profit_max_refill_valid_slots", ())
+        profit_max_paired_exports: set[int] = set()
         for t in range(n):
             max_grid_export_kw = _max_grid_export_kw(t)
-            export_value = effective_export_prices[t]
+            priority_pair = _priority_export_slot(t)
+            export_value = effective_export_prices[t] if priority_pair else export_prices[t]
+            profit_max_pair = (
+                not priority_pair and t < len(refill_valid_slots) and refill_valid_slots[t]
+                and allow_battery_export[t] and not below_optimizer_reserve
+                and manual_control_slots[t] is None and not _cost_neutral_export_slot(t)
+                and export_value > 0.001
+            )
             if (
-                not _priority_export_slot(t)
+                not (priority_pair or profit_max_pair)
                 or acquisition_cost_kwh <= 0
                 or export_value + 1e-9 >= effective_acquisition_costs[t]
-                or future_priority_recharge_cost[t] > export_value + 1e-9
+                or (priority_pair and future_priority_recharge_cost[t] > export_value + 1e-9)
             ):
                 continue
 
@@ -9575,7 +9589,7 @@ class BatteryOptimizer:
                 export_prices[t] + 1e-9 >= future_priority_recharge_cost[t]
             )
             bonus_only_pair = (
-                export_bonus_prices[t] > 0
+                priority_pair and export_bonus_prices[t] > 0
                 and not base_export_can_fund_recharge
             )
             if bonus_only_pair:
@@ -9594,11 +9608,12 @@ class BatteryOptimizer:
             for recharge_idx in range(t + 1, n):
                 if remaining_output_kwh <= 1e-9:
                     break
-                if (
-                    not allow_grid_charge
-                    or not grid_charge_allowed[recharge_idx]
-                    or block_battery_charge[recharge_idx]
-                ):
+                can_grid_refill = allow_grid_charge and grid_charge_allowed[recharge_idx]
+                if block_battery_charge[recharge_idx] or (priority_pair and not can_grid_refill):
+                    continue
+                if profit_max_pair and (not refill_valid_slots[recharge_idx]
+                                        or manual_control_slots[recharge_idx] is not None
+                                        or priority_export_slots[recharge_idx]):
                     continue
                 existing_charge_kw, future_discharge_kw = actions.get(
                     recharge_idx,
@@ -9609,7 +9624,7 @@ class BatteryOptimizer:
                 charge_limit_kw = self._charge_limit_kw(
                     load[recharge_idx],
                     solar[recharge_idx],
-                    True,
+                    can_grid_refill,
                 )
                 available_charge_input_kwh = max(
                     0.0,
@@ -9628,9 +9643,9 @@ class BatteryOptimizer:
                     )
                     * dt,
                 )
-                grid_charge_input_kwh = max(
-                    0.0,
-                    available_charge_input_kwh - solar_charge_input_kwh,
+                grid_charge_input_kwh = (
+                    max(0.0, available_charge_input_kwh - solar_charge_input_kwh)
+                    if can_grid_refill else 0.0
                 )
                 if grid_charge_cap_active:
                     projected_soc = _projected_soc_before(recharge_idx)
@@ -9679,7 +9694,8 @@ class BatteryOptimizer:
                 recharge_tiers = []
                 if solar_charge_input_kwh > 1e-9:
                     recharge_tiers.append((
-                        max(0.0, export_prices[recharge_idx]),
+                        max(0.0, effective_export_prices[recharge_idx]
+                            if profit_max_pair else export_prices[recharge_idx]),
                         solar_charge_input_kwh,
                         False,
                         False,
@@ -9759,6 +9775,8 @@ class BatteryOptimizer:
                 0.0,
                 net_home_kw + paired_output_kwh / dt,
             )
+            if profit_max_pair:
+                profit_max_paired_exports.add(t)
             if bonus_only_pair:
                 _consume_for(
                     paired_bonus_export_remaining,
@@ -9995,6 +10013,8 @@ class BatteryOptimizer:
                     and (priority_export_slot or export_profitable_slot)
                 ):
                     discharge_floor = _future_export_protection_floor(t)
+                if t in profit_max_paired_exports:
+                    discharge_floor = max(discharge_floor, _future_export_protection_floor(t))
             original_discharge_kw = discharge_kw
             if (
                 manual_mode is None
@@ -10256,6 +10276,7 @@ class BatteryOptimizer:
             for t in range(n)
             if allow_battery_export[t]
             and not _cost_neutral_export_slot(t)
+            and t not in profit_max_paired_exports
             and acquisition_cost_kwh > 0
             and effective_export_prices[t] < effective_acquisition_costs[t]
         )

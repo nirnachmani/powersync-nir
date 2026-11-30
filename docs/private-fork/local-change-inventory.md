@@ -486,6 +486,15 @@ caller and port only the missing outcome; don't copy a second planning path.
   Smart Schedule solar windows, disabled targets, and Tesla limits are not
   changed. No new planner or Android fields were introduced.
 
+- Upstream `e5cc4f9a`: ordinary Profit Max export below the stored acquisition
+  price can use an affordable later refill, bounded by the allocated solar or
+  permitted grid/rebate charge after losses. The unified solve subtracts
+  household demand and the selected EV's allocation. In the comparison it
+  retained 1 kWh of EV energy and planned 0.8464 kWh of export instead of zero;
+  stale or blocked replacement still disallows export. Greedy has separate
+  bounded fallback coverage; the installed coordinator still uses native
+  fail-closed behavior rather than greedy when the LP cannot solve.
+
 ## Directly coupled files
 
 - `custom_components/power_sync/automations/shared_loadpoint.py`
