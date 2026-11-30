@@ -4359,8 +4359,14 @@ async def _action_send_notification(
         return False
 
 
-async def _send_expo_push(hass: HomeAssistant, title: str, message: str) -> None:
-    """Send push notification via Expo Push API."""
+async def _send_expo_push(
+    hass: HomeAssistant,
+    title: str,
+    message: str,
+    *,
+    notification_type: str | None = None,
+) -> None:
+    """Send Expo pushes to devices that accept this notification type."""
     from ..const import DOMAIN
     import aiohttp
 
@@ -4374,11 +4380,22 @@ async def _send_expo_push(hass: HomeAssistant, title: str, message: str) -> None
 
     _LOGGER.info(f"📱 PUSH DEBUG: Found {len(push_tokens)} registered push token(s)")
 
+    preferences = None
+    if notification_type is not None:
+        from ..notification_preferences import async_get_notification_preferences
+
+        preferences = await async_get_notification_preferences(hass)
+
     # Prepare messages for Expo Push API
     messages = []
     skipped_tokens = 0
     for _device_id, token_data in push_tokens.items():
         token = token_data.get("token")
+        if (
+            notification_type is not None and preferences is not None and token
+            and not preferences.allows(token, notification_type)
+        ):
+            continue
         platform = token_data.get("platform", "unknown")
         device = token_data.get("device_name", "unknown")
         registered_at = token_data.get("registered_at", "unknown")
@@ -4408,7 +4425,7 @@ async def _send_expo_push(hass: HomeAssistant, title: str, message: str) -> None
             )
 
     if not messages:
-        _LOGGER.warning(f"📱 PUSH DEBUG: No valid Expo push tokens found (skipped {skipped_tokens} invalid tokens)")
+        _LOGGER.debug("No eligible push devices (skipped %d invalid tokens)", skipped_tokens)
         return
 
     _LOGGER.info(f"📱 PUSH DEBUG: Sending {len(messages)} message(s) to Expo Push API")

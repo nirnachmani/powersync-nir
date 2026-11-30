@@ -14118,19 +14118,42 @@ class PushTokenRegisterView(HomeAssistantView):
 
         try:
             data = await request.json()
+            if not isinstance(data, dict):
+                return web.json_response(
+                    {"success": False, "error": "Expected a JSON object."}, status=400
+                )
             push_token = data.get("push_token")
+            if not isinstance(push_token, str) or not push_token:
+                return web.json_response(
+                    {"success": False, "error": "push_token is required"}, status=400
+                )
+            has_preferences = "disabled_notification_types" in data
+            if has_preferences:
+                from .notification_preferences import (
+                    async_get_notification_preferences,
+                    normalize_disabled_notification_types,
+                )
+
+                try:
+                    disabled = normalize_disabled_notification_types(
+                        data["disabled_notification_types"]
+                    )
+                except ValueError as err:
+                    return web.json_response({"success": False, "error": str(err)}, status=400)
+                try:
+                    preferences = await async_get_notification_preferences(self._hass)
+                    await preferences.async_set_device_types(push_token, disabled)
+                except Exception:
+                    _LOGGER.error("Could not persist push notification preferences")
+                    return web.json_response(
+                        {"success": False, "error": "Could not save notification preferences"},
+                        status=500,
+                    )
             platform = data.get("platform", "unknown")
             device_name = data.get("device_name", "Unknown device")
 
             _LOGGER.info(f"📱 PUSH REGISTER: platform={platform}, device={device_name}")
             _LOGGER.debug(f"📱 PUSH REGISTER: token={'[%d chars]' % len(push_token) if push_token else 'None'}")
-
-            if not push_token:
-                _LOGGER.error("📱 PUSH REGISTER: No push_token in request body")
-                return web.json_response(
-                    {"success": False, "error": "push_token is required"},
-                    status=400
-                )
 
             # Store push token in hass.data for quick access
             if DOMAIN not in self._hass.data:
@@ -14171,6 +14194,8 @@ class PushTokenRegisterView(HomeAssistantView):
             token_count = len(self._hass.data[DOMAIN].get("push_tokens", {}))
             _LOGGER.info(f"📱 PUSH REGISTER: Total registered tokens now: {token_count}")
 
+            if has_preferences:
+                return web.json_response({"success": True, "notification_preferences_supported": True})
             return web.json_response({"success": True})
 
         except Exception as e:
