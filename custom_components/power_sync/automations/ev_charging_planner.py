@@ -3923,7 +3923,16 @@ class ChargingPlanner:
             option_identity = _forecast_interval_identity(price)
 
             # Solar surplus is free
-            solar_allowed = solar_available >= 1.0 and solar_surplus_price_allows_charging(
+            solar_hour = hour_dt.replace(minute=0, second=0, microsecond=0).isoformat()
+            solar_power = self._get_available_ev_power(
+                solar_hour, charger_power_kw, battery_power_schedule,
+                solar_surplus_kw=solar_available,
+                reserved_ev_power_schedule=reserved_ev_power_schedule,
+                minimum_charging_power_kw=minimum_charging_power_kw,
+                charging_power_step_kw=charging_power_step_kw,
+                allow_grid_import=False,
+            )
+            solar_allowed = solar_power > 0 and solar_surplus_price_allows_charging(
                 price.export_cents,
                 solar_policy,
             )
@@ -3935,7 +3944,7 @@ class ChargingPlanner:
                     "identity": option_identity,
                     "diagnostic_index": len(diagnostic_rows) if diagnostic_rows is not None else None,
                     "source": "solar_surplus",
-                    "power_kw": min(solar_available, charger_power_kw),
+                    "power_kw": solar_power,
                     "cost_cents": price.export_cents,
                     "actual_price": price.import_cents,  # Store actual price for reference
                     "confidence": surplus.confidence if surplus is not None else 0.5,

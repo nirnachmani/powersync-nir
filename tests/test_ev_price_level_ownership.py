@@ -1378,6 +1378,29 @@ def test_cost_optimized_matches_solar_to_price_by_local_hour(monkeypatch):
     assert plan.estimated_solar_kwh == pytest.approx(3.0)
 
 
+def test_cost_optimized_solar_respects_battery_and_ev_reservations(monkeypatch):
+    local_tz = timezone(timedelta(hours=10))
+    monkeypatch.setattr(ev_planner.dt_util, 'now', lambda: datetime(2026, 7, 16, 18, tzinfo=local_tz))
+    monkeypatch.setattr(ev_planner.dt_util, 'as_local', lambda value: value.astimezone(local_tz), raising=False)
+    planner = ev_planner.ChargingPlanner(_FakeHass(), _FakeConfigEntry())
+    hour = '2026-07-16T18:00:00'
+    plan = asyncio.run(planner._plan_cost_optimized(
+        vehicle_id=VIN, current_soc=60, target_soc=70,
+        target_time=datetime(2026, 7, 16, 19, tzinfo=local_tz),
+        energy_needed_kwh=5, charger_power_kw=7.36,
+        surplus_forecast=[ev_planner.SurplusForecast(hour=hour, solar_kw=5, load_kw=0,
+                                                    surplus_kw=5, confidence=.8)],
+        price_forecast=[ev_planner.PriceForecast(hour=hour, import_cents=40,
+                                                export_cents=0, period='peak')],
+        battery_power_schedule={hour: 2}, reserved_ev_power_schedule={hour: 1},
+        max_grid_price_cents=10, minimum_charging_power_kw=1.4,
+    ))
+    assert len(plan.windows) == 1
+    assert plan.windows[0].source == 'solar_surplus'
+    assert plan.windows[0].estimated_power_kw == pytest.approx(2)
+    assert plan.estimated_solar_kwh == pytest.approx(2)
+
+
 def test_cost_optimized_values_solar_at_foregone_export_price(monkeypatch):
     brisbane_tz = timezone(timedelta(hours=10))
     monkeypatch.setattr(
