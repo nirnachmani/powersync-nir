@@ -104,9 +104,11 @@ cycle makes no candidate change regardless of classification.
 `--repo`, `--profile-home`, `--ledger-state`, and `--reports-dir`; `--dry-run` is the
 non-mutating alternative to `--apply`. It refuses the default or wrong profile,
 paths outside the supplied checkout/profile boundaries, a missing installed
-skill, an origin that `gh` cannot verify as private, and an existing active job
-with the fixed name `powersync-private-upstream-review`. It never resumes the
+skill, an unapproved fork origin, and an existing job with the fixed name
+`powersync-private-upstream-review`, even while paused. It never resumes the
 job. Its prompt requires `maintainer_ledger.py` with the explicit repository,
 state, and report locations and forbids delivery to origin. For large mixed
 commits it uses the installed `maintainer_progress.py` to resume the next
 unfinished behavior and save test evidence without moving the ledger.
+The launcher independently checks the pinned ledger and report before accepting
+a model reply as completion; see the server bootstrap for migration and timeout.

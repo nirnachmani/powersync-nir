@@ -79,7 +79,8 @@ gates first; this bootstrap does not add one.
 
 Run the repository script from a reviewed checkout, supplying the full named
 profile path explicitly. The script copies the tracked `SKILL.md`,
-`maintainer_progress.py` and `maintainer_catchup_monitor.py` locally. It
+`maintainer_progress.py`, `maintainer_catchup_monitor.py`, and
+`maintainer_completion.py` locally. It
 performs no network operation and makes no cron, Home Assistant, Git remote, or
 deployment change.
 
@@ -100,7 +101,7 @@ PROFILE_HOME="$HOME/.hermes/profiles/powersync-maintainer"
 test -f "$PROFILE_HOME/skills/powersync-private-updates/SKILL.md"
 cmp docs/private-fork/hermes-skill/powersync-private-updates/SKILL.md \
   "$PROFILE_HOME/skills/powersync-private-updates/SKILL.md"
-for helper in maintainer_progress.py maintainer_catchup_monitor.py; do
+for helper in maintainer_progress.py maintainer_catchup_monitor.py maintainer_completion.py; do
   cmp "scripts/private-fork/$helper" "$PROFILE_HOME/scripts/$helper"
 done
 hermes profile show powersync-maintainer
@@ -123,6 +124,31 @@ skill installation and approved-origin checks above. All artifact paths are
 explicit and must remain inside the named profile home; the ledger state must
 remain outside the reports directory (including `latest.json` and `latest.md`),
 and the checkout root is the job's fixed work directory.
+
+The paused job uses a script-only cron launcher; `maintainer_completion.py`
+opens the profile's Hermes chat session and resumes that exact session when a
+reply leaves work pending. Read the exact session ID from
+`state/maintainer-completion.last-session.json`. A separate
+`maintainer-completion.in-flight.json` fence survives a detached or interrupted
+CLI. Before clearing it, verify the associated Gateway turn is no longer
+running (use the CLI submission timestamp when the first session ID was never
+returned). Do not clear the fence just because the cron execution has ended.
+The worker uses only the explicit PowerSync tool allowlist (terminal, files,
+skills, web, todo, Resend). Set the named profile's
+`cron.script_timeout_seconds` to at least `21600` and verify effective config
+before activation; this job's script limit is a wall-clock limit for the whole
+guarded run, not the per-turn agent inactivity limit.
+
+When migrating an existing paused job, preserve its prompt and paths in the
+launcher config, then set the existing job to `--no-agent --script <launcher>`.
+If a cycle is unfinished, adopt its confirmed full `target` and original
+starting checkpoint (`start`) in `state/maintainer_ledger.active-cycle.json`
+before activating either launcher. Verify both against the saved cycle and
+ledger. Do not substitute the current checkpoint when a cycle already recorded
+unpublished outcomes. New cycles fetch and pin only after the active pin clears.
+Verify its paused state and the installed helper hashes. The desktop's catch-up
+monitor config must also pin the published `policy_commit`, `skill_sha256`,
+`monitor_sha256`, `progress_sha256`, and `completion_sha256` before inspection.
 
 ```bash
 PROFILE_HOME="$HOME/.hermes/profiles/powersync-maintainer"
