@@ -8701,14 +8701,27 @@ def _calculate_solar_surplus(
     return available_kw
 
 
-def _is_ev_charging_from_solar(grid_power_kw: float, ev_power_kw: float) -> bool:
-    """Determine if EV is charging primarily from solar.
+def _is_ev_charging_from_solar(live_status: dict, ev_power_kw: float) -> bool | None:
+    """Classify history only when the site meters support the source."""
+    def measured_w(key: str) -> float | None:
+        value = live_status.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            return None
+        return value
 
-    If less than 20% of EV power is coming from the grid, consider it solar.
-    """
-    if ev_power_kw <= 0:
+    if not math.isfinite(ev_power_kw) or ev_power_kw <= 0:
+        return None
+    ev_w = ev_power_kw * 1000
+    grid_w = measured_w("grid_power")
+    if grid_w is None:
+        return None
+    if grid_w >= ev_w * 0.2:
         return False
-    return grid_power_kw < (ev_power_kw * 0.2)
+    solar_w = measured_w("solar_power")
+    battery_w = measured_w("battery_power")
+    if solar_w is not None and battery_w is not None and solar_w >= ev_w * 0.8 and battery_w < ev_w * 0.2:
+        return True
+    return None
 
 
 def _get_current_ev_prices(hass, entry_id: str) -> tuple:
@@ -12173,10 +12186,7 @@ async def _update_smart_schedule_battery_target_group(
                         vehicle_id=vehicle_id,
                         power_kw=power_kw,
                         amps=current_amps,
-                        is_solar=_is_ev_charging_from_solar(
-                            grid_power_kw,
-                            power_kw,
-                        ),
+                        is_solar=_is_ev_charging_from_solar(live_status, power_kw),
                         import_price_cents=import_price,
                         export_price_cents=export_price,
                     )
@@ -13795,9 +13805,7 @@ async def _dynamic_ev_update_surplus_impl(
             from .ev_charging_session import get_session_manager
             session_manager = get_session_manager()
             if session_manager:
-                # Determine if we're charging from solar using grid import
-                grid_power_kw = (live_status.get("grid_power") or 0) / 1000
-                is_solar = _is_ev_charging_from_solar(grid_power_kw, current_ev_kw)
+                is_solar = _is_ev_charging_from_solar(live_status, current_ev_kw)
 
                 import_price, export_price = _get_current_ev_prices(hass, config_entry.entry_id)
 
@@ -15957,7 +15965,7 @@ async def _dynamic_ev_update(
         if session_manager and not _session_energy_tracked_by_charger_poll(params):
             if current_amps > 0 and new_amps > 0:
                 # Session update - still charging
-                is_solar = _is_ev_charging_from_solar(grid_power_kw, current_ev_power_kw)
+                is_solar = _is_ev_charging_from_solar(live_status, current_ev_power_kw)
                 import_price, export_price = _get_current_ev_prices(hass, entry_id)
 
                 await session_manager.update_session(

@@ -388,6 +388,11 @@ canonical identity and ownership checks; they are not API payload bypasses.
 - `automations/shared_loadpoint_diagnostics.py` projects persisted physical
   evidence, ownership, last command, and selected decision without inventing
   ownership or converting unknown state into a control action.
+- Upstream `8cf5dc8b`: Dynamic EV history no longer infers solar from low
+  import alone. If site power does not support either attribution, existing
+  `mixed` segments retain their energy in the total without assigning grid
+  cost or solar savings. This does not recalculate past history or change the
+  Android response fields, physical loadpoint key, or logical profile filter.
 
 ## Unified EV and site energy planning
 

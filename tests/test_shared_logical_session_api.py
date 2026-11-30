@@ -8,6 +8,7 @@ import copy
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 from test_shared_loadpoint_binding import PROFILE_A_ID, PROFILE_B_ID, _load_session_manager
 
@@ -33,7 +34,7 @@ def _sessions_get_method():
         arg.annotation = None
     compiled = ast.Module(body=[method], type_ignores=[])
     ast.fix_missing_locations(compiled)
-    namespace = {"web": SimpleNamespace(json_response=lambda data, **_kwargs: data)}
+    namespace: dict[str, Any] = {"web": SimpleNamespace(json_response=lambda data, **_kwargs: data)}
     exec(compile(compiled, str(INIT_PATH), "exec"), namespace)
     return namespace["get"]
 
@@ -142,6 +143,35 @@ def test_pending_session_is_discarded_only_when_ended_with_fresh_idle(tmp_path):
         assert manager._sessions_cache == []
 
     asyncio.run(run())
+
+
+def test_mixed_energy_retains_session_total_and_logical_profile_in_android_history(tmp_path):
+    sessions = _load_session_manager()
+    manager = sessions.ChargingSessionManager(
+        SimpleNamespace(config=SimpleNamespace(config_dir=".")),
+        storage_path=tmp_path / "sessions.json",
+    )
+    get = _sessions_get_method()
+
+    class View:
+        _get_session_manager = staticmethod(lambda: manager)
+
+    async def measure_and_read_history():
+        await manager.start_session(PROFILE_A_ID, "scheduled", loadpoint_id="generic_ev")
+        await manager.update_session("generic_ev", power_kw=6, amps=26, is_solar=None)
+        await manager.end_session("generic_ev", "window_end")
+        return [await get(View(), SimpleNamespace(query={"vehicle_id": profile}))
+                for profile in (PROFILE_A_ID, PROFILE_B_ID)]
+
+    own, sibling = asyncio.run(measure_and_read_history())
+    assert sibling["sessions"] == []
+    assert len(own["sessions"]) == 1
+    record = own["sessions"][0]
+    assert record["logical_vehicle_id"] == PROFILE_A_ID
+    assert record["loadpoint_id"] == "generic_ev"
+    assert record["total_energy_kwh"] > 0
+    assert record["solar_energy_kwh"] == record["grid_energy_kwh"] == record["total_cost_cents"] == 0
+    assert [segment["source"] for segment in record["segments"]] == ["mixed"]
 
 
 def test_nonshared_session_route_remains_keyed_by_existing_vehicle_id():

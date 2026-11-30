@@ -3304,6 +3304,56 @@ def test_dynamic_ocpp_update_leaves_energy_to_ocpp_session_poll(monkeypatch):
     assert manager.updates == []
 
 
+@pytest.mark.parametrize("charger_type,physical", [("generic", "generic_ev"), ("sigenergy", "sigenergy_charger")])
+@pytest.mark.parametrize(
+    "grid_kw,solar_kw,battery_kw,solar_valid,expected_source",
+    [
+        (0, 0.5, 8.21, True, "mixed"),
+        (0, 7.5, 0, True, "solar_surplus"),
+        (7.3, 0, 0, True, "grid_peak"),
+        (0, 7.5, 0, False, "mixed"),
+    ],
+)
+def test_dynamic_ev_history_requires_source_evidence(
+    monkeypatch, tmp_path, charger_type, physical, grid_kw, solar_kw, battery_kw, solar_valid, expected_source,
+):
+    tracking = importlib.import_module("power_sync.automations.ev_charging_session")
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(tracking.dt_util, "now", lambda: now, raising=False)
+    monkeypatch.setattr(actions.dt_util, "utcnow", lambda: now, raising=False)
+    monkeypatch.setattr(actions, "_clear_ble_dynamic_session_if_unplugged", AsyncMock(return_value=False))
+    charger = _State("switch.garage_ev", "on")
+    hass, entry = _Hass([charger]), _Entry()
+    data = hass.data["power_sync"][entry.entry_id]
+    data["sigenergy_coordinator"] = SimpleNamespace(
+        last_update_success=True, last_update_success_time=now,
+        data={"grid_power": grid_kw, "solar_power": solar_kw, "solar_power_valid": solar_valid,
+              "battery_power": battery_kw, "battery_level": 70, "ev_power": 7.3, "load_power": 8.5},
+    )
+    manager = tracking.ChargingSessionManager(hass, storage_path=tmp_path / "sessions.json")
+    session = tracking.ChargingSession("current", physical, now.isoformat(), mode="scheduled")
+    manager.active_sessions[physical] = session
+    monkeypatch.setattr(tracking, "get_session_manager", lambda: manager)
+    actions._dynamic_ev_state[entry.entry_id] = {physical: {
+        "active": True, "current_amps": 32, "target_amps": 32,
+        "params": {"owner_mode": "scheduled", "dynamic_mode": "battery_target", "charger_type": charger_type,
+                   "charger_switch_entity": charger.entity_id, "target_battery_charge_kw": 0,
+                   "max_grid_import_kw": 14.4, "max_charge_amps": 32, "voltage": 230, "phases": 1},
+    }}
+
+    asyncio.run(actions._dynamic_ev_update(hass, entry, entry.entry_id, physical))
+
+    assert hass.services.calls == []
+    expected_kwh = 7.3 / 120
+    assert session.total_energy_kwh == pytest.approx(expected_kwh)
+    assert session.solar_energy_kwh == pytest.approx(expected_kwh if expected_source == "solar_surplus" else 0)
+    assert session.grid_energy_kwh == pytest.approx(expected_kwh if expected_source == "grid_peak" else 0)
+    segment = session.end_segment()
+    assert segment is not None and segment.source == expected_source
+    if expected_source == "mixed":
+        assert session.total_cost_cents == session.net_savings_cents == 0
+
+
 def test_dynamic_battery_target_learns_early_powerwall_taper(monkeypatch):
     """Two consistent samples can establish taper below a fixed SOC cutoff."""
     set_amps_calls: list[int] = []
