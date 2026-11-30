@@ -486,6 +486,88 @@ def test_charging_schedule_preview_uses_each_logical_evs_capacity(monkeypatch):
         )
 
 
+@pytest.mark.parametrize("backend", ["generic", "evac"])
+@pytest.mark.parametrize("suppressed", [False, True])
+def test_failed_smart_settings_save_does_not_publish_candidate(monkeypatch, backend, suppressed):
+    from unittest.mock import AsyncMock
+
+    power_sync = _power_sync_module()
+    smart = importlib.import_module("power_sync.automations.ev_charging_planner")
+    entry = _shared_entry(backend=backend)
+    a, b = "shared_ev_profile_a", "shared_ev_profile_b"
+    rows = {a: {"vehicle_id": a, "target_soc": 80}, b: {"vehicle_id": b, "target_soc": 67}}
+    class Store:
+        def __init__(self, hass=None, version=1, key="schedule", *, minor_version=1):
+            self.hass, self.version, self.key, self.minor_version = hass, version, key, minor_version
+            self.async_load = AsyncMock(return_value={"auto_schedule_settings": rows})
+            self.async_save = AsyncMock(side_effect=None if suppressed else OSError("save failed"))
+
+    storage = importlib.import_module("homeassistant.helpers.storage")
+    monkeypatch.setattr(storage, "Store", Store)
+    store = Store()
+    hass = _Hass([], entry_data={"store": store}, config_entries=[entry])
+    executor = smart.AutoScheduleExecutor(hass, entry, smart.ChargingPlanner(hass, entry))
+    executor._regenerate_plan = AsyncMock()
+    executor.get_settings(b).target_soc = 67
+    hass.data["power_sync"][entry.entry_id]["auto_schedule_executor"] = executor
+    monkeypatch.setattr(smart, "get_auto_schedule_executor", lambda: executor)
+    monkeypatch.setattr(power_sync.web, "json_response", lambda body, **kw: (kw.get("status", 200), body))
+
+    view = power_sync.AutoScheduleSettingsView(hass, entry)
+    request = SimpleNamespace(json=AsyncMock(return_value={"vehicle_id": a, "target_soc": 51}))
+    status, body = asyncio.run(view.post(request))
+    assert status == 500 and not body["success"]
+    store.async_save.assert_awaited_once()
+    executor._regenerate_plan.assert_not_awaited()
+    assert executor.get_settings(a).target_soc == rows[a]["target_soc"] == 80
+    assert executor.get_settings(b).target_soc == rows[b]["target_soc"] == 67
+
+
+def test_concurrent_smart_settings_post_and_toggle_preserve_both_profile_rows(monkeypatch):
+    from copy import deepcopy
+    from unittest.mock import AsyncMock
+
+    power_sync = _power_sync_module()
+    smart = importlib.import_module("power_sync.automations.ev_charging_planner")
+    entry = _shared_entry(backend="evac")
+    a, b = "shared_ev_profile_a", "shared_ev_profile_b"
+    stored = {"auto_schedule_settings": {b: {"vehicle_id": b, "target_soc": 67}}, "unrelated": {"keep": 1}}
+    store = SimpleNamespace(async_load=AsyncMock(side_effect=lambda: deepcopy(stored)))
+    hass = _Hass([], entry_data={"store": store}, config_entries=[entry])
+    executor = smart.AutoScheduleExecutor(hass, entry, smart.ChargingPlanner(hass, entry))
+    executor._regenerate_plan = AsyncMock()
+    hass.data["power_sync"][entry.entry_id]["auto_schedule_executor"] = executor
+    monkeypatch.setattr(power_sync.web, "json_response", lambda body, **_kw: body)
+
+    async def run():
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def save(data):
+            started.set()
+            await release.wait()
+            stored.update(deepcopy(data))
+
+        store.async_save = AsyncMock(side_effect=save)
+        edit = SimpleNamespace(json=AsyncMock(return_value={"vehicle_id": a, "target_soc": 52,
+                                    "departure_time": "08:01", "departure_days": [1, 4]}))
+        toggle = SimpleNamespace(json=AsyncMock(return_value={"vehicle_id": a, "enabled": True}))
+        first = asyncio.create_task(power_sync.AutoScheduleSettingsView(hass, entry).post(edit))
+        await asyncio.wait_for(started.wait(), 2)
+        second = asyncio.create_task(power_sync.AutoScheduleToggleView(hass, entry).post(toggle))
+        await asyncio.sleep(0)
+        assert store.async_save.await_count == 1
+        release.set()
+        posted, toggled = await asyncio.gather(first, second)
+        assert posted["success"] and toggled == {"success": True, "vehicle_id": a, "enabled": True}
+
+    asyncio.run(run())
+    assert stored["auto_schedule_settings"][a]["target_soc"] == 52
+    assert stored["auto_schedule_settings"][a]["departure_times"] == {"1": "08:01", "4": "08:01"}
+    assert stored["auto_schedule_settings"][a]["enabled"] is True
+    assert stored["auto_schedule_settings"][b] == {"vehicle_id": b, "target_soc": 67}
+    assert stored["unrelated"] == {"keep": 1}
+
+
 def test_smart_settings_post_distinguishes_pending_draft_and_adopted_plan(monkeypatch):
     from datetime import datetime, timedelta, timezone
     from math import isclose
@@ -523,6 +605,7 @@ def test_smart_settings_post_distinguishes_pending_draft_and_adopted_plan(monkey
         entry_data = hass.data['power_sync'][entry.entry_id]
         planner = smart.ChargingPlanner(hass, entry)
         executor = smart.AutoScheduleExecutor(hass, entry, planner)
+        entry_data['auto_schedule_executor'] = executor
         executor._get_vehicle_soc = AsyncMock(return_value=50)
         executor._resolve_effective_charger_capability = AsyncMock(return_value=None)
         monkeypatch.setattr(smart, 'get_auto_schedule_executor', lambda: executor)
@@ -571,7 +654,8 @@ def test_smart_settings_post_distinguishes_pending_draft_and_adopted_plan(monkey
             finish_old_plan.set()
             await old_generation
             during = await status.get(None)
-            assert during['settings'][profile]['target_soc'] == 60
+            # The old policy is still displayed, but no stale draft is authorized.
+            assert during['settings'][profile]['target_soc'] == 80
             assert during['states'][profile]['plan_summary'] is None
             assert during['states'][profile]['plan_source'] == 'unavailable'
             assert profile not in coordinator._adopted_smart_handover
@@ -653,6 +737,7 @@ def test_smart_settings_post_does_not_reserve_the_same_loadpoint_twice(
         smart.PriceForecast(now.isoformat(), 10, 0, "offpeak", next_hour.isoformat()),
     ]))
     executor = smart.AutoScheduleExecutor(hass, entry, planner)
+    hass.data['power_sync'][entry.entry_id]['auto_schedule_executor'] = executor
     monkeypatch.setattr(smart, "get_auto_schedule_executor", lambda: executor)
     view = power_sync.AutoScheduleSettingsView(hass, entry)
     profile_a, profile_b = "shared_ev_profile_a", "shared_ev_profile_b"
@@ -721,6 +806,7 @@ def test_shared_smart_toggle_invalidates_adopted_plan_before_save(monkeypatch):
 
         hass = _Hass([], entry_data={'store': SimpleNamespace(async_save=save)}, config_entries=[entry])
         executor = smart.AutoScheduleExecutor(hass, entry, smart.ChargingPlanner(hass, entry))
+        hass.data['power_sync'][entry.entry_id]['auto_schedule_executor'] = executor
         monkeypatch.setattr(smart, 'get_auto_schedule_executor', lambda: executor)
         executor.get_settings(profile).enabled = True
         state = executor.get_state(profile)
@@ -748,7 +834,7 @@ def test_shared_smart_toggle_invalidates_adopted_plan_before_save(monkeypatch):
         task = asyncio.create_task(toggle.post(Request()))
         try:
             await asyncio.wait_for(entered.wait(), 2)
-            assert not executor.get_settings(profile).enabled
+            assert executor.get_settings(profile).enabled
             assert state.current_plan is None
             assert executor.get_execution_plan(profile, state) is None
             assert coordinator._smart_availability_generation > 4
@@ -797,7 +883,7 @@ def test_auto_schedule_keeps_stored_legacy_record_but_refuses_edits(monkeypatch)
     monkeypatch.setattr(planner, "get_auto_schedule_executor", lambda: executor)
     monkeypatch.setattr(power_sync.web, "json_response", lambda body, **_kwargs: body)
     entry = _shared_entry()
-    hass = _Hass([], config_entries=[entry])
+    hass = _Hass([], entry_data={"auto_schedule_executor": executor}, config_entries=[entry])
     settings = asyncio.run(power_sync.AutoScheduleSettingsView(hass, entry).get(None))
     assert settings["settings"] == {"generic_ev": {"enabled": False}}
     class OldVehicleRequest:

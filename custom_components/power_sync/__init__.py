@@ -20610,9 +20610,8 @@ class AutoScheduleSettingsView(HomeAssistantView):
     async def get(self, request):
         """Get auto-schedule settings for all vehicles."""
         try:
-            from .automations.ev_charging_planner import get_auto_schedule_executor
-
-            executor = get_auto_schedule_executor()
+            runtime = self._hass.data.get(DOMAIN, {}).get(self._config_entry.entry_id, {})
+            executor = runtime.get("auto_schedule_executor")
             if not executor:
                 return web.json_response({
                     "success": False,
@@ -20648,31 +20647,30 @@ class AutoScheduleSettingsView(HomeAssistantView):
     async def _post_locked(self, request):
         """Update auto-schedule settings for a vehicle."""
         try:
-            from .automations.ev_charging_planner import get_auto_schedule_executor, ChargingPlanner
-
             data = await request.json()
+            if not isinstance(data, dict):
+                return web.json_response({"success": False, "error": "EV settings must be an object"}, status=400)
             vehicle_id = data.get("vehicle_id", "_default")
+            if not isinstance(vehicle_id, str) or not vehicle_id:
+                return web.json_response({"success": False, "error": "vehicle_id must be a nonempty string"}, status=400)
             from .automations.shared_loadpoint import is_retired_shared_vehicle_id
             if is_retired_shared_vehicle_id(self._config_entry, vehicle_id):
                 return web.json_response({
                     "success": False, "error": "The former charger EV record is parked",
                 }, status=409)
 
-            executor = get_auto_schedule_executor()
+            runtime = self._hass.data.get(DOMAIN, {}).get(self._config_entry.entry_id, {})
+            executor = runtime.get("auto_schedule_executor")
             if not executor:
                 return web.json_response({
                     "success": False,
                     "error": "Auto-schedule executor not initialized"
                 }, status=503)
 
-            # Update settings
-            updated_settings = executor.update_settings(vehicle_id, data)
-
-            # Save to storage
-            entry_id = self._config_entry.entry_id
-            store = self._hass.data.get(DOMAIN, {}).get(entry_id, {}).get("store")
-            if store:
-                await executor.save_settings(store)
+            store = runtime.get("store")
+            if store is None:
+                return web.json_response({"success": False, "error": "Storage not available"}, status=503)
+            updated_settings, _ = await executor.async_save_settings_update(store, vehicle_id, data)
 
             # Regenerate plan immediately with new settings
             plan_data = None
@@ -20699,6 +20697,8 @@ class AutoScheduleSettingsView(HomeAssistantView):
                 "plan_source": plan_source,
             })
 
+        except ValueError as err:
+            return web.json_response({"success": False, "error": str(err)}, status=400)
         except Exception as e:
             _LOGGER.error(f"Error updating auto-schedule settings: {e}", exc_info=True)
             return web.json_response({
@@ -20724,9 +20724,8 @@ class AutoScheduleStatusView(HomeAssistantView):
     async def get(self, request):
         """Get auto-schedule status for all vehicles."""
         try:
-            from .automations.ev_charging_planner import get_auto_schedule_executor
-
-            executor = get_auto_schedule_executor()
+            runtime = self._hass.data.get(DOMAIN, {}).get(self._config_entry.entry_id, {})
+            executor = runtime.get("auto_schedule_executor")
             if not executor:
                 return web.json_response({
                     "success": False,
@@ -20817,37 +20816,44 @@ class AutoScheduleToggleView(HomeAssistantView):
         self._config_entry = entry
 
     async def post(self, request):
-        """Toggle auto-schedule for a vehicle."""
-        try:
-            from .automations.ev_charging_planner import get_auto_schedule_executor
+        """Serialize a toggle with edits and profile deletion."""
+        from .automations.ev_store_lock import run_ev_store_transaction
 
+        store = self._hass.data.get(DOMAIN, {}).get(self._config_entry.entry_id, {}).get("store")
+        if store is None:
+            return await self._post_locked(request)
+        return await run_ev_store_transaction(store, lambda: self._post_locked(request))
+
+    async def _post_locked(self, request):
+        try:
             data = await request.json()
+            if not isinstance(data, dict):
+                return web.json_response({"success": False, "error": "EV settings must be an object"}, status=400)
             vehicle_id = data.get("vehicle_id", "_default")
+            if not isinstance(vehicle_id, str) or not vehicle_id:
+                return web.json_response({"success": False, "error": "vehicle_id must be a nonempty string"}, status=400)
             enabled = data.get("enabled")
+            if enabled is not None and not isinstance(enabled, bool):
+                return web.json_response({"success": False, "error": "enabled must be a boolean"}, status=400)
             from .automations.shared_loadpoint import is_retired_shared_vehicle_id
             if is_retired_shared_vehicle_id(self._config_entry, vehicle_id):
                 return web.json_response({
                     "success": False, "error": "The former charger EV record is parked",
                 }, status=409)
 
-            executor = get_auto_schedule_executor()
+            runtime = self._hass.data.get(DOMAIN, {}).get(self._config_entry.entry_id, {})
+            executor = runtime.get("auto_schedule_executor")
             if not executor:
                 return web.json_response({
                     "success": False,
                     "error": "Auto-schedule executor not initialized"
                 }, status=503)
-
-            settings = executor.get_settings(vehicle_id)
-            enabled = bool(enabled) if enabled is not None else not settings.enabled
-            changed = settings.enabled != enabled
-            if changed:
-                settings = executor.update_settings(vehicle_id, {"enabled": enabled})
-
-            # Save to storage
-            entry_id = self._config_entry.entry_id
-            store = self._hass.data.get(DOMAIN, {}).get(entry_id, {}).get("store")
-            if store:
-                await executor.save_settings(store)
+            store = runtime.get("store")
+            if store is None:
+                return web.json_response({"success": False, "error": "Storage not available"}, status=503)
+            settings, changed = await executor.async_save_settings_update(
+                store, vehicle_id, {"enabled": enabled}, toggle=enabled is None,
+            )
 
             if changed:
                 if settings.enabled and executor._shared_smart_optimizer(settings.vehicle_id) is not None:

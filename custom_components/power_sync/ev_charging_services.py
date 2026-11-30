@@ -81,15 +81,12 @@ async def async_set_charging_mode(hass, entry, mode, enabled, vehicle_id=None):
         if (not vehicle_id or vehicle_id not in executor._settings
                 or is_retired_shared_vehicle_id(entry, vehicle_id)):
             raise HomeAssistantError("Select an existing Smart Schedule vehicle ID")
-        settings = executor._settings[vehicle_id]
-        previous = settings.enabled
         # Exact identity matters: do not canonicalize to a different EV.
-        settings.enabled = enabled
-        try:
-            await executor.save_settings(store, raise_errors=True)
-        except Exception:
-            settings.enabled = previous
-            raise
+        if executor._settings_vehicle_id(vehicle_id) != vehicle_id:
+            raise HomeAssistantError("Select an existing Smart Schedule vehicle ID")
+        settings, changed = await executor.async_save_settings_update(store, vehicle_id, {"enabled": enabled})
+        if changed:
+            executor.request_shared_smart_replan(vehicle_id)
         return {"vehicle_id": vehicle_id, "enabled": settings.enabled}
 
     return await run_ev_store_transaction(store, update_existing)

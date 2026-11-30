@@ -5281,6 +5281,7 @@ class AutoScheduleState:
     last_known_soc: Optional[int] = None
     last_soc_update: Optional[datetime] = None
     settings_revision: int = 0
+    settings_write_pending: bool = False
 
     def to_dict(self) -> dict:
         """Convert to dictionary for API."""
@@ -5985,15 +5986,18 @@ class AutoScheduleExecutor:
             if raise_errors:
                 raise
 
-    def get_settings(self, vehicle_id: str) -> AutoScheduleSettings:
-        """Get settings for a vehicle, creating defaults if needed."""
-        vehicle_id = _canonical_auto_schedule_vehicle_id(
+    def _settings_vehicle_id(self, vehicle_id: str) -> str:
+        return _canonical_auto_schedule_vehicle_id(
             getattr(self, "hass", None),
             getattr(self, "config_entry", None),
             vehicle_id,
             getattr(self, "_fleet_vins", ()),
             getattr(self, "_resolved_ble_prefixes", ()),
         )
+
+    def get_settings(self, vehicle_id: str) -> AutoScheduleSettings:
+        """Get settings for a vehicle, creating defaults if needed."""
+        vehicle_id = self._settings_vehicle_id(vehicle_id)
         if vehicle_id not in self._settings:
             self._settings[vehicle_id] = AutoScheduleSettings(vehicle_id=vehicle_id)
             self._state[vehicle_id] = AutoScheduleState(vehicle_id=vehicle_id)
@@ -6001,27 +6005,77 @@ class AutoScheduleExecutor:
         self.resolve_vehicle_capacity(vehicle_id, settings)
         return settings
 
+    async def async_save_settings_update(
+        self, store, vehicle_id: str, updates: dict, *, toggle: bool = False,
+    ) -> tuple[AutoScheduleSettings, bool]:
+        """Commit a Smart Schedule patch before exposing it to runtime readers."""
+        from copy import deepcopy
+        from homeassistant.helpers.storage import Store
+        from .ev_store_lock import run_ev_store_transaction
+
+        async def commit():
+            identifier = self._settings_vehicle_id(vehicle_id)
+            previous = self._settings.get(identifier)
+            original = previous if previous is not None else AutoScheduleSettings(vehicle_id=identifier)
+            candidate = deepcopy(original)
+            patch = {"enabled": not original.enabled} if toggle else updates
+            self._apply_settings_update(candidate, patch)
+            self.resolve_vehicle_capacity(identifier, candidate)
+            changed = candidate != original
+            state = self.get_state(identifier)
+            try:
+                if changed:
+                    state.settings_write_pending = True
+                    self._invalidate_settings_plan(identifier, state)
+                stored = dict(await store.async_load() or {}) if hasattr(store, "async_load") else {}
+                profiles = dict(stored.get("auto_schedule_settings") or {})
+                for other_id, settings in self._settings.items():
+                    if other_id not in profiles and other_id != identifier:
+                        profiles[other_id] = settings.to_dict()
+                profiles[identifier] = candidate.to_dict()
+                stored["auto_schedule_settings"] = profiles
+                await store.async_save(stored)
+                if isinstance(store, Store):
+                    # HA may defer or suppress a failed save; the writing Store
+                    # can still report buffered data. Read the same key afresh.
+                    reader = Store(store.hass, store.version, store.key, minor_version=store.minor_version)
+                    saved_profiles = (await reader.async_load() or {}).get("auto_schedule_settings", {})
+                    if saved_profiles.get(identifier) != profiles[identifier]:
+                        raise OSError("Smart Schedule settings were not persisted")
+            finally:
+                state.settings_write_pending = False
+
+            if previous is None:
+                self._settings[identifier] = candidate
+                return candidate, changed
+            vars(previous).update(vars(candidate))
+            return previous, changed
+
+        return await run_ev_store_transaction(store, commit)
+
     def update_settings(self, vehicle_id: str, updates: dict) -> AutoScheduleSettings:
-        """Update settings for a vehicle."""
+        """Publish settings written by a caller holding the EV transaction lock."""
         from copy import deepcopy
 
+        vehicle_id = self._settings_vehicle_id(vehicle_id)
+        settings = self.get_settings(vehicle_id)
+        previous = deepcopy(settings)
+        self._apply_settings_update(settings, updates)
+        self.resolve_vehicle_capacity(vehicle_id, settings)
+        if settings != previous and self._shared_smart_optimizer(vehicle_id) is not None:
+            self._invalidate_settings_plan(vehicle_id, self.get_state(vehicle_id))
+        return settings
+
+    def _apply_settings_update(self, settings: AutoScheduleSettings, updates: dict) -> None:
+        """Normalize known fields without allowing a patch to change identity."""
+
         updates = dict(updates)
+        updates.pop("vehicle_id", None)
         if "max_grid_price_cents" in updates:
             updates["max_grid_price_cents"] = finite_price_cents(updates["max_grid_price_cents"], "max_grid_price_cents")
         if "departure_max_grid_price_cents" in updates:
             updates["departure_max_grid_price_cents"] = _departure_grid_prices(updates["departure_max_grid_price_cents"])
 
-        vehicle_id = _canonical_auto_schedule_vehicle_id(
-            getattr(self, "hass", None),
-            getattr(self, "config_entry", None),
-            vehicle_id,
-            getattr(self, "_fleet_vins", ()),
-            getattr(self, "_resolved_ble_prefixes", ()),
-        )
-        settings = self.get_settings(vehicle_id)
-
-        coordinator = self._shared_smart_optimizer(vehicle_id)
-        previous = deepcopy(settings) if coordinator is not None else None
         for key, value in updates.items():
             if key in (
                 "battery_capacity_kwh",
@@ -6060,7 +6114,7 @@ class AutoScheduleExecutor:
             if key == "departure_home_battery_min" and isinstance(value, dict):
                 key = "departure_min_battery_to_start"
                 value = {int(k): int(v) for k, v in value.items()}
-            if hasattr(settings, key):
+            if key in AutoScheduleSettings.__dataclass_fields__:
                 setattr(settings, key, value)
                 if key == "preserve_home_battery" and bool(value):
                     settings.consume_battery_level = 0
@@ -6075,30 +6129,33 @@ class AutoScheduleExecutor:
                         if consume_level > 0:
                             settings.departure_preserve_home_battery[day] = False
 
-        if isinstance(updates.get("departure_times"), dict):
+        if "departure_times" not in updates and ("departure_time" in updates or "departure_days" in updates):
+            settings.departure_times = (
+                dict.fromkeys(settings.departure_days or [], settings.departure_time)
+                if settings.departure_time else {}
+            )
+        if any(key in updates for key in ("departure_times", "departure_time", "departure_days")):
             # Apply after all fields so stale compatibility aliases cannot
             # revive a cleared deadline regardless of JSON field order.
             settings.departure_time = next(iter(settings.departure_times.values()), None)
             settings.departure_days = sorted(settings.departure_times)
 
-        self.resolve_vehicle_capacity(vehicle_id, settings)
-        if coordinator is not None and settings != previous:
-            # Neither an awaited save nor a pending forecast may leave the
-            # previous settings' plan authorized. Preserve active-session
-            # bookkeeping and let the existing controller settle it.
+    def _invalidate_settings_plan(self, vehicle_id: str, state: AutoScheduleState) -> None:
+        # An awaited write or forecast must not leave the old draft authorized.
+        # Keep an active session's bookkeeping for its existing controller.
+        state.settings_revision += 1
+        state.current_plan = None
+        state.last_plan_update = None
+        if not state.is_charging:
+            state.current_window = None
+        coordinator = self._shared_smart_optimizer(vehicle_id)
+        if coordinator is not None:
             from .actions import _smart_schedule_effective_authorizations
 
-            state = self.get_state(vehicle_id)
-            state.settings_revision += 1
-            state.current_plan = None
-            state.last_plan_update = None
-            if not state.is_charging:
-                state.current_window = None
             (getattr(coordinator, "_adopted_smart_handover", None) or {}).pop(vehicle_id, None)
             records = _smart_schedule_effective_authorizations.get(self.config_entry.entry_id, {})
             records.pop(vehicle_id.upper(), None)
             coordinator._smart_availability_generation = getattr(coordinator, "_smart_availability_generation", 0) + 1
-        return settings
 
     def _shared_smart_optimizer(self, vehicle_id: str):
         from .shared_loadpoint import PROFILE_A_ID, PROFILE_B_ID, binding_for_entry
@@ -6151,6 +6208,8 @@ class AutoScheduleExecutor:
 
     def get_execution_plan(self, vehicle_id: str, state: AutoScheduleState) -> ChargingPlan | None:
         """Resolve the accepted optimizer view without feeding it back into planning."""
+        if getattr(state, "settings_write_pending", False):
+            return None
         draft = state.current_plan
         entry = getattr(self, "config_entry", None)
         if draft is None or entry is None:
@@ -7960,6 +8019,8 @@ class AutoScheduleExecutor:
         available_from: Optional[datetime] = None,
     ) -> None:
         """Regenerate the charging plan based on current forecasts."""
+        if getattr(state, "settings_write_pending", False):
+            return
         settings_revision = getattr(state, "settings_revision", 0)
         # HA-local, not OS-local: on UTC-container installs with a non-UTC HA
         # timezone, datetime.now() can disagree with the true local weekday
@@ -7973,36 +8034,23 @@ class AutoScheduleExecutor:
 
         # Determine target time from per-day departure_times
         target_time = None
-        if settings.departure_times:
-            # Find next applicable departure by walking forward through days
-            for days_ahead in range(8):  # Check up to 7 days ahead
-                check_time = departure_reference + timedelta(days=days_ahead)
-                weekday = check_time.weekday()
-                if weekday in settings.departure_times:
-                    dep_str = settings.departure_times[weekday]
-                    try:
-                        dep_hour, dep_min = map(int, dep_str.split(":"))
-                        candidate = check_time.replace(hour=dep_hour, minute=dep_min, second=0, microsecond=0)
-                        if candidate > departure_reference:
-                            target_time = candidate
-                            break
-                    except ValueError:
-                        _LOGGER.warning(f"Invalid departure time format for day {weekday}: {dep_str}")
-        elif settings.departure_time:
-            # Legacy fallback: single departure_time + departure_days
+        departures = settings.departure_times
+        if not departures and settings.departure_time:
+            departures = dict.fromkeys(settings.departure_days or [], settings.departure_time)
+        for days_ahead in range(8):
+            check_time = departure_reference + timedelta(days=days_ahead)
+            weekday = check_time.weekday()
+            if weekday not in departures:
+                continue
             try:
-                dep_hour, dep_min = map(int, settings.departure_time.split(":"))
-                target_time = departure_reference.replace(hour=dep_hour, minute=dep_min, second=0, microsecond=0)
-
-                # If departure is in the past today, use tomorrow
-                if target_time <= departure_reference:
-                    target_time += timedelta(days=1)
-
-                # Check if target day is in departure_days
-                while target_time.weekday() not in settings.departure_days:
-                    target_time += timedelta(days=1)
-            except ValueError:
-                _LOGGER.warning(f"Invalid departure time format: {settings.departure_time}")
+                dep_hour, dep_min = map(int, departures[weekday].split(":"))
+                candidate = check_time.replace(hour=dep_hour, minute=dep_min, second=0, microsecond=0)
+            except (AttributeError, TypeError, ValueError):
+                _LOGGER.warning("Invalid departure time for weekday %s", weekday)
+                continue
+            if candidate > departure_reference:
+                target_time = candidate
+                break
 
         # Get current SoC from vehicle sensors when the caller has not already
         # done so for availability/target checks.

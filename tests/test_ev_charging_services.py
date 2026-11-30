@@ -113,8 +113,17 @@ def test_two_entries_are_independent_and_solar_uses_existing_cleanup(actions):
 def test_smart_schedule_requires_existing_vehicle_and_preserves_other_vehicle(actions):
     hass, entry, _, data = runtime()
     one, two = SimpleNamespace(enabled=True), SimpleNamespace(enabled=True)
-    executor = SimpleNamespace(_settings={"VIN1": one, "VIN2": two}, save_settings=AsyncMock())
-    executor.update_settings = lambda vid, updates: setattr(executor._settings[vid], "enabled", updates["enabled"])
+    executor = SimpleNamespace(_settings={"VIN1": one, "VIN2": two},
+                               _settings_vehicle_id=lambda vid: vid,
+                               request_shared_smart_replan=Mock())
+
+    async def commit(_store, vid, updates):
+        settings = executor._settings[vid]
+        changed = settings.enabled != updates["enabled"]
+        settings.enabled = updates["enabled"]
+        return settings, changed
+
+    executor.async_save_settings_update = AsyncMock(side_effect=commit)
     data.update(auto_schedule_executor=executor, store=object())
     with pytest.raises(RuntimeError, match="existing Smart Schedule"):
         asyncio.run(actions.async_set_charging_mode(hass, entry, "smart_schedule", False, "unknown"))
@@ -122,11 +131,12 @@ def test_smart_schedule_requires_existing_vehicle_and_preserves_other_vehicle(ac
     with pytest.raises(RuntimeError, match="existing Smart Schedule"):
         asyncio.run(actions.async_set_charging_mode(hass, entry, "smart_schedule", False, "generic_ev"))
     assert executor._settings["generic_ev"].enabled is True
-    executor.save_settings.assert_not_called()
+    executor.async_save_settings_update.assert_not_called()
     asyncio.run(actions.async_set_charging_mode(hass, entry, "smart_schedule", False, "VIN1"))
     assert one.enabled is False and two.enabled is True
-    executor.save_settings.assert_awaited_once_with(data["store"], raise_errors=True)
-    executor.save_settings.side_effect = OSError("disk full")
+    executor.async_save_settings_update.assert_awaited_once_with(data["store"], "VIN1", {"enabled": False})
+    executor.request_shared_smart_replan.assert_called_once_with("VIN1")
+    executor.async_save_settings_update.side_effect = OSError("disk full")
     with pytest.raises(OSError):
         asyncio.run(actions.async_set_charging_mode(hass, entry, "smart_schedule", True, "VIN1"))
     assert one.enabled is False
