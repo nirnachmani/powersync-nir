@@ -3152,6 +3152,7 @@ class BatteryOptimizer:
     def _schedule_mode_constraints(
         schedule: OptimizationSchedule,
         n: int,
+        ev_sources_w: dict[str, dict[str, list[float]]] | None = None,
     ) -> tuple[list[str], list[float]]:
         """Return command modes and required natural discharge from a schedule."""
         modes = ["idle"] * n
@@ -3167,9 +3168,16 @@ class BatteryOptimizer:
                 modes[idx] = "no_discharge"
             else:
                 modes[idx] = "self_use"
+                # Do not turn a re-solvable EV allocation into inelastic
+                # household demand on the next command-projection solve.
+                ev_battery_w = math.fsum(
+                    battery[idx] for sources in (ev_sources_w or {}).values()
+                    if len(battery := sources.get("battery", ())) > idx
+                )
                 required_self_use_kw[idx] = max(
                     0.0,
-                    float(action.battery_discharge_w or 0.0) / 1000.0,
+                    (float(action.battery_discharge_w or 0.0)
+                     - min(max(0.0, ev_battery_w), float(action.ev_charge_w or 0.0))) / 1000.0,
                 )
         return modes, required_self_use_kw
 
@@ -3469,6 +3477,7 @@ class BatteryOptimizer:
                 next_modes, next_required = self._schedule_mode_constraints(
                     result.schedule,
                     n,
+                    result.ev_source_by_vehicle_w,
                 )
                 for idx, fixed_mode in enumerate(fixed_manual_modes[:n]):
                     if fixed_mode is not None:
@@ -5559,8 +5568,15 @@ class BatteryOptimizer:
                     pre_window_effective_target = min(pre_window_effective_target, projected_deadline_soc_limit)
                 A_ub_rows += 1
 
+        no_grid_floor_periods = [
+            (vehicle, t) for vehicle in range(n_ev_vehicles) for t in range(p_n)
+            if p_ev_max_by_vehicle[vehicle][t] > 1e-6
+            and p_ev_limit_grid_import[vehicle][t] and p_ev_stop_at_floor[vehicle][t]
+            and p_ev_allow_battery[vehicle][t] and not p_ev_preserve_battery[vehicle][t]
+        ] if ev_charge_active else []
         if ev_charge_active:
             # One soft EV energy-delivery row per cumulative deadline stage.
+            A_ub_rows += len(no_grid_floor_periods)
             A_ub_rows += len(ev_stages) + len(ev_optional_plans) + len(ev_value_bands)
             A_ub_rows += 2 * len(ev_required_value_bands)
             A_ub_rows += len(smart_targets) + len(physical_ev_caps)
@@ -6789,6 +6805,23 @@ class BatteryOptimizer:
                     A_ub[len(b_ub), idx] = 1.0
                 A_ub[len(b_ub), gate] = -sum(energy for _, energy, _ in after)
                 b_ub.append(0.0)
+            # Grid refilling is allowed for the house, but cannot raise a
+            # no-grid EV's above-floor battery budget. This conservative
+            # bound uses only opening energy and non-grid replenishment.
+            grid_charge_hours = [eff * hours for hours in p_dt]
+            grid_charge_bound_kwh = self.max_charge_kw * math.fsum(grid_charge_hours)
+            floor_margin = cap + grid_charge_bound_kwh
+            for vehicle, t in no_grid_floor_periods:
+                row = len(b_ub)
+                A_ub[row, energy_var(t + 1)] = -1.0
+                A_ub[row, ev_on_var(vehicle, t)] = floor_margin
+                for earlier in range(t + 1):
+                    A_ub[row, grid_charge_var(earlier)] = grid_charge_hours[earlier]
+                fallback_col = ev_solar_fallback_columns.get((vehicle, t))
+                if fallback_col is not None:
+                    A_ub[row, fallback_col] = -floor_margin
+                b_ub.append(floor_margin - cap * ev_stop_floor_soc(vehicle, t))
+
             # Deliver the requested EV energy by the end of its window.
             # Deliberately soft: a hard row would make the whole solve
             # infeasible whenever the car cannot physically finish in time,

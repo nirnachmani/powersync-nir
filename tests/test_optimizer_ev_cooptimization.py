@@ -1228,6 +1228,42 @@ def test_consume_battery_stop_at_floor_blocks_grid_fallback_at_floor(
     assert sum(action.ev_charge_w for action in result.schedule.actions) < 1.0
 
 
+def test_no_grid_fallback_car_cannot_use_planned_grid_refill(optimizer_module):
+    kwargs = _kwargs()
+    kwargs["current_soc"] = 0.50
+    plan = _ev_plan(
+        optimizer_module, energy_needed_kwh=14.0,
+        allow_grid=(True,) * 8, allow_battery=(True,) * 8,
+        battery_floor_soc=(0.30,) * 8, stop_at_battery_floor=(True,) * 8,
+        limit_grid_import=(True,) * 8,
+    )
+    result = _optimizer(optimizer_module).optimize(**kwargs, ev_plan=plan)
+    assert result.feasible and not result.degraded and result.solver_used == "highs"
+    sources = result.ev_source_by_vehicle_w["car"]
+    assert sum(sources["grid"]) == pytest.approx(0.0, abs=0.001)
+    delivered_kwh = sum(sources["battery"]) / 1000
+    assert 7.0 <= delivered_kwh <= (0.50 - 0.30) * 40.0
+    assert sum(result.ev_charge_by_vehicle_w["car"]) / 1000 == pytest.approx(delivered_kwh)
+    assert any(action.battery_charge_w > 1 for action in result.schedule.actions)
+    assert all(action.soc >= 0.30 for action in result.schedule.actions if action.ev_charge_w > 1)
+
+
+def test_self_use_projection_retains_only_non_ev_battery_obligation(optimizer_module):
+    module = optimizer_module
+    schedule = module.OptimizationSchedule(
+        actions=[module.ScheduleAction(
+            timestamp=_kwargs()["schedule_timestamps"][0], action="self_consumption",
+            power_w=4000.0, battery_discharge_w=4000.0, ev_charge_w=3000.0, soc=0.4,
+        )], predicted_cost=0.0, predicted_savings=0.0,
+    )
+    modes, required = module.BatteryOptimizer._schedule_mode_constraints(
+        schedule, 1, {"car": {"battery": [2000.0], "solar": [1000.0]}},
+    )
+    assert modes == ["self_use"]
+    assert required == [2.0]
+    assert module.BatteryOptimizer._schedule_mode_constraints(schedule, 1)[1] == [4.0]
+
+
 def test_consume_battery_floor_with_grid_fallback_preserves_the_floor(
     optimizer_module,
 ):

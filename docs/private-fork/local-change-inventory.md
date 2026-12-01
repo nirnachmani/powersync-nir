@@ -499,6 +499,14 @@ caller and port only the missing outcome; don't copy a second planning path.
   to the EV. Insufficient import or an import-cap violation still rejects the
   alternative attribution. No flow, source eligibility or EV draw is changed.
 
+- Upstream `98265173`: with Limit grid import and Stop at battery floor set,
+  grid refill for the house cannot replenish the EV's above-floor budget.
+  The unified replay scheduled 7.3232 kWh of a 14 kWh request from a 40 kWh
+  battery starting at 50% with a 30% EV floor, versus 14 kWh on the baseline
+  that recycled planned grid charge. Command projection fixes only the
+  non-EV share of self-consumption discharge. Forecast averaging cannot
+  widen the exact emitted source proof, import limit or hardware floor.
+
 - Upstream `8b088c5f`: expected-return answers are local to an entry and
   exact Smart Schedule vehicle ID. The fork uses one unambiguous tracker on
   the configured vehicle SoC device; a plug, the shared selector, unknown
