@@ -5442,7 +5442,7 @@ class PowerSyncEVPanel extends HTMLElement {
       this._hass.callApi('GET', EV_PANEL_PATHS.solar),
       this._hass.callApi('GET', EV_PANEL_PATHS.price),
       this._hass.callApi('GET', EV_PANEL_PATHS.scheduled),
-      this._hass.callApi('GET', EV_PANEL_PATHS.autoStatus),
+      this._hass.callApi('GET', `${EV_PANEL_PATHS.autoStatus}?trip_suggestions=1`),
       this._hass.callApi('GET', EV_PANEL_PATHS.vehicleConfig),
       this._hass.callApi('GET', EV_PANEL_PATHS.vehicles),
       this._hass.callApi('GET', EV_PANEL_PATHS.autoSettings),
@@ -6706,6 +6706,7 @@ class PowerSyncEVPanel extends HTMLElement {
               <button class="command" data-departure-clear="${this._escAttr(vehicleId)}" ${this._savingKey || !Object.keys(departureTimes).length ? 'disabled' : ''}>Clear all</button>
             </div>
           </div>
+          ${this._tripAdviceHtml(vehicleId)}
           ${this._smartPolicyHtml(vehicleId, vehicle, name)}
         </div>
       `;
@@ -6918,7 +6919,63 @@ class PowerSyncEVPanel extends HTMLElement {
     }
   }
 
+  _tripAdviceHtml(vehicleId) {
+    const envelope = this._data?.autoStatus?.trip_suggestions;
+    const advice = envelope?.vehicles?.[vehicleId];
+    if (!envelope?.entry_id || !advice) return '';
+    const days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+    const disabled = this._savingKey ? 'disabled' : '';
+    const items = (advice.suggestions || []).map(row => {
+      if (row.kind === 'departure_time') return `${days[row.weekday]}: leave at ${row.suggested}`;
+      if (row.kind === 'remove_departure') return `${days[row.weekday]}: no departure on fully observed days; remove ${row.current}`;
+      if (row.kind === 'target_soc') return `Charge target ${row.suggested}% (saved ${row.current}%)`;
+      return '';
+    }).filter(Boolean);
+    const conflicts = (advice.conflicts || []).map(row => `
+      <div class="planned-window" data-trip-weekday="${this._escAttr(row.weekday)}">
+        ${this._escHtml(`${days[row.weekday]}: the home battery alone can raise the car to about ${row.battery_only_target_soc}% from its typical arrival, below the ${row.target_soc}% target.`)}
+        <div class="departure-actions">
+          ${row.battery_only_target_soc > 0 ? `<button class="command" data-trip-command="set_target_soc" ${disabled}>Lower this car’s target to ${this._escHtml(row.battery_only_target_soc)}%</button>` : ''}
+          <button class="command" data-trip-command="allow_grid_after_floor" ${disabled}>Allow grid after the floor on ${this._escHtml(days[row.weekday])}</button>
+        </div>
+      </div>`).join('');
+    return `<details class="planned-window" data-trip-advice="${this._escAttr(vehicleId)}">
+      <summary>Suggested from this car’s trips</summary>
+      ${items.length ? `<ul>${items.map(text => `<li>${this._escHtml(text)}</li>`).join('')}</ul>
+        <button class="command" data-trip-command="apply" ${disabled}>Apply suggestions</button>` : ''}
+      ${conflicts}
+      <label><input type="checkbox" data-trip-auto ${advice.auto_apply ? 'checked' : ''} ${disabled}>
+        Apply learned departure times and target automatically</label>
+      <div class="state-line">Battery and grid policy changes always require your choice.</div>
+    </details>`;
+  }
+
+  _bindTripAdvice() {
+    const envelope = this._data?.autoStatus?.trip_suggestions;
+    this.shadowRoot.querySelectorAll('[data-trip-advice]').forEach(details => {
+      const vehicleId = details.dataset.tripAdvice;
+      const expected = envelope?.vehicles?.[vehicleId];
+      if (!envelope?.entry_id || !expected) return;
+      const base = {entry_id: envelope.entry_id, vehicle_id: vehicleId};
+      const write = (patch, message) => this._runCommand(`trip:${vehicleId}`, EV_PANEL_PATHS.autoSettings,
+        {...base, ...patch}, message);
+      details.querySelectorAll('[data-trip-command]').forEach(button => {
+        button.addEventListener('click', () => {
+          const action = button.dataset.tripCommand;
+          const selection = action === 'apply' ? {} : {trip_conflict_resolution: {
+            action, weekday: Number(button.closest('[data-trip-weekday]')?.dataset.tripWeekday),
+          }};
+          return write({expected_trip_suggestions: expected, ...selection}, 'Trip suggestion applied');
+        });
+      });
+      const input = details.querySelector('[data-trip-auto]');
+      input?.addEventListener('change', () => write({auto_apply_suggestions: input.checked,
+        expected_settings: {auto_apply_suggestions: expected.auto_apply}}, 'Trip learning preference saved'));
+    });
+  }
+
   _attachEvents() {
+    this._bindTripAdvice();
     this.shadowRoot.querySelectorAll('[data-ev-return]').forEach(button => {
       const { evReturnEntry, evReturnVehicle, evReturn } = button.dataset;
       button.addEventListener('click', () => this._setEvReturn(evReturnEntry, evReturnVehicle, evReturn));

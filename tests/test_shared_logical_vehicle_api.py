@@ -603,6 +603,47 @@ def test_failed_smart_settings_save_does_not_publish_candidate(monkeypatch, back
     assert executor.get_settings(b).target_soc == rows[b]["target_soc"] == 67
 
 
+@pytest.mark.parametrize("backend", ["generic", "evac"])
+def test_trip_advice_is_opt_in_to_read_and_guarded_to_exact_entry_and_profile(monkeypatch, backend):
+    from unittest.mock import AsyncMock
+
+    power_sync = _power_sync_module()
+    smart = importlib.import_module("power_sync.automations.ev_charging_planner")
+    entry = _shared_entry(backend=backend)
+    a, b = "shared_ev_profile_a", "shared_ev_profile_b"
+    store = SimpleNamespace(async_load=AsyncMock(return_value={}), async_save=AsyncMock())
+    hass = _Hass([], entry_data={"store": store}, config_entries=[entry])
+    executor = smart.AutoScheduleExecutor(hass, entry, smart.ChargingPlanner(hass, entry))
+    hass.data["power_sync"][entry.entry_id]["auto_schedule_executor"] = executor
+    executor.get_settings(a).enabled = True
+    executor.get_settings(b).enabled = True
+    advice = {"suggestions": [{"kind": "target_soc", "suggested": 45, "auto_applicable": True}],
+              "conflicts": [], "auto_apply": False}
+    monkeypatch.setattr(executor, "setting_suggestions", lambda _key: advice)
+    executor._regenerate_plan = AsyncMock()
+    monkeypatch.setattr(power_sync.web, "json_response", lambda body, **kw: (kw.get("status", 200), body))
+    status = power_sync.AutoScheduleStatusView(hass, entry)
+    settings = power_sync.AutoScheduleSettingsView(hass, entry)
+    assert "trip_suggestions" not in asyncio.run(status.get(None))[1]
+    assert "auto_apply_suggestions" not in asyncio.run(settings.get(None))[1]["settings"][a]
+    result = asyncio.run(status.get(SimpleNamespace(query={"trip_suggestions": "1"})))[1]
+    envelope = result["trip_suggestions"]
+    assert envelope == {"entry_id": entry.entry_id, "vehicles": {
+        a: {**advice, "vehicle_id": a}, b: {**advice, "vehicle_id": b},
+    }}
+    payload = {"entry_id": entry.entry_id, "vehicle_id": a, "expected_trip_suggestions": envelope["vehicles"][a]}
+    def post(data):
+        return asyncio.run(settings.post(SimpleNamespace(json=AsyncMock(return_value=data))))
+    assert post({**payload, "entry_id": "another"})[0] == 409
+    assert post({**payload, "vehicle_id": b})[0] == 409
+    store.async_save.assert_not_awaited()
+    assert post(payload)[0] == 200
+    saved = store.async_save.await_args.args[0]["auto_schedule_settings"]
+    assert saved[a]["target_soc"] == 45
+    assert saved[b]["target_soc"] == 80
+    executor._regenerate_plan.assert_awaited_once()
+
+
 def test_concurrent_smart_settings_post_and_toggle_preserve_both_profile_rows(monkeypatch):
     from copy import deepcopy
     from unittest.mock import AsyncMock

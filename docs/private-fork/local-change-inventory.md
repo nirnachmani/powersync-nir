@@ -507,6 +507,15 @@ caller and port only the missing outcome; don't copy a second planning path.
   non-EV share of self-consumption discharge. Forecast averaging cannot
   widen the exact emitted source proof, import limit or hardware floor.
 
+- Upstream `c31f50a3`: the Home Assistant Smart Schedule card can suggest
+  weekday departures and charge targets from the exact EV's opted-in local
+  history, without collecting new data. Sparse days cannot delete a
+  departure, and missing/charged-away trips cannot train the target. Apply
+  under the existing entry/profile settings lock and reject stale advice.
+  Daily auto-apply is per car; changes to battery/grid policy require an
+  explicit weekday choice. The dashboard opts into these fields on existing
+  authenticated routes; Android's default status/settings shape is unchanged.
+
 - Upstream `8b088c5f`: expected-return answers are local to an entry and
   exact Smart Schedule vehicle ID. The fork uses one unambiguous tracker on
   the configured vehicle SoC device; a plug, the shared selector, unknown

@@ -1009,6 +1009,49 @@ def test_ev_panel_smart_policy_edits_exact_logical_vehicle_and_weekday():
     assert result == {"ok": True}
 
 
+def test_ev_panel_trip_advice_submits_only_the_displayed_profile_and_choice():
+    result = _run(
+        "const fs = require('node:fs'); const vm = require('node:vm');"
+        + BROWSER_STUBS
+        + f"const strategy = {json.dumps(str(STRATEGY_PATH))};"
+        + r"""
+        const assert = require('node:assert/strict');
+        vm.createContext(context);
+        vm.runInContext(fs.readFileSync(strategy, 'utf8'), context);
+        const Panel = vm.runInContext('PowerSyncEVPanel', context), panel = new Panel();
+        const a = 'shared_ev_profile_a', b = 'shared_ev_profile_b';
+        const expected = {vehicle_id: a, auto_apply: false,
+          suggestions: [{kind: 'departure_time', weekday: 0, suggested: '07:15'}],
+          conflicts: [{weekday: 0, battery_only_target_soc: 65, target_soc: 80}]};
+        panel._data = {autoStatus: {trip_suggestions: {entry_id: 'site-a', vehicles: {[a]: expected}}}};
+        assert.match(panel._tripAdviceHtml(a), /Mon: leave at 07:15/);
+        assert.match(panel._tripAdviceHtml(a), /Allow grid after the floor on Mon/);
+        assert.equal(panel._tripAdviceHtml(b), '');
+        const writes = [];
+        panel._runCommand = (_key, route, payload) => writes.push([route, JSON.parse(JSON.stringify(payload))]);
+        const makeEvent = dataset => ({dataset, addEventListener(name, fn) {this[name] = fn;}});
+        const apply = makeEvent({tripCommand: 'apply'}), grid = makeEvent({tripCommand: 'allow_grid_after_floor'});
+        grid.closest = () => ({dataset: {tripWeekday: '0'}});
+        const toggle = makeEvent({});
+        toggle.checked = true;
+        panel.shadowRoot.querySelectorAll = () => [{dataset: {tripAdvice: a},
+          querySelectorAll: () => [apply, grid], querySelector: () => toggle}];
+        panel._bindTripAdvice();
+        panel._data.autoStatus.trip_suggestions = {entry_id: 'site-b', vehicles: {[b]: {}}};
+        apply.click(); grid.click(); toggle.change();
+        assert.deepEqual(writes.map(x => x[0]), Array(3).fill('power_sync/ev/auto_schedule/settings'));
+        const id = {entry_id: 'site-a', vehicle_id: a};
+        assert.deepEqual(writes[0][1], {...id, expected_trip_suggestions: expected});
+        assert.deepEqual(writes[1][1], {...id, expected_trip_suggestions: expected,
+          trip_conflict_resolution: {action: 'allow_grid_after_floor', weekday: 0}});
+        assert.deepEqual(writes[2][1], {...id, auto_apply_suggestions: true,
+          expected_settings: {auto_apply_suggestions: false}});
+        console.log(JSON.stringify({ok: true}));
+        """
+    )
+    assert result == {"ok": True}
+
+
 def test_ev_panel_mode_controls_distinguish_tariffs_and_protection_choices():
     result = _run(
         "const fs = require('node:fs'); const vm = require('node:vm');"

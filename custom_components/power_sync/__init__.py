@@ -20548,6 +20548,7 @@ class AutoScheduleSettingsView(HomeAssistantView):
             for vehicle_id, vehicle_settings in executor._settings.items():
                 executor.resolve_vehicle_capacity(vehicle_id, vehicle_settings)
                 row = vehicle_settings.to_dict()
+                row.pop("auto_apply_suggestions", None)  # Only the opt-in trip status exposes this field.
                 if not is_retired_shared_vehicle_id(self._config_entry, vehicle_id):
                     row["settings_precondition_supported"] = True
                 settings[vehicle_id] = row
@@ -20601,8 +20602,25 @@ class AutoScheduleSettingsView(HomeAssistantView):
             store = runtime.get("store")
             if store is None:
                 return web.json_response({"success": False, "error": "Storage not available"}, status=503)
-            updated_settings, changed = await executor.async_save_settings_update(store, vehicle_id, data)
-            guarded = "expected_settings" in data
+            trip_edit = "expected_trip_suggestions" in data or "trip_conflict_resolution" in data
+            if trip_edit:
+                expected = data.get("expected_trip_suggestions")
+                resolution = data.get("trip_conflict_resolution")
+                if (not isinstance(expected, dict) or (resolution is not None and not isinstance(resolution, dict))
+                        or set(data) - {"entry_id", "vehicle_id", "expected_trip_suggestions", "trip_conflict_resolution"}):
+                    raise ValueError("Trip advice requires the exact displayed suggestions and one optional policy choice")
+                if (data.get("entry_id") != self._config_entry.entry_id
+                        or expected.get("vehicle_id") != vehicle_id):
+                    raise SmartScheduleSettingsConflict("trip_suggestions")
+                updated_settings, changed = await executor.async_apply_setting_suggestions(
+                    store, vehicle_id, expected={k: v for k, v in expected.items() if k != "vehicle_id"},
+                    resolution=resolution,
+                )
+            else:
+                if "auto_apply_suggestions" in data and data.get("entry_id") != self._config_entry.entry_id:
+                    raise SmartScheduleSettingsConflict("trip_suggestions")
+                updated_settings, changed = await executor.async_save_settings_update(store, vehicle_id, data)
+            guarded = trip_edit or "expected_settings" in data
 
             # Regenerate plan immediately with new settings
             plan_data = None
@@ -20625,6 +20643,7 @@ class AutoScheduleSettingsView(HomeAssistantView):
                 executor.request_shared_smart_replan(vehicle_id)
 
             response_settings = updated_settings.to_dict()
+            response_settings.pop("auto_apply_suggestions", None)
             if guarded:
                 response_settings["settings_precondition_supported"] = True
             return web.json_response({
@@ -20726,6 +20745,19 @@ class AutoScheduleStatusView(HomeAssistantView):
                     settings[vehicle_id]["settings_precondition_supported"] = True
 
             states = executor.get_all_states()
+            details = {}
+            if (getattr(request, "query", {}) or {}).get("trip_suggestions") == "1":
+                advice_by_vehicle = {}
+                for vehicle_id in settings:
+                    if is_retired_shared_vehicle_id(self._config_entry, vehicle_id):
+                        continue
+                    try:
+                        advice = executor.setting_suggestions(vehicle_id)
+                        if advice["suggestions"] or advice["conflicts"] or advice["auto_apply"]:
+                            advice_by_vehicle[vehicle_id] = {**advice, "vehicle_id": vehicle_id}
+                    except Exception as err:
+                        _LOGGER.debug("Local Smart Schedule advice is unavailable: %s", err)
+                details["trip_suggestions"] = {"entry_id": self._config_entry.entry_id, "vehicles": advice_by_vehicle}
 
             _LOGGER.debug(
                 "Auto-schedule status: %s",
@@ -20736,6 +20768,7 @@ class AutoScheduleStatusView(HomeAssistantView):
                 "success": True,
                 "states": states,
                 "settings": settings,
+                **details,
             })
 
         except Exception as e:
