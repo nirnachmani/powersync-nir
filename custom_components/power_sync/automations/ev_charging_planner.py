@@ -8507,6 +8507,11 @@ class AutoScheduleExecutor:
             charging_power_step_kw = (
                 charger_voltage * charger_phases / 1000.0
             )
+            from ..optimization.ev_load_plan import shared_generic_smart_min_amps
+
+            planning_min_amps = shared_generic_smart_min_amps(
+                self.hass, self.config_entry, vehicle_id, settings.min_charge_amps,
+            )
             plan = await self.planner.plan_charging(
                 vehicle_id=vehicle_id,
                 current_soc=current_soc,
@@ -8520,7 +8525,7 @@ class AutoScheduleExecutor:
                     planning_weekday
                 ),
                 minimum_charging_power_kw=(
-                    settings.min_charge_amps * charging_power_step_kw
+                    planning_min_amps * charging_power_step_kw
                 ),
                 charging_power_step_kw=charging_power_step_kw,
                 reserved_ev_power_schedule=(

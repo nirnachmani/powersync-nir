@@ -2041,7 +2041,7 @@ def test_time_critical_adopted_above_cap_still_obeys_live_limits(
         actions._smart_schedule_effective_authorizations.clear()
 
 
-def _adopt_solved_smart_overlap(monkeypatch, hass, entry, *, battery_only=False):
+def _adopt_solved_smart_overlap(monkeypatch, hass, entry, *, battery_only=False, slot_kw=2.):
     import importlib
     from test_ev_load_profile_bucketing import _extract_coordinator_method
 
@@ -2055,9 +2055,9 @@ def _adopt_solved_smart_overlap(monkeypatch, hass, entry, *, battery_only=False)
     monkeypatch.setattr(actions.dt_util, 'UTC', timezone.utc, raising=False)
     battery = importlib.import_module('power_sync.optimization.battery_optimizer')
     ev_load = importlib.import_module('power_sync.optimization.ev_load_plan')
-    draft = ev_planner.ChargingPlan(profile, 14, 15, stamps[2].isoformat(), 2 / 12)
-    smart = battery.EVChargePlan(profile, (0., 2., 0.), 2 / 12, charge_efficiency=1.,
-        min_power_kw=1.38, deadline_requirements=((1, 2 / 12),), allow_battery=(False, battery_only, False),
+    draft = ev_planner.ChargingPlan(profile, 14, 15, stamps[2].isoformat(), slot_kw / 12)
+    smart = battery.EVChargePlan(profile, (0., slot_kw, 0.), slot_kw / 12, charge_efficiency=1.,
+        min_power_kw=min(1.38, slot_kw), deadline_requirements=((1, slot_kw / 12),), allow_battery=(False, battery_only, False),
         smart_optimizer_only_slots=(False, True, False))
     opportunity = battery.EVChargePlan(profile, (0., 2., 0.), 0., charge_efficiency=1.,
         min_power_kw=1.38, optional_capacity_kwh=1., optional_value_per_ac_kwh=.05,
@@ -2243,7 +2243,7 @@ def test_adopted_battery_only_smart_start(monkeypatch, backend, cutoff, soc, pre
         actions._dynamic_ev_state.clear()
 
 
-@pytest.mark.parametrize('result', ['battery', 'refresh_site', 'grid', 'unpaired', 'tariff_changed', 'selector_after_start',
+@pytest.mark.parametrize('result', ['battery', 'handover', 'refresh_site', 'grid', 'unpaired', 'tariff_changed', 'selector_after_start',
                                     'off', 'switch_only', 'cutoff', 'stale_idle', 'start_timeout', 'headroom_changed'])
 def test_generic_evac_boost_only_starts_and_keeps_a_verified_minimum_rate(monkeypatch, result):
     from test_shared_loadpoint_action_guard import _generic_params
@@ -2259,6 +2259,11 @@ def test_generic_evac_boost_only_starts_and_keeps_a_verified_minimum_rate(monkey
         data['automation_store'] = Store()
         data['amber_coordinator'] = SimpleNamespace(data={'current': [{'channelType': 'general', 'perKwh': 25}]})
         profile = 'shared_ev_profile_a'
+        if result == 'handover':
+            assert await actions._action_start_ev_charging_dynamic(hass, entry, {
+                **_generic_params(), 'vehicle_id': profile, 'dynamic_mode': 'solar_surplus',
+                'owner_mode': 'solar_surplus', 'notify_on_start': False,
+            })
         _, adopted, _ = _adopt_solved_smart_overlap(monkeypatch, hass, entry, battery_only=True)
         now = datetime.now(timezone.utc)
         snapshot = {'solar_power': 0, 'grid_power': 0, 'battery_power': 0, 'battery_soc': 70,
@@ -2314,9 +2319,22 @@ def test_generic_evac_boost_only_starts_and_keeps_a_verified_minimum_rate(monkey
                   'preserve_home_battery': False, 'max_grid_import_kw': 12.5,
                   '_smart_max_grid_price_cents': 30,
                   '_optimizer_smart_start': True, '_smart_handover_plan_id': id(adopted['plan']),
-                  '_smart_handover_source': 'grid_offpeak'}
+                  '_smart_handover_source': 'grid_offpeak', 'allow_ownership_takeover': True}
+        if result == 'handover':
+            assert not await actions._action_start_ev_charging_dynamic(hass, entry, params)
+            assert [(domain, method) for domain, method, _ in writes] == [('switch', 'turn_off')]
+            assert actions.is_shared_stop_fenced(hass, entry, 'generic_ev')
+            reported = datetime.now(timezone.utc)
+            meter.last_reported = reported
+            native.data.update(last_update=reported, evac_plant_observed_at=reported)
+            await actions.async_reconcile_pending_shared_stops(hass, entry)
+            assert not actions.is_shared_stop_fenced(hass, entry, 'generic_ev')
+            writes.clear()
+            actions._begin_automated_shared_loadpoint_cycle(hass, entry)
+            actions._record_automated_shared_loadpoint_decision(
+                hass, entry, allowed=True, responsible_mode='smart_schedule', reason='', source='grid')
         started = await asyncio.wait_for(actions._action_start_ev_charging_dynamic(hass, entry, params), 5)
-        assert started is (result in ('battery', 'refresh_site'))
+        assert started is (result in ('battery', 'handover', 'refresh_site'))
         actuators = [(domain, method) for domain, method, _ in writes]
         if result in ('off', 'switch_only', 'cutoff', 'stale_idle'):
             assert actuators == []
@@ -2324,7 +2342,7 @@ def test_generic_evac_boost_only_starts_and_keeps_a_verified_minimum_rate(monkey
             assert writes[0] == ('number', 'set_value', {'entity_id': 'number.shared_ev_amps', 'value': 6})
             if result in ('tariff_changed', 'headroom_changed'):
                 assert ('switch', 'turn_on') not in actuators
-            elif result in ('battery', 'refresh_site'):
+            elif result in ('battery', 'handover', 'refresh_site'):
                 assert actuators == [('number', 'set_value'), ('switch', 'turn_on')]
                 assert actions._dynamic_ev_state[entry.entry_id]['generic_ev']['current_amps'] == 6
                 if result == 'refresh_site':
@@ -2332,6 +2350,33 @@ def test_generic_evac_boost_only_starts_and_keeps_a_verified_minimum_rate(monkey
             else:
                 assert actuators == [('number', 'set_value'), ('switch', 'turn_on'), ('switch', 'turn_off')]
                 assert actions.is_shared_stop_fenced(hass, entry, 'generic_ev')
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        actions._dynamic_ev_state.clear()
+
+
+def test_shared_generic_smart_does_not_report_start_on_subminimum_adopted_slot(monkeypatch):
+    from test_shared_loadpoint_action_guard import _generic_params
+
+    async def scenario():
+        hass, entry = _Hass(profile_a_soc='14'), _Entry()
+        entry.options = {**entry.options, 'shared_loadpoint_profile_a_soc_entity': 'sensor.tank_soc'}
+        hass.states.async_all = lambda: []
+        hass.states.get('number.shared_ev_amps').attributes.update(min=6)
+        hass.data['power_sync'][entry.entry_id]['automation_store'] = Store()
+        _, adopted, _ = _adopt_solved_smart_overlap(monkeypatch, hass, entry, battery_only=True, slot_kw=1.15)
+        actions._begin_automated_shared_loadpoint_cycle(hass, entry)
+        actions._record_automated_shared_loadpoint_decision(
+            hass, entry, allowed=True, responsible_mode='smart_schedule', reason='', source='grid')
+        params = {**_generic_params(), 'vehicle_id': 'shared_ev_profile_a', 'dynamic_mode': 'battery_target',
+                  'owner_mode': 'smart_schedule', 'voltage': 230, 'phases': 1, 'min_charge_amps': 5,
+                  'notify_on_start': False, '_optimizer_smart_start': True,
+                  '_smart_handover_plan_id': id(adopted['plan']), '_smart_handover_source': 'grid_offpeak'}
+        assert not await actions._action_start_ev_charging_dynamic(hass, entry, params)
+        hass.services.async_call.assert_not_awaited()
+        assert 'generic_ev' not in actions._dynamic_ev_state.get(entry.entry_id, {})
 
     try:
         asyncio.run(scenario())

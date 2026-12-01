@@ -2352,6 +2352,57 @@ def test_ev_return_question_compares_a_real_solve_without_dispatch(monkeypatch, 
     assert solve.await_count == (0 if stale == 'disabled' else 1)
 
 
+def test_shared_smart_solver_uses_bound_generic_current_floor(monkeypatch):
+    from unittest.mock import AsyncMock
+    from test_shared_loadpoint_action_guard import _Entry, _Hass, actions
+
+    now = datetime(2026, 12, 2, 0, 5, tzinfo=timezone.utc)
+    monkeypatch.setattr(_ha_dt, 'now', lambda: now)
+    monkeypatch.setattr(_ha_dt, 'parse_datetime', datetime.fromisoformat, raising=False)
+    monkeypatch.setattr(_ha_dt, 'UTC', timezone.utc, raising=False)
+    slots = [now + timedelta(minutes=5 * i) for i in range(4)]
+    hass, entry = _Hass(profile_a_soc='35'), _Entry()
+    hass.states.get('number.shared_ev_amps').attributes.update(min=6, max=32, step=1)
+    hass.states.get('sensor.connected_vehicle').last_changed = now - timedelta(minutes=10)
+    profile = 'shared_ev_profile_a'
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, ev_planner.ChargingPlanner(hass, entry))
+    settings = ev_planner.AutoScheduleSettings.from_dict({
+        'vehicle_id': profile, 'enabled': True, 'charger_type': 'generic',
+        'min_charge_amps': 5, 'max_charge_amps': 32, 'voltage': 230, 'phases': 1,
+    })
+    executor._settings[profile] = settings
+    draft = ev_planner.ChargingPlan(profile, 35, 52, slots[-1].isoformat(), 1.15 / 12, windows=[
+        ev_planner.PlannedChargingWindow(slots[0].isoformat(), slots[-1].isoformat(),
+                                         'grid_offpeak', 7.36, 1.15 / 12, 20., 'legacy'),
+    ])
+    draft.charger_power_kw = 7.36
+    draft.charging_power_step_kw = .23
+    executor.get_state(profile).current_plan = draft
+    monkeypatch.setattr(ev_planner, 'get_auto_schedule_executor', lambda: executor)
+    prices = [.20, .21, .22, .23]
+    coordinator = SimpleNamespace(hass=hass, config_entry=entry, _ev_integration_enabled=True,
+        _enabled=True, _config=SimpleNamespace(interval_minutes=5), _last_display_import_prices=prices)
+    [intent] = _extract_coordinator_method('_build_ev_charge_plan')(
+        coordinator, slots, retail_import_prices=prices)
+    battery = importlib.import_module('power_sync.optimization.battery_optimizer')
+    optimizer = battery.BatteryOptimizer(interval_minutes=5, horizon_hours=1, max_discharge_w=0)
+    result = optimizer.optimize(import_prices=prices, export_prices=[0.] * 4,
+        solar_forecast=[0.] * 4, load_forecast=[0.] * 4, current_soc=.46,
+        allow_grid_charge=False, allow_battery_export=False, ev_plan=intent, schedule_timestamps=slots)
+    assert result.feasible and result.solver_used == 'highs'
+    watts = result.ev_charge_by_vehicle_w[profile]
+    assert intent.min_power_kw == pytest.approx(1.38)
+    assert any(w > 0 for w in watts)
+    assert all(w == 0 or actions._optimizer_ev_ceiling_amps(
+        w / 1000, voltage=230, phases=1, min_amps=6, max_amps=32) >= 6 for w in watts), watts
+    plan_charging = AsyncMock(return_value=draft)
+    monkeypatch.setattr(executor.planner, 'plan_charging', plan_charging)
+    asyncio.run(executor._regenerate_plan(profile, settings, executor.get_state(profile), current_soc=35))
+    call = plan_charging.await_args
+    assert call is not None and call.kwargs['minimum_charging_power_kw'] == pytest.approx(1.38)
+    assert settings.min_charge_amps == 5  # resolution must not rewrite user settings
+
+
 @pytest.mark.parametrize('opportunity_value,weekday_cap', [(None, None), (.05, None), (.35, None), (None, 10.0)])
 def test_real_smart_solve_drives_the_display_and_live_window(monkeypatch, opportunity_value, weekday_cap):
     from unittest.mock import AsyncMock

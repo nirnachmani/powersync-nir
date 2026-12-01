@@ -10294,7 +10294,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     continue
 
                 charger_power_kw, min_power_kw = smart_schedule_charger_limits_kw(
-                    settings, charging_plan
+                    settings, charging_plan, hass=hass, entry=self.config_entry, vehicle_id=vehicle_id,
                 )
 
                 # ChargingPlan.energy_needed_kwh is already AC-side energy:

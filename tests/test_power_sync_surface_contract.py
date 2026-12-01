@@ -399,6 +399,8 @@ _COORDINATOR_FOLLOWUP_DELTAS = (
     ("5c09030352626c0552d14d396ad23d7b95387956", "4017b8018ecf87d508196d00d2d29890859b64566253b110090a1d10ad9cfe77"),
     ("923c1b044c3b6ffb23468c1ca157e94a1fdcfb72", "d898dc77a5e940625f3ab294ff7d568608d644729eed7fef9257b18e6cfbfd8a"),
     ("d2b6c16db1c60ede2abb4e1cd800748477a1c75d", "db23a584096fd037d66ae839eb986c66a233ea1e783500095f41ffbe95874f5b"),
+    # Thread the physical shared Generic charger identity to minimum-rate planning.
+    ("e4ae4d3644de6b10fb54a929803d9e1a6e5c035d", "d5f7d0999db0446647d1b64c33faba782e2fe9e5049349e55590de48332e0616"),
 )
 
 
@@ -603,7 +605,14 @@ def _evse_planning_delta_is_allowlisted(actual: str, path: Path) -> bool:
         return False
     previous = _git_show(_EVSE_PLANNING_SOURCE, path)
     if path != COORDINATOR:
-        return actual == previous
+        # Keep the original reviewed snapshot and allow only the exact
+        # shared Generic actuator-minimum lookup added to this helper.
+        diff = "\n".join(difflib.unified_diff(
+            previous.splitlines(), actual.splitlines(), fromfile="before", tofile="after", lineterm="",
+        ))
+        return actual == previous or hashlib.sha256(diff.encode("utf-8")).hexdigest() == (
+            "b8b29b56c59218013ba9153299cf2760285bbe4ac2d9d0b92eb6cd671e317f02"
+        )
     # Only the reviewed departure-day policy overlay is allowed here.
     changes = (
         ("            get_auto_schedule_executor,\n            is_smart_schedule_grid_price_allowed,\n", "            _plan_policy_weekday,\n            get_auto_schedule_executor,\n            is_smart_schedule_grid_price_allowed,\n"),

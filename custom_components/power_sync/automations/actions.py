@@ -17317,6 +17317,7 @@ async def _action_start_ev_charging_dynamic_locked(
         from .ev_ownership import get_ev_ownership
         lease_before = get_ev_ownership(hass, config_entry, vehicle_id)[1]
         if not await _evac_battery_only_handover_ready(hass, config_entry, vehicle_id, params):
+            _explain_start_refusal("evac_handover_rate")
             record_ev_command(hass, config_entry, vehicle_id, command="start_smart_schedule",
                               success=False, reason="no executable EVAC Smart Schedule handover rate")
             return False
@@ -17688,6 +17689,17 @@ async def _action_start_ev_charging_dynamic_locked(
                 mode_params["requested_fixed_charge_amps"] = None
                 start_amps = min(start_amps, optimizer_start_ceiling_amps)
                 if optimizer_start_ceiling_amps <= 0:
+                    if (shared_binding is not None and charger_type == "generic"
+                            and owner_mode == "smart_schedule" and params.get("_optimizer_smart_start")):
+                        # An adopted subminimum allocation is not a successful
+                        # start. Do not claim a new zero-amp controller or mark
+                        # this EV charging while waiting for a new solve.
+                        _explain_start_refusal("optimizer_start_rate")
+                        record_ev_command(
+                            hass, config_entry, vehicle_id, command="start_smart_schedule", success=False,
+                            reason="adopted Smart allocation is below the shared charger minimum",
+                        )
+                        return False
                     defer_battery_target_start = True
                     start_amps = 0
 
