@@ -3547,6 +3547,7 @@ def _new_sigenergy_charger(config: dict):
 def _shared_positive_write_guard(hass, config_entry, params, *, amps=None):
     """Capture exact shared authority for rechecking at each write boundary."""
     preserve_ready = params.get("_price_preserve_ready", lambda: True)
+    solar_ready = params.get("_unmodeled_solar_write_ready", lambda: True)
     boost_ready = params.get("_evac_smart_boost_start_ready", lambda: True)
     physical = str(params.get("vehicle_id") or "")
 
@@ -3556,7 +3557,7 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None):
                     and (runtime.get("params") or {}).get("owner_mode") == params.get("owner_mode"))
 
     if not params.get("shared_loadpoint_binding"):
-        return lambda: preserve_ready() and policy_data_ready()
+        return lambda: preserve_ready() and solar_ready() and policy_data_ready()
     from .ev_ownership import get_ev_ownership
     from .shared_loadpoint import resolve_shared_loadpoint_command, resolve_shared_profile_soc
     profile = str(params.get("active_logical_vehicle_id") or params.get("logical_vehicle_id") or "")
@@ -3571,7 +3572,7 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None):
         # SoC is required only for Smart Schedule positive commands.
         resolved = resolve_shared_loadpoint_command(hass, config_entry, profile, params)
         current = _dynamic_ev_state.get(config_entry.entry_id, {}).get(physical)
-        return bool(preserve_ready() and boost_ready() and policy_data_ready() and _shared_callback_authorized(config_entry, physical)
+        return bool(preserve_ready() and solar_ready() and boost_ready() and policy_data_ready() and _shared_callback_authorized(config_entry, physical)
                     and lease is not None and get_ev_ownership(hass, config_entry, physical)[1] is lease
                     and current is runtime and (current is None or current.get("session_id") == session)
                     and not is_shared_stop_fenced(hass, config_entry, physical)
@@ -3636,7 +3637,7 @@ async def _start_sigenergy_charger(
         start_guard = authorize_observed_start
     else:
         start_guard = shared_guard
-    if params.get("shared_loadpoint_binding") or "_price_preserve_ready" in params:
+    if params.get("shared_loadpoint_binding") or "_price_preserve_ready" in params or "_unmodeled_solar_write_ready" in params:
         controller._shared_write_authorized = start_guard
     try:
         success = await controller.start_charging(amps=start_amps)
@@ -3788,7 +3789,7 @@ async def _set_sigenergy_charger_amps(
         return False
 
     controller = _new_sigenergy_charger(config)
-    if params.get("shared_loadpoint_binding") or "_price_preserve_ready" in params:
+    if params.get("shared_loadpoint_binding") or "_price_preserve_ready" in params or "_unmodeled_solar_write_ready" in params:
         setattr(controller, '_shared_write_authorized', _shared_positive_write_guard(hass, config_entry, params, amps=amps))
     try:
         return await controller.set_charging_amps(amps)
@@ -9963,7 +9964,8 @@ async def _set_vehicle_amps_unchecked(
                         return False
                 elif params.get("shared_loadpoint_binding"):
                     return False
-                if "_price_preserve_ready" in params and not shared_guard():
+                local_guarded = "_price_preserve_ready" in params or "_unmodeled_solar_write_ready" in params
+                if local_guarded and not shared_guard():
                     return False
                 if confirmation_started_at is not None and not switch_entity:
                     confirmation_started_at = datetime.now(dt_timezone.utc)
@@ -9973,9 +9975,10 @@ async def _set_vehicle_amps_unchecked(
                         amps_entity,
                         amps,
                     )
-                    if normalized_amps is None or (normalized_amps > amps and config_entry is not None
+                    if normalized_amps is None or (normalized_amps > amps and (
+                            "_unmodeled_solar_write_ready" in params or (config_entry is not None
                             and params.get('shared_loadpoint_binding') and _shared_economic_request_for(
-                                hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {}), config_entry, params)):
+                                hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {}), config_entry, params)))):
                         return False
                     applied_amps = normalized_amps
                     if not await _set_generic_charger_amps_entity(
@@ -10007,7 +10010,7 @@ async def _set_vehicle_amps_unchecked(
                 diagnostic_link = False
                 if switch_entity:
                     switch_kwargs = {}
-                    guarded = shared_lease is not None or "_price_preserve_ready" in params
+                    guarded = shared_lease is not None or local_guarded
                     diagnostic_link = guarded and _opportunity_diagnostic_link(hass, config_entry)
                     if priority_switch:
                         assert config_entry is not None
@@ -10793,6 +10796,59 @@ def _optimizer_ev_slot(hass, config_entry, vehicle_id, params):
     except Exception as err:
         _LOGGER.debug("Could not read planned EV charge power: %s", err)
         return None
+
+
+def _unmodeled_solar_schedule(hass, entry, vehicle_id, params):
+    """Prove that a zero is absent Smart demand, not a site or shared pause."""
+    from .shared_loadpoint import binding_for_entry
+
+    opts = {**entry.data, **entry.options}
+    backend = params.get("charger_type")
+    if (binding_for_entry(entry) is not None or params.get("shared_loadpoint_binding")
+            or params.get("owner_mode") not in {"solar_surplus", "smart_schedule_solar_surplus"}
+            or (backend, vehicle_id) not in {("generic", "generic_ev"), ("sigenergy", "sigenergy_charger")}
+            or not opts.get(f"{backend}_charger_enabled")
+            or (backend == "generic" and not params.get("charger_amps_entity"))
+            or (backend == "sigenergy" and opts.get("sigenergy_charger_type", "evac") != "evac")):
+        return None
+    slot = _optimizer_ev_slot(hass, entry, vehicle_id, params)
+    if slot is None or slot[1:] != (vehicle_id, 0, 0.0):
+        return None
+    coordinator = slot[0]
+    schedule = coordinator._current_schedule
+    result = getattr(coordinator, "_last_optimizer_result", None)
+    if (getattr(result, "schedule", None) is not schedule
+            or not getattr(result, "feasible", False) or getattr(result, "degraded", True)
+            or getattr(coordinator, "_joint_opportunistic_profiles", ())):
+        return None
+    try:
+        local_now = dt_util.now()
+        now = local_now.timestamp()
+        start = schedule.actions[0].timestamp.timestamp()
+        end = (schedule.actions[1].timestamp.timestamp() if len(schedule.actions) > 1 else
+               start + 60 * getattr(getattr(coordinator, "_config", None), "interval_minutes", 5))
+        if not start <= now < end:
+            return None
+        if any(float(series[0]) != 0 for series in coordinator._last_ev_charge_by_vehicle_w.values()):
+            return None
+        vehicle_policy = coordinator._last_ev_optimizer_policy[vehicle_id]
+        segments = vehicle_policy["segments"]
+        if not isinstance(segments, list):
+            return None
+        for segment in segments:
+            segment_start = datetime.fromisoformat(segment["start"])
+            segment_end = datetime.fromisoformat(segment["end"])
+            if (segment_start.tzinfo is None or segment_end.tzinfo is None
+                    or segment_end <= segment_start or segment_start <= local_now < segment_end):
+                return None
+        policy = vehicle_policy["current"]
+        if (policy["constraint_reason"] == "outside_smart_schedule_window"
+                and policy["window_source"] == "" and policy["max_power_kw"] == 0
+                and all(policy[f"allow_{source}"] is False for source in ("grid", "battery", "solar"))):
+            return schedule
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError, OSError):
+        pass
+    return None
 
 
 def _smart_paid_grid_share(hass, config_entry, vehicle_id, params, *, starting=False):
@@ -13670,6 +13726,44 @@ async def _dynamic_ev_update_surplus_impl(
             hass, config_entry, vehicle_id, params
         )
     entry_data = hass.data.get(DOMAIN, {}).get(entry_id, {})
+    headroom = entry_data.get("solar_ev_headroom")
+    unmodeled_schedule = None
+    if (planned_ev_charge_kw == 0 and gap_reason is None and battery_soc is not None
+            and not getattr(headroom, "lease", None) and not state.get("stop_outcome")
+            and not entry_data.get("solar_ev_load_probe")):
+        unmodeled_schedule = _unmodeled_solar_schedule(hass, config_entry, vehicle_id, params)
+    if unmodeled_schedule is not None:
+        # Only redirect measured export in this slot, not battery charge,
+        # a future forecast allocation, or estimated headroom.
+        values = tuple(live_status.get(key) for key in ("grid_power", "battery_power", "solar_power"))
+        if all(type(value) in (int, float) and math.isfinite(value) for value in values):
+            grid_w, battery_w, pv_w = values
+            # Never add back a commanded rate or a sample taken after the grid
+            # measurement. At most credit this EV's observed draw.
+            paired_w = live_status.get("ev_power_at_site_sample")
+            own_kw = (min(observed_current_power_kw, paired_w / 1000)
+                      if current_vehicle_power_available and type(paired_w) in (int, float)
+                      and math.isfinite(paired_w) and paired_w > 0 else 0.0)
+            spare_kw = max(0.0, min(pv_w / 1000, (-grid_w - max(0, battery_w)) / 1000 + own_kw))
+            spare_amps = math.floor(min(available_amps, spare_kw * 1000 / (voltage * phases)))
+            if spare_amps >= min_amps:
+                planned_ev_charge_kw = spare_amps * voltage * phases / 1000
+            else:
+                unmodeled_schedule = None
+        else:
+            unmodeled_schedule = None
+
+    def solar_write_ready():
+        return (unmodeled_schedule is not None
+                and not _session_was_replaced("unmodeled Solar write")
+                and state.get("params") is params
+                and not state.get("stop_outcome")
+                and not entry_data.get("solar_ev_load_probe")
+                and not getattr(entry_data.get("solar_ev_headroom"), "lease", None)
+                and _unmodeled_solar_schedule(hass, config_entry, vehicle_id, params) is unmodeled_schedule)
+
+    command_params = ({**params, "_unmodeled_solar_write_ready": solar_write_ready}
+                      if unmodeled_schedule is not None else params)
     solar_request = entry_data.get('_shared_opportunity_request')
     if (effective_current_amps <= 0 and competing_fresh
             and not (solar_request.get('economic_solar') is not None
@@ -13695,8 +13789,6 @@ async def _dynamic_ev_update_surplus_impl(
             optimizer_ceiling_amps,
         )
 
-    entry_data = hass.data.get("power_sync", {}).get(entry_id, {})
-    headroom = entry_data.get("solar_ev_headroom")
     if headroom is not None:
         lease = headroom.lease
         if lease and lease["candidate"][0] == vehicle_id and lease["candidate"][1] is state:
@@ -13709,7 +13801,7 @@ async def _dynamic_ev_update_surplus_impl(
                 return
             if headroom.lease is not lease or headroom.phase == "closing":
                 return  # Wait for a post-closure sample before another command.
-        elif (gap_reason is None and battery_soc is not None and not lease and optimizer_ceiling_amps != 0
+        elif (unmodeled_schedule is None and gap_reason is None and battery_soc is not None and not lease and optimizer_ceiling_amps != 0
               and executable_available_amps < effective_current_amps + 1
               and (effective_current_amps == 0 or current_vehicle_power_available)
               and effective_current_amps < max_amps):
@@ -13739,7 +13831,8 @@ async def _dynamic_ev_update_surplus_impl(
         not get_stored_solar_surplus_config(entry_data).get("enabled", False)
         and headroom.lease is None and not headroom.saved.get("pending")
     )
-    if gap_reason is None and battery_soc is not None and legacy_probe_allowed and optimizer_ceiling_amps != 0:
+    if (unmodeled_schedule is None and gap_reason is None and battery_soc is not None
+            and legacy_probe_allowed and optimizer_ceiling_amps != 0):
         from ..solar_ev_headroom import idle_load_probe
 
         def _schedule_load_probe(record, seconds):
@@ -13893,6 +13986,13 @@ async def _dynamic_ev_update_surplus_impl(
                         return
                     start_success = await _set_vehicle_amps(hass, config_entry, vehicle_id, new_amps, params)
                     started_at_target = bool(start_success)
+                elif unmodeled_schedule is not None:
+                    # Use the existing rate-before-start adapter and recheck
+                    # the exact slot at each physical write.
+                    if not solar_write_ready():
+                        return
+                    start_success = await _set_vehicle_amps(hass, config_entry, vehicle_id, new_amps, command_params)
+                    started_at_target = bool(start_success)
                 else:
                     start_success = await _action_start_ev_charging(
                         hass, config_entry, start_params, context=None,
@@ -14041,7 +14141,9 @@ async def _dynamic_ev_update_surplus_impl(
                 "requested_at": datetime.now(dt_timezone.utc),
                 "reason": "Stop requested; awaiting result",
             }
-        success = started_at_target or await _set_vehicle_amps(hass, config_entry, vehicle_id, new_amps, params)
+        if new_amps > 0 and unmodeled_schedule is not None and not solar_write_ready():
+            return
+        success = started_at_target or await _set_vehicle_amps(hass, config_entry, vehicle_id, new_amps, command_params)
         if _session_was_replaced("amp adjustment"):
             return
         if new_amps == 0 and not success:
@@ -14057,7 +14159,7 @@ async def _dynamic_ev_update_surplus_impl(
             )
         if success:
             state.pop("stop_outcome", None)
-            applied_amps = _phase_applied_amps(params, new_amps)
+            applied_amps = _phase_applied_amps(command_params, new_amps)
             max_after_set = _coerce_positive_int(params.get("max_charge_amps"))
             if max_after_set is not None and applied_amps > 0:
                 applied_amps = min(applied_amps, max_after_set)

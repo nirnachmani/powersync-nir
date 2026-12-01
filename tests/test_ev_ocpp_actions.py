@@ -2441,6 +2441,79 @@ def _solar_surplus_state(current_amps: int = 8) -> dict:
     }
 
 
+@pytest.mark.parametrize("backend, physical", [("generic", "generic_ev"), ("sigenergy", "sigenergy_charger")])
+@pytest.mark.parametrize("policy_kind, expected", [
+    ("outside", 16), ("eligible", None), ("unavailable_now", None), ("missing", None),
+    ("changed_at_write", None), ("battery_export", None), ("other_allocation", None),
+    ("smart_solar", 16), ("malformed_segment", None), ("active_segment", None),
+])
+def test_unshared_live_solar_uses_only_an_unmodelled_adopted_slot(monkeypatch, backend, physical, policy_kind, expected):
+    now = datetime.now(timezone.utc)
+    hass = _Hass([])
+    entry = _Entry()
+    entry.options = {f"{backend}_charger_enabled": True, "sigenergy_charger_type": "evac"}
+    current = SimpleNamespace(timestamp=now - timedelta(minutes=1))
+    future = SimpleNamespace(timestamp=current.timestamp + timedelta(minutes=5))
+    schedule = SimpleNamespace(last_updated=now, actions=[current, future])
+    reason = "outside_smart_schedule_window" if policy_kind in {
+        "outside", "smart_solar", "changed_at_write", "battery_export", "other_allocation",
+        "malformed_segment", "active_segment",
+    } else policy_kind
+    data = hass.data["power_sync"][entry.entry_id]
+    coordinator = SimpleNamespace(
+        _enabled=True, _get_current_action=lambda: current, _current_schedule=schedule,
+        _last_optimizer_result=SimpleNamespace(schedule=schedule, feasible=True, degraded=False),
+        _last_ev_charge_schedule_updated=now, _last_ev_charge_by_vehicle_w={physical: [0.0, 3840.0]},
+        _last_ev_optimizer_policy={} if policy_kind == "missing" else {
+            physical: {
+                "current": {"constraint_reason": reason, "window_source": "", "max_power_kw": 0.0,
+                            "allow_grid": False, "allow_solar": False, "allow_battery": False},
+                "segments": [{
+                    "start": "invalid" if policy_kind == "malformed_segment" else (
+                        current.timestamp if policy_kind == "active_segment" else future.timestamp
+                    ).isoformat(),
+                    "end": (future.timestamp + timedelta(minutes=5)).isoformat(),
+                }],
+            },
+        },
+    )
+    if policy_kind == "other_allocation":
+        coordinator._last_ev_charge_by_vehicle_w["another_ev"] = [2000.0, 0.0]
+    data["optimization_coordinator"] = coordinator
+    monkeypatch.setattr(actions.dt_util, "now", lambda: now, raising=False)
+    state = _solar_surplus_state(current_amps=0)
+    state.update(charging_started=False, high_surplus_start=datetime.now() - timedelta(minutes=4))
+    mode = "smart_schedule_solar_surplus" if policy_kind == "smart_solar" else "solar_surplus"
+    state["params"].update(charger_type=backend, owner_mode=mode, vehicle_id=physical,
+                           household_buffer_kw=0, max_charge_amps=16, min_charge_amps=6, notify_on_start=False)
+    if backend == "generic":
+        state["params"]["charger_amps_entity"] = "number.ev_amps"
+    monkeypatch.setattr(actions, "_dynamic_ev_state", {entry.entry_id: {physical: state}})
+    _install_solar_surplus_runtime_stubs(monkeypatch, {
+        "battery_soc": 100, "grid_power": -3840, "battery_power": 3840 if policy_kind == "battery_export" else 0,
+        "solar_power": 4500, "load_power": 660,
+    })
+    monkeypatch.setattr(actions, "_read_sigenergy_charger_power_kw", AsyncMock(return_value=0.0))
+    start = AsyncMock(return_value=True)
+    monkeypatch.setattr(actions, "_action_start_ev_charging", start)
+    writes = []
+
+    async def guarded_set(hass, entry, vehicle, amps, params):
+        if policy_kind == "changed_at_write":
+            coordinator._current_schedule = SimpleNamespace(last_updated=now, actions=[current, future])
+        if not actions._shared_positive_write_guard(hass, entry, params, amps=amps)():
+            return False
+        writes.append(amps)
+        return True
+
+    monkeypatch.setattr(actions, "_set_vehicle_amps", guarded_set)
+    asyncio.run(actions._dynamic_ev_update_surplus(hass, entry, entry.entry_id, physical))
+
+    start.assert_not_awaited()
+    assert writes == ([] if expected is None else [expected])
+    assert coordinator._last_ev_charge_by_vehicle_w[physical] == [0.0, 3840.0]
+
+
 def test_solar_surplus_parallel_reserve_blocks_sigenergy_battery_charge_surplus():
     surplus_kw = actions._calculate_solar_surplus(
         {

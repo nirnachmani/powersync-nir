@@ -477,6 +477,15 @@ caller and port only the missing outcome; don't copy a second planning path.
   example keeps its 2.4 kW solar window; the update adds no allocation or
   write authority when site optimisation is enabled. No live energy was measured.
 
+- Upstream `074cb782`: a fresh adopted EV zero outside every described window
+  can leave measured PV export available to an unshared Generic or EVAC Solar
+  Surplus controller. In the offline replay 3.84 kW export changed the request
+  from no start to 16 A at 240 V, without changing the adopted allocation.
+  An in-window zero, unavailable car, missing policy, other EV allocation,
+  battery-fed export or replaced plan cannot authorize that write. Shared
+  profiles still require their adopted opportunity; headroom discovery does
+  not run under this exception. No live delivery was exercised.
+
 - Upstream `8b088c5f`: expected-return answers are local to an entry and
   exact Smart Schedule vehicle ID. The fork uses one unambiguous tracker on
   the configured vehicle SoC device; a plug, the shared selector, unknown
