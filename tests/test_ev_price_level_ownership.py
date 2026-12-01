@@ -2104,6 +2104,26 @@ def test_cheapest_uses_home_site_limit_during_concurrent_free_battery_charge(
     assert plan.estimated_solar_kwh == 0
 
 
+@pytest.mark.parametrize("enabled,margin,expected_kw", [
+    (False, 4, 8.8), (True, 4, 6.04), (True, None, 7.42), (True, 20, 0.0),
+])
+def test_smart_planning_respects_phase_margin_during_battery_overlap(enabled, margin, expected_kw):
+    hass = _FakeHass()
+    home = {
+        "phase_type": "three", "max_grid_import_amps": 20, "default_voltage": 230,
+        "phase_load_management_enabled": enabled,
+    }
+    if margin is not None:
+        home["phase_current_safety_margin_amps"] = margin
+    hass.data["power_sync"]["entry-1"]["automation_store"]._data["home_power_settings"] = home
+    planner = ev_planner.ChargingPlanner(hass, _FakeConfigEntry())
+    hour = "2026-11-30T02:00:00"
+    assert planner._get_available_ev_power(hour, 11.04, {hour: 5.0}) == pytest.approx(expected_kw)
+    assert planner._get_available_ev_power(
+        hour, 11.04, {}, solar_surplus_kw=4.0, allow_grid_import=False,
+    ) == pytest.approx(4.0)
+
+
 def test_time_critical_uses_feasible_free_grid_before_paid_deadline(monkeypatch):
     brisbane_tz = timezone(timedelta(hours=10))
     monkeypatch.setattr(
@@ -4563,7 +4583,16 @@ def test_price_level_stop_allows_unowned_high_price_stop(fake_actions):
     assert params["stop_reason"] == "Price above threshold"
 
 
-def test_price_level_start_uses_vehicle_charger_config(fake_actions):
+class _PriceLevelGenericEntry(_FakeConfigEntry):
+    options = {
+        "generic_charger_enabled": True,
+        "generic_charger_switch_entity": "switch.garage_ev",
+        "generic_charger_amps_entity": "number.garage_ev_current",
+        "generic_charger_status_entity": "sensor.garage_ev_status",
+    }
+
+
+def test_price_level_start_uses_entry_binding_and_vehicle_limits(fake_actions):
     fake_actions._action_start_ev_charging_dynamic = AsyncMock(return_value=True)
 
     hass = _FakeHass()
@@ -4572,16 +4601,16 @@ def test_price_level_start_uses_vehicle_charger_config(fake_actions):
     ] = [{
         "vehicle_id": "generic_ev",
         "charger_type": "generic",
-        "charger_switch_entity": "switch.garage_ev",
-        "charger_amps_entity": "number.garage_ev_current",
-        "charger_status_entity": "sensor.garage_ev_status",
+        "charger_switch_entity": "input_boolean.old_ev",
+        "charger_amps_entity": "number.old_ev_current",
+        "charger_status_entity": "sensor.old_ev_status",
         "min_amps": 6,
         "max_amps": 24,
         "voltage": 240,
         "phases": 3,
     }]
 
-    executor = ev_planner.PriceLevelChargingExecutor(hass, _FakeConfigEntry())
+    executor = ev_planner.PriceLevelChargingExecutor(hass, _PriceLevelGenericEntry())
     result = asyncio.run(
         executor._start_charging(
             "price_level_recovery",
@@ -8499,7 +8528,7 @@ def test_auto_schedule_rate_update_is_blocked_when_vehicle_moved_away(
     fake_actions._set_vehicle_amps.assert_not_awaited()
 
 
-def test_price_level_stop_uses_vehicle_charger_config(fake_actions):
+def test_price_level_stop_uses_entry_binding_not_stale_vehicle_entities(fake_actions):
     fake_actions._action_stop_ev_charging_dynamic = AsyncMock(return_value=True)
 
     hass = _FakeHass()
@@ -8508,15 +8537,13 @@ def test_price_level_stop_uses_vehicle_charger_config(fake_actions):
     ] = [{
         "vehicle_id": "generic_ev",
         "charger_type": "generic",
-        "charger_switch_entity": "switch.garage_ev",
-        "charger_amps_entity": "number.garage_ev_current",
-        "charger_status_entity": "sensor.garage_ev_status",
+        "charger_switch_entity": "input_boolean.old_ev",
+        "charger_amps_entity": "number.old_ev_current",
+        "charger_status_entity": "sensor.old_ev_status",
     }]
 
-    executor = ev_planner.PriceLevelChargingExecutor(hass, _FakeConfigEntry())
-    result = asyncio.run(
-        executor._stop_charging("Price above threshold", vehicle_vin="generic_ev")
-    )
+    executor = ev_planner.PriceLevelChargingExecutor(hass, _PriceLevelGenericEntry())
+    result = asyncio.run(executor._stop_charging("Price above threshold", vehicle_vin="generic_ev"))
 
     assert result is True
     fake_actions._action_stop_ev_charging_dynamic.assert_awaited_once()

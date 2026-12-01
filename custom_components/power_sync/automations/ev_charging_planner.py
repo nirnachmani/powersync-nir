@@ -3328,6 +3328,23 @@ class ChargingPlanner:
             automation_store = entry_data.get("automation_store")
             stored_data = getattr(automation_store, "_data", {}) or {}
             settings = stored_data.get("home_power_settings", {}) or {}
+            if settings.get("phase_load_management_enabled"):
+                from .ev_phase_allocator import normalize_home_power_settings, required_phases
+
+                # Forecast the aggregate ceiling, not per-phase live delivery.
+                # Do not fall back to unreserved grid capacity when the enabled
+                # phase limit is invalid. The allocator remains authoritative.
+                settings = normalize_home_power_settings(settings)
+                try:
+                    breaker = float(settings.get("max_grid_import_amps") or 0)
+                    margin = settings["phase_current_safety_margin_amps"]
+                    voltage = float(settings.get("default_voltage") or 240)
+                except (TypeError, ValueError, OverflowError):
+                    return 0.0
+                if (not all(math.isfinite(v) for v in (breaker, margin, voltage))
+                        or not 0 <= margin < breaker or voltage <= 0):
+                    return 0.0
+                return (breaker - margin) * voltage * len(required_phases(settings)) / 1000.0
             max_grid_import_amps = float(
                 settings.get("max_grid_import_amps") or 0
             )

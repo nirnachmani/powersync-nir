@@ -528,6 +528,13 @@ caller and port only the missing outcome; don't copy a second planning path.
   authority and physical readback: helper state and service acknowledgement
   do not establish EV charging or settle a pending Stop.
 
+- Upstream `447352bc`: standalone Smart Schedule's site import forecast
+  reserves the enabled phase margin using the same Home Power settings as the
+  live allocator. At 20 A mains, 4 A margin and 230 V on three phases, with
+  5 kW of concurrent grid battery charging, estimated EV headroom is 6.04 kW
+  rather than 8.8 kW. This is not a per-phase delivery guarantee and does not
+  replace the unified site's adopted allocation or live telemetry checks.
+
 - Upstream `8b088c5f`: expected-return answers are local to an entry and
   exact Smart Schedule vehicle ID. The fork uses one unambiguous tracker on
   the configured vehicle SoC device; a plug, the shared selector, unknown
