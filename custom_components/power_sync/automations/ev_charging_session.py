@@ -9,12 +9,13 @@ import asyncio
 import logging
 import uuid
 import json
+import math
 import os
 import tempfile
 import threading
 import statistics
 from dataclasses import dataclass, field, asdict
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional, List, Dict, Any
 
 from homeassistant.util import dt as dt_util
@@ -1039,6 +1040,86 @@ class ChargingSessionManager:
         ev_km = energy_kwh * 6
         petrol_litres = ev_km / 12
         return petrol_litres * 2.0
+
+    async def get_energy_today(self) -> dict[str, Any] | None:
+        """Summarize measured session energy without changing history or ownership."""
+        await self._load_sessions()
+        if not self._cache_loaded:
+            return None
+        now = dt_util.now()
+        midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        # Prefilter loosely because legacy timestamps can have a different offset.
+        earliest_day = (midnight - timedelta(days=2)).date().isoformat()
+        sessions = [session for session in self._sessions_cache
+                    if session.completed and (session.end_time or session.start_time) >= earliest_day]
+        sessions.extend(self.active_sessions.values())
+        return {**energy_in_window(sessions, midnight, now), "since": midnight.isoformat()}
+
+
+def _window_overlap_fraction(start, end, window_start, window_end) -> float:
+    try:
+        begin = _parse_aware(start).astimezone(timezone.utc)
+        finish = _parse_aware(end).astimezone(timezone.utc) if end else window_end
+    except (TypeError, ValueError, AttributeError):
+        return 0.0
+    if finish < begin:
+        return 0.0
+    if finish == begin:
+        return float(window_start <= begin <= window_end)
+    overlap = (min(finish, window_end) - max(begin, window_start)).total_seconds()
+    return max(0.0, overlap / (finish - begin).total_seconds())
+
+
+def energy_in_window(sessions, start: datetime, end: datetime) -> dict[str, Any]:
+    """Count open readings by timestamp and prorate closed measured segments."""
+    start, end = start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+
+    def energy(value):
+        try:
+            number = float(value or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+        return number if math.isfinite(number) and number > 0 else 0.0
+
+    total = solar = grid = 0.0
+    seen = set()
+    contributing = 0
+    for session in sessions:
+        if session.pending or session.id in seen:
+            continue
+        seen.add(session.id)
+        measured = session_solar = session_grid = represented = 0.0
+        for segment in session.segments:
+            amount = energy(segment.energy_kwh)
+            represented += amount
+            share = _window_overlap_fraction(segment.start_time, segment.end_time, start, end)
+            measured += amount * share
+            session_solar += energy(segment.solar_power_kwh) * share
+            session_grid += energy(segment.grid_power_kwh) * share
+        for reading in session._current_segment_readings:
+            amount = energy(reading.get("energy_kwh"))
+            represented += amount
+            try:
+                at = _parse_aware(reading["timestamp"]).astimezone(timezone.utc)
+            except (KeyError, TypeError, ValueError, AttributeError):
+                continue
+            if start <= at <= end:
+                measured += amount
+                session_solar += energy(reading.get("solar_kwh"))
+                session_grid += energy(reading.get("grid_kwh"))
+        # Old summaries may have a total but no segments. Do not infer the source.
+        residual = energy(session.total_energy_kwh) - represented
+        if residual > 1e-6:
+            measured += residual * _window_overlap_fraction(
+                session.start_time, session.end_time or session.last_reading_time, start, end,
+            )
+        if measured > 1e-6:
+            contributing += 1
+            total += measured
+            solar += session_solar
+            grid += session_grid
+    return {"energy_kwh": round(total, 3), "solar_energy_kwh": round(solar, 3),
+            "grid_energy_kwh": round(grid, 3), "sessions": contributing}
 
 
 # Global session manager instance (initialized by __init__.py)
