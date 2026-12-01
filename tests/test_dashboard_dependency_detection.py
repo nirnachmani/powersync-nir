@@ -1178,14 +1178,18 @@ def test_dashboard_ev_departure_editor_uses_auto_schedule_settings_api():
     assert "data-departure-day" in source
     assert "data-departure-save" in source
     assert "data-departure-clear" in source
-    assert "departure_times: departureTimes" in source
+    assert "_writeSmartSettings(vehicleId, opened, { departure_times: desired }" in source
     assert "EV_PANEL_PATHS.autoSettings" in source
     assert ": (vehicle.display_name || vehicleId);" in source
     assert "`Vehicle ${index + 1}`" not in source
     assert "grid-column: 1 / -1;" in source
     assert "repeat(auto-fit, minmax(145px, 1fr))" in source
     assert 'class="smart-details"' in source
-    assert '</button>\n          <div class="departure-editor">' in source
+    card = source[source.index("  _smartScheduleCard() {"):source.index("\n  _smartSettings(id)")]
+    advanced = card.index("<summary>Advanced</summary>")
+    toggle = card.index("data-smart-toggle=")
+    editor = card.index('<div class="departure-editor">', advanced)
+    assert toggle < advanced < editor < card.index("</details>", editor)
 
 
 def test_ev_panel_hides_zero_amps_while_charging_without_amp_telemetry():

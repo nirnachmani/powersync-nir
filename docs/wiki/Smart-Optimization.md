@@ -479,6 +479,30 @@ Notes:
   only the cost-shifting is lost.
 - `ev_charge_w` appears on schedule slots that carry planned EV power.
 
+### Smart Schedule setup in Home Assistant
+
+In **EV Charging → Smart Schedule**, choose **Charge from** for each car:
+
+- **Cheapest** schedules against the saved grid-price and site limits.
+- **Solar + home battery only** uses solar and the home battery above the
+  selected floor. It does not schedule grid refill for the car.
+- **Solar only** uses spare solar and preserves the home battery for the house.
+
+Existing combinations appear as **Custom**. Saving a preset replaces the
+source rules and their weekday overrides, not the departure schedule or price
+caps. Set the charge target, capacity override, departure times and detailed
+weekday rules under **Advanced**.
+
+**Learn from my trips** uses the selected EV's already opted-in local
+history. It is on for a new Smart Schedule; an existing saved schedule keeps
+its choice. With learning off, review and apply suggestions manually. Three
+comparable departure days can suggest a weekday time, rounded down to the
+quarter hour. Removing a departure requires fully observed days at home.
+At least five days of usable trip data can suggest a target from the 80th
+percentile of daily use plus a 15-point reserve. Trips with missing evidence
+or charging away do not train the target. Battery and grid policy changes
+always require explicit confirmation.
+
 ## App and API fields
 
 Current settings use these keys:
