@@ -2804,7 +2804,7 @@
           "zaptec_installation_id": "Installation device ID for current limiting. Found in the Zaptec HA integration device list. Leave blank to auto-detect.",
           "zaptec_standalone_enabled": "Connect directly to Zaptec Cloud API without the HA integration. Credentials are entered on the next page.",
           "generic_charger_enabled": "Control any charger with a switch entity in Home Assistant (e.g. Evnex, Wallbox).",
-          "generic_charger_switch_entity": "Entity ID of the switch that starts/stops charging (e.g. switch.evnex_charge_now). Required.",
+          "generic_charger_switch_entity": "Switch or input boolean helper that starts and stops charging.",
           "generic_charger_amps_entity": "Entity ID for charge current control in amps. Leave blank if not supported.",
           "generic_charger_status_entity": "Entity ID reporting connector status. Recognised: charging, preparing, suspended_evse, suspended_ev, finishing. Leave blank to skip.",
           "generic_charger_power_entity": "Entity ID reporting measured EV charging power in W or kW. Used for dashboard power and charging-state detection; leave blank if unavailable.",
@@ -2879,7 +2879,7 @@
               "generic_charger_battery_capacity_kwh": "Usable EV battery capacity"
             },
             "data_description": {
-              "generic_charger_switch_entity": "Required switch that starts or stops charging.",
+              "generic_charger_switch_entity": "Switch or input boolean helper that starts and stops charging.",
               "generic_charger_amps_entity": "Optional number or input number for charge current in amps.",
               "generic_charger_status_entity": "Optional plug status. Leave blank to skip plug detection.",
               "generic_charger_prioritise_price_level_ev": "With grid charging allowed and phase load management off, let the inverter manage battery charging while the switch-only EV runs. Import headroom and the EV plan still apply.",
@@ -2962,7 +2962,7 @@
           "zaptec_installation_id": "Installation device ID for current limiting. Leave blank to auto-detect.",
           "zaptec_standalone_enabled": "Connect directly to Zaptec Cloud API without the HA integration.",
           "generic_charger_enabled": "Control any charger with a switch entity in Home Assistant.",
-          "generic_charger_switch_entity": "Entity ID of the switch that starts/stops charging. Required.",
+          "generic_charger_switch_entity": "Switch or input boolean helper that starts and stops charging.",
           "generic_charger_amps_entity": "Entity ID for charge current control in amps. Leave blank if not supported.",
           "generic_charger_prioritise_price_level_ev": "When grid charging is allowed and phase-aware EV load management is off, let the inverter manage battery charging while the switch-only EV charger runs. Dynamic EV still checks grid import headroom and the EV charging plan.",
           "generic_charger_status_entity": "Entity ID reporting connector status. Leave blank to skip plug detection.",

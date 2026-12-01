@@ -5035,6 +5035,21 @@ def test_generic_start_allows_available_status_when_connector_has_car():
     ]
 
 
+@pytest.mark.parametrize("domain", ["switch", "input_boolean", "light"])
+def test_generic_control_calls_only_the_supported_entity_domain(domain):
+    entity = f"{domain}.ev_charge_control"
+    params = {"charger_type": "generic", "charger_switch_entity": entity}
+    hass = _Hass([_State(entity, "off")])
+    supported = domain != "light"
+
+    assert asyncio.run(actions._action_start_ev_charging(hass, _Entry(), dict(params))) is supported
+    assert asyncio.run(actions._action_stop_ev_charging(hass, _Entry(), dict(params))) is supported
+    assert hass.services.calls == ([
+        (domain, "turn_on", {"entity_id": entity}),
+        (domain, "turn_off", {"entity_id": entity}),
+    ] if supported else [])
+
+
 def test_generic_dynamic_start_without_physical_readback_stays_unmanaged():
     now = datetime.now(timezone.utc)
     hass = _Hass([

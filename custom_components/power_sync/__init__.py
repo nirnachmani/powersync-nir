@@ -20263,9 +20263,11 @@ class EVLoadpointStatusView(HomeAssistantView):
                 vehicle_configs=vehicle_configs,
             )
             switch_entity = str(opts.get(CONF_GENERIC_CHARGER_SWITCH_ENTITY) or "").strip()
+            from .automations.actions import _generic_charger_switch_domain
+
             if (opts.get(CONF_GENERIC_CHARGER_ENABLED)
                     and not opts.get(CONF_GENERIC_CHARGER_STATUS_ENTITY)
-                    and switch_entity.startswith("switch.") and switch_entity != "switch."):
+                    and _generic_charger_switch_domain(switch_entity) is not None):
                 switch = self._hass.states.get(switch_entity)
                 if switch is not None and switch.state == "off":
                     for row in payload["loadpoints"]:

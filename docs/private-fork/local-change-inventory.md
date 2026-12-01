@@ -523,6 +523,11 @@ caller and port only the missing outcome; don't copy a second planning path.
   added. New schedules can learn when local EV history is opted in; loaded
   schedules without an explicit preference stay off.
 
+- Upstream `e31566a7`: Generic charging controls accept a `switch` or an
+  `input_boolean` helper. Shared start, Stop and retry retain their existing
+  authority and physical readback: helper state and service acknowledgement
+  do not establish EV charging or settle a pending Stop.
+
 - Upstream `8b088c5f`: expected-return answers are local to an entry and
   exact Smart Schedule vehicle ID. The fork uses one unambiguous tracker on
   the configured vehicle SoC device; a plug, the shared selector, unknown

@@ -422,6 +422,13 @@ def _record_manual_generic_failure(
         manual_failure.setdefault("entity_id", str(entity_id).strip())
 
 
+def _generic_charger_switch_domain(entity_id: str) -> str | None:
+    domain, _, object_id = entity_id.partition(".")
+    if domain in ("switch", "input_boolean") and object_id and "." not in object_id:
+        return domain
+    return None
+
+
 async def _start_generic_charger_switch(
     hass: HomeAssistant,
     entity_id: str,
@@ -433,7 +440,8 @@ async def _start_generic_charger_switch(
 ) -> bool:
     """Start a generic charger switch without duplicating active transactions."""
     entity_id = str(entity_id or "").strip()
-    if not entity_id.startswith("switch."):
+    domain = _generic_charger_switch_domain(entity_id)
+    if domain is None:
         _LOGGER.error("Generic charger start: invalid switch entity %s", entity_id)
         _record_manual_generic_failure(
             manual_failure, "switch_validation", entity_id
@@ -454,7 +462,7 @@ async def _start_generic_charger_switch(
         )
         return False
     connector_state = None
-    if entity_id.endswith("_charge_control"):
+    if domain == "switch" and entity_id.endswith("_charge_control"):
         charger_id = entity_id.removeprefix("switch.").removesuffix("_charge_control")
         connector_state = hass.states.get(f"sensor.{charger_id}_status_connector")
     needs_reset = (
@@ -491,7 +499,7 @@ async def _start_generic_charger_switch(
         if on_start_dispatch is not None:
             on_start_dispatch()
         await hass.services.async_call(
-            "switch",
+            domain,
             "turn_on",
             {"entity_id": entity_id},
             blocking=True,
@@ -5865,7 +5873,7 @@ async def _action_start_ev_charging(
         if not switch_entity:
             _LOGGER.error("Generic charger start: no switch entity configured")
             return False
-        if not switch_entity.startswith("switch."):
+        if _generic_charger_switch_domain(switch_entity) is None:
             _LOGGER.error("Generic charger start: invalid switch entity %s", switch_entity)
             return False
         start_lease = None
@@ -6328,14 +6336,15 @@ async def _action_stop_ev_charging_locked_impl(
         if not switch_entity:
             _LOGGER.error("Generic charger stop: no switch entity configured")
             return False
-        if not switch_entity.startswith("switch."):
+        domain = _generic_charger_switch_domain(switch_entity)
+        if domain is None:
             _LOGGER.error("Generic charger stop: invalid switch entity %s", switch_entity)
             return False
         if not hass.states.get(switch_entity):
             _LOGGER.error("Generic charger stop: switch entity %s is not available", switch_entity)
             return False
         try:
-            await hass.services.async_call("switch", "turn_off", {"entity_id": switch_entity}, blocking=True)
+            await hass.services.async_call(domain, "turn_off", {"entity_id": switch_entity}, blocking=True)
             _LOGGER.info("Generic charger stopped via %s", switch_entity)
             return True
         except Exception as e:
@@ -9888,7 +9897,8 @@ async def _set_vehicle_amps_unchecked(
         #   1) Switch + optional amps: switch on/off to start/stop, amps to set rate
         #   2) Amps-only (no switch): set amps to 0 to pause, >0 to charge
         #      (e.g. Evnex pauses at <=5A — the min_charge_amps floor handles this)
-        switch_entity = params.get("charger_switch_entity")
+        switch_entity = str(params.get("charger_switch_entity") or "").strip()
+        switch_domain = _generic_charger_switch_domain(switch_entity)
         amps_entity = params.get("charger_amps_entity")
         applied_amps = amps
         manual_failure = params.get("_manual_command_failure")
@@ -9903,6 +9913,10 @@ async def _set_vehicle_amps_unchecked(
                 "Generic charger control requires a switch or amps entity"
             )
             _record_manual_generic_failure(manual_failure, "control_validation")
+            return False
+
+        if switch_entity and switch_domain is None:
+            _record_manual_generic_failure(manual_failure, "switch_validation", switch_entity)
             return False
 
         async def compensate_guarded_start():
@@ -9928,11 +9942,11 @@ async def _set_vehicle_amps_unchecked(
                     hass, config_entry, vehicle_id, params
                 ):
                     return False
-                if switch_entity:
+                if switch_domain:
                     _mark_shared_stop_dispatch()
                     await hass.services.async_call(
-                        "switch", "turn_off",
-                        {"entity_id": str(switch_entity).strip()},
+                        switch_domain, "turn_off",
+                        {"entity_id": switch_entity},
                         blocking=True
                     )
                 elif amps_entity and not await _set_generic_charger_amps_entity(
@@ -18586,12 +18600,13 @@ async def _retry_pending_evac_stop(hass, config_entry, vid, state, vehicles, pen
         try:
             if generic:
                 switch = (params.get("charger_switch_entity") or "").strip()
+                domain = _generic_charger_switch_domain(switch)
                 amps_entity = (params.get("charger_amps_entity") or "").strip()
                 if not _shared_generic_stop_authorized(hass, config_entry, vid, params):
                     result = False
-                elif switch and switch.startswith("switch.") and hass.states.get(switch):
+                elif domain and hass.states.get(switch):
                     _mark_shared_stop_dispatch()
-                    await hass.services.async_call("switch", "turn_off", {"entity_id": switch}, blocking=True)
+                    await hass.services.async_call(domain, "turn_off", {"entity_id": switch}, blocking=True)
                     result = True
                 elif switch or not amps_entity:
                     result = _GENERIC_VALIDATION_REJECTED
@@ -19211,15 +19226,16 @@ async def _action_stop_ev_charging_dynamic_locked(
             if state.get("direct_stop_only"):
                 if state_params.get("charger_type") == "generic":
                     switch = (state_params.get("charger_switch_entity") or "").strip()
+                    domain = _generic_charger_switch_domain(switch)
                     amps_entity = (state_params.get("charger_amps_entity") or "").strip()
                     if not _shared_generic_stop_authorized(hass, config_entry, vid, state_params):
                         success = False
-                    elif ((switch and (not switch.startswith("switch.") or not hass.states.get(switch)))
+                    elif ((switch and (not domain or not hass.states.get(switch)))
                           or (not switch and not amps_entity)):
                         success = _GENERIC_VALIDATION_REJECTED
-                    elif switch:
+                    elif domain:
                         _mark_shared_stop_dispatch()
-                        await hass.services.async_call("switch", "turn_off", {"entity_id": switch}, blocking=True)
+                        await hass.services.async_call(domain, "turn_off", {"entity_id": switch}, blocking=True)
                         success = True
                     else:
                         success = await _set_generic_charger_amps_entity(hass, amps_entity, 0)

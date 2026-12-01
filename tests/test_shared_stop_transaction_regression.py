@@ -248,12 +248,17 @@ def test_cancelled_dispatch_records_unknown_without_retry():
     assert hass.services.async_call.await_count == 1
 
 
-def test_smart_schedule_stop_retains_original_lease_until_post_stop_observation():
+@pytest.mark.parametrize("domain", ["switch", "input_boolean"])
+def test_smart_schedule_stop_retains_original_lease_until_post_stop_observation(domain):
     hass, entry = _Hass(), _Entry()
+    switch = f"{domain}.shared_ev"
+    entry.options = {**entry.options, "generic_charger_switch_entity": switch}
+    states_get = hass.states.get
+    hass.states.get = lambda entity: states_get("switch.shared_ev" if entity == switch else entity)
     hass.states.async_all = lambda: []
     actions._dynamic_ev_state.clear()
     assert asyncio.run(actions._action_start_ev_charging_dynamic(hass, entry, {
-        **_generic_params(), "vehicle_id": "shared_ev_profile_a",
+        **_generic_params(), "vehicle_id": "shared_ev_profile_a", "charger_switch_entity": switch,
         "dynamic_mode": "smart_schedule", "owner_mode": "smart_schedule",
         "fixed_charge_amps": 8, "max_charge_amps": 8,
         "notify_on_complete": False,
@@ -272,7 +277,7 @@ def test_smart_schedule_stop_retains_original_lease_until_post_stop_observation(
     assert ownership.get_ev_ownership(hass, entry, "generic_ev")[1] is original
     assert actions._dynamic_ev_state[entry.entry_id]["generic_ev"] is runtime
     assert hass.services.async_call.await_args_list[-1].args == (
-        "switch", "turn_off", {"entity_id": "switch.shared_ev"}
+        domain, "turn_off", {"entity_id": switch}
     )
 
 
