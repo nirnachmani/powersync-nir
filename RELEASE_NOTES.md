@@ -1,3 +1,13 @@
+<!-- release: v2.12.1895-nir.1 -->
+
+## v2.12.1895-nir.1 — reviewed upstream catch-up
+
+- Bring the private fork through upstream v2.12.1895. Preserve the selected logical EV, one physical shared charger, verified Stop and handoff, Sigenergy export control, and the existing Android API.
+- Simplify Smart Schedule setup with source presets and Advanced controls. Add local trip suggestions and expected-return planning without replacing the unified site allocation. Use measured EV charging for the daily energy display.
+- Improve Amber forecast handling, battery reserve and Cost Neutral planning, and separation between planned and accepted dashboard actions. Temporary missing telemetry cannot authorize new charging.
+- Support `input_boolean` helpers as Generic charger controls and use the current entry binding instead of stale app settings on the synthetic Generic profile. Reserve the configured phase margin in standalone Smart Schedule forecasts.
+- Remote support and optimizer licensing are excluded. This is a source release only; Home Assistant installation and physical behavior were not verified.
+
 <!-- release: v2.12.1784-nir.4 -->
 
 ## v2.12.1784-nir.4 — Solar forecast correction
