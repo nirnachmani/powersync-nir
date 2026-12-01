@@ -1052,6 +1052,56 @@ def test_ev_panel_trip_advice_submits_only_the_displayed_profile_and_choice():
     assert result == {"ok": True}
 
 
+def test_ev_panel_charge_source_preset_is_one_guarded_policy():
+    result = _run(
+        "const fs = require('node:fs'); const vm = require('node:vm');"
+        + BROWSER_STUBS
+        + f"const strategy = {json.dumps(str(STRATEGY_PATH))};"
+        + r"""
+        const assert = require('node:assert/strict');
+        vm.createContext(context);
+        vm.runInContext(fs.readFileSync(strategy, 'utf8'), context);
+        const Panel = vm.runInContext('PowerSyncEVPanel', context), panel = new Panel();
+        const id = 'shared_ev_profile_a';
+        const copy = x => JSON.parse(JSON.stringify(x));
+        let saved = {vehicle_id: id, settings_precondition_supported: true, priority: 'cost_optimized',
+          consume_battery_level: 0, preserve_home_battery: false, limit_grid_import: false,
+          stop_at_battery_floor: true, departure_priorities: {'1': 'time_critical'},
+          departure_limit_grid_import: {}, departure_consume_battery_level: {},
+          departure_stop_at_battery_floor: {}, departure_preserve_home_battery: {},
+          departure_times: {'1': '06:00'}, departure_max_grid_price_cents: {'1': 15}, target_soc: 80};
+        const opened = copy(saved), posts = [];
+        panel._loadData = async () => {};
+        panel._scheduleRender = () => {};
+        panel._hass = {callApi: async (method, path, payload) => {
+          assert.equal(path, 'power_sync/ev/auto_schedule/settings');
+          if (method === 'GET') return {success: true, settings: {[id]: copy(saved)}};
+          posts.push(copy(payload));
+          const {expected_settings, ...changes} = payload;
+          for (const [key, value] of Object.entries(expected_settings)) assert.deepEqual(copy(value), saved[key]);
+          saved = {...saved, ...copy(changes)};
+          return {success: true, settings: copy(saved)};
+        }};
+        (async () => {
+          assert.match(panel._chargeSourceHtml(id, opened), /Custom/);
+          assert.equal(await panel._saveChargeSource(id, opened, 'solar_battery', 30.5), false);
+          saved.departure_stop_at_battery_floor['4'] = false;
+          assert.equal(await panel._saveChargeSource(id, opened, 'solar_battery', 30), false);
+          assert.equal(posts.length, 0);
+          assert.equal(await panel._saveChargeSource(id, copy(saved), 'solar_battery', 30), true);
+          assert.equal(panel._chargeSource(saved), 'solar_battery');
+          assert.equal(posts[0].expected_settings.stop_at_battery_floor, true);
+          assert.deepEqual(saved.departure_stop_at_battery_floor, {});
+          assert.equal(saved.departure_times['1'], '06:00');
+          assert.equal(saved.departure_max_grid_price_cents['1'], 15);
+          assert.equal(saved.target_soc, 80);
+          console.log(JSON.stringify({ok: true}));
+        })().catch(err => {console.error(err); process.exit(1);});
+        """
+    )
+    assert result == {"ok": True}
+
+
 def test_ev_panel_mode_controls_distinguish_tariffs_and_protection_choices():
     result = _run(
         "const fs = require('node:fs'); const vm = require('node:vm');"

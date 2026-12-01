@@ -20683,7 +20683,7 @@ class AutoScheduleStatusView(HomeAssistantView):
 
     async def get(self, request):
         """Get auto-schedule status for all vehicles."""
-        from .automations.shared_loadpoint import is_retired_shared_vehicle_id
+        from .automations.shared_loadpoint import PROFILE_A_ID, PROFILE_B_ID, is_retired_shared_vehicle_id
 
         try:
             runtime = self._hass.data.get(DOMAIN, {}).get(self._config_entry.entry_id, {})
@@ -20749,12 +20749,12 @@ class AutoScheduleStatusView(HomeAssistantView):
             if (getattr(request, "query", {}) or {}).get("trip_suggestions") == "1":
                 advice_by_vehicle = {}
                 for vehicle_id in settings:
-                    if is_retired_shared_vehicle_id(self._config_entry, vehicle_id):
+                    if (vehicle_id not in {PROFILE_A_ID, PROFILE_B_ID, "generic_ev", "sigenergy_charger"}
+                            or is_retired_shared_vehicle_id(self._config_entry, vehicle_id)):
                         continue
                     try:
                         advice = executor.setting_suggestions(vehicle_id)
-                        if advice["suggestions"] or advice["conflicts"] or advice["auto_apply"]:
-                            advice_by_vehicle[vehicle_id] = {**advice, "vehicle_id": vehicle_id}
+                        advice_by_vehicle[vehicle_id] = {**advice, "vehicle_id": vehicle_id}
                     except Exception as err:
                         _LOGGER.debug("Local Smart Schedule advice is unavailable: %s", err)
                 details["trip_suggestions"] = {"entry_id": self._config_entry.entry_id, "vehicles": advice_by_vehicle}

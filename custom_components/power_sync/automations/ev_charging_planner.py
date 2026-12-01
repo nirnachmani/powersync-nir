@@ -4819,7 +4819,9 @@ class AutoScheduleSettings:
     stop_at_battery_floor: bool = True  # When battery hits consume level, stop EV (no grid fallback)
     limit_grid_import: bool = False  # Dynamically adjust EV charge amps to match inverter capacity
     preserve_home_battery: bool = False  # Request no-discharge mode while Smart Schedule is charging
-    auto_apply_suggestions: bool = False
+    # New schedules can learn from already opted-in history. from_dict keeps
+    # existing saved schedules off unless the owner had enabled learning.
+    auto_apply_suggestions: bool = True
     max_grid_price_cents: float = DEFAULT_MAX_GRID_PRICE_CENTS
     departure_max_grid_price_cents: Dict[int, float] = field(default_factory=dict)
 
@@ -7008,7 +7010,13 @@ class AutoScheduleExecutor:
                     if cfg.enabled and cfg.auto_apply_suggestions]
         if not opted_in:
             return
-        runtime = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id, {})
+        entry = getattr(self, "config_entry", None)
+        if entry is None:
+            return
+        runtime = getattr(self.hass, "data", {}).get(DOMAIN, {}).get(entry.entry_id, {})
+        if (runtime.get("auto_schedule_executor") is not self
+                or not getattr(runtime.get("optimization_coordinator"), "_use_historical_ev_data", False)):
+            return
         store = runtime.get("store")
         if store is None:
             return
@@ -7105,8 +7113,9 @@ class AutoScheduleExecutor:
                 _LOGGER.error(f"Auto-schedule evaluation failed for {vehicle_id}: {e}")
 
         self._sync_inactive_smart_schedule_preserve_intent()
-        if not stop_only:
-            await self._auto_apply_setting_suggestions()
+        apply_advice = getattr(self, "_auto_apply_setting_suggestions", None)
+        if not stop_only and callable(apply_advice):
+            await apply_advice()
 
         # Periodically save cached SoC values to storage
         await self._save_cached_soc_if_needed()

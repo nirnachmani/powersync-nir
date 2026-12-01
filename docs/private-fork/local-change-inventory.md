@@ -516,6 +516,13 @@ caller and port only the missing outcome; don't copy a second planning path.
   explicit weekday choice. The dashboard opts into these fields on existing
   authenticated routes; Android's default status/settings shape is unchanged.
 
+- Upstream `d9d3ad3e`: the Home Assistant Smart Schedule card shows learning
+  and Charge from first; target, capacity, departure times and detailed rules
+  remain editable under Advanced. Presets are derived from saved rules and
+  applied as one guarded policy; no parallel setting or Android field is
+  added. New schedules can learn when local EV history is opted in; loaded
+  schedules without an explicit preference stay off.
+
 - Upstream `8b088c5f`: expected-return answers are local to an entry and
   exact Smart Schedule vehicle ID. The fork uses one unambiguous tracker on
   the configured vehicle SoC device; a plug, the shared selector, unknown

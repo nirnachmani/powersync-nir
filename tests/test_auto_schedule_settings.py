@@ -1377,6 +1377,7 @@ def trip_advice_executor(monkeypatch):
     key = "generic_ev"
     executor._settings = {key: ev_planner.AutoScheduleSettings(
         vehicle_id=key, enabled=True, charger_type="generic", target_soc=90,
+        auto_apply_suggestions=False,
         departure_times={0: "08:00"}, limit_grid_import=True, consume_battery_level=30,
     )}
     executor._state = {}
@@ -1446,6 +1447,13 @@ def test_trip_advice_apply_is_guarded_and_policy_is_never_auto_applied(trip_advi
     assert persisted["departure_stop_at_battery_floor"] == {"0": False}
     assert persisted["stop_at_battery_floor"] is True
     assert ev_planner.AutoScheduleSettings.from_dict(persisted).auto_apply_suggestions is True
+
+
+def test_trip_learning_defaults_on_only_for_a_new_schedule():
+    model = ev_planner.AutoScheduleSettings
+    assert model(vehicle_id="generic_ev").auto_apply_suggestions is True
+    assert model.from_dict({"vehicle_id": "generic_ev", "enabled": True}).auto_apply_suggestions is False
+    assert model.from_dict({"vehicle_id": "generic_ev", "auto_apply_suggestions": False}).auto_apply_suggestions is False
 
 
 def test_generic_charger_load_provisions_disabled_runtime_schedule_candidate(monkeypatch):

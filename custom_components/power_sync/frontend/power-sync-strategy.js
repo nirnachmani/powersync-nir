@@ -6677,6 +6677,14 @@ class PowerSyncEVPanel extends HTMLElement {
             <div class="smart-name">${this._escHtml(name)}</div>
             <div class="smart-meta">Target ${this._escHtml(vehicle.target_soc ?? '--')}% | Departure ${this._escHtml(departure)}</div>
             <div class="smart-meta">Usable capacity ${this._escHtml(effectiveCapacity ?? 60)} kWh | ${this._escHtml(sourceLabel)}</div>
+          </div>
+          <button class="command" data-smart-toggle="${this._escAttr(vehicleId)}" data-enabled="${enabled ? 'false' : 'true'}" aria-pressed="${enabled}" aria-label="Smart Schedule for ${this._escAttr(name)}" ${this._savingKey ? 'disabled' : ''}>
+            <ha-icon icon="${enabled ? 'mdi:toggle-switch' : 'mdi:toggle-switch-off-outline'}"></ha-icon><span>Smart Schedule ${enabled ? 'On' : 'Off'}</span>
+          </button>
+          ${this._tripAdviceHtml(vehicleId)}
+          ${this._chargeSourceHtml(vehicleId, vehicle)}
+          <details class="planned-window" style="grid-column: 1 / -1;">
+            <summary>Advanced</summary>
             <div class="capacity-editor">
               <label>Target SOC (%)<input type="number" min="1" max="100" step="1" data-target-input="${this._escAttr(vehicleId)}" value="${this._escAttr(vehicle.target_soc ?? 80)}"></label>
               <button class="command" data-target-save="${this._escAttr(vehicleId)}" ${this._savingKey ? 'disabled' : ''}>Save target</button>
@@ -6688,10 +6696,6 @@ class PowerSyncEVPanel extends HTMLElement {
               <button class="command" data-capacity-save="${this._escAttr(vehicleId)}" ${this._savingKey ? 'disabled' : ''}>Save</button>
               <button class="command" data-capacity-clear="${this._escAttr(vehicleId)}" ${this._savingKey || manualCapacity === '' ? 'disabled' : ''}>Clear</button>
             </div>
-          </div>
-          <button class="command" data-smart-toggle="${this._escAttr(vehicleId)}" data-enabled="${enabled ? 'false' : 'true'}" aria-pressed="${enabled}" aria-label="Smart Schedule for ${this._escAttr(name)}" ${this._savingKey ? 'disabled' : ''}>
-            <ha-icon icon="${enabled ? 'mdi:toggle-switch' : 'mdi:toggle-switch-off-outline'}"></ha-icon><span>Smart Schedule ${enabled ? 'On' : 'Off'}</span>
-          </button>
           <div class="departure-editor">
             <div class="departure-title">Departure times (HA local time)</div>
             <div class="departure-grid">
@@ -6706,8 +6710,8 @@ class PowerSyncEVPanel extends HTMLElement {
               <button class="command" data-departure-clear="${this._escAttr(vehicleId)}" ${this._savingKey || !Object.keys(departureTimes).length ? 'disabled' : ''}>Clear all</button>
             </div>
           </div>
-          ${this._tripAdviceHtml(vehicleId)}
           ${this._smartPolicyHtml(vehicleId, vehicle, name)}
+          </details>
         </div>
       `;
     }).join('') : '<div class="notice">No smart schedule vehicles configured.</div>';
@@ -6919,6 +6923,73 @@ class PowerSyncEVPanel extends HTMLElement {
     }
   }
 
+  _chargeSource(vehicle) {
+    const custom = ['departure_priorities', 'departure_limit_grid_import', 'departure_consume_battery_level',
+      'departure_stop_at_battery_floor', 'departure_preserve_home_battery'];
+    if (custom.some(key => Object.keys(vehicle[key] || {}).length)) return 'custom';
+    const floor = Number(vehicle.consume_battery_level || 0);
+    if (vehicle.priority === 'solar_only') {
+      return !vehicle.limit_grid_import && floor === 0 && vehicle.preserve_home_battery ? 'solar_only' : 'custom';
+    }
+    if (vehicle.limit_grid_import && vehicle.stop_at_battery_floor && floor > 0 && !vehicle.preserve_home_battery) {
+      return 'solar_battery';
+    }
+    return vehicle.priority === 'cost_optimized' && !vehicle.limit_grid_import && floor === 0
+      && !vehicle.preserve_home_battery ? 'cheapest' : 'custom';
+  }
+
+  _chargeSourceHtml(vehicleId, vehicle) {
+    const source = this._chargeSource(vehicle);
+    const disabled = this._savingKey ? 'disabled' : '';
+    const choices = {cheapest: 'Cheapest', solar_battery: 'Solar + home battery only', solar_only: 'Solar only'};
+    return `<div class="planned-window" data-charge-source-row="${this._escAttr(vehicleId)}">
+      <label>Charge from <select data-charge-source ${disabled}>
+        ${source === 'custom' ? '<option value="custom" selected disabled>Custom</option>' : ''}
+        ${Object.entries(choices).map(([key, label]) => `<option value="${key}" ${source === key ? 'selected' : ''}>${label}</option>`).join('')}
+      </select></label>
+      <label data-charge-source-floor-label ${source === 'solar_battery' ? '' : 'hidden'}>Keep home battery above
+        <input type="number" min="1" max="100" step="1" data-charge-source-floor value="${this._escAttr(vehicle.consume_battery_level || 30)}" ${disabled}>%
+      </label>
+      <button class="command" data-charge-source-save ${disabled}>Save charging source</button>
+      ${source === 'custom' ? '<div class="state-line">Saving a preset replaces source rules and weekday source overrides. Departure times and price caps stay unchanged.</div>' : ''}
+    </div>`;
+  }
+
+  _saveChargeSource(vehicleId, opened, source, floor) {
+    if (!opened || !['cheapest', 'solar_battery', 'solar_only'].includes(source)) return false;
+    if (source === 'solar_battery' && (!Number.isInteger(floor) || floor < 1 || floor > 100)) {
+      return this._settingError('Home battery floor must be a whole percentage between 1 and 100.');
+    }
+    const solarBattery = source === 'solar_battery';
+    const patch = {
+      priority: source === 'solar_only' ? 'solar_only' :
+        (solarBattery && opened.priority !== 'solar_only' ? opened.priority : 'cost_optimized'),
+      consume_battery_level: solarBattery ? floor : 0,
+      preserve_home_battery: source === 'solar_only',
+      limit_grid_import: solarBattery,
+      stop_at_battery_floor: true,
+      departure_priorities: {}, departure_limit_grid_import: {}, departure_consume_battery_level: {},
+      departure_stop_at_battery_floor: {}, departure_preserve_home_battery: {},
+    };
+    return this._writeSmartSettings(vehicleId, opened, patch,
+      {requireGuard: true, exactPreset: true, policyVehicle: vehicleId, message: 'Charging source saved'});
+  }
+
+  _bindChargeSource() {
+    this.shadowRoot.querySelectorAll('[data-charge-source-row]').forEach(row => {
+      const vehicleId = row.dataset.chargeSourceRow;
+      const opened = this._smartSettings(vehicleId);
+      const source = row.querySelector('[data-charge-source]');
+      const floor = row.querySelector('[data-charge-source-floor]');
+      if (!opened || !source || !floor) return;
+      source.addEventListener('change', () => {
+        row.querySelector('[data-charge-source-floor-label]').hidden = source.value !== 'solar_battery';
+      });
+      row.querySelector('[data-charge-source-save]').addEventListener('click', () =>
+        this._saveChargeSource(vehicleId, opened, source.value, floor.valueAsNumber));
+    });
+  }
+
   _tripAdviceHtml(vehicleId) {
     const envelope = this._data?.autoStatus?.trip_suggestions;
     const advice = envelope?.vehicles?.[vehicleId];
@@ -6939,15 +7010,16 @@ class PowerSyncEVPanel extends HTMLElement {
           <button class="command" data-trip-command="allow_grid_after_floor" ${disabled}>Allow grid after the floor on ${this._escHtml(days[row.weekday])}</button>
         </div>
       </div>`).join('');
-    return `<details class="planned-window" data-trip-advice="${this._escAttr(vehicleId)}">
-      <summary>Suggested from this car’s trips</summary>
+    return `<div class="planned-window" data-trip-advice="${this._escAttr(vehicleId)}">
+      <label><input type="checkbox" data-trip-auto ${advice.auto_apply ? 'checked' : ''} ${disabled}>
+        Learn from my trips (requires local EV history)</label>
+      ${items.length || conflicts ? `<details><summary>Suggested from this car’s trips</summary>
       ${items.length ? `<ul>${items.map(text => `<li>${this._escHtml(text)}</li>`).join('')}</ul>
         <button class="command" data-trip-command="apply" ${disabled}>Apply suggestions</button>` : ''}
       ${conflicts}
-      <label><input type="checkbox" data-trip-auto ${advice.auto_apply ? 'checked' : ''} ${disabled}>
-        Apply learned departure times and target automatically</label>
       <div class="state-line">Battery and grid policy changes always require your choice.</div>
-    </details>`;
+      </details>` : ''}
+    </div>`;
   }
 
   _bindTripAdvice() {
@@ -6976,6 +7048,7 @@ class PowerSyncEVPanel extends HTMLElement {
 
   _attachEvents() {
     this._bindTripAdvice();
+    this._bindChargeSource();
     this.shadowRoot.querySelectorAll('[data-ev-return]').forEach(button => {
       const { evReturnEntry, evReturnVehicle, evReturn } = button.dataset;
       button.addEventListener('click', () => this._setEvReturn(evReturnEntry, evReturnVehicle, evReturn));
@@ -7276,7 +7349,7 @@ class PowerSyncEVPanel extends HTMLElement {
     }
   }
 
-  async _writeSmartSettings(vehicleId, opened, changes, { toggle = false, message = 'Smart Schedule settings saved', drafts = [], requireGuard = false, policyVehicle } = {}) {
+  async _writeSmartSettings(vehicleId, opened, changes, { toggle = false, message = 'Smart Schedule settings saved', drafts = [], requireGuard = false, exactPreset = false, policyVehicle } = {}) {
     return this._settingsWrite(`smart:${vehicleId}`, message, async request => {
       const path = EV_PANEL_PATHS.autoSettings;
       const read = async () => {
@@ -7291,6 +7364,7 @@ class PowerSyncEVPanel extends HTMLElement {
       if (toggle && (typeof changes.enabled !== 'boolean' || Object.keys(changes).length !== 1)) throw new Error('Invalid schedule toggle.');
       for (const [key, desired] of Object.entries(changes)) {
         if (!Object.hasOwn(opened, key) || !Object.hasOwn(current, key)) throw new Error('This setting is unavailable on the installed integration.');
+        if (exactPreset) this._checkSetting(opened[key], current[key], desired, key);
         if (key.startsWith('departure_')) {
           if (!desired || typeof desired !== 'object' || Array.isArray(desired)) throw new Error('Enter weekday settings.');
           const before = opened[key] || {}, merged = { ...current[key] };
@@ -7311,6 +7385,9 @@ class PowerSyncEVPanel extends HTMLElement {
         }
       }
       if (!Object.keys(patch).length) return current;
+      // A preset is one policy. Also guard fields that already match it, so a
+      // concurrent edit cannot leave a partial preset with wider permission.
+      if (exactPreset) Object.assign(patch, changes);
       if (requireGuard) this._validateSmartBatteryPatch(current, patch);
       const payload = { vehicle_id: vehicleId, ...patch };
       // Weekday maps replace the saved map, so guard the entire source of the merge.
