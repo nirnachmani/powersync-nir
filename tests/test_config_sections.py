@@ -35,6 +35,8 @@ def flow_namespace(monkeypatch):
     steps = {
         "async_step_ev_charging": "PowerSyncOptionsFlow",
         "async_step_amber_options": "PowerSyncOptionsFlow",
+        "async_step_init": "PowerSyncOptionsFlow",
+        "async_step_advanced": "PowerSyncOptionsFlow",
         "async_step_ml_options": "PowerSyncConfigFlow",
     }
     helper_names = {
@@ -207,3 +209,30 @@ def test_amber_options_groups_keep_site_and_tariff_settings_separate(flow_namesp
         asyncio.run(flow.configure({**current, **option}))
     )
     assert flow._pending_amber_site_id == "site"
+
+
+@pytest.mark.parametrize("retailer", ["amber", "globird"])
+def test_options_menu_prioritizes_everyday_settings_with_existing_routes(flow_namespace, retailer):
+    class Flow:
+        init = flow_namespace["async_step_init"]
+        advanced = flow_namespace["async_step_advanced"]
+
+        def _effective_battery_system(self):
+            return "sigenergy"
+
+        def _get_option(self, key, default):
+            return retailer if key == "electricity_provider" else default
+
+        def async_show_menu(self, **kwargs):
+            return kwargs["menu_options"]
+
+    flow = Flow()
+    init, advanced = asyncio.run(flow.init()), asyncio.run(flow.advanced())
+    portal = ["provider_portal"] if retailer == "globird" else []
+    assert init == ["pricing", *portal, "optimization", "ev_charging", "ev_load_management",
+                    "battery_system", "battery_connection_profile", "sigenergy_connection", "advanced"]
+    assert advanced[:2] == ["back", "display_currency"]
+    for path in (COMPONENT / "strings.json", COMPONENT / "translations" / "en.json"):
+        steps = json.loads(path.read_text())["options"]["step"]
+        assert "display_currency" not in steps["init"]["menu_options"]
+        assert steps["advanced"]["menu_options"]["display_currency"] == "Display currency"

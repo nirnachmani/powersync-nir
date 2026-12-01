@@ -8832,16 +8832,18 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
         """Show options menu -- user picks which section to reconfigure."""
         battery_system = self._effective_battery_system()
 
-        # Build menu options based on current config
-        menu_options = [
-            "display_currency",
-            "pricing",
-            "battery_system",
-            "battery_connection_profile",
-        ]
+        # Everyday settings precede hardware and specialist settings.
+        menu_options = ["pricing"]
         current_provider = self._get_option(CONF_ELECTRICITY_PROVIDER, "amber")
         if current_provider == "globird":
             menu_options.append("provider_portal")
+        menu_options.extend([
+            "optimization",
+            "ev_charging",
+            "ev_load_management",
+            "battery_system",
+            "battery_connection_profile",
+        ])
 
         # Battery connection settings
         if battery_system == BATTERY_SYSTEM_TESLA:
@@ -8873,14 +8875,7 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
         elif battery_system == BATTERY_SYSTEM_CUSTOM:
             menu_options.append("custom_battery")
 
-        menu_options.extend(
-            [
-                "optimization",
-                "ev_charging",
-                "ev_load_management",
-                "advanced",
-            ]
-        )
+        menu_options.append("advanced")
 
         return self.async_show_menu(
             step_id="init",
@@ -8937,6 +8932,7 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
         """Show optional and specialist settings outside the main path."""
         menu_options = [
             "back",
+            "display_currency",
             "network_export",
             "inverter",
             "solar_accounting",
