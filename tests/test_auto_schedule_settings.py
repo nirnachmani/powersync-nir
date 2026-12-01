@@ -1537,6 +1537,38 @@ def test_shared_price_caps_persist_independently_and_reload(monkeypatch):
     assert executor._settings["shared_ev_profile_b"].max_grid_price_cents == 40.0
 
 
+@pytest.mark.parametrize("vehicle_id", ["generic_ev", "another_ev"])
+@pytest.mark.parametrize("entry_switch", ["switch.current_charger", ""])
+def test_coordinated_and_solar_generic_use_correct_charger_entities(monkeypatch, vehicle_id, entry_switch):
+    stale_switch = "input_boolean.app_charger"
+    opts = {
+        "generic_charger_enabled": True,
+        "generic_charger_switch_entity": entry_switch,
+        "generic_charger_amps_entity": "number.charger_amps",
+    }
+    row = {
+        "vehicle_id": vehicle_id, "charger_type": "generic",
+        "charger_switch_entity": stale_switch, "max_amps": 16,
+    }
+    store = types.SimpleNamespace(_data={"vehicle_charging_configs": [row]})
+    hass = types.SimpleNamespace(data={ev_planner.DOMAIN: {"entry-1": {"automation_store": store}}})
+    entry = types.SimpleNamespace(entry_id="entry-1", options=opts, data={})
+    monkeypatch.setattr(ev_planner, "_get_optimizer_battery_params", lambda *_: {})
+    expected = entry_switch if vehicle_id == "generic_ev" else stale_switch
+
+    for build, extra in (
+        (ev_planner._build_dynamic_charging_params, {"owner_mode": "scheduled"}),
+        (ev_planner._build_dynamic_stop_params, {}),
+    ):
+        params = build(hass, ev_planner.DOMAIN, entry, opts, **extra)
+        assert params["charger_switch_entity"] == expected
+        assert params["max_charge_amps"] == 16
+
+    solar = ev_planner.get_solar_surplus_vehicle_configs(hass, entry, store._data)
+    assert solar[0]["charger_switch_entity"] == expected
+    assert row["charger_switch_entity"] == stale_switch
+
+
 def test_configured_generic_backend_overrides_stale_ocpp_synthetic_type():
     settings = ev_planner.AutoScheduleSettings(
         vehicle_id="generic_ev",

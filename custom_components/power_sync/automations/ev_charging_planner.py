@@ -10853,11 +10853,8 @@ def get_solar_surplus_vehicle_configs(
     """Return app solar-surplus vehicle configs, falling back to the entry charger."""
     raw_configs = stored.get("vehicle_charging_configs", [])
     configs = _safe_vehicle_charging_configs(config_entry, raw_configs)
+    opts = {**getattr(config_entry, "data", {}), **getattr(config_entry, "options", {})}
     if configs:
-        opts = {
-            **getattr(config_entry, "data", {}),
-            **getattr(config_entry, "options", {}),
-        }
         from .shared_loadpoint import binding_for_entry, resolve_active_shared_profile
 
         shared_binding = binding_for_entry(config_entry)
@@ -10866,7 +10863,11 @@ def get_solar_surplus_vehicle_configs(
             if shared_binding is not None else None
         )
         return [
-            config
+            _with_configured_charger_entities(hass, config, opts, "generic")
+            if (opts.get("generic_charger_enabled")
+                and str(config.get("vehicle_id") or "").lower() == "generic_ev"
+                and config.get("charger_type") in (None, "", "generic"))
+            else config
             for config in coalesce_paired_vehicle_configs(
                 opts,
                 configs,
@@ -10880,7 +10881,6 @@ def get_solar_surplus_vehicle_configs(
             )
         ]
 
-    opts = {**getattr(config_entry, "data", {}), **getattr(config_entry, "options", {})}
     charger_type = _configured_charger_type(opts)
     if charger_type == "tesla":
         from ..const import CONF_EV_PROVIDER, EV_PROVIDER_TESLA_BLE
@@ -11061,6 +11061,8 @@ def _build_dynamic_charging_params(
         params["no_grid_import"] = True
     if allow_ownership_takeover:
         params["allow_ownership_takeover"] = True
+    if charger_type == "generic":
+        params["vehicle_id"] = vehicle_vin or configured_vehicle_id
     params = _with_configured_charger_entities(hass, params, opts, charger_type)
     loadpoint_id = _resolve_dynamic_loadpoint_id(
         charger_type,
@@ -11619,6 +11621,8 @@ def _build_dynamic_stop_params(
         params["stop_untracked"] = True
     if reason:
         params["stop_reason"] = reason
+    if charger_type == "generic":
+        params["vehicle_id"] = vehicle_vin or configured_vehicle_id
     params = _with_configured_charger_entities(hass, params, opts, charger_type)
     loadpoint_id = _resolve_dynamic_loadpoint_id(
         charger_type,

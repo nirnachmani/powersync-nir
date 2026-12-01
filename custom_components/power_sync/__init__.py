@@ -44229,6 +44229,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     normalize_solar_surplus_config,
                 )
                 from .automations.ev_charging_planner import (
+                    _with_configured_charger_entities,
                     get_solar_surplus_start_configs,
                     get_solar_surplus_vehicle_configs,
                 )
@@ -44313,13 +44314,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
                             # Determine charger_type: vehicle config > config entry > default
                             vc_charger_type = vc.get("charger_type")
-                            from .const import (
-                                CONF_GENERIC_CHARGER_AMPS_ENTITY,
-                                CONF_GENERIC_CHARGER_ENABLED,
-                                CONF_GENERIC_CHARGER_POWER_ENTITY,
-                                CONF_GENERIC_CHARGER_STATUS_ENTITY,
-                                CONF_GENERIC_CHARGER_SWITCH_ENTITY,
-                            )
+                            from .const import CONF_GENERIC_CHARGER_ENABLED
                             _opts = {**entry.data, **entry.options}
                             if not vc_charger_type:
                                 if _opts.get(CONF_GENERIC_CHARGER_ENABLED):
@@ -44329,18 +44324,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                                 else:
                                     vc_charger_type = "tesla"
 
-                            # Existing generic profiles may predate the power
-                            # field. Fill absent entities at runtime as well as
-                            # for profiles whose charger type was just resolved.
+                            # Preserve the configured binding after merging stored settings.
                             if vc_charger_type == "generic" and _opts.get(CONF_GENERIC_CHARGER_ENABLED):
-                                if not vc.get("charger_switch_entity"):
-                                    vc["charger_switch_entity"] = _opts.get(CONF_GENERIC_CHARGER_SWITCH_ENTITY, "")
-                                if not vc.get("charger_amps_entity"):
-                                    vc["charger_amps_entity"] = _opts.get(CONF_GENERIC_CHARGER_AMPS_ENTITY, "")
-                                if not vc.get("charger_status_entity"):
-                                    vc["charger_status_entity"] = _opts.get(CONF_GENERIC_CHARGER_STATUS_ENTITY, "")
-                                if not vc.get("charger_power_entity"):
-                                    vc["charger_power_entity"] = _opts.get(CONF_GENERIC_CHARGER_POWER_ENTITY, "")
+                                vc = _with_configured_charger_entities(hass, vc, _opts, "generic")
 
                             params = {
                                 "dynamic_mode": "solar_surplus",
