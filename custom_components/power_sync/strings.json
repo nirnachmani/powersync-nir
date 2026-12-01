@@ -509,6 +509,111 @@
       "ml_options": {
         "title": "Smart Optimization settings",
         "description": "Configure PowerSync's Smart Optimization limits. Advanced optimizer controls change how the solver evaluates grid charging, import/export limits, spreading, idle handling, and forecast reserve.",
+        "sections": {
+          "core_goals": {
+            "name": "Core goals",
+            "data": {
+              "optimization_provider": "Optimization mode",
+              "optimization_enabled": "Enable Smart Optimization",
+              "battery_goal": "Battery goal",
+              "daily_supply_charge": "Daily supply charge",
+              "charge_by_time_enabled": "Enable Charge By Time",
+              "charge_by_time_target_time": "Charge By Time target time",
+              "charge_by_time_target_soc": "Charge By Time target SOC"
+            },
+            "data_description": {
+              "optimization_provider": "Choose the PowerSync planner or your battery's native scheduler.",
+              "optimization_enabled": "Turns the optimizer on or off without clearing its settings.",
+              "battery_goal": "Standard minimizes overall cost, Profit Max prioritizes profitable export, and Cost Neutral limits discretionary export to today's costs.",
+              "daily_supply_charge": "Enter the daily supply charge in your currency, not cents; for example, enter 1.67 for 166.67 c/day. It counts toward Cost Neutral. Enter 0 for no charge.",
+              "charge_by_time_enabled": "Plan to reach the selected battery SOC by the configured time.",
+              "charge_by_time_target_time": "Local HH:MM time. Default 17:15.",
+              "charge_by_time_target_soc": "Target battery SOC. Default 100%."
+            }
+          },
+          "reserve_controls": {
+            "name": "Reserve controls",
+            "data": {
+              "optimization_auto_apply_reserve": "Auto-apply optimizer reserve",
+              "optimization_backup_reserve": "Minimum discharge level",
+              "hardware_backup_reserve": "Hardware backup reserve"
+            },
+            "data_description": {
+              "optimization_auto_apply_reserve": "Adds expected home demand to your selected export reserve. Natural self-consumption can continue; Auto-Apply never reduces the selected minimum or changes the hardware reserve.",
+              "optimization_backup_reserve": "Minimum SOC for intentional export. Natural self-consumption can continue to the hardware reserve. Default 20%.",
+              "hardware_backup_reserve": "Battery backup reserve for outages, restored after temporary hold or force control."
+            }
+          },
+          "battery_forecast_inputs": {
+            "name": "Battery & forecast inputs",
+            "data": {
+              "optimization_ev_integration": "PowerSync EV charger plans",
+              "optimization_use_historical_ev_data": "Use historical EV data",
+              "optimization_load_entity": "Historical load sensor",
+              "optimization_planned_ev_load_entity": "Planned EV load forecast sensor",
+              "optimization_battery_capacity_wh": "Battery capacity",
+              "optimization_max_charge_w": "Maximum charge power",
+              "optimization_max_discharge_w": "Maximum discharge power",
+              "optimization_backup_energy_wh": "Backup / V2X energy allowance",
+              "optimization_backup_energy_max_power_w": "Backup / V2X maximum power",
+              "optimization_backup_energy_start": "Backup / V2X window start",
+              "optimization_backup_energy_end": "Backup / V2X window end",
+              "optimization_battery_efficiency_learning": "Learn battery efficiency",
+              "amber_forecast_confidence_enabled": "Amber Forecast Confidence"
+            },
+            "data_description": {
+              "optimization_ev_integration": "Include PowerSync-managed EV plans. Leave off if the planned EV load sensor already represents the same charging.",
+              "optimization_use_historical_ev_data": "Estimate away-car returns from history. Requires recorded vehicle SOC and presence; actual data takes over on return.",
+              "optimization_load_entity": "Optional recorder-backed home load sensor. Use a sensor excluding EV load if you also add planned EV demand separately.",
+              "optimization_planned_ev_load_entity": "Optional sensor with a planned_load attribute. It contributes to the forecast but does not control the charger.",
+              "optimization_battery_capacity_wh": "Usable battery capacity in kWh.",
+              "optimization_max_charge_w": "Maximum grid charging power in kW.",
+              "optimization_max_discharge_w": "Maximum battery discharge power in kW for house loads and export.",
+              "optimization_backup_energy_wh": "Planning-only household energy offset. Does not control a vehicle, charger, transfer switch or generator. Set 0 to disable.",
+              "optimization_backup_energy_max_power_w": "Maximum planning-only power offset.",
+              "optimization_backup_energy_start": "Local start time (HH:MM).",
+              "optimization_backup_energy_end": "Local end time (HH:MM). An earlier end time creates an overnight window.",
+              "optimization_battery_efficiency_learning": "Learn efficiency for physical SOC planning. Economic export keeps the conservative efficiency limit.",
+              "amber_forecast_confidence_enabled": "Reduce reliance on uncertain Amber export spikes. May favor earlier exports; does not change tariffs or safety limits."
+            }
+          },
+          "grid_site_constraints": {
+            "name": "Grid & site constraints",
+            "data": {
+              "optimization_max_grid_export_w": "Maximum grid export",
+              "optimization_max_grid_import_w": "Maximum grid import",
+              "optimization_max_grid_charge_price": "Maximum grid charge price",
+              "optimization_min_export_price": "Minimum battery export price",
+              "optimization_grid_charge_soc_cap": "Grid charge SOC cap",
+              "optimization_grid_charge_blackout_windows": "Grid charge blackout windows",
+              "optimization_allow_grid_charge": "Allow grid charging"
+            },
+            "data_description": {
+              "optimization_max_grid_export_w": "Site export cap in kW. Set 0 for zero export. If no inverter limit is reported, Profit Max solar export needs an explicit cap. Does not limit battery power used by loads.",
+              "optimization_max_grid_import_w": "Total grid import limit in kW. Set 0 for no cap; solar can still add power.",
+              "optimization_max_grid_charge_price": "Blocks forced grid charging above this import price. Set 0 to disable the price cap.",
+              "optimization_min_export_price": "Blocks intentional battery export below this real feed-in price. Natural export is unchanged. Set 0 to disable.",
+              "optimization_grid_charge_soc_cap": "Stop forced grid charging at this SOC. Solar can still charge above it.",
+              "optimization_grid_charge_blackout_windows": "JSON list of start and end times in local HH:MM, including overnight ranges. Blocks forced grid charging, not solar charging.",
+              "optimization_allow_grid_charge": "Allows forced battery charging from the grid. Solar charging remains available when off."
+            }
+          },
+          "dispatch_behaviour": {
+            "name": "Dispatch behaviour",
+            "data": {
+              "monitoring_mode": "Monitoring mode",
+              "optimization_spread_export_enabled": "Spread export across window",
+              "optimization_spread_import_enabled": "Spread import across window",
+              "optimization_disable_idle": "Disable idle mode"
+            },
+            "data_description": {
+              "monitoring_mode": "Block battery and inverter commands while still updating prices, sensors, and plans.",
+              "optimization_spread_export_enabled": "On supported batteries, spread planned export across its eligible window rather than running at maximum power.",
+              "optimization_spread_import_enabled": "On supported batteries, spread planned grid charging across its same-price window.",
+              "optimization_disable_idle": "Replace idle holds with self-consumption. Takes precedence over Charge By Time."
+            }
+          }
+        },
         "data": {
           "optimization_provider": "Optimization mode",
           "optimization_enabled": "Enable Smart Optimization",

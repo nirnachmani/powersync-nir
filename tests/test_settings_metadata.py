@@ -247,7 +247,12 @@ def test_optimizer_form_renders_blackout_and_preserves_unrendered_fields():
         and isinstance(node.targets[0], ast.Attribute)
         and node.targets[0].attr == "_optimization_visible_fields"
     )
-    definition = ast.Module(body=method.body[start:end + 1], type_ignores=[])
+    section_map = next(
+        node for node in tree.body if isinstance(node, ast.Assign)
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == "_OPTIMIZATION_SECTION_FIELDS"
+    )
+    definition = ast.Module(body=[section_map, *method.body[start:end + 1]], type_ignores=[])
     constants = {node.id: node.id for node in ast.walk(definition)
                  if isinstance(node, ast.Name) and node.id.startswith("CONF_")}
     blackout = "CONF_OPTIMIZATION_GRID_CHARGE_BLACKOUT_WINDOWS"

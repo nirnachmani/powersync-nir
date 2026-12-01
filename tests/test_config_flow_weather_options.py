@@ -1794,7 +1794,7 @@ def test_optimization_options_exposes_enabled_toggle():
     assert "CONF_PROFIT_MAX_ENABLED" in method_source
     assert "new_options[CONF_PROFIT_MAX_ENABLED] = profit_max_enabled" in method_source
     assert "new_options[CONF_CHARGE_BY_TIME_ENABLED] = charge_by_time_enabled" in method_source
-    core_goals = method_source.split('"core_goals": {', 1)[1].split("},", 1)[0]
+    core_goals = source.split('"core_goals": {', 1)[1].split("},", 1)[0]
     assert (
         core_goals.index("CONF_BATTERY_GOAL")
         < core_goals.index("CONF_CHARGE_BY_TIME_ENABLED")
@@ -2487,6 +2487,8 @@ def test_optimization_options_use_one_grouped_form_without_stale_replay():
     merge_index = section_handler_source.index("merge_optimization_section_input(")
     assert refresh_index < merge_index
     assert "current_form_values: dict[str, Any]" in implementation_source
+    assert "section_fields = _OPTIMIZATION_SECTION_FIELDS" in implementation_source
+    section_map = source.split("_OPTIMIZATION_SECTION_FIELDS = {", 1)[1].split("\n}", 1)[0]
     for section in (
         "core_goals",
         "reserve_controls",
@@ -2495,7 +2497,7 @@ def test_optimization_options_use_one_grouped_form_without_stale_replay():
         "dispatch_behaviour",
         "ai_explanations",
     ):
-        assert f'"{section}": {{' in implementation_source
+        assert f'"{section}": {{' in section_map
     assert "if marker.schema in allowed_fields" in implementation_source
     assert "visible_fields.update(marker.schema for marker in section_schema)" in implementation_source
     assert "self._optimization_visible_fields = visible_fields" in implementation_source
@@ -2505,19 +2507,19 @@ def test_optimization_options_use_one_grouped_form_without_stale_replay():
         in section_handler_source
     )
     assert "all_live_settings = {" in implementation_source
-    forecast_fields = implementation_source.split('"battery_forecast_inputs": {', 1)[1].split(
+    forecast_fields = section_map.split('"battery_forecast_inputs": {', 1)[1].split(
         "},",
         1,
     )[0]
     assert "CONF_OPTIMIZATION_LOAD_ENTITY" in forecast_fields
     assert "CONF_OPTIMIZATION_PLANNED_EV_LOAD_ENTITY" in forecast_fields
     assert "CONF_OPTIMIZATION_EV_INTEGRATION" in forecast_fields
-    reserve_fields = implementation_source.split('"reserve_controls": {', 1)[1].split(
+    reserve_fields = section_map.split('"reserve_controls": {', 1)[1].split(
         "},",
         1,
     )[0]
     assert "CONF_HARDWARE_BACKUP_RESERVE" in reserve_fields
-    dispatch_fields = implementation_source.split('"dispatch_behaviour": {', 1)[1].split(
+    dispatch_fields = section_map.split('"dispatch_behaviour": {', 1)[1].split(
         "},",
         1,
     )[0]

@@ -32,25 +32,34 @@ def flow_namespace(monkeypatch):
     constants = importlib.import_module(f"{package.__name__}.const")
     mapping = importlib.import_module(f"{package.__name__}.tesla_ble_mapping")
     tree = ast.parse(FLOW.read_text())
-    options = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "PowerSyncOptionsFlow")
-    helper_names = {"_group_owned_sections", "_flatten_owned_sections", "_normalize_optional_entity"}
+    steps = {"async_step_ev_charging": "PowerSyncOptionsFlow", "async_step_ml_options": "PowerSyncConfigFlow"}
+    helper_names = {
+        "_group_owned_sections", "_flatten_owned_sections", "_normalize_optional_entity",
+        "_battery_goal_selector", "_default_optimizer_specs_for", "_optimization_provider_options_for_battery",
+    }
     namespace = {
         **{key: value for key, value in vars(constants).items() if key.isupper()},
         **{key: getattr(mapping, key) for key in ("TeslaBleMappingError", "configured_ble_prefixes", "parse_tesla_ble_vehicle_mapping")},
         "__package__": package.__name__, "vol": vol,
         "section": lambda schema, flags: SchemaNode(schema=schema, collapsed=flags["collapsed"]),
-        "NumberSelectorMode": SimpleNamespace(BOX="box"), "SelectSelectorMode": SimpleNamespace(DROPDOWN="dropdown"),
+        "NumberSelectorMode": SimpleNamespace(BOX="box", SLIDER="slider"), "SelectSelectorMode": SimpleNamespace(DROPDOWN="dropdown", LIST="list"),
         "TextSelectorType": SimpleNamespace(TEXT="text"),
+        "normalize_grid_charge_blackout_windows": constants.normalize_grid_charge_blackout_windows,
+        "battery_goal_flags": importlib.import_module(f"{package.__name__}.battery_goal").battery_goal_flags,
     }
     for name in ("Select", "Number", "Entity", "Text"):
         namespace[f"{name}SelectorConfig"] = SimpleNamespace
         namespace[f"{name}Selector"] = lambda config, name=name: SchemaNode(kind=name, config=config)
     namespace["SelectOptionDict"] = dict
     namespace["BooleanSelector"] = bool
-    nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in helper_names]
+    namespace["TimeSelector"] = SchemaNode
+    nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+             and (node.name in helper_names or node.name.startswith("_form_"))]
     nodes += [node for node in tree.body if isinstance(node, ast.Assign)
-              and any(isinstance(target, ast.Name) and target.id.startswith("CONF_SHARED_PROFILE_") for target in node.targets)]
-    nodes += [node for node in options.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "async_step_ev_charging"]
+              and any(isinstance(target, ast.Name) and (target.id.startswith("CONF_SHARED_PROFILE_")
+                      or target.id == "_OPTIMIZATION_SECTION_FIELDS") for target in node.targets)]
+    nodes += [node for cls in tree.body if isinstance(cls, ast.ClassDef)
+              for node in cls.body if isinstance(node, ast.AsyncFunctionDef) and steps.get(node.name) == cls.name]
     module = ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), *nodes], type_ignores=[])
     exec(compile(ast.fix_missing_locations(module), str(FLOW), "exec"), namespace)
     return namespace
@@ -97,3 +106,54 @@ def test_ev_options_group_supported_fields_and_keep_shared_binding_submission_fl
         sections = json.loads(path.read_text())["options"]["step"]["ev_charging"]["sections"]
         for name, section in groups.items():
             assert {marker.schema for marker in section.schema.schema} <= set(sections[name]["data"])
+
+
+@pytest.mark.parametrize("battery, retailer", [("sigenergy", "amber"), ("tesla", "manual")])
+def test_grouped_optimizer_setup_renders_and_saves_the_same_settings(flow_namespace, battery, retailer):
+    class Flow:
+        async_step_ml_options = flow_namespace["async_step_ml_options"]
+        _selected_battery_system = battery
+        _selected_electricity_provider = retailer
+        _ml_options: dict
+
+        def _selector_unit(self, _):
+            return "AUD/day"
+
+        def async_show_form(self, **kwargs):
+            return kwargs
+
+        async def async_step_battery_connection_profile_setup(self):
+            return self._ml_options
+
+    flow = Flow()
+    schema = asyncio.run(flow.async_step_ml_options())["data_schema"].schema
+    groups = {marker.schema: section for marker, section in schema.items()}
+    assert list(groups) == ["core_goals", "reserve_controls", "battery_forecast_inputs",
+                            "grid_site_constraints", "dispatch_behaviour"]
+    assert [name for name, section in groups.items() if not section.collapsed] == ["core_goals"]
+    fields = {name: {marker.schema for marker in group.schema.schema}
+              for name, group in groups.items()}
+    assert ("optimization_spread_export_enabled" in fields["dispatch_behaviour"]) == (battery == "sigenergy")
+    assert ("amber_forecast_confidence_enabled" in fields["battery_forecast_inputs"]) == (retailer == "amber")
+    for path in (COMPONENT / "strings.json", COMPONENT / "translations" / "en.json"):
+        text = json.loads(path.read_text())
+        setup = text["config"]["step"]["ml_options"]["sections"]
+        options = text["options"]["step"]["optimization"]["sections"]
+        for name, keys in fields.items():
+            assert setup[name]["name"] == options[name]["name"]
+            assert keys <= setup[name]["data"].keys() & setup[name]["data_description"].keys()
+
+    grouped = {
+        "core_goals": {"battery_goal": "cost_neutral", "daily_supply_charge": 1.67},
+        "reserve_controls": {"optimization_backup_reserve": 40},
+        "grid_site_constraints": {"optimization_max_grid_export_w": 0},
+        "dispatch_behaviour": {"optimization_spread_export_enabled": True},
+    }
+    flat = {key: value for section in grouped.values() for key, value in section.items()}
+    grouped["core_goals"]["optimization_max_grid_export_w"] = 99
+    stored = asyncio.run(flow.async_step_ml_options(grouped))
+    assert stored == asyncio.run(flow.async_step_ml_options(flat))
+    assert stored["optimization_backup_reserve"] == 0.4
+    assert stored["optimization_max_grid_export_w"] == 0
+    assert stored["cost_neutral_enabled"] is True
+    assert stored["optimization_spread_export_enabled"] is (battery == "sigenergy")

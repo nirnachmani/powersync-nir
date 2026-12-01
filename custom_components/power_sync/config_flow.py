@@ -788,6 +788,45 @@ def _group_owned_sections(schema_fields, fields_by_section, expanded):
     return grouped
 
 
+_OPTIMIZATION_SECTION_FIELDS = {
+    "core_goals": {
+        CONF_OPTIMIZATION_PROVIDER, CONF_OPTIMIZATION_ENABLED, CONF_BATTERY_GOAL,
+        CONF_DAILY_SUPPLY_CHARGE, CONF_CHARGE_BY_TIME_ENABLED,
+        CONF_CHARGE_BY_TIME_TARGET_TIME, CONF_CHARGE_BY_TIME_TARGET_SOC,
+    },
+    "reserve_controls": {
+        CONF_OPTIMIZATION_BACKUP_RESERVE, CONF_OPTIMIZATION_AUTO_APPLY_RESERVE,
+        CONF_HARDWARE_BACKUP_RESERVE,
+    },
+    "battery_forecast_inputs": {
+        CONF_OPTIMIZATION_USE_HISTORICAL_EV_DATA, CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,
+        CONF_OPTIMIZATION_BATTERY_CAPACITY_WH, CONF_OPTIMIZATION_MAX_CHARGE_W,
+        CONF_OPTIMIZATION_MAX_DISCHARGE_W, CONF_OPTIMIZATION_BATTERY_EFFICIENCY_LEARNING,
+        CONF_OPTIMIZATION_LOAD_ENTITY, CONF_OPTIMIZATION_EV_INTEGRATION,
+        CONF_OPTIMIZATION_PLANNED_EV_LOAD_ENTITY, CONF_OPTIMIZATION_BACKUP_ENERGY_WH,
+        CONF_OPTIMIZATION_BACKUP_ENERGY_MAX_POWER_W, CONF_OPTIMIZATION_BACKUP_ENERGY_START,
+        CONF_OPTIMIZATION_BACKUP_ENERGY_END,
+    },
+    "grid_site_constraints": {
+        CONF_OPTIMIZATION_ALLOW_GRID_CHARGE, CONF_OPTIMIZATION_MAX_GRID_CHARGE_PRICE,
+        CONF_OPTIMIZATION_GRID_CHARGE_SOC_CAP, CONF_OPTIMIZATION_GRID_CHARGE_BLACKOUT_WINDOWS,
+        CONF_OPTIMIZATION_MAX_GRID_EXPORT_W, CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
+        CONF_OPTIMIZATION_MIN_EXPORT_PRICE,
+    },
+    "dispatch_behaviour": {
+        CONF_OPTIMIZATION_SPREAD_EXPORT_ENABLED, CONF_OPTIMIZATION_SPREAD_IMPORT_ENABLED,
+        CONF_OPTIMIZATION_DISABLE_IDLE, CONF_MONITORING_MODE, CONF_NEOVOLT_SURPLUS_BALANCER_MODE,
+    },
+    "ai_explanations": {
+        CONF_OPTIMIZATION_AI_SUMMARY_PROVIDER, CONF_OPTIMIZATION_AI_SUMMARY_API_KEY,
+        CONF_OPTIMIZATION_AI_SUMMARY_CLEAR_API_KEY, CONF_OPTIMIZATION_AI_SUMMARY_LOCAL_ENDPOINT,
+        CONF_OPTIMIZATION_AI_SUMMARY_LOCAL_MODEL, CONF_OPTIMIZATION_AI_SUMMARY_LOCAL_TIMEOUT,
+        CONF_OPTIMIZATION_AI_SUMMARY_OPENROUTER_MODEL, CONF_OPTIMIZATION_AI_SUMMARY_OPENAI_MODEL,
+        CONF_OPTIMIZATION_AI_SUMMARY_AUTO_REFRESH, CONF_OPTIMIZATION_AI_SUMMARY_AUTO_REFRESH_INTERVAL,
+    },
+}
+
+
 def _battery_goal_selector() -> SelectSelector:
     return SelectSelector(SelectSelectorConfig(
         options=BATTERY_GOAL_OPTIONS,
@@ -3835,6 +3874,7 @@ class PowerSyncConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         default_discharge_kw = default_discharge_w / 1000
 
         if user_input is not None:
+            user_input = _flatten_owned_sections(user_input, _OPTIMIZATION_SECTION_FIELDS)
             optimization_provider = user_input.get(
                 CONF_OPTIMIZATION_PROVIDER,
                 OPT_PROVIDER_POWERSYNC,
@@ -4282,7 +4322,9 @@ class PowerSyncConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         return self.async_show_form(
             step_id="ml_options",
-            data_schema=vol.Schema(schema_fields),
+            data_schema=vol.Schema(_group_owned_sections(
+                schema_fields, _OPTIMIZATION_SECTION_FIELDS, {"core_goals"},
+            )),
             description_placeholders={},
         )
 
@@ -13534,65 +13576,7 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
         if self._get_option(CONF_ELECTRICITY_PROVIDER, "amber") == "amber":
             schema_fields[vol.Optional(CONF_AMBER_FORECAST_CONFIDENCE_ENABLED, default=current_amber_forecast_confidence)] = BooleanSelector()
 
-        section_fields = {
-            "core_goals": {
-                CONF_OPTIMIZATION_PROVIDER,
-                CONF_OPTIMIZATION_ENABLED,
-                CONF_BATTERY_GOAL,
-                CONF_DAILY_SUPPLY_CHARGE,
-                CONF_CHARGE_BY_TIME_ENABLED,
-                CONF_CHARGE_BY_TIME_TARGET_TIME,
-                CONF_CHARGE_BY_TIME_TARGET_SOC,
-            },
-            "reserve_controls": {
-                CONF_OPTIMIZATION_BACKUP_RESERVE,
-                CONF_OPTIMIZATION_AUTO_APPLY_RESERVE,
-                CONF_HARDWARE_BACKUP_RESERVE,
-            },
-            "battery_forecast_inputs": {
-                CONF_OPTIMIZATION_USE_HISTORICAL_EV_DATA,
-                CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,
-                CONF_OPTIMIZATION_BATTERY_CAPACITY_WH,
-                CONF_OPTIMIZATION_MAX_CHARGE_W,
-                CONF_OPTIMIZATION_MAX_DISCHARGE_W,
-                CONF_OPTIMIZATION_BATTERY_EFFICIENCY_LEARNING,
-                CONF_OPTIMIZATION_LOAD_ENTITY,
-                CONF_OPTIMIZATION_EV_INTEGRATION,
-                CONF_OPTIMIZATION_PLANNED_EV_LOAD_ENTITY,
-                CONF_OPTIMIZATION_BACKUP_ENERGY_WH,
-                CONF_OPTIMIZATION_BACKUP_ENERGY_MAX_POWER_W,
-                CONF_OPTIMIZATION_BACKUP_ENERGY_START,
-                CONF_OPTIMIZATION_BACKUP_ENERGY_END,
-            },
-            "grid_site_constraints": {
-                CONF_OPTIMIZATION_ALLOW_GRID_CHARGE,
-                CONF_OPTIMIZATION_MAX_GRID_CHARGE_PRICE,
-                CONF_OPTIMIZATION_GRID_CHARGE_SOC_CAP,
-                CONF_OPTIMIZATION_GRID_CHARGE_BLACKOUT_WINDOWS,
-                CONF_OPTIMIZATION_MAX_GRID_EXPORT_W,
-                CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
-                CONF_OPTIMIZATION_MIN_EXPORT_PRICE,
-            },
-            "dispatch_behaviour": {
-                CONF_OPTIMIZATION_SPREAD_EXPORT_ENABLED,
-                CONF_OPTIMIZATION_SPREAD_IMPORT_ENABLED,
-                CONF_OPTIMIZATION_DISABLE_IDLE,
-                CONF_MONITORING_MODE,
-                CONF_NEOVOLT_SURPLUS_BALANCER_MODE,
-            },
-            "ai_explanations": {
-                CONF_OPTIMIZATION_AI_SUMMARY_PROVIDER,
-                CONF_OPTIMIZATION_AI_SUMMARY_API_KEY,
-                CONF_OPTIMIZATION_AI_SUMMARY_CLEAR_API_KEY,
-                CONF_OPTIMIZATION_AI_SUMMARY_LOCAL_ENDPOINT,
-                CONF_OPTIMIZATION_AI_SUMMARY_LOCAL_MODEL,
-                CONF_OPTIMIZATION_AI_SUMMARY_LOCAL_TIMEOUT,
-                CONF_OPTIMIZATION_AI_SUMMARY_OPENROUTER_MODEL,
-                CONF_OPTIMIZATION_AI_SUMMARY_OPENAI_MODEL,
-                CONF_OPTIMIZATION_AI_SUMMARY_AUTO_REFRESH,
-                CONF_OPTIMIZATION_AI_SUMMARY_AUTO_REFRESH_INTERVAL,
-            },
-        }
+        section_fields = _OPTIMIZATION_SECTION_FIELDS
         grouped_schema: dict[Any, Any] = {}
         visible_fields: set[str] = set()
         for section_name, allowed_fields in section_fields.items():
