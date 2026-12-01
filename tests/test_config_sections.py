@@ -32,10 +32,15 @@ def flow_namespace(monkeypatch):
     constants = importlib.import_module(f"{package.__name__}.const")
     mapping = importlib.import_module(f"{package.__name__}.tesla_ble_mapping")
     tree = ast.parse(FLOW.read_text())
-    steps = {"async_step_ev_charging": "PowerSyncOptionsFlow", "async_step_ml_options": "PowerSyncConfigFlow"}
+    steps = {
+        "async_step_ev_charging": "PowerSyncOptionsFlow",
+        "async_step_amber_options": "PowerSyncOptionsFlow",
+        "async_step_ml_options": "PowerSyncConfigFlow",
+    }
     helper_names = {
         "_group_owned_sections", "_flatten_owned_sections", "_normalize_optional_entity",
         "_battery_goal_selector", "_default_optimizer_specs_for", "_optimization_provider_options_for_battery",
+        "_preferred_amber_site_id", "_validated_amber_site_id", "_pending_amber_site_required",
     }
     namespace = {
         **{key: value for key, value in vars(constants).items() if key.isupper()},
@@ -43,7 +48,7 @@ def flow_namespace(monkeypatch):
         "__package__": package.__name__, "vol": vol,
         "section": lambda schema, flags: SchemaNode(schema=schema, collapsed=flags["collapsed"]),
         "NumberSelectorMode": SimpleNamespace(BOX="box", SLIDER="slider"), "SelectSelectorMode": SimpleNamespace(DROPDOWN="dropdown", LIST="list"),
-        "TextSelectorType": SimpleNamespace(TEXT="text"),
+        "TextSelectorType": SimpleNamespace(TEXT="text", PASSWORD="password"),
         "normalize_grid_charge_blackout_windows": constants.normalize_grid_charge_blackout_windows,
         "battery_goal_flags": importlib.import_module(f"{package.__name__}.battery_goal").battery_goal_flags,
     }
@@ -57,7 +62,8 @@ def flow_namespace(monkeypatch):
              and (node.name in helper_names or node.name.startswith("_form_"))]
     nodes += [node for node in tree.body if isinstance(node, ast.Assign)
               and any(isinstance(target, ast.Name) and (target.id.startswith("CONF_SHARED_PROFILE_")
-                      or target.id == "_OPTIMIZATION_SECTION_FIELDS") for target in node.targets)]
+                      or target.id in {"_OPTIMIZATION_SECTION_FIELDS", "_AMBER_OPTION_SECTION_FIELDS"})
+                      for target in node.targets)]
     nodes += [node for cls in tree.body if isinstance(cls, ast.ClassDef)
               for node in cls.body if isinstance(node, ast.AsyncFunctionDef) and steps.get(node.name) == cls.name]
     module = ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), *nodes], type_ignores=[])
@@ -157,3 +163,47 @@ def test_grouped_optimizer_setup_renders_and_saves_the_same_settings(flow_namesp
     assert stored["optimization_max_grid_export_w"] == 0
     assert stored["cost_neutral_enabled"] is True
     assert stored["optimization_spread_export_enabled"] is (battery == "sigenergy")
+
+
+@pytest.mark.parametrize("enabled", ["export_boost", "chip_mode"])
+def test_amber_options_groups_keep_site_and_tariff_settings_separate(flow_namespace, enabled):
+    class Flow:
+        configure = flow_namespace["async_step_amber_options"]
+        _from_menu = True
+        _opt_amber_sites = [{"id": "site", "status": "active"}]
+        _pending_amber_site_id: str | None = None
+        config_entry = SimpleNamespace(data={"battery_system": "sigenergy", "amber_api_token": "stub"})
+
+        def _get_option(self, key, default):
+            return True if key == f"{enabled}_enabled" else default
+
+        def _selector_unit(self):
+            return "c/kWh"
+
+        def async_show_form(self, **kwargs):
+            return kwargs
+
+        def _save_and_finish(self, data):
+            return data
+
+    flow = Flow()
+    form = asyncio.run(flow.configure())
+    schema = {marker.schema: value for marker, value in form["data_schema"].schema.items()}
+    assert {"amber_site_id", "update_amber_token", "auto_sync_enabled"} <= schema.keys()
+    assert "force_tariff_mode_toggle" not in schema
+    groups = {name: group for name, group in schema.items() if hasattr(group, "collapsed")}
+    assert set(groups) == {"export_boost", "chip_mode"}
+    assert [name for name, group in groups.items() if not group.collapsed] == [enabled]
+    for path in (COMPONENT / "strings.json", COMPONENT / "translations" / "en.json"):
+        sections = json.loads(path.read_text())["options"]["step"]["amber_options"]["sections"]
+        for name, group in groups.items():
+            keys = [marker.schema for marker in group.schema.schema]
+            assert keys[0] == f"{name}_enabled"
+            assert set(keys) == sections[name]["data"].keys() == sections[name]["data_description"].keys()
+
+    current = {"amber_site_id": "site", "auto_sync_enabled": False}
+    option = {f"{enabled}_enabled": True}
+    assert asyncio.run(flow.configure({**current, enabled: {**option, "amber_site_id": "ignored"}})) == (
+        asyncio.run(flow.configure({**current, **option}))
+    )
+    assert flow._pending_amber_site_id == "site"

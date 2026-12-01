@@ -1612,10 +1612,11 @@ def test_amber_provider_switch_is_atomic_and_preserves_valid_site_selection():
 def test_amber_token_rotation_persists_selected_site_in_same_submission():
     helper = _top_level_function("_preferred_amber_site_id")
     validator = _top_level_function("_validated_amber_site_id")
+    flatten = _top_level_function("_flatten_owned_sections")
     save_method = _options_flow_method("_save_and_finish")
     method = _options_flow_method("async_step_amber_options")
     module = ast.Module(
-        body=[helper, validator, save_method, method],
+        body=[helper, validator, flatten, save_method, method],
         type_ignores=[],
     )
     ast.fix_missing_locations(module)
@@ -1639,6 +1640,7 @@ def test_amber_token_rotation_persists_selected_site_in_same_submission():
         "CONF_AMBER_SITE_ID": "amber_site_id",
         "CONF_ELECTRICITY_PROVIDER": "electricity_provider",
         "validate_amber_token": validate_amber_token,
+        "_AMBER_OPTION_SECTION_FIELDS": {"export_boost": {"export_boost_enabled"}},
         "_LOGGER": SimpleNamespace(info=lambda *args: None),
     }
     exec(compile(module, str(CONFIG_FLOW_PATH), "exec"), namespace)
@@ -1677,6 +1679,7 @@ def test_amber_token_rotation_persists_selected_site_in_same_submission():
                 "update_amber_token": " replacement-token ",
                 "amber_site_id": "active-site",
                 "auto_sync_enabled": True,
+                "export_boost": {"export_boost_enabled": True, "amber_site_id": "closed-site"},
             },
         )
     )
@@ -1685,6 +1688,7 @@ def test_amber_token_rotation_persists_selected_site_in_same_submission():
     assert entry.data["amber_site_id"] == "active-site"
     assert result["data"]["electricity_provider"] == "amber"
     assert result["data"]["auto_sync_enabled"] is True
+    assert result["data"]["export_boost_enabled"] is True
     assert result["data"]["unchanged"] is True
     assert "update_amber_token" not in result["data"]
 

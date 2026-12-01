@@ -827,6 +827,18 @@ _OPTIMIZATION_SECTION_FIELDS = {
 }
 
 
+_AMBER_OPTION_SECTION_FIELDS = {
+    "export_boost": {
+        CONF_EXPORT_BOOST_ENABLED, CONF_EXPORT_PRICE_OFFSET, CONF_EXPORT_MIN_PRICE,
+        CONF_EXPORT_BOOST_START, CONF_EXPORT_BOOST_END, CONF_EXPORT_BOOST_THRESHOLD,
+    },
+    "chip_mode": {
+        CONF_CHIP_MODE_ENABLED, CONF_CHIP_MODE_START, CONF_CHIP_MODE_END,
+        CONF_CHIP_MODE_THRESHOLD,
+    },
+}
+
+
 def _battery_goal_selector() -> SelectSelector:
     return SelectSelector(SelectSelectorConfig(
         options=BATTERY_GOAL_OPTIONS,
@@ -14966,6 +14978,7 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
         errors: dict[str, str] = {}
 
         if user_input is not None:
+            user_input = _flatten_owned_sections(user_input, _AMBER_OPTION_SECTION_FIELDS)
             new_amber_token = (user_input.get("update_amber_token") or "").strip()
             # Validate a replacement token before saving any provider options.
             if new_amber_token:
@@ -15207,9 +15220,18 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
             }
         )
 
+        expanded = {
+            name for name, toggle in (
+                ("export_boost", CONF_EXPORT_BOOST_ENABLED),
+                ("chip_mode", CONF_CHIP_MODE_ENABLED),
+            )
+            if self._get_option(toggle, False)
+        }
         return self.async_show_form(
             step_id="amber_options",
-            data_schema=vol.Schema(schema_dict),
+            data_schema=vol.Schema(_group_owned_sections(
+                schema_dict, _AMBER_OPTION_SECTION_FIELDS, expanded,
+            )),
             errors=errors,
         )
 
