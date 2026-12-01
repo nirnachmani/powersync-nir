@@ -16205,6 +16205,7 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                 CONF_GENERIC_CHARGER_PRIORITISE_PRICE_LEVEL_EV, CONF_GENERIC_CHARGER_POWER_ENTITY,
                 CONF_GENERIC_CHARGER_SOC_ENTITY, CONF_GENERIC_CHARGER_SOC_ENTITY_2,
                 CONF_GENERIC_CHARGER_BATTERY_CAPACITY_KWH,
+                "generic_charger_evac_boost_cutoff_soc",
             },
             "sigenergy_charger": {
                 CONF_SIGENERGY_CHARGER_ENABLED, CONF_SIGENERGY_CHARGER_TYPE,
@@ -16415,6 +16416,12 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                 CONF_GENERIC_CHARGER_PRIORITISE_PRICE_LEVEL_EV,
                 default=self._get_option(CONF_GENERIC_CHARGER_PRIORITISE_PRICE_LEVEL_EV, False),
             ): BooleanSelector(),
+            vol.Optional(
+                "generic_charger_evac_boost_cutoff_soc",
+                default=self._get_option("generic_charger_evac_boost_cutoff_soc", -1),
+            ): NumberSelector(NumberSelectorConfig(
+                min=-1, max=99.9, step=0.1, mode=NumberSelectorMode.BOX, unit_of_measurement="%",
+            )),
             vol.Optional(
                 CONF_GENERIC_CHARGER_POWER_ENTITY,
                 description=(
@@ -16865,13 +16872,14 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
         ):
             final_data[key] = str(ev_input.get(key, "") or "").strip()
 
+        # Keep independent, explicit hardware opt-ins for each transport.
+        for key in ("sigenergy_evac_battery_boost_cutoff_soc", "generic_charger_evac_boost_cutoff_soc"):
+            if key in ev_input:
+                cutoff = ev_input[key]
+                if type(cutoff) not in (int, float) or not (cutoff == -1 or 0 <= cutoff < 100):
+                    raise ValueError("EVAC Battery Boost cutoff must be -1 (off) or a percentage below 100")
+                final_data[key] = float(cutoff)
         # Add Sigenergy EV charger settings
-        key = "sigenergy_evac_battery_boost_cutoff_soc"
-        if key in ev_input:
-            cutoff = ev_input[key]
-            if type(cutoff) not in (int, float) or not (cutoff == -1 or 0 <= cutoff < 100):
-                raise ValueError("EVAC Battery Boost cutoff must be -1 (off) or a percentage below 100")
-            final_data[key] = float(cutoff)
         final_data[CONF_SIGENERGY_CHARGER_ENABLED] = ev_input.get(
             CONF_SIGENERGY_CHARGER_ENABLED, False
         )

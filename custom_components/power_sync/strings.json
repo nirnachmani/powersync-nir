@@ -2909,7 +2909,8 @@
               "generic_charger_power_entity": "EV charging power sensor",
               "generic_charger_soc_entity": "EV battery SoC sensor",
               "generic_charger_soc_entity_2": "Fallback EV battery SoC sensor",
-              "generic_charger_battery_capacity_kwh": "Usable EV battery capacity"
+              "generic_charger_battery_capacity_kwh": "Usable EV battery capacity",
+              "generic_charger_evac_boost_cutoff_soc": "EVAC Battery Boost cutoff for Generic control (Smart Schedule)"
             },
             "data_description": {
               "generic_charger_switch_entity": "Switch or input boolean helper that starts and stops charging.",
@@ -2919,7 +2920,8 @@
               "generic_charger_power_entity": "Optional measured EV charging power in W or kW.",
               "generic_charger_soc_entity": "Optional EV battery state of charge in percent.",
               "generic_charger_soc_entity_2": "Used only if the primary SoC reading is unavailable or invalid.",
-              "generic_charger_battery_capacity_kwh": "Usable capacity for the anonymous EV. Leave blank to use the 60 kWh estimate. Logical EVs have independent capacity settings."
+              "generic_charger_battery_capacity_kwh": "Usable capacity for the anonymous EV. Leave blank to use the 60 kWh estimate. Logical EVs have independent capacity settings.",
+              "generic_charger_evac_boost_cutoff_soc": "-1 turns this off. Only for a shared Sigenergy EVAC controlled through Generic switch, current and measured power entities, with native Sigenergy site metering. Enable Fast Charging and Battery Boost in mySigen and mirror its home battery cutoff here. PowerSync attempts minimum current and stops if post-start power does not match the plan. A brief grid import is possible."
             }
           },
           "sigenergy_charger": {

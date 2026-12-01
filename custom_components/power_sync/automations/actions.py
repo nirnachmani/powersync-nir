@@ -34,6 +34,7 @@ import time
 from collections.abc import Awaitable, Mapping
 from contextvars import ContextVar
 from typing import List, Dict, Any, Optional, Callable
+from inspect import isawaitable
 
 _shared_stop_dispatch = ContextVar("shared_stop_dispatch", default=None)
 _GENERIC_VALIDATION_REJECTED = object()
@@ -9902,6 +9903,8 @@ async def _set_vehicle_amps_unchecked(
         amps_entity = params.get("charger_amps_entity")
         applied_amps = amps
         manual_failure = params.get("_manual_command_failure")
+        boost_pilot = params.get("_generic_evac_boost_pilot") if amps > 0 else None
+        boost_stop_identity = None
         confirmation_started_at = (
             datetime.now(dt_timezone.utc)
             if amps > 0 and params.get("require_physical_start_confirmation")
@@ -9920,18 +9923,29 @@ async def _set_vehicle_amps_unchecked(
             return False
 
         async def compensate_guarded_start():
-            if (("_opportunity_generation" not in params and "_price_preserve_ready" not in params)
+            if (("_opportunity_generation" not in params and "_price_preserve_ready" not in params
+                    and not boost_pilot)
                     or _dynamic_start_lock_task.get() is not asyncio.current_task()
-                    or shared_lease is None
-                    or not _generic_shared_start_still_authorized(hass, config_entry, vehicle_id, params)):
+                    or shared_lease is None):
+                return False
+            if boost_pilot:
+                from .shared_loadpoint import shared_physical_charger_fields
+
+                if (boost_stop_identity is None
+                        or shared_physical_charger_fields(config_entry).get("charger_switch_entity") != switch_entity):
+                    return False
+            elif not _generic_shared_start_still_authorized(hass, config_entry, vehicle_id, params):
                 return False
             cleanup_params = dict(params)
             cleanup_params.pop("require_physical_start_confirmation", None)
             cleanup_params["_expected_shared_stop_lease"] = shared_lease
-            cleanup_params["_expected_shared_stop_identity"] = {
+            cleanup_params["_expected_shared_stop_identity"] = boost_stop_identity if boost_pilot else {
                 key: shared_lease.get(key) for key in (
                     "owner", "owner_mode", "session_id", "active_profile_id",
                     "started_at", "resolver_stop_lease_token")}
+            if boost_pilot and boost_stop_identity is not None:
+                cleanup_params["_shared_handoff_stop_authorization"] = _SHARED_HANDOFF_STOP_AUTHORIZATION
+                cleanup_params["_shared_handoff_outgoing_profile_id"] = boost_stop_identity["active_profile_id"]
             await _action_stop_ev_charging_locked_impl(hass, config_entry, cleanup_params)
             return True
 
@@ -9989,7 +10003,7 @@ async def _set_vehicle_amps_unchecked(
                         amps_entity,
                         amps,
                     )
-                    if normalized_amps is None or (normalized_amps > amps and (
+                    if normalized_amps is None or (boost_pilot and normalized_amps != amps) or (normalized_amps > amps and (
                             "_unmodeled_solar_write_ready" in params or (config_entry is not None
                             and params.get('shared_loadpoint_binding') and _shared_economic_request_for(
                                 hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {}), config_entry, params)))):
@@ -10051,10 +10065,20 @@ async def _set_vehicle_amps_unchecked(
                             )
 
                         switch_kwargs["before_turn_on"] = admit_switch_start
-                    if priority_switch or diagnostic_link:
+                    if priority_switch or diagnostic_link or boost_pilot:
                         def on_start_dispatch():
-                            nonlocal confirmation_started_at, start_dispatched
+                            nonlocal confirmation_started_at, start_dispatched, boost_stop_identity
                             if priority_switch and confirmation_started_at is not None:
+                                confirmation_started_at = datetime.now(dt_timezone.utc)
+                            if boost_pilot:
+                                observation = _generic_evac_boost_observation(hass, config_entry, params)
+                                if observation is None or shared_lease is None:
+                                    raise RuntimeError("Battery Boost lost metering or lease before Start")
+                                site, _ = observation
+                                boost_pilot["baseline_grid_kw"] = site["grid_power"] / 1000
+                                boost_stop_identity = {key: shared_lease.get(key) for key in (
+                                    "owner", "owner_mode", "session_id", "active_profile_id",
+                                    "started_at", "resolver_stop_lease_token")}
                                 confirmation_started_at = datetime.now(dt_timezone.utc)
                             start_dispatched = True
                             if diagnostic_link:
@@ -10069,21 +10093,37 @@ async def _set_vehicle_amps_unchecked(
                                         and ("_opportunity_generation" not in params or
                                              _shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, params)))
                         switch_kwargs["authorize_write"] = authorize_write
-                    started = await _start_generic_charger_switch(hass, switch_entity, manual_failure, **switch_kwargs)
+                    try:
+                        async with asyncio.timeout(_GENERIC_EVAC_BOOST_VERIFY_SECONDS if boost_pilot else None):
+                            started = await _start_generic_charger_switch(hass, switch_entity, manual_failure, **switch_kwargs)
+                    except TimeoutError:
+                        # A service timeout does not prove the switch stayed off.
+                        started = False
+                    except asyncio.CancelledError:
+                        if boost_pilot and start_dispatched:
+                            await compensate_guarded_start()
+                        raise
                     if not started:
                         if start_dispatched and diagnostic_link:
                             _record_shared_start_evidence(hass, config_entry, params, 'generic', 'shared_start_observation')
-                        if not priority_switch or start_dispatched:
+                        if start_dispatched or (not priority_switch and not boost_pilot):
                             await compensate_guarded_start()
                         return False
+                if boost_pilot and not start_dispatched:
+                    return False
                 if confirmation_started_at is not None:
                     confirmed = False
                     try:
-                        confirmed, evidence = await _wait_for_generic_physical_start(
-                            hass,
-                            params,
-                            confirmation_started_at,
-                        )
+                        if boost_pilot:
+                            confirmed, evidence = await _confirm_generic_evac_boost(
+                                hass, config_entry, vehicle_id, params, boost_pilot, confirmation_started_at,
+                                lambda: get_ev_ownership(hass, config_entry, vehicle_id)[1] is shared_lease
+                                and _generic_shared_start_still_authorized(hass, config_entry, vehicle_id, params),
+                            )
+                        else:
+                            confirmed, evidence = await _wait_for_generic_physical_start(
+                                hass, params, confirmation_started_at,
+                            )
                         if confirmed and (
                             not _generic_shared_start_still_authorized(hass, config_entry, vehicle_id, params)
                             or ("_price_preserve_ready" in params and not shared_guard())
@@ -10103,7 +10143,9 @@ async def _set_vehicle_amps_unchecked(
                         # only while this start still owns the selected physical
                         # lease. A late acknowledgement cannot stop a handoff,
                         # external owner, or newer automated cycle.
-                        if not confirmed and _generic_shared_start_still_authorized(
+                        if not confirmed and boost_pilot:
+                            await compensate_guarded_start()
+                        elif not confirmed and _generic_shared_start_still_authorized(
                             hass, config_entry, vehicle_id, params
                         ):
                             cleanup_params = dict(params)
@@ -10974,6 +11016,109 @@ def _evac_battery_boost_cutoff(config_entry):
     return float(value) if type(value) in (int, float) and 0 <= value < 100 else None
 
 
+def _generic_evac_boost_cutoff(config_entry):
+    """An explicit mySigen mirror for the Generic-controlled EVAC only."""
+    key = "generic_charger_evac_boost_cutoff_soc"
+    value = config_entry.options.get(key, config_entry.data.get(key))
+    return float(value) if type(value) in (int, float) and 0 <= value < 100 else None
+
+
+_GENERIC_EVAC_BOOST_PAIR_SKEW = timedelta(seconds=5)
+_GENERIC_EVAC_BOOST_MAX_AGE = timedelta(seconds=15)
+_GENERIC_EVAC_BOOST_VERIFY_SECONDS = 12
+
+
+def _generic_evac_boost_observation(hass, config_entry, params, *, after=None):
+    """Pair native plant readings with the exact bound Generic power entity."""
+    from .live_status import coordinator_data_to_ev_live_status
+    from .shared_loadpoint import shared_physical_charger_fields
+
+    if params.get("charger_type") != "generic" or not params.get("shared_loadpoint_binding"):
+        return None
+    bound = shared_physical_charger_fields(config_entry)
+    for key in ("charger_power_entity", "charger_amps_entity", "charger_switch_entity"):
+        if not params.get(key) or params[key] != bound.get(key):
+            return None
+    coordinator = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {}).get("sigenergy_coordinator")
+    site = getattr(coordinator, "data", None)
+    if getattr(coordinator, "last_update_success", None) is not True or not isinstance(site, dict):
+        return None
+    power = hass.states.get(bound["charger_power_entity"])
+    unit = str((getattr(power, "attributes", None) or {}).get("unit_of_measurement") or "").lower()
+    kw, valid = _power_state_kw_reading(power)
+    ev_at = getattr(power, "last_reported", None)
+    site_at = site.get("evac_plant_observed_at")  # actual native plant poll, not coordinator publication
+    now = dt_util.utcnow()
+    if (unit not in {"w", "kw"} or not valid
+            or not isinstance(ev_at, datetime) or not isinstance(site_at, datetime)
+            or not all(t.tzinfo is not None
+                       and is_current_ev_power_observation(t, at=now, max_age=_GENERIC_EVAC_BOOST_MAX_AGE)
+                       for t in (ev_at, site_at))
+            or abs(ev_at - site_at) > _GENERIC_EVAC_BOOST_PAIR_SKEW
+            or (after is not None and not all(_datetime_is_after(t, after) for t in (ev_at, site_at)))):
+        return None
+    snapshot = coordinator_data_to_ev_live_status(site)
+    if not all(type(snapshot.get(k)) in (float, int) and math.isfinite(snapshot[k])
+               for k in ("grid_power", "solar_power", "battery_power", "battery_soc")):
+        return None
+    return snapshot, kw
+
+
+async def _confirm_generic_evac_boost(hass, config_entry, vehicle_id, params, pilot, started_at, owns_start):
+    """Keep minimum current until post-command metering proves the allocation."""
+    minimum_kw = pilot["minimum_kw"]
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(0., _GENERIC_EVAC_BOOST_VERIFY_SECONDS
+                                 - (datetime.now(dt_timezone.utc) - started_at).total_seconds())
+    native = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {}).get("sigenergy_coordinator")
+    refresh = getattr(native, "async_refresh", None)
+    refreshed = False
+    for attempt in range(_GENERIC_EVAC_BOOST_VERIFY_SECONDS + 1):
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            break
+        share = _smart_paid_grid_share(hass, config_entry, vehicle_id, dict(params), starting=True)
+        if (not owns_start() or _generic_evac_boost_cutoff(config_entry) != pilot["cutoff"]
+                or share != pilot["share"] or not _evac_smart_boost_tariff_allowed(hass, config_entry, params)):
+            return False, "Smart Schedule Battery Boost authority changed"
+        observation = _generic_evac_boost_observation(hass, config_entry, params, after=started_at)
+        if observation is not None:
+            site, ev_kw = observation
+            grid_kw = site["grid_power"] / 1000
+            tolerance_kw = 0.1
+            if (site["battery_soc"] <= pilot["floor"]
+                    or grid_kw > min(pilot["max_grid_kw"], max(0., pilot["baseline_grid_kw"]) + tolerance_kw)
+                    or ev_kw > minimum_kw + tolerance_kw):
+                return False, "Battery Boost exceeded the planned current, grid allowance or battery floor"
+            if ev_kw > _GENERIC_ACTIVE_POWER_EPSILON_KW:
+                house_kw = _non_ev_home_load_kw(site, ev_kw)
+                solar_kw = max(0., site["solar_power"] / 1000 - house_kw)
+                battery_kw = max(0., site["battery_power"] / 1000
+                                 - max(0., house_kw - site["solar_power"] / 1000))
+                if (battery_kw > 0 and battery_kw + tolerance_kw >= min(share[2], ev_kw)
+                        and min(solar_kw, share[1]) + min(battery_kw, share[2]) + tolerance_kw >= ev_kw):
+                    return True, "matched post-start charger and site power"
+        elif not refreshed and callable(refresh):
+            # Native site polling can be slower than the HA charger meter. Once
+            # the latter sees draw, request one bounded site refresh to pair it.
+            meter = hass.states.get(params["charger_power_entity"])
+            kw, valid = _power_state_kw_reading(meter)
+            if (valid and kw > _GENERIC_ACTIVE_POWER_EPSILON_KW
+                    and _datetime_is_after(getattr(meter, "last_reported", None), started_at)):
+                refreshed = True
+                try:
+                    async with asyncio.timeout(min(4., remaining)):
+                        pending_refresh = refresh()
+                        if isawaitable(pending_refresh):
+                            await pending_refresh
+                except Exception as err:
+                    _LOGGER.debug("Battery Boost site refresh did not complete: %s", type(err).__name__)
+                continue
+        if attempt < _GENERIC_EVAC_BOOST_VERIFY_SECONDS:
+            await asyncio.sleep(min(1., remaining))
+    return False, "no matched post-start Battery Boost power evidence"
+
+
 def _evac_smart_boost_tariff_allowed(hass, config_entry, params):
     from .ev_pricing import get_automation_import_price
 
@@ -10987,18 +11132,33 @@ def _evac_smart_boost_tariff_allowed(hass, config_entry, params):
 
 
 def _evac_smart_boost_start_ready(
-    hass, config_entry, vehicle_id, params, live_status, share, minimum_kw, *, replacing=False,
+    hass, config_entry, vehicle_id, params, live_status, share, minimum_kw, *, replacing=False, max_grid_kw=None,
 ):
     """Allow minimum-rate startup, without claiming the idle ESS is supplying the EV."""
-    cutoff = _evac_battery_boost_cutoff(config_entry)
-    native = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {}).get("sigenergy_coordinator")
-    if (cutoff is None or params.get("charger_type") != "sigenergy"
-            or params.get("sigenergy_charger_type") != "evac"
-            or not params.get("shared_loadpoint_binding")
+    generic = params.get("charger_type") == "generic"
+    observed_kw = 0.0
+    cutoff = (_generic_evac_boost_cutoff(config_entry) if generic else _evac_battery_boost_cutoff(config_entry))
+    if generic:
+        observation = _generic_evac_boost_observation(hass, config_entry, params)
+        if observation is None:
+            return False
+        live_status, observed_kw = observation
+        switch = hass.states.get(params["charger_switch_entity"])
+        if not replacing and (getattr(switch, "state", None) != "off" or observed_kw > _GENERIC_ACTIVE_POWER_EPSILON_KW):
+            return False
+        # The battery might not respond immediately, even with valid mySigen
+        # settings. Budget the full pilot against the freshly paired grid poll.
+        if max_grid_kw is not None and live_status["grid_power"] / 1000 + minimum_kw > max_grid_kw:
+            return False
+    else:
+        native = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {}).get("sigenergy_coordinator")
+        if (params.get("charger_type") != "sigenergy" or params.get("sigenergy_charger_type") != "evac"
+                or not callable(getattr(native, "_async_read_boost_evac_state", None))):
+            return False
+    if (cutoff is None or not params.get("shared_loadpoint_binding")
             or params.get("preserve_home_battery") is not False
             or params.get("no_grid_import") or share[0] > 1e-6
             or share[2] + 1e-6 < minimum_kw
-            or not callable(getattr(native, "_async_read_boost_evac_state", None))
             or not is_current_ev_power_observation(
                 (live_status or {}).get("evac_plant_observed_at"), at=dt_util.utcnow(),
                 max_age=_EVAC_BOOST_SAMPLE_MAX_AGE,
@@ -11016,7 +11176,7 @@ def _evac_smart_boost_start_ready(
         soc = float(live_status["battery_soc"])
         floor = max(cutoff, float(params.get("min_battery_soc", 0)),
                     float(params.get("pause_below_soc", 0)), float(cfg.backup_reserve) * 100)
-        ev_kw = (_evac_meter_kw_at_site_sample(live_status) or 0.0) if replacing else 0.0
+        ev_kw = ((observed_kw if generic else _evac_meter_kw_at_site_sample(live_status)) or 0.0) if replacing else 0.0
         non_ev_kw = _non_ev_home_load_kw(live_status, ev_kw)
         home_battery_kw = max(0.0, non_ev_kw - float(live_status["solar_power"]) / 1000)
         discharge_kw = float(cfg.max_discharge_w) / 1000
@@ -11040,9 +11200,16 @@ async def _evac_battery_only_handover_ready(hass, config_entry, vehicle_id, para
     maximum, _ = _resolve_dynamic_max_charge_amps(hass, config_entry, params)
     voltage = params.get("voltage", 240)
     phases = _get_phases_from_config(hass, config_entry, params)
+    if params.get("charger_type") == "generic":
+        current_entity = params.get("charger_amps_entity")
+        if not current_entity or _normalize_generic_charger_amps(hass, current_entity, minimum) != minimum:
+            return False
+        cutoff = _generic_evac_boost_cutoff(config_entry)
+    else:
+        cutoff = _evac_battery_boost_cutoff(config_entry)
     if (not params.get("supports_rate_control", True) or minimum > maximum
             or (_coerce_positive_int(params.get("start_amps"), maximum) or maximum) < minimum
-            or _evac_battery_boost_cutoff(config_entry) is None):
+            or cutoff is None):
         return False
     grid_limit_kw = await _resolve_max_grid_import_kw(hass, config_entry, params)
     live_status = await _get_initial_smart_schedule_live_status(hass, config_entry)
@@ -17138,10 +17305,12 @@ async def _action_start_ev_charging_dynamic_locked(
         _record_shared_opportunity_execution(hass, config_entry, params)
 
     # Both same-controller and cross-controller takeover paths below can
-    # dispatch Stop. Check the battery-only EVAC exception before either.
+    # dispatch Stop. Check that a proposed Battery Boost start is executable first.
     outgoing_evac = entry_vehicles.get(vehicle_id)
     if (shared_binding is not None and owner_mode == "smart_schedule"
-            and dynamic_mode == "battery_target" and params.get("sigenergy_charger_type") == "evac"
+            and dynamic_mode == "battery_target"
+            and (params.get("sigenergy_charger_type") == "evac"
+                 or (params.get("charger_type") == "generic" and _generic_evac_boost_cutoff(config_entry) is not None))
             and outgoing_evac and outgoing_evac.get("active")
             and outgoing_evac.get("active_profile_id") == params.get("active_logical_vehicle_id")
             and owner_family((outgoing_evac.get("params") or {}).get("owner_mode")) in {"price_level", "solar_surplus"}):
@@ -17630,8 +17799,9 @@ async def _action_start_ev_charging_dynamic_locked(
         paid_share = _smart_paid_grid_share(hass, config_entry, vehicle_id, params, starting=True)
     else:
         paid_share = None
-    boost_start = None
-    if (initial_site_headroom_start or paid_share is not None) and not defer_battery_target_start:
+    boost_start: dict[str, Any] | None = None
+    if (dynamic_mode == "battery_target" and (initial_site_headroom_start or paid_share is not None)
+            and not defer_battery_target_start):
         live_status = await _get_initial_smart_schedule_live_status(
             hass,
             config_entry,
@@ -17660,9 +17830,13 @@ async def _action_start_ev_charging_dynamic_locked(
             if paid_share is not None:
                 live_sources = _smart_grid_share_live_sources_kw(live_status, initial_reserve_kw, starting=True)
                 min_start_kw = min_charge_amps * voltage * resolved_phases / 1000
-                cutoff = _evac_battery_boost_cutoff(config_entry)
-                boost_candidate = (cutoff is not None and charger_type == "sigenergy"
-                                   and params.get("sigenergy_charger_type") == "evac")
+                generic_boost = charger_type == "generic"
+                cutoff_getter = _generic_evac_boost_cutoff if generic_boost else _evac_battery_boost_cutoff
+                cutoff = cutoff_getter(config_entry)
+                boost_candidate = cutoff is not None and (
+                    (generic_boost and bool(params.get("charger_amps_entity")))
+                    or (charger_type == "sigenergy" and params.get("sigenergy_charger_type") == "evac")
+                )
                 share_kw, _, _ = _smart_grid_share_rate_kw(
                     hass, config_entry, paid_share, live_sources, replan=not boost_candidate,
                 )
@@ -17674,15 +17848,27 @@ async def _action_start_ev_charging_dynamic_locked(
                 paid_share_limited_start = (share_amps or 0) < initial_amps
                 def boost_ready():
                     current_share = _smart_paid_grid_share(hass, config_entry, vehicle_id, params, starting=True)
-                    return (current_share is not None and _evac_battery_boost_cutoff(config_entry) == cutoff
+                    return (current_share is not None and (not generic_boost or current_share == paid_share)
+                            and cutoff_getter(config_entry) == cutoff
                             and _evac_smart_boost_start_ready(hass, config_entry, vehicle_id, params,
-                                                             live_status, current_share, min_start_kw))
+                                                             live_status, current_share, min_start_kw,
+                                                             max_grid_kw=max_grid_import_kw if generic_boost else None))
 
-                if boost_candidate and (share_amps or 0) < min_charge_amps <= min(initial_amps, start_amps) and boost_ready():
+                if cutoff is not None and boost_candidate and (share_amps or 0) < min_charge_amps <= min(initial_amps, start_amps) and boost_ready():
                     share_amps = min_charge_amps
-                    boost_start = {"cutoff": cutoff,
-                                   "baseline_grid_kw": _live_status_power_kw(live_status or {}, "grid_power")}
                     params["_evac_smart_boost_start_ready"] = boost_ready
+                    if generic_boost:
+                        optimizer, _, _, _ = _optimizer_ev_slot(hass, config_entry, vehicle_id, params)
+                        params["_generic_evac_boost_pilot"] = {
+                            "cutoff": cutoff, "minimum_kw": min_start_kw, "share": paid_share,
+                            "max_grid_kw": max_grid_import_kw,
+                            "floor": max(cutoff, float(params.get("min_battery_soc", 0)),
+                                         float(params.get("pause_below_soc", 0)),
+                                         float(optimizer._config.backup_reserve) * 100),
+                        }
+                    else:
+                        boost_start = {"cutoff": cutoff,
+                                       "baseline_grid_kw": _live_status_power_kw(live_status or {}, "grid_power")}
                 elif boost_candidate:
                     _smart_grid_share_rate_kw(hass, config_entry, paid_share, live_sources)
                 initial_amps = min(initial_amps, start_amps, share_amps or 0)

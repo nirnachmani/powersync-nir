@@ -541,6 +541,21 @@ def test_evac_battery_boost_cutoff_is_opt_in_and_round_trips():
             _save_ev_options(saved, {key: invalid})
 
 
+def test_generic_evac_boost_cutoff_is_an_independent_default_off_option():
+    key = 'generic_charger_evac_boost_cutoff_soc'
+    native = 'sigenergy_evac_battery_boost_cutoff_soc'
+    assert _save_ev_options({native: 55.0}, {key: 40.5})[key] == 40.5
+    assert _save_ev_options({native: 55.0, key: 40.5}, {key: -1})[key] == -1
+    assert _save_ev_options({native: 55.0, key: 40.5}, {})[native] == 55.0
+    assert _save_ev_options({native: 55.0, key: 40.5}, {})[key] == 40.5
+    for bad in (-0.5, 100, float('nan'), True, '40'):
+        with pytest.raises(ValueError, match='Battery Boost cutoff'):
+            _save_ev_options({}, {key: bad})
+    for path in (STRINGS_PATH, TRANSLATIONS_PATH):
+        generic = json.loads(path.read_text())['options']['step']['ev_charging']['sections']['generic_charger']
+        assert key in generic['data'] and '-1' in generic['data_description'][key]
+
+
 def test_ev_charging_save_round_trips_shared_profile_soc_entities():
     saved = _save_ev_options(
         {

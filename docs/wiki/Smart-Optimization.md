@@ -503,6 +503,25 @@ percentile of daily use plus a 15-point reserve. Trips with missing evidence
 or charging away do not train the target. Battery and grid policy changes
 always require explicit confirmation.
 
+### Battery Boost for a Generic-controlled Sigenergy EVAC
+
+Under **PowerSync → Configure → EV charging → Generic charger**, leave
+**EVAC Battery Boost cutoff for Generic control (Smart Schedule)** at `-1` unless
+the shared charger really is a Sigenergy EVAC and mySigen Fast Charging and
+Battery Boost are enabled. If you opt in, mirror the mySigen home-battery cutoff.
+This setting is independent of the native EVAC option and does not change the
+charger's own settings. It requires an existing Generic switch, writable
+current entity and measured charger-power entity, and native Sigenergy site
+metering in PowerSync.
+
+For an eligible Smart Schedule allocation that budgets home battery power but no
+paid grid, PowerSync can try a minimum-current start. It verifies fresh charger
+draw, battery discharge and grid import before allowing normal rate control;
+if it cannot verify the start it requests a stop through the shared loadpoint's
+normal stop-confirmation path. A short startup import is possible, and readings
+do not measure what happens between polls. Ordinary starts and the native EVAC
+setting are unchanged.
+
 ## App and API fields
 
 Current settings use these keys:
