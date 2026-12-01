@@ -64,6 +64,7 @@ current repository only; it is not a deployment or upstream-update procedure.
 - Preserve the focused stop transaction, Generic/EVAC direct and external override, retries, restart, warning, Boost and history regression tests; do not overwrite fork-specific ownership or Android API behavior when porting upstream.
 - Upstream `e1ff76aa`: only an unshared Generic or EVAC provisional attribution lease can expire on its stored timer or yield to an explicit manual/Boost request. A shared pending stop still requires the original fresh physical observation, not elapsed time or user intent. Neither kind of lease expiry proves physical idle.
 - Upstream `002a0083`: when a configured Generic switch reports off and there is no configured plug sensor, the board offers manual Start without claiming the vehicle is connected. Duplicate telemetry must retain the configured idle row; a shared row still uses the selected profile. The existing authenticated command, ownership and pending-stop checks are unchanged.
+- Upstream `b942c9ea`: the Today card shows EV energy recorded by the entry's existing session manager since Home Assistant local midnight. Count a shared physical session once, exclude pending unconfirmed energy, and prorate closed segments across midnight. This is a local estimate from tracked sessions, not an additional physical meter or Android history change.
 
 ## Shared physical loadpoint selection and binding
 

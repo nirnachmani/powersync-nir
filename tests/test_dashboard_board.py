@@ -57,11 +57,12 @@ def _run(script: str) -> dict:
     return json.loads(result.stdout.strip().splitlines()[-1])
 
 
-def _strategy_script(board_missing: bool) -> str:
+def _strategy_script(board_missing: bool, has_daily_ev: bool = False) -> str:
     return (
         "const fs = require('fs'); const vm = require('vm');"
         + BROWSER_STUBS
         + f"context.__boardMissing = {'true' if board_missing else 'false'};"
+        + f"const hasDailyEv = {str(has_daily_ev).lower()};"
         + r"""
   vm.createContext(context);
   vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), context);
@@ -90,6 +91,7 @@ def _strategy_script(board_missing: bool) -> str:
     'switch.power_sync_optimization_enabled': s('on'),
     'switch.power_sync_auto_update': s('off'),
   };
+  if (hasDailyEv) states['sensor.power_sync_ev_energy_today'] = s(3.2, {unit_of_measurement: 'kWh'});
   const hass = {
     states,
     callWS: async ({ type }) => {
@@ -117,6 +119,7 @@ def _strategy_script(board_missing: bool) -> str:
       optCard: cards.find(c => c.key === 'optset')?.native,
       evCard: cards.find(c => c.key === 'ev')?.card || null,
       controls: cards.find(c => c.key === 'controls')?.config.entities || null,
+      today: cards.find(c => c.key === 'today')?.config.entities || null,
       tariffMeta: cards.find(c => c.key === 'tariff')?.meta || null,
     }));
   }).catch(err => { console.error(err); process.exit(1); });
@@ -208,9 +211,9 @@ def test_board_mount_keeps_private_selected_ev_command_fence():
     ]
 
 
-def _run_strategy(board_missing: bool) -> dict:
+def _run_strategy(board_missing: bool, has_daily_ev: bool = False) -> dict:
     result = subprocess.run(
-        ["node", "-e", _strategy_script(board_missing), str(STRATEGY_PATH)],
+        ["node", "-e", _strategy_script(board_missing, has_daily_ev), str(STRATEGY_PATH)],
         check=True, capture_output=True, text=True,
     )
     return json.loads(result.stdout.strip().splitlines()[-1])
@@ -1988,6 +1991,28 @@ def test_right_now_weather_chip_summarizes_today_and_degrades():
     assert "Available hourly forecast" in out["hourly"]
     for name in ("failed", "empty", "optOut", "yesterday"):
         assert "wx-chip" not in out[name], name
+
+
+def test_today_board_shows_measured_ev_energy_but_not_an_unavailable_total():
+    out = _run_board(r"""
+  const render = value => {
+    const card = new T.PsTodayCard();
+    card.config = { entities: { load: 'sensor.load', evCharge: 'sensor.ev' } };
+    const state = x => ({state: String(x), attributes: {unit_of_measurement: 'kWh'}});
+    const states = {'sensor.load': state(24.1)};
+    if (value !== undefined) states['sensor.ev'] = state(value);
+    card.hass = { states, config: {currency: 'AUD'}, locale: {}, callApi: async () => null };
+    card._render();
+    return card.innerHTML;
+  };
+  console.log(JSON.stringify({ev: render(7.75), zero: render(0), none: render(), unavailable: render('unavailable')}));
+""")
+    assert "<dt>EV charged</dt><dd>7.8 kWh</dd>" in out["ev"]
+    assert out["ev"].index("Home used") < out["ev"].index("EV charged")
+    assert "<dt>EV charged</dt><dd>0.0 kWh</dd>" in out["zero"]
+    assert "EV charged" not in out["none"] and "EV charged" not in out["unavailable"]
+    assert _run_strategy(False, True)["today"]["evCharge"] == "sensor.power_sync_ev_energy_today"
+    assert _run_strategy(False)["today"]["evCharge"] is None
 
 
 def test_today_average_labels_net_home_energy_cost_not_battery_acquisition():

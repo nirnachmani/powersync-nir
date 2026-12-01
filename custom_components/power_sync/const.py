@@ -23,7 +23,7 @@ except (FileNotFoundError, json.JSONDecodeError):
     POWER_SYNC_VERSION = "0.0.0"
 
 # Dashboard JS version — bump this to cache-bust the strategy JS independently of the app version
-DASHBOARD_JS_VERSION = "69"
+DASHBOARD_JS_VERSION = "70"
 
 # User-Agent for API identification
 POWER_SYNC_USER_AGENT = f"PowerSync/{POWER_SYNC_VERSION} HomeAssistant"
@@ -2363,6 +2363,7 @@ SENSOR_TYPE_EV_CHARGING_STATUS = "ev_charging_status"
 SENSOR_TYPE_EV_NEXT_CHARGE_WINDOW = "ev_next_charge_window"
 SENSOR_TYPE_EV_POWER = "ev_power"
 SENSOR_TYPE_EV_BATTERY_LEVEL = "ev_battery_level"
+SENSOR_TYPE_EV_ENERGY_TODAY = "ev_energy_today"
 
 # Sigenergy-specific PV sensor types
 SENSOR_TYPE_PV_DC_POWER = "pv_dc_power"

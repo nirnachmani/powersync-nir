@@ -146,6 +146,7 @@ from .const import (
     SENSOR_TYPE_AMBER_USAGE_MONTH_SAVINGS,
     SENSOR_TYPE_EV_POWER,
     SENSOR_TYPE_EV_BATTERY_LEVEL,
+    SENSOR_TYPE_EV_ENERGY_TODAY,
     SENSOR_TYPE_PV_DC_POWER,
     SENSOR_TYPE_PV_AC_POWER,
     CONF_EV_CHARGING_ENABLED,
@@ -2264,6 +2265,8 @@ async def async_setup_entry(
                 )
             )
         _LOGGER.info("EV sensors added (power and battery level)")
+    if ev_enabled or generic_charger_enabled or sigenergy_charger_enabled:
+        entities.append(EVEnergyTodaySensor(entry))
 
     # Add demand charge sensors if enabled and coordinator exists
     if demand_charge_coordinator and demand_charge_coordinator.enabled:
@@ -7450,6 +7453,79 @@ class EVStatusSensor(SensorEntity):
     def available(self) -> bool:
         """Return True if sensor data is available."""
         return self._ev_data is not None
+
+
+class EVEnergyTodaySensor(SensorEntity):
+    """Energy measured by PowerSync charging sessions since local midnight."""
+
+    _attr_has_entity_name = True
+    _attr_name = "EV Charged Today"
+    _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
+    _attr_device_class = SensorDeviceClass.ENERGY
+    # Closing an overnight segment can revise today's estimate downwards.
+    _attr_state_class = SensorStateClass.TOTAL
+    _attr_suggested_display_precision = 2
+    _attr_should_poll = False
+
+    def __init__(self, entry: ConfigEntry) -> None:
+        self._entry = entry
+        self._attr_unique_id = f"{entry.entry_id}_{SENSOR_TYPE_EV_ENERGY_TODAY}"
+        self._attr_suggested_object_id = f"power_sync_{SENSOR_TYPE_EV_ENERGY_TODAY}"
+        self._summary: dict[str, Any] | None = None
+        self._unsub_timer = None
+
+    @property
+    def device_info(self):
+        return family_device_info(self._entry.entry_id, SENSOR_FAMILY_EV_CHARGING)
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self._unsub_timer = async_track_time_interval(
+            self.hass, self._async_refresh, timedelta(minutes=1),
+        )
+        await self._async_refresh()
+
+    async def async_will_remove_from_hass(self) -> None:
+        if self._unsub_timer is not None:
+            self._unsub_timer()
+            self._unsub_timer = None
+        await super().async_will_remove_from_hass()
+
+    async def _async_refresh(self, _now=None) -> None:
+        entries = self.hass.data.get(DOMAIN, {})
+        manager = entries.get(self._entry.entry_id, {}).get("session_manager")
+        summary = None
+        if manager is not None:
+            try:
+                summary = await manager.get_energy_today()
+            except Exception:
+                _LOGGER.debug("Could not summarize today's EV charging", exc_info=True)
+        if self._unsub_timer is None:
+            return
+        current = self.hass.data.get(DOMAIN, {}).get(self._entry.entry_id, {}).get("session_manager")
+        self._summary = summary if current is manager else None
+        self.async_write_ha_state()
+
+    @property
+    def available(self) -> bool:
+        return self._summary is not None
+
+    @property
+    def native_value(self) -> float | None:
+        return self._summary["energy_kwh"] if self._summary is not None else None
+
+    @property
+    def last_reset(self) -> datetime | None:
+        return datetime.fromisoformat(self._summary["since"]) if self._summary is not None else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        if self._summary is None:
+            return {}
+        return {
+            **{key: value for key, value in self._summary.items() if key != "energy_kwh"},
+            "source": "power_sync_charging_sessions",
+        }
 
 
 class BatteryModeSensor(SensorEntity):

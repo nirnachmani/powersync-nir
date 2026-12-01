@@ -1,14 +1,15 @@
 """Local-day EV energy from the existing shared session history."""
 from __future__ import annotations
 
+import ast
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
 
-from test_shared_loadpoint_binding import PROFILE_A_ID, PROFILE_B_ID, _load_session_manager
+from test_shared_loadpoint_binding import COMPONENT_ROOT, PROFILE_A_ID, PROFILE_B_ID, _load_session_manager
 
 
 @pytest.fixture
@@ -92,3 +93,59 @@ def test_unreadable_history_is_not_reported_as_zero(session_module, tmp_path):
     manager = session_module.ChargingSessionManager(SimpleNamespace(async_add_executor_job=job), path)
     assert asyncio.run(manager.get_energy_today()) is None
     assert path.read_text() == "unreadable history"
+
+
+def test_today_sensor_uses_current_entry_history_and_cancels_refresh():
+    tree = ast.parse((COMPONENT_ROOT / "sensor.py").read_text())
+    definition = next(node for node in tree.body
+                      if isinstance(node, ast.ClassDef) and node.name == "EVEnergyTodaySensor")
+    polls, writes = [], []
+
+    class Sensor:
+        native_value: float | None
+
+        async def async_added_to_hass(self):
+            pass
+
+        async def async_will_remove_from_hass(self):
+            pass
+
+        def async_write_ha_state(self):
+            writes.append(self.native_value)
+
+    def track(_hass, callback, interval):
+        assert interval == timedelta(minutes=1)
+        polls.append(callback)
+        return lambda: polls.remove(callback)
+
+    ns = {
+        "SensorEntity": Sensor, "ConfigEntry": object, "DOMAIN": "power_sync",
+        "SENSOR_TYPE_EV_ENERGY_TODAY": "ev_energy_today",
+        "UnitOfEnergy": SimpleNamespace(KILO_WATT_HOUR="kWh"),
+        "SensorDeviceClass": SimpleNamespace(ENERGY="energy"),
+        "SensorStateClass": SimpleNamespace(TOTAL="total"),
+        "async_track_time_interval": track, "datetime": datetime, "timedelta": timedelta,
+    }
+    exec(compile(ast.Module(body=[definition], type_ignores=[]), "sensor.py", "exec"), ns)
+    sensor = ns["EVEnergyTodaySensor"](SimpleNamespace(entry_id="site"))
+
+    async def summary():
+        return {"energy_kwh": 0.0, "sessions": 0, "since": "2026-12-01T00:00:00+10:30"}
+
+    entry_data = {"session_manager": SimpleNamespace(get_energy_today=summary)}
+    sensor.hass = SimpleNamespace(data={"power_sync": {"site": entry_data, "other": dict(entry_data)}})
+
+    async def run():
+        await sensor.async_added_to_hass()
+        assert sensor.available and sensor.native_value == 0.0
+        assert sensor.last_reset.isoformat() == "2026-12-01T00:00:00+10:30"
+        assert sensor._attr_unique_id == "site_ev_energy_today"
+        entry_data.clear()
+        await polls[0]()
+        assert not sensor.available and sensor.native_value is None
+        pending_refresh = polls[0]
+        await sensor.async_will_remove_from_hass()
+        await pending_refresh()
+        assert not polls and writes == [0.0, None]
+
+    asyncio.run(run())
