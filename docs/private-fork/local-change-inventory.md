@@ -494,6 +494,11 @@ caller and port only the missing outcome; don't copy a second planning path.
   output, or missing/at-floor SoC cannot authorize new battery attribution.
   This does not change dispatch authority or create battery headroom.
 
+- Upstream `835a7d08`: an emitted 2.4 kW battery-only EV draw can reconcile
+  with 1.013 kW of existing household import without assigning any grid power
+  to the EV. Insufficient import or an import-cap violation still rejects the
+  alternative attribution. No flow, source eligibility or EV draw is changed.
+
 - Upstream `8b088c5f`: expected-return answers are local to an entry and
   exact Smart Schedule vehicle ID. The fork uses one unambiguous tracker on
   the configured vehicle SoC device; a plug, the shared selector, unknown

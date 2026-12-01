@@ -1816,6 +1816,32 @@ def test_cost_neutral_reconciles_existing_battery_output_only_above_ev_floor(
     assert action.battery_discharge_w == discharge_w
 
 
+@pytest.mark.parametrize("import_kw,import_limit,expected", [
+    (1.013, 4.0, 2.4), (0.5, 4.0, None), (1.013, 1.0, None),
+])
+def test_cost_neutral_reconciles_battery_only_ev_with_existing_house_import(
+    optimizer_module, import_kw, import_limit, expected,
+):
+    module = optimizer_module
+    schedule = module.OptimizationSchedule(
+        actions=[module.ScheduleAction(
+            timestamp=_timestamps(1)[0], action="self_consumption", power_w=2400,
+            soc=0.36, battery_discharge_w=2400, ev_charge_w=2400,
+        )],
+        predicted_cost=0.0, predicted_savings=0.0,
+    )
+    sources = module._reconcile_ev_sources_to_schedule(
+        {"car": [2.4]}, {"car": {"battery": [2.4]}},
+        schedule, [0.0], [1.013], [import_kw],
+        grid_reallocation_allowed={"car": [False]}, max_grid_import_kw=import_limit,
+    )
+    if expected is None:
+        assert sources is None
+    else:
+        assert sources is not None
+        assert sources["car"] == {"battery": pytest.approx([expected]), "grid": [0.0], "solar": [0.0]}
+
+
 def test_cost_neutral_caps_discretionary_battery_export_at_exact_earnings(
     optimizer_module,
 ):

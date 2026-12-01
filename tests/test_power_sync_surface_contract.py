@@ -471,6 +471,20 @@ def _ev_battery_sources_diff_is_allowlisted(actual: str) -> bool:
     return hashlib.sha256(diff.encode("utf-8")).hexdigest() == _EV_BATTERY_SOURCES_DELTA
 
 
+# Upstream 835a7d08: exact alternative attribution of the same meter flows.
+_EV_HOUSE_IMPORT_BASE = "7a988175bf257cd00dd79b3e1e32b9c5f3cbe6a1"
+_EV_HOUSE_IMPORT_DELTA = "dd04fbe054caf3d7a98645c60718f544d0b00631f001f1cc4be23877d6616109"
+
+
+def _ev_house_import_diff_is_allowlisted(actual: str) -> bool:
+    previous = _git_show(_EV_HOUSE_IMPORT_BASE, BATTERY_OPTIMIZER)
+    diff = "\n".join(difflib.unified_diff(
+        previous.splitlines(), actual.splitlines(), fromfile="pre_ev_house_import",
+        tofile="ev_house_import", lineterm="",
+    ))
+    return hashlib.sha256(diff.encode("utf-8")).hexdigest() == _EV_HOUSE_IMPORT_DELTA
+
+
 # Upstream a89ee59e: only the public adapter verification and shared ownership
 # fence, not the unsupported Sungrow endpoints or charge-limit operations.
 _SOLAR_HOLD_RECOVERY_BASE = "91b055576aafee75d738cab3243a28281ce7921d"
@@ -1516,7 +1530,8 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
             assert _deadline_drift_diff_is_allowlisted(_git_show(_PREMIUM_REFILL_BASE, BATTERY_OPTIMIZER))
             assert _premium_refill_diff_is_allowlisted(_git_show(_COST_NEUTRAL_TIMING_BASE, BATTERY_OPTIMIZER))
             assert _cost_neutral_timing_diff_is_allowlisted(_git_show(_EV_BATTERY_SOURCES_BASE, BATTERY_OPTIMIZER))
-            assert _ev_battery_sources_diff_is_allowlisted(actual)
+            assert _ev_battery_sources_diff_is_allowlisted(_git_show(_EV_HOUSE_IMPORT_BASE, BATTERY_OPTIMIZER))
+            assert _ev_house_import_diff_is_allowlisted(actual)
         elif relative_path == OPTIMIZATION / "battery_efficiency.py":
             assert _git_show(_REVIEWED_CYCLE_BASE, relative_path) == expected
             assert _reviewed_cycle_diff_is_allowlisted(_git_show(_REVIEWED_MAINTENANCE_BASE, relative_path), relative_path)
@@ -1744,7 +1759,7 @@ def test_optional_replan_recovery_rejects_unreviewed_executability_changes():
     ):
         source = (ROOT / path).read_text(encoding="utf-8")
         if path == BATTERY_OPTIMIZER:
-            continuity = _ev_battery_sources_diff_is_allowlisted
+            continuity = _ev_house_import_diff_is_allowlisted
         else:
             continuity = _coordinator_followups_are_allowlisted
         assert continuity(source)
@@ -1761,7 +1776,7 @@ def test_deadline_without_no_idle_rejects_unreviewed_retry_mutation():
 
 
 def test_ev_battery_sources_allowlist_rejects_floor_and_permission_mutations():
-    source = (ROOT / BATTERY_OPTIMIZER).read_text(encoding="utf-8")
+    source = _git_show(_EV_HOUSE_IMPORT_BASE, BATTERY_OPTIMIZER)
     assert _ev_battery_sources_diff_is_allowlisted(source)
     for old, new in (
         ("and action.soc > floor + 1e-6", "and True"),
@@ -1769,6 +1784,14 @@ def test_ev_battery_sources_allowlist_rejects_floor_and_permission_mutations():
     ):
         assert source.count(old) == 1
         assert not _ev_battery_sources_diff_is_allowlisted(source.replace(old, new, 1))
+
+
+def test_ev_house_import_allowlist_rejects_double_counting():
+    source = (ROOT / BATTERY_OPTIMIZER).read_text(encoding="utf-8")
+    assert _ev_house_import_diff_is_allowlisted(source)
+    old = "grid_import - house_grid_kw - grid_to_battery"
+    assert source.count(old) == 1
+    assert not _ev_house_import_diff_is_allowlisted(source.replace(old, "grid_import", 1))
 
 
 def test_reserve_credit_allowlist_rejects_unreviewed_quota_and_export_mutations():

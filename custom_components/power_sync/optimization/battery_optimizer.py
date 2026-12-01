@@ -477,6 +477,22 @@ def _reconcile_ev_sources_to_schedule(
             # The joint bound prevents assigning that same import twice.
             budgets["solar"] += min(solar_to_battery, budgets["grid"])
             allocated = _allocate_ev_sources_for_slot(target_by_vehicle, prior, limits, budgets)
+        if allocated is None and discharge > 0 and grid_import > 0 and within_import_limit:
+            # A different attribution of the same meter flows: existing grid
+            # import can serve the house and free the same battery output for
+            # the EV. Do not move battery-charge or settled export energy.
+            house_grid_kw = min(house_deficit, max(0.0, grid_import - grid_to_battery))
+            remaining_import_kw = max(0.0, grid_import - house_grid_kw - grid_to_battery)
+            if max_grid_import_kw is not None:
+                remaining_import_kw = min(
+                    remaining_import_kw, max(0.0, max_grid_import_kw - house_grid_kw - grid_to_battery),
+                )
+            budgets = {
+                "grid": remaining_import_kw,
+                "solar": solar_for_ev,
+                "battery": max(0.0, discharge - (house_deficit - house_grid_kw) - battery_export),
+            }
+            allocated = _allocate_ev_sources_for_slot(target_by_vehicle, prior, limits, budgets)
         if allocated is None:
             _LOGGER.debug(
                 "EV source mismatch at slot %d (%s): %.3f kW required; "
