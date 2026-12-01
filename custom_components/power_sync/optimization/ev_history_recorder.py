@@ -149,6 +149,17 @@ class EVHistoryRecorder:
         self.refreshed = {}
         self.status = {}
 
+    def retained_points(self, source: EVHistorySources, now: datetime) -> list[EVHistoryPoint]:
+        """Read the current source pair's bounded local summary without a fetch."""
+        cutoff = (now - timedelta(days=RETENTION_DAYS)).timestamp()
+        rows = self.points.get(source.identity)
+        if not isinstance(rows, list):
+            return []
+        return [EVHistoryPoint(datetime.fromtimestamp(row[0], timezone.utc), valid_soc(row[1]), row[2])
+                for row in rows if isinstance(row, list) and len(row) == 3
+                and type(row[0]) in (float, int) and cutoff <= row[0] < now.timestamp()
+                and (row[2] is None or type(row[2]) is bool)]
+
     async def forecasts(self, sources_by_vehicle, now):
         if not self.loaded:
             data = await self.store.async_load() or {}

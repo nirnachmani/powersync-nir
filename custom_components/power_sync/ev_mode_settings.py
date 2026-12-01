@@ -119,7 +119,7 @@ def _valid_guarded_value(key: str, value: Any) -> bool:
     if key in ("target_soc", "consume_battery_level", "min_battery_to_start"):
         minimum = 1 if key == "target_soc" else 0
         return type(value) in (int, float) and minimum <= value <= 100 and value == int(value)
-    if key in ("enabled", "preserve_home_battery", "limit_grid_import", "stop_at_battery_floor"):
+    if key in ("enabled", "preserve_home_battery", "limit_grid_import", "stop_at_battery_floor", "auto_apply_suggestions"):
         return type(value) is bool
     return False
 

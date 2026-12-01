@@ -6,7 +6,7 @@ import asyncio
 import importlib
 import sys
 import types
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -1364,6 +1364,88 @@ def test_shared_profile_capacity_is_its_own_manual_capacity():
 
     assert resolved.effective_battery_capacity_kwh == 86
     assert resolved.battery_capacity_source == "manual"
+
+
+@pytest.fixture
+def trip_advice_executor(monkeypatch):
+    recorder_module = importlib.import_module("power_sync.optimization.ev_history_recorder")
+    executor = object.__new__(ev_planner.AutoScheduleExecutor)
+    now = datetime(2026, 11, 23, 12, tzinfo=timezone.utc)
+    entry = executor.config_entry = types.SimpleNamespace(
+        data={}, options={"generic_charger_enabled": True}, entry_id="entry-1",
+    )
+    key = "generic_ev"
+    executor._settings = {key: ev_planner.AutoScheduleSettings(
+        vehicle_id=key, enabled=True, charger_type="generic", target_soc=90,
+        departure_times={0: "08:00"}, limit_grid_import=True, consume_battery_level=30,
+    )}
+    executor._state = {}
+    store = types.SimpleNamespace(async_load=AsyncMock(return_value={}), async_save=AsyncMock())
+    pair = recorder_module.EVHistorySources("sensor.car_soc", "device_tracker.car")
+    points = []
+    for week in (1, 2, 3):
+        first = (now - timedelta(weeks=week)).replace(hour=7)
+        points.extend([[(first + timedelta(minutes=minute)).timestamp(), soc, home]
+                       for minute, soc, home in ((0, 80, True), (25, 77, False), (75, 70, True))])
+    recorder = object.__new__(recorder_module.EVHistoryRecorder)
+    recorder.points = {pair.identity: points}
+    optimizer = types.SimpleNamespace(
+        _entry=entry, _use_historical_ev_data=True, _historical_ev_status={"vehicles": {key: {}}},
+        _ev_history_recorder=recorder, _config=types.SimpleNamespace(battery_capacity_wh=10000),
+    )
+    runtime = {"store": store, "auto_schedule_executor": executor, "optimization_coordinator": optimizer}
+    executor.hass = types.SimpleNamespace(data={"power_sync": {entry.entry_id: runtime}})
+    executor._resolve_vehicle_vin = lambda _key: None
+    executor.resolve_vehicle_capacity = lambda *_: None
+    executor.request_shared_smart_replan = lambda *_: None
+    sources = {key: pair}
+    monkeypatch.setattr(recorder_module, "discover_sources", lambda *_: sources)
+    monkeypatch.setattr(ev_planner.dt_util, "now", lambda: now)
+    return executor, store, runtime, sources
+
+
+def test_trip_advice_cannot_use_another_entry_or_ambiguous_profile(trip_advice_executor):
+    executor, store, runtime, sources = trip_advice_executor
+    key = "generic_ev"
+    advice = executor.setting_suggestions(key)
+    assert advice["suggestions"][0]["suggested"] == "07:15"
+    sources["sigenergy_charger"] = sources[key]
+    assert executor.setting_suggestions(key)["suggestions"] == []
+    del sources["sigenergy_charger"]
+    runtime["optimization_coordinator"]._entry = types.SimpleNamespace(entry_id="entry-1")
+    assert executor.setting_suggestions(key)["suggestions"] == []
+    assert executor.setting_suggestions("sigenergy_charger")["suggestions"] == []
+    store.async_save.assert_not_awaited()
+
+
+def test_trip_advice_apply_is_guarded_and_policy_is_never_auto_applied(trip_advice_executor):
+    executor, store, runtime, sources = trip_advice_executor
+    key = "generic_ev"
+    settings = executor._settings[key]
+    expected = executor.setting_suggestions(key)
+    policy = {"weekday": 0, "action": "allow_grid_after_floor"}
+    conflict_type = importlib.import_module("power_sync.ev_mode_settings").SmartScheduleSettingsConflict
+    assert expected["conflicts"][0]["weekday"] == 0
+    asyncio.run(executor._auto_apply_setting_suggestions())
+    store.async_save.assert_not_awaited()
+    with pytest.raises(conflict_type):
+        asyncio.run(executor.async_apply_setting_suggestions(store, key, expected={"stale": True}))
+    store.async_save.assert_not_awaited()
+    settings.auto_apply_suggestions = True
+    asyncio.run(executor._auto_apply_setting_suggestions())
+    asyncio.run(executor._auto_apply_setting_suggestions())
+    store.async_save.assert_awaited_once()
+    assert settings.departure_times == {0: "07:15"}
+    assert settings.get_effective_stop_at_battery_floor(0) is True
+    with pytest.raises(conflict_type):
+        asyncio.run(executor.async_apply_setting_suggestions(store, key, expected=expected, resolution=policy))
+    expected = executor.setting_suggestions(key)
+    asyncio.run(executor.async_apply_setting_suggestions(store, key, expected=expected, resolution=policy))
+    assert store.async_save.await_count == 2
+    persisted = store.async_save.await_args.args[0]["auto_schedule_settings"][key]
+    assert persisted["departure_stop_at_battery_floor"] == {"0": False}
+    assert persisted["stop_at_battery_floor"] is True
+    assert ev_planner.AutoScheduleSettings.from_dict(persisted).auto_apply_suggestions is True
 
 
 def test_generic_charger_load_provisions_disabled_runtime_schedule_candidate(monkeypatch):

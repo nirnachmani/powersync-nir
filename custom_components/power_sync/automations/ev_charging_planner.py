@@ -4819,6 +4819,7 @@ class AutoScheduleSettings:
     stop_at_battery_floor: bool = True  # When battery hits consume level, stop EV (no grid fallback)
     limit_grid_import: bool = False  # Dynamically adjust EV charge amps to match inverter capacity
     preserve_home_battery: bool = False  # Request no-discharge mode while Smart Schedule is charging
+    auto_apply_suggestions: bool = False
     max_grid_price_cents: float = DEFAULT_MAX_GRID_PRICE_CENTS
     departure_max_grid_price_cents: Dict[int, float] = field(default_factory=dict)
 
@@ -4988,6 +4989,7 @@ class AutoScheduleSettings:
             "stop_at_battery_floor": self.stop_at_battery_floor,
             "limit_grid_import": self.limit_grid_import,
             "preserve_home_battery": self.preserve_home_battery,
+            "auto_apply_suggestions": self.auto_apply_suggestions,
             "max_grid_price_cents": self.max_grid_price_cents,
             # Backward compat aliases for older mobile clients
             "home_battery_minimum": self.min_battery_to_start,
@@ -5142,6 +5144,7 @@ class AutoScheduleSettings:
             stop_at_battery_floor=stop_at_battery_floor,
             limit_grid_import=limit_grid_import,
             preserve_home_battery=preserve_home_battery,
+            auto_apply_suggestions=data.get("auto_apply_suggestions") is True,
             max_grid_price_cents=max_grid_price,
             departure_max_grid_price_cents=departure_grid_prices,
             charger_type=data.get("charger_type", "tesla"),
@@ -6122,6 +6125,8 @@ class AutoScheduleExecutor:
 
         updates = dict(updates)
         updates.pop("vehicle_id", None)
+        if "auto_apply_suggestions" in updates and type(updates["auto_apply_suggestions"]) is not bool:
+            raise ValueError("auto_apply_suggestions must be true or false")
         if "max_grid_price_cents" in updates:
             updates["max_grid_price_cents"] = finite_price_cents(updates["max_grid_price_cents"], "max_grid_price_cents")
         if "departure_max_grid_price_cents" in updates:
@@ -6902,6 +6907,123 @@ class AutoScheduleExecutor:
 
         return False
 
+    def setting_suggestions(self, vehicle_id: str) -> dict:
+        """Read advisory data only from this entry's exact recorded vehicle."""
+        from .ev_settings_advisor import suggest_settings
+        from .shared_loadpoint import PROFILE_A_ID, PROFILE_B_ID, binding_for_entry, is_retired_shared_vehicle_id
+        from ..optimization.ev_history_recorder import discover_sources
+
+        entry = self.config_entry
+        cfg = self._settings.get(vehicle_id)
+        empty = {"suggestions": [], "conflicts": [], "auto_apply": bool(cfg and cfg.auto_apply_suggestions)}
+        if entry is None or vehicle_id not in {PROFILE_A_ID, PROFILE_B_ID, "generic_ev", "sigenergy_charger"}:
+            return empty
+        if vehicle_id in {PROFILE_A_ID, PROFILE_B_ID} and binding_for_entry(entry) is None:
+            return empty
+        entry_data = self.hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+        optimizer = entry_data.get("optimization_coordinator")
+        if (cfg is None or not cfg.enabled or is_retired_shared_vehicle_id(entry, vehicle_id)
+                or entry_data.get("auto_schedule_executor") is not self
+                or getattr(optimizer, "_entry", None) is not entry
+                or not getattr(optimizer, "_use_historical_ev_data", False)):
+            return empty
+        current_status = getattr(optimizer, "_historical_ev_status", {})
+        read_points = getattr(getattr(optimizer, "_ev_history_recorder", None), "retained_points", None)
+        if vehicle_id not in current_status.get("vehicles", {}) or not callable(read_points):
+            return empty
+        sources = discover_sources(self.hass, entry, {key: self._resolve_vehicle_vin(key) or key
+                                                       for key in self._settings})
+        source = sources.get(vehicle_id)
+        # Do not learn for ambiguous aliases or logical vehicles with the
+        # same SoC or presence tracker, even if a recorder key is available.
+        if source is None or any(other != vehicle_id and (pair.soc == source.soc or pair.home == source.home)
+                                 for other, pair in sources.items()):
+            return empty
+        now = dt_util.now()
+        points = read_points(source, now)
+        if not points:
+            return empty
+        home_capacity = getattr(getattr(optimizer, "_config", None), "battery_capacity_wh", None)
+        return {**empty, **suggest_settings(
+            points, cfg.to_dict(), now=now, car_capacity_kwh=cfg.effective_battery_capacity_kwh,
+            home_battery_capacity_kwh=(home_capacity / 1000 if type(home_capacity) in (int, float) else None),
+        )}
+
+    async def async_apply_setting_suggestions(
+        self, store, vehicle_id: str, *, expected: dict | None = None,
+        resolution: dict | None = None,
+    ):
+        """Apply current advice under the same lock as profile edits and deletion."""
+        from .ev_settings_advisor import settings_patch
+        from .ev_store_lock import run_ev_store_transaction
+        from ..ev_mode_settings import SmartScheduleSettingsConflict
+
+        async def commit():
+            entry_data = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id, {})
+            cfg = self._settings.get(vehicle_id)
+            if (cfg is None or not cfg.enabled or entry_data.get("store") is not store
+                    or entry_data.get("auto_schedule_executor") is not self
+                    or self._settings_vehicle_id(vehicle_id) != vehicle_id):
+                raise SmartScheduleSettingsConflict("trip_suggestions")
+            if expected is None and not cfg.auto_apply_suggestions:
+                return cfg, False
+            today = dt_util.now().date() if expected is None else None
+            applied = self.__dict__.setdefault("_suggestions_applied_on", {})
+            if today is not None and applied.get(vehicle_id) == today:
+                return cfg, False
+            advice = self.setting_suggestions(vehicle_id)
+            if expected is not None and expected != advice:
+                raise SmartScheduleSettingsConflict("trip_suggestions")
+            settings = cfg.to_dict()
+            if resolution is not None:
+                if expected is None or type(resolution.get("weekday")) is not int:
+                    raise ValueError("A policy choice requires the current weekday's offered advice")
+                weekday = resolution["weekday"]
+                conflict = next((row for row in advice["conflicts"] if row["weekday"] == weekday), None)
+                if conflict is None:
+                    raise SmartScheduleSettingsConflict("trip_suggestions")
+                action = resolution.get("action")
+                if action == "set_target_soc" and conflict["battery_only_target_soc"] > 0:
+                    patch = {"target_soc": conflict["battery_only_target_soc"]}
+                elif action == "allow_grid_after_floor":
+                    patch = {"departure_stop_at_battery_floor": {
+                        **settings["departure_stop_at_battery_floor"], str(weekday): False,
+                    }}
+                else:
+                    raise ValueError("Unknown battery policy choice")
+            else:
+                patch = settings_patch(settings, advice, ("departure_time", "remove_departure", "target_soc"))
+            if not patch:
+                return cfg, False
+            patch["expected_settings"] = {key: settings[key] for key in patch}
+            updated, changed = await self.async_save_settings_update(store, vehicle_id, patch)
+            if today is not None and changed:
+                applied[vehicle_id] = today
+            return updated, changed
+
+        return await run_ev_store_transaction(store, commit)
+
+    async def _auto_apply_setting_suggestions(self) -> None:
+        opted_in = [key for key, cfg in self._settings.items()
+                    if cfg.enabled and cfg.auto_apply_suggestions]
+        if not opted_in:
+            return
+        runtime = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id, {})
+        store = runtime.get("store")
+        if store is None:
+            return
+        today = dt_util.now().date()
+        applied = self.__dict__.setdefault("_suggestions_applied_on", {})
+        for vehicle_id in opted_in:
+            if applied.get(vehicle_id) == today:
+                continue
+            try:
+                _, changed = await self.async_apply_setting_suggestions(store, vehicle_id)
+                if changed:
+                    self.request_shared_smart_replan(vehicle_id)
+            except Exception as err:
+                _LOGGER.debug("Local Smart Schedule advice was not applied: %s", err)
+
     async def evaluate(self, live_status: dict, current_price_cents: Optional[float] = None, *, stop_only: bool = False) -> None:
         """
         Evaluate all vehicles and start/stop charging as needed.
@@ -6983,6 +7105,8 @@ class AutoScheduleExecutor:
                 _LOGGER.error(f"Auto-schedule evaluation failed for {vehicle_id}: {e}")
 
         self._sync_inactive_smart_schedule_preserve_intent()
+        if not stop_only:
+            await self._auto_apply_setting_suggestions()
 
         # Periodically save cached SoC values to storage
         await self._save_cached_soc_if_needed()
