@@ -337,6 +337,7 @@ def _reconcile_ev_sources_to_schedule(
     solar_reallocation_allowed: dict[str, list[bool]] | None = None,
     max_grid_import_kw: float | None = None,
     battery_grid_charge_allowed: list[bool] | None = None,
+    ev_battery_reallocation_floor: dict[str, list[float | None]] | None = None,
 ) -> dict[str, dict[str, list[float]]] | None:
     """Reattribute EV draw to sources available in the emitted schedule.
 
@@ -348,7 +349,8 @@ def _reconcile_ev_sources_to_schedule(
     schedule's house/solar/battery/grid balance.  Battery export is deliberately
     removed before battery-to-EV capacity is computed.
 
-    An eligible window can also use spare solar or import already in the schedule.
+    An eligible window can also use spare solar or import already in the schedule,
+    or available self-consumption discharge above its battery floor.
     Leave sub-watt settlement rounding unattributed. Return ``None`` when
     the remaining deficit exceeds that tolerance.
     """
@@ -445,10 +447,17 @@ def _reconcile_ev_sources_to_schedule(
             solar_allowed = (solar_reallocation_allowed or {}).get(car, [])
             can_add_grid = within_import_limit and slot < len(grid_allowed) and grid_allowed[slot]
             can_use_solar = incumbent["solar"] > 1e-9 or (slot < len(solar_allowed) and solar_allowed[slot])
+            battery_floors = (ev_battery_reallocation_floor or {}).get(car, ())
+            floor = battery_floors[slot] if slot < len(battery_floors) else None
+            can_add_battery = (
+                action.action == "self_consumption" and floor is not None
+                and isinstance(action.soc, (int, float)) and math.isfinite(action.soc)
+                and action.soc > floor + 1e-6
+            )
             limits[car] = {
                 "grid": target if can_add_grid else incumbent["grid"],
                 "solar": target if can_use_solar else 0.0,
-                "battery": target if incumbent["battery"] > 1e-9 else 0.0,
+                "battery": target if can_add_battery or incumbent["battery"] > 1e-9 else 0.0,
             }
         allocated = _allocate_ev_sources_for_slot(target_by_vehicle, prior, limits, budgets)
         if (
@@ -469,6 +478,12 @@ def _reconcile_ev_sources_to_schedule(
             budgets["solar"] += min(solar_to_battery, budgets["grid"])
             allocated = _allocate_ev_sources_for_slot(target_by_vehicle, prior, limits, budgets)
         if allocated is None:
+            _LOGGER.debug(
+                "EV source mismatch at slot %d (%s): %.3f kW required; "
+                "grid %.3f, solar %.3f, battery %.3f kW available",
+                slot, action.action, total_ev_kw,
+                budgets["grid"], budgets["solar"], budgets["battery"],
+            )
             return None
         for car, by_source in allocated.items():
             for source, amount in by_source.items():
@@ -1028,6 +1043,7 @@ class OptimizerResult:
     # Keep solver-resolved eligibility for the final schedule reconciliation.
     ev_grid_reallocation_allowed: dict[str, list[bool]] = field(default_factory=dict)
     ev_solar_reallocation_allowed: dict[str, list[bool]] = field(default_factory=dict)
+    ev_battery_reallocation_floor: dict[str, list[float | None]] = field(default_factory=dict)
     battery_grid_charge_allowed: list[bool] = field(default_factory=list)
     ev_smart_overlap_slots: dict[str, list[bool]] = field(default_factory=dict)
     # Solver evidence for the local recorder; not an actuator directive or API stat.
@@ -3575,6 +3591,7 @@ class BatteryOptimizer:
             solar_reallocation_allowed=result.ev_solar_reallocation_allowed,
             max_grid_import_kw=self.max_grid_import_kw,
             battery_grid_charge_allowed=result.battery_grid_charge_allowed,
+            ev_battery_reallocation_floor=result.ev_battery_reallocation_floor,
         )
         if sources is None:
             return False
@@ -8015,6 +8032,7 @@ class BatteryOptimizer:
         ev_source_kw_by_vehicle: dict[str, dict[str, list[float]]] = {}
         ev_grid_reallocation_allowed: dict[str, list[bool]] = {}
         ev_solar_reallocation_allowed: dict[str, list[bool]] = {}
+        ev_battery_reallocation_floor: dict[str, list[float | None]] = {}
         ev_smart_overlap_slots: dict[str, list[bool]] = {}
         preserve_ev_slots = [False] * n
         if ev_charge_active:
@@ -8080,6 +8098,7 @@ class BatteryOptimizer:
                     # A below-minimum-SOC start granted by the solver must use solar.
                     grid_allowed = [False] * n
                     solar_allowed = ev_solar_reallocation_allowed.setdefault(vehicle_id, [True] * n)
+                    battery_floors = ev_battery_reallocation_floor.setdefault(vehicle_id, [0.0] * n)
                     for t, period in enumerate(periods):
                         allowed = (
                             p_ev_allow_grid[vehicle][t]
@@ -8095,6 +8114,21 @@ class BatteryOptimizer:
                         # permit solar. An unselected overlap lane has no draw.
                         if period_values[t] > 1e-6 and not p_ev_allow_solar[vehicle][t]:
                             solar_allowed[period.start:period.end] = [False] * period.slot_count
+                        if period_values[t] > 1e-6:
+                            # A second selected lane can only tighten the floor
+                            # or forbid reallocation. Inactive lanes have no draw.
+                            battery_allowed = (
+                                p_ev_allow_battery[vehicle][t]
+                                and not p_ev_preserve_battery[vehicle][t]
+                                and x[ev_solar_exception_var(vehicle, t)] < 0.5
+                                and ((vehicle, t) not in ev_solar_fallback_columns
+                                     or x[ev_solar_fallback_columns[vehicle, t]] < .5)
+                            )
+                            floor = float(p_ev_battery_floor_soc[vehicle][t])
+                            for slot in range(period.start, period.end):
+                                previous_floor = battery_floors[slot]
+                                battery_floors[slot] = (max(floor, previous_floor)
+                                                        if battery_allowed and previous_floor is not None else None)
                     if vehicle_id in ev_grid_reallocation_allowed:
                         grid_allowed = [
                             (prior or allowed) if vehicle in overlap_branches else (prior and allowed)
@@ -8221,6 +8255,7 @@ class BatteryOptimizer:
                 solar_reallocation_allowed=ev_solar_reallocation_allowed,
                 max_grid_import_kw=self.max_grid_import_kw,
                 battery_grid_charge_allowed=battery_grid_charge_allowed,
+                ev_battery_reallocation_floor=ev_battery_reallocation_floor,
             )
             if reconciled_sources is None:
                 raise ValueError(
@@ -8362,6 +8397,7 @@ class BatteryOptimizer:
             },
             ev_grid_reallocation_allowed=ev_grid_reallocation_allowed,
             ev_solar_reallocation_allowed=ev_solar_reallocation_allowed,
+            ev_battery_reallocation_floor=ev_battery_reallocation_floor,
             battery_grid_charge_allowed=battery_grid_charge_allowed,
         )
 
@@ -12499,6 +12535,7 @@ class BatteryOptimizer:
                 ),
                 max_grid_import_kw=self.max_grid_import_kw,
                 battery_grid_charge_allowed=battery_grid_charge_allowed,
+                ev_battery_reallocation_floor=result.ev_battery_reallocation_floor,
             )
             if reconciled_sources is None:
                 _LOGGER.warning(

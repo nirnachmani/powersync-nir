@@ -484,7 +484,15 @@ caller and port only the missing outcome; don't copy a second planning path.
   An in-window zero, unavailable car, missing policy, other EV allocation,
   battery-fed export or replaced plan cannot authorize that write. Shared
   profiles still require their adopted opportunity; headroom discovery does
-  not run under this exception. No live delivery was exercised.
+  does not run under this exception. No live delivery was exercised.
+
+- Upstream `e96dbc8c`: Cost Neutral can reattribute existing self-consumption
+  output to the same EV draw the solver had assigned to grid. In an emitted
+  slot with 3.895 kW discharge and 1.495 kW household demand, 2.4 kW EV draw
+  is reconciled at 38% SoC above a 30% floor rather than rejected. All active
+  lanes must allow battery supply; a preserve or solar-only grant, insufficient
+  output, or missing/at-floor SoC cannot authorize new battery attribution.
+  This does not change dispatch authority or create battery headroom.
 
 - Upstream `8b088c5f`: expected-return answers are local to an entry and
   exact Smart Schedule vehicle ID. The fork uses one unambiguous tracker on

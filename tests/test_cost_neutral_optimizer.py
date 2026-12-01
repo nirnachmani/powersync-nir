@@ -1783,6 +1783,39 @@ def test_cost_neutral_ev_attribution_bounds_schedule_rounding(
         assert sources is None
 
 
+@pytest.mark.parametrize("floor,soc,discharge_w,mode,expected", [
+    (0.30, 0.38, 3895.0, "self_consumption", 2.4),
+    (None, 0.38, 3895.0, "self_consumption", None),
+    (0.30, 0.30, 3895.0, "self_consumption", None),
+    (0.30, None, 3895.0, "self_consumption", None),
+    (0.30, 0.38, 3894.0, "self_consumption", None),
+    (0.30, 0.38, 3895.0, "export", None),
+])
+def test_cost_neutral_reconciles_existing_battery_output_only_above_ev_floor(
+    optimizer_module, floor, soc, discharge_w, mode, expected,
+):
+    module = optimizer_module
+    action = module.ScheduleAction(
+        timestamp=_timestamps(1)[0], action=mode, power_w=discharge_w,
+        soc=soc, battery_discharge_w=discharge_w, ev_charge_w=2400,
+    )
+    schedule = module.OptimizationSchedule(
+        actions=[action], predicted_cost=0.0, predicted_savings=0.0,
+    )
+    sources = module._reconcile_ev_sources_to_schedule(
+        {"shared_ev_profile_a": [2.4]}, {"shared_ev_profile_a": {"grid": [2.4]}},
+        schedule, [0.0], [1.495], [0.0],
+        ev_battery_reallocation_floor={"shared_ev_profile_a": [floor]},
+    )
+    if expected is None:
+        assert sources is None
+    else:
+        assert sources == {"shared_ev_profile_a": {"battery": pytest.approx([expected]),
+                                                   "grid": [0.0], "solar": [0.0]}}
+    assert action.ev_charge_w == 2400
+    assert action.battery_discharge_w == discharge_w
+
+
 def test_cost_neutral_caps_discretionary_battery_export_at_exact_earnings(
     optimizer_module,
 ):
