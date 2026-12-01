@@ -493,6 +493,11 @@ def test_ev_aliases_preserve_identity_and_deadlines(api):
     assert [p.max_power_kw for p in restored] == [(3.0,) * 8] * 2
     assert [p.deadline_requirements for p in restored] == [((4, 1.0),), ((3, 1.0), (7, 2.0))]
     assert [p.forecast_only for p in restored] == [False, True]
+    held = next(row for row in bundle["result"]["schedule"] if row["reason"] == "future_home_use_hold")
+    trusted.validate_bundle(bundle)
+    held["control_source"] = held["reason"]
+    with pytest.raises(trusted.ContractError, match="unsupported_text"):
+        trusted.validate_bundle(resign(bundle))
 
 
 def test_unknown_free_text_is_not_disclosed(api):

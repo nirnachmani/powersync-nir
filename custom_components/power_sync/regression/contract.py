@@ -112,6 +112,8 @@ ENUMS = frozenset((
     "grid", "solar", "battery", "combined", "manual", "smart_schedule",
     "profit_max_solar_export", "rte_economic_hold",
 ))
+# Emitted by the optimizer when preserving usable battery energy for the house.
+SCHEDULE_REASON_CODES = frozenset(("future_home_use_hold",))
 SCHEDULE_FIELDS = (
     "timestamp", "action", "power_w", "soc", "battery_charge_w",
     "battery_discharge_w", "ev_charge_w", "reason", "control_source", "control_action",
@@ -171,6 +173,8 @@ class Codec:
             if field == "window_source":
                 if value not in EV_WINDOW_SOURCES:
                     raise ContractError("unsupported_text")
+                return value
+            if field == "reason" and value in SCHEDULE_REASON_CODES:
                 return value
             if value not in ENUMS and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
                 raise ContractError("unsupported_text")
@@ -327,6 +331,8 @@ def validate_bundle(bundle):
             elif field == "window_source":
                 if value not in EV_WINDOW_SOURCES:
                     raise ContractError("unsupported_text")
+            elif field == "reason" and value in SCHEDULE_REASON_CODES:
+                return
             elif value not in ENUMS and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
                 raise ContractError("unsupported_text")
             return

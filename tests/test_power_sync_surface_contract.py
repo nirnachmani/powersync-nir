@@ -46,6 +46,32 @@ _HISTORICAL_EV_MODULES = {
     OPTIMIZATION / "ev_history.py": "4cf0de5b1fa59943a36418913253d5116aa735540696b97057d9af01c86eee3a",
     OPTIMIZATION / "ev_history_recorder.py": "c0fd9a4d24742eb36a4438a0e94bebc164191a1865cafaa04c49f269fa0f050d",
 }
+_TRIP_ADVICE_HISTORY_RECORDER = OPTIMIZATION / "ev_history_recorder.py"
+_TRIP_ADVICE_HISTORY_BASE = "4893b4ca2cf936bab39f0906f37123b9cfb013c5"
+_TRIP_ADVICE_HISTORY_DELTA = "807eb093b30dcbe29c600304235612e5b2376a8d7d3a612151a03db740047d21"
+
+
+def _trip_advice_history_diff_is_allowlisted(actual: str) -> bool:
+    # Reviewed c31f50a3 port: read-only accessor for the exact retained source.
+    previous = _git_show(_TRIP_ADVICE_HISTORY_BASE, _TRIP_ADVICE_HISTORY_RECORDER)
+    assert hashlib.sha256(previous.encode()).hexdigest() == _HISTORICAL_EV_MODULES[_TRIP_ADVICE_HISTORY_RECORDER]
+    diff = "\n".join(difflib.unified_diff(
+        previous.splitlines(), actual.splitlines(), fromfile="before", tofile="after", lineterm="",
+    ))
+    return hashlib.sha256(diff.encode()).hexdigest() == _TRIP_ADVICE_HISTORY_DELTA
+
+
+def test_trip_advice_history_continuity_rejects_identity_and_retention_changes():
+    source = (ROOT / _TRIP_ADVICE_HISTORY_RECORDER).read_text(encoding="utf-8")
+    assert _trip_advice_history_diff_is_allowlisted(source)
+    assert not _trip_advice_history_diff_is_allowlisted(source.replace(
+        "self.points.get(source.identity)", "next(iter(self.points.values()), None)", 1,
+    ))
+    assert not _trip_advice_history_diff_is_allowlisted(source.replace(
+        "cutoff <= row[0] < now.timestamp()", "row[0] < now.timestamp()", 1,
+    ))
+
+
 _EV_RETURN_MODULE = OPTIMIZATION / "ev_return.py"
 _EV_RETURN_SHA256 = "49d007a81a52e9bd2cc29eacb01c51480c4846b112383af2b2d8490f20d3fec0"
 _EV_RETURN_PROMPT_MODULE = OPTIMIZATION / "ev_return_prompt.py"
@@ -1386,7 +1412,10 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
         (ROOT / _BOUNDED_ACCOUNTING_STORE_MODULE).read_bytes()
     ).hexdigest() == _BOUNDED_ACCOUNTING_STORE_SHA256
     for module, digest in _HISTORICAL_EV_MODULES.items():
-        assert hashlib.sha256((ROOT / module).read_bytes()).hexdigest() == digest
+        if module == _TRIP_ADVICE_HISTORY_RECORDER:
+            assert _trip_advice_history_diff_is_allowlisted((ROOT / module).read_text(encoding="utf-8"))
+        else:
+            assert hashlib.sha256((ROOT / module).read_bytes()).hexdigest() == digest
     assert hashlib.sha256((ROOT / _EV_RETURN_MODULE).read_bytes()).hexdigest() == _EV_RETURN_SHA256
     assert hashlib.sha256((ROOT / _EV_RETURN_PROMPT_MODULE).read_bytes()).hexdigest() == _EV_RETURN_PROMPT_SHA256
     for module, digest in _SOLAR_SITE_MODULES.items():
