@@ -10612,10 +10612,19 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         # Native self-consumption can supply a shared Smart
                         # grid-capable window even without a custom EV floor.
                         # Do not broaden the Solar Only free-grid exception.
+                        retry_without_battery = (
+                            i == 0 and is_current and vehicle_id == selected_shared_profile
+                            and shared_physical_loadpoint == "generic_ev"
+                            and getattr(self, "_smart_start_without_battery", None) == (
+                                vehicle_id, selector_entity, selector_changed,
+                                getattr(state, "settings_revision", 0), schedule_timestamps[0].timestamp(),
+                            )
+                        )
                         battery_values.append(
                             can_use_window
                             and not is_solar
                             and not preserve
+                            and not retry_without_battery
                             and (
                                 (vehicle_id == selected_shared_profile and strategy != "solar_only")
                                 or consume_floor > 0.0

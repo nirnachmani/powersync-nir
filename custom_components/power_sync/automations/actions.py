@@ -11255,6 +11255,37 @@ def _smart_grid_share_rate_kw(hass, config_entry, share, available_sources_kw, s
     return grid + used_solar + used_battery, used_solar, used_battery
 
 
+def _request_smart_start_without_battery(hass, config_entry, vehicle_id, params):
+    """Ask the optimizer for a new start budget, never authorize a grid write here."""
+    from .ev_charging_planner import get_auto_schedule_executor
+    from .shared_loadpoint import binding_for_entry
+
+    if not _shared_smart_handover_adopted(hass, config_entry, vehicle_id, params):
+        return False
+    slot = _optimizer_ev_slot(hass, config_entry, vehicle_id, params)
+    if slot is None:
+        return False
+    coordinator, profile, index, _ = slot
+    executor = get_auto_schedule_executor()
+    if executor is None or executor.config_entry is not config_entry:
+        return False
+    binding = binding_for_entry(config_entry)
+    if binding is None:
+        return False
+    selector = hass.states.get(binding.connected_vehicle_entity)
+    changed = getattr(selector, "last_changed", None)
+    refresh = getattr(coordinator, "_schedule_settings_reoptimization", None)
+    if changed is None or not callable(refresh):
+        return False
+    key = (profile, binding.connected_vehicle_entity, changed,
+           executor.get_state(profile).settings_revision,
+           coordinator._current_schedule.actions[index].timestamp.timestamp())
+    if getattr(coordinator, "_smart_start_without_battery", None) != key:
+        coordinator._smart_start_without_battery = key
+        refresh()
+    return True
+
+
 def _shared_solar_uses_joint_plan(hass, config_entry, vehicle_id, params):
     """Check whether the exact selected EV has a usable economic model."""
     from .shared_loadpoint import binding_for_entry
@@ -17849,7 +17880,7 @@ async def _action_start_ev_charging_dynamic_locked(
                     (generic_boost and bool(params.get("charger_amps_entity")))
                     or (charger_type == "sigenergy" and params.get("sigenergy_charger_type") == "evac")
                 )
-                share_kw, _, _ = _smart_grid_share_rate_kw(
+                share_kw, _, used_battery = _smart_grid_share_rate_kw(
                     hass, config_entry, paid_share, live_sources, replan=not boost_candidate,
                 )
                 share_amps = _optimizer_ev_ceiling_amps(
@@ -17882,7 +17913,18 @@ async def _action_start_ev_charging_dynamic_locked(
                         boost_start = {"cutoff": cutoff,
                                        "baseline_grid_kw": _live_status_power_kw(live_status or {}, "grid_power")}
                 elif boost_candidate:
-                    _smart_grid_share_rate_kw(hass, config_entry, paid_share, live_sources)
+                    # Refusing a cold start should not send the same unusable
+                    # battery share back to the actuator on every solve. Keep
+                    # initial rate, source permissions and all write guards.
+                    requested_retry = (
+                        generic_boost and params.get("shared_loadpoint_binding")
+                        and (share_amps or 0) < min_charge_amps <= min(initial_amps, start_amps)
+                        and used_battery + 0.05 < paid_share[2]
+                        and _evac_smart_boost_tariff_allowed(hass, config_entry, params)
+                        and _request_smart_start_without_battery(hass, config_entry, vehicle_id, params)
+                    )
+                    if not requested_retry:
+                        _smart_grid_share_rate_kw(hass, config_entry, paid_share, live_sources)
                 initial_amps = min(initial_amps, start_amps, share_amps or 0)
                 if ((charger_type == "generic" and not params.get("charger_amps_entity"))
                         or (charger_type == "sigenergy" and not params.get("supports_rate_control", True))):

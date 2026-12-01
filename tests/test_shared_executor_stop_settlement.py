@@ -2244,7 +2244,7 @@ def test_adopted_battery_only_smart_start(monkeypatch, backend, cutoff, soc, pre
 
 
 @pytest.mark.parametrize('result', ['battery', 'handover', 'refresh_site', 'grid', 'unpaired', 'tariff_changed', 'selector_after_start',
-                                    'off', 'switch_only', 'cutoff', 'stale_idle', 'start_timeout', 'headroom_changed'])
+                                    'off', 'switch_only', 'cutoff', 'replan_cutoff', 'stale_idle', 'start_timeout', 'headroom_changed'])
 def test_generic_evac_boost_only_starts_and_keeps_a_verified_minimum_rate(monkeypatch, result):
     from test_shared_loadpoint_action_guard import _generic_params
 
@@ -2264,13 +2264,13 @@ def test_generic_evac_boost_only_starts_and_keeps_a_verified_minimum_rate(monkey
                 **_generic_params(), 'vehicle_id': profile, 'dynamic_mode': 'solar_surplus',
                 'owner_mode': 'solar_surplus', 'notify_on_start': False,
             })
-        _, adopted, _ = _adopt_solved_smart_overlap(monkeypatch, hass, entry, battery_only=True)
+        optimizer_coordinator, adopted, slot_at = _adopt_solved_smart_overlap(monkeypatch, hass, entry, battery_only=True)
         now = datetime.now(timezone.utc)
         snapshot = {'solar_power': 0, 'grid_power': 0, 'battery_power': 0, 'battery_soc': 70,
                     'site_observed_at': now, 'evac_plant_observed_at': now}
         native = SimpleNamespace(last_update_success=True, data={
             'last_update': now, 'evac_plant_observed_at': now, 'solar_power': 0,
-            'grid_power': 0, 'battery_power': 0, 'battery_level': 40 if result == 'cutoff' else 70})
+            'grid_power': 0, 'battery_power': 0, 'battery_level': 40 if result in ('cutoff', 'replan_cutoff') else 70})
         async def refresh_site():
             reported = datetime.now(timezone.utc)
             native.data.update(last_update=reported, evac_plant_observed_at=reported, battery_power=1.44)
@@ -2320,6 +2320,72 @@ def test_generic_evac_boost_only_starts_and_keeps_a_verified_minimum_rate(monkey
                   '_smart_max_grid_price_cents': 30,
                   '_optimizer_smart_start': True, '_smart_handover_plan_id': id(adopted['plan']),
                   '_smart_handover_source': 'grid_offpeak', 'allow_ownership_takeover': True}
+        if result == 'replan_cutoff':
+            from importlib import import_module
+            from test_ev_load_profile_bucketing import _extract_coordinator_method
+
+            monkeypatch.setattr(actions.dt_util, 'parse_datetime', datetime.fromisoformat, raising=False)
+            monkeypatch.setattr(actions.dt_util, 'DEFAULT_TIME_ZONE', timezone.utc, raising=False)
+            refresh = Mock()
+            optimizer_coordinator._schedule_settings_reoptimization = refresh
+            optimizer_coordinator._ev_integration_enabled = True
+            executor = ev_planner.AutoScheduleExecutor(hass, entry, ev_planner.ChargingPlanner(hass, entry))
+            settings = ev_planner.AutoScheduleSettings.from_dict({
+                'vehicle_id': profile, 'enabled': True, 'charger_type': 'generic', 'voltage': 230,
+                'phases': 1, 'min_charge_amps': 6, 'max_charge_amps': 32, 'max_grid_price_cents': 30,
+            })
+            executor._settings[profile] = settings
+            monkeypatch.setattr(ev_planner, 'get_auto_schedule_executor', lambda: executor)
+            limit = slot_at + timedelta(minutes=15)
+            draft = ev_planner.ChargingPlan(profile, 44, 52, limit.isoformat(), 2. / 12, windows=[
+                ev_planner.PlannedChargingWindow(slot_at.isoformat(), limit.isoformat(),
+                                                'grid_offpeak', 7.36, 2. / 12, 25., 'test'),
+            ])
+            draft.charger_power_kw = 7.36
+            executor.get_state(profile).current_plan = draft
+            build = _extract_coordinator_method('_build_ev_charge_plan')
+            stamps = [slot_at + timedelta(minutes=5 * i) for i in range(3)]
+            prices = [.25, .29, .29]
+            [before] = build(optimizer_coordinator, stamps, retail_import_prices=prices)
+            assert before.allow_battery[:2] == (True, True)
+            assert not await actions._action_start_ev_charging_dynamic(hass, entry, params)
+            assert not writes
+            refresh.assert_called_once()
+            assert not await actions._action_start_ev_charging_dynamic(hass, entry, params)
+            assert not writes
+            refresh.assert_called_once()
+            [retry] = build(optimizer_coordinator, stamps, retail_import_prices=prices)
+            assert retry.allow_battery[:2] == (False, True)
+            assert retry.allow_grid[:2] == (True, True)
+            [above_cap] = build(optimizer_coordinator, stamps, retail_import_prices=[.31, .29, .29])
+            assert not above_cap.allow_grid[0]
+            [rolled] = build(optimizer_coordinator, stamps[1:], retail_import_prices=prices[1:])
+            assert rolled.allow_battery[0]
+            retry = build(optimizer_coordinator, stamps, retail_import_prices=prices)[0]
+            battery = import_module('power_sync.optimization.battery_optimizer')
+            solved = battery.BatteryOptimizer(max_charge_w=0, max_discharge_w=4000, interval_minutes=5).optimize(
+                import_prices=prices, export_prices=[0.] * 3, solar_forecast=[0.] * 3, load_forecast=[0.] * 3,
+                current_soc=.40, ev_plan=retry, schedule_timestamps=stamps,
+                allow_grid_charge=False, allow_battery_export=False, disable_idle=True)
+            assert solved.feasible and solved.solver_used == 'highs'
+            assert solved.ev_source_by_vehicle_w[profile]['grid'][0] >= 1380
+            assert solved.ev_source_by_vehicle_w[profile]['battery'][0] == 0
+            solved.schedule.last_updated = slot_at
+            optimizer_coordinator._pending_ev_charge_plan = [retry]
+            optimizer_coordinator._current_schedule = solved.schedule
+            optimizer_coordinator._get_current_action = lambda: solved.schedule.actions[0]
+            _extract_coordinator_method('_adopt_solved_ev_series')(optimizer_coordinator, solved)
+            retry_adopted = optimizer_coordinator._adopted_smart_handover[profile]
+            retry_source = actions._adopted_smart_slot_source(retry_adopted, 0)
+            assert retry_source and retry_source.startswith('grid')
+            actions._begin_automated_shared_loadpoint_cycle(hass, entry)
+            actions._record_automated_shared_loadpoint_decision(
+                hass, entry, allowed=True, responsible_mode='smart_schedule', reason='', source='grid')
+            assert await actions._action_start_ev_charging_dynamic(hass, entry, {
+                **params, '_smart_handover_plan_id': id(retry_adopted['plan']), '_smart_handover_source': retry_source,
+            }), (retry_source, writes)
+            assert [(domain, method) for domain, method, _ in writes] == [('number', 'set_value'), ('switch', 'turn_on')]
+            return
         if result == 'handover':
             assert not await actions._action_start_ev_charging_dynamic(hass, entry, params)
             assert [(domain, method) for domain, method, _ in writes] == [('switch', 'turn_off')]

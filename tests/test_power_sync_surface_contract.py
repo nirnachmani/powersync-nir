@@ -401,6 +401,8 @@ _COORDINATOR_FOLLOWUP_DELTAS = (
     ("d2b6c16db1c60ede2abb4e1cd800748477a1c75d", "db23a584096fd037d66ae839eb986c66a233ea1e783500095f41ffbe95874f5b"),
     # Thread the physical shared Generic charger identity to minimum-rate planning.
     ("e4ae4d3644de6b10fb54a929803d9e1a6e5c035d", "d5f7d0999db0446647d1b64c33faba782e2fe9e5049349e55590de48332e0616"),
+    # Exclude unavailable battery contribution only for the refused shared Generic start slot.
+    ("e1a38f57d4877aa39ab285dcb4ba77891dd13bb8", "03c6f77945aa2e8ee26daca1d7e545bf3fe21242c964cfe13af9a6e9a15946aa"),
 )
 
 
