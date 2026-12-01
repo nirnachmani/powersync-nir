@@ -1264,6 +1264,43 @@ def test_self_use_projection_retains_only_non_ev_battery_obligation(optimizer_mo
     assert module.BatteryOptimizer._schedule_mode_constraints(schedule, 1)[1] == [4.0]
 
 
+@pytest.mark.parametrize(('soc', 'pv', 'house', 'grid_w', 'lane'), [
+    (.402, 2.446, 1.082, 8000, 'ordinary'),  # 07:26: PV just below 6 A
+    (.405, 0., 1.5, 8000, 'ordinary'),       # home load consumes boost headroom
+    (.4028, 1., 0., 300, 'off'),            # no partial-battery startup pilot
+    (.416, 1., 0., 300, 'off'),             # battery energy, but not enough live-pilot import headroom
+    (.416, 0., 0., 8000, 'boost'),           # enough stored energy for a true pilot
+])
+def test_paid_smart_cold_start_respects_boost_headroom(
+    optimizer_module, soc, pv, house, grid_w, lane,
+):
+    module = optimizer_module
+    opt = module.BatteryOptimizer(capacity_wh=40_000, max_charge_w=0,
+        max_discharge_w=8000, max_grid_import_w=grid_w, backup_reserve=.05,
+        efficiency=1., interval_minutes=5, horizon_hours=1)
+    plan = module.EVChargePlan(vehicle_id='car', max_power_kw=(7.36, 0., 0.),
+        energy_needed_kwh=.63, charge_efficiency=1., min_power_kw=1.38,
+        smart_boost_cutoff_soc=.40)
+    result = opt.optimize(import_prices=[.278, .35, .35], export_prices=[0.] * 3,
+        solar_forecast=[pv, 0., 0.], load_forecast=[house, 0., 0.], current_soc=soc,
+        allow_grid_charge=False, allow_battery_export=False, disable_idle=True, ev_plan=plan)
+    assert result.feasible and result.solver_used == 'highs'
+    src = {source: series[0] for source, series in result.ev_source_by_vehicle_w['car'].items()}
+    first = result.schedule.actions[0]
+    assert sum(src.values()) == pytest.approx(first.ev_charge_w, abs=0.2)
+    if lane == 'off':
+        assert first.ev_charge_w == pytest.approx(0., abs=0.2)
+        return
+    if lane == 'ordinary':
+        assert src['grid'] + src['solar'] >= 1379.8
+    else:
+        assert src['battery'] >= 1379.8
+        assert src['grid'] == pytest.approx(0., abs=0.2)
+    if src['battery'] > .2:
+        assert first.soc >= .40
+        assert first.battery_discharge_w + .2 >= src['battery']
+
+
 def test_consume_battery_floor_with_grid_fallback_preserves_the_floor(
     optimizer_module,
 ):
@@ -2646,6 +2683,20 @@ def test_the_infeasible_hold_still_plans_for_the_car(optimizer_module):
         for series in hold.ev_source_by_vehicle_w["car"].values()
     ) / 1000.0
     assert source_kwh == pytest.approx(plan.energy_needed_kwh, abs=0.05)
+
+
+@pytest.mark.parametrize("fallback", ["hold", "greedy"])
+def test_paid_smart_boost_fallback_only_budgets_ordinary_start(optimizer_module, fallback):
+    opt = _optimizer(optimizer_module)
+    args = _kwargs()
+    plan = _ev_plan(optimizer_module, max_power_kw=(4.,) + (0.,) * 7,
+                    energy_needed_kwh=4., smart_boost_cutoff_soc=.40)
+    method = opt._solve_self_consumption_hold if fallback == "hold" else opt._solve_greedy
+    result = method(8, args["import_prices"], args["export_prices"], [1.] * 8, [0.] * 8,
+                    .85, "cost", schedule_timestamps=args["schedule_timestamps"], ev_plan=plan)
+    sources = result.ev_source_by_vehicle_w["car"]
+    assert sources["battery"][0] == 0
+    assert sources["solar"][0] + sources["grid"][0] == pytest.approx(4000.)
 
 
 @pytest.mark.parametrize("fallback", ["hold", "greedy"])

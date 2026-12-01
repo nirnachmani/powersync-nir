@@ -94,6 +94,7 @@ def _fallback_ev_slot_policy(
     dt_hours: float,
     max_discharge_kw: float,
     natural_floor_soc: float = 0.0,
+    paid_import: bool = False,
 ) -> dict[str, Any]:
     """Apply per-vehicle EV policy to one non-LP fallback slot.
 
@@ -149,6 +150,11 @@ def _fallback_ev_slot_policy(
         )
         allow_grid = bool(vehicle["allow_grid"][slot])
         limit_grid = bool(vehicle["limit_grid_import"][slot]) and allow_battery
+        # The fallback cannot certify the joint dispatch behind a paid
+        # Battery Boost pilot. Keep the ordinary solar/grid route open.
+        if (paid_import and not running[index] and not limit_grid
+                and vehicle.get("smart_boost_cutoff_soc") is not None):
+            allow_battery = False
 
         solar_part = min(requested, solar_left) if allow_solar else 0.0
         remaining = requested - solar_part
@@ -4756,6 +4762,24 @@ class BatteryOptimizer:
         }
         next_offset += len(ev_solar_fallback_columns)
 
+        # Restrict paid Smart startup source combinations to the two routes
+        # the existing controller can actually start. Allocate columns only
+        # for plans and periods where battery-powered startup is relevant.
+        ev_boost_start_columns = {}
+        for vehicle in range(n_ev_vehicles):
+            cutoff = ev_plans_lp[vehicle].smart_boost_cutoff_soc
+            if cutoff is None:
+                continue
+            for t in range(p_n):
+                if (p_import[t] > 0 and p_ev_allow_battery[vehicle][t]
+                        and not p_ev_preserve_battery[vehicle][t]
+                        and not p_ev_limit_grid_import[vehicle][t]
+                        and p_ev_min_power_by_vehicle[vehicle][t] > 0
+                        and p_ev_max_by_vehicle[vehicle][t] > 1e-9
+                        and not is_opportunistic_period(vehicle, t)):
+                    ev_boost_start_columns[vehicle, t] = (next_offset, next_offset + 1)
+                    next_offset += 2
+
         # At a positive recovery-only tariff, forecast Solar takes priority
         # if it can reach the charger's minimum. Keep ordinary opportunity
         # and free/negative tariff selection unchanged.
@@ -5589,6 +5613,7 @@ class BatteryOptimizer:
             A_ub_rows += 2 * len(ev_value_steps)
             A_ub_rows += len(ev_price_gates)
             A_ub_rows += 7 * len(ev_solar_fallback_columns)
+            A_ub_rows += 7 * len(ev_boost_start_columns)
             A_ub_rows += len(solar_priority_price_ceiling)
             A_ub_rows += len(solar_price_floor)
             A_ub_rows += 3 * sum(
@@ -6010,6 +6035,48 @@ class BatteryOptimizer:
                     if previous is not None:
                         A_ub[len(b_ub), previous] = 1.0
                     b_ub.append(1.0 - initial_on if t == 0 else 1.0)
+
+                    boost = ev_boost_start_columns.get((vehicle, t))
+                    if boost is not None:
+                        pilot, using_battery = boost
+                        # Cold start: PV + permitted grid reach the physical
+                        # minimum, or a zero-grid pilot has a full minimum
+                        # rate of battery power (not just a small top-up).
+                        A_ub[len(b_ub), ev_start_var(vehicle, t)] = minimum_power
+                        A_ub[len(b_ub), pilot] = -minimum_power
+                        A_ub[len(b_ub), ev_grid_source_var(vehicle, t)] = -1.0
+                        A_ub[len(b_ub), ev_solar_source_var(vehicle, t)] = -1.0
+                        b_ub.append(0.0)
+                        A_ub[len(b_ub), pilot] = minimum_power
+                        A_ub[len(b_ub), ev_battery_source_var(vehicle, t)] = -1.0
+                        b_ub.append(0.0)
+                        A_ub[len(b_ub), ev_grid_source_var(vehicle, t)] = 1.0
+                        A_ub[len(b_ub), pilot] = capability
+                        b_ub.append(capability)
+                        A_ub[len(b_ub), pilot] = 1.0
+                        A_ub[len(b_ub), ev_start_var(vehicle, t)] = -1.0
+                        b_ub.append(0.0)
+                        # Reserve room for the full pilot if the battery is
+                        # slow to respond. This does not authorize paid EV
+                        # grid power for the zero-grid pilot.
+                        A_ub[len(b_ub), grid_import_var(t)] = 1.0
+                        A_ub[len(b_ub), pilot] = minimum_power
+                        b_ub.append(max_grid_kw)
+                        # If the startup slot uses any battery budget, pay
+                        # for *all* battery discharge (including household
+                        # use) before testing the boost cutoff. Charging in
+                        # the same period cannot manufacture headroom.
+                        A_ub[len(b_ub), ev_battery_source_var(vehicle, t)] = 1.0
+                        A_ub[len(b_ub), ev_start_var(vehicle, t)] = capability
+                        A_ub[len(b_ub), using_battery] = -capability
+                        b_ub.append(capability)
+                        cutoff = float(plan.smart_boost_cutoff_soc)
+                        floor_kwh = min(1., max(cutoff, self.backup_reserve,
+                            p_ev_min_start_soc[vehicle][t], p_ev_battery_floor_soc[vehicle][t]) + 1e-5) * cap
+                        A_ub[len(b_ub), discharge_var(t)] = p_dt[t] / eff
+                        A_ub[len(b_ub), energy_var(t)] = -1.0
+                        A_ub[len(b_ub), using_battery] = floor_kwh
+                        b_ub.append(0.0)
 
                     min_start = p_ev_min_start_soc[vehicle][t]
                     solar_fallback = ev_solar_fallback_columns.get((vehicle, t))
@@ -7156,6 +7223,9 @@ class BatteryOptimizer:
                         else (0.0, 0.0)
                     )
             bounds.extend((0.0, 1.0) for _ in ev_solar_fallback_columns)
+            for vehicle, t in ev_boost_start_columns:
+                pilot_allowed = p_ev_allow_grid[vehicle][t]
+                bounds.extend(((0.0, float(pilot_allowed)), (0.0, 1.0)))
             bounds.extend((0.0, 1.0) for _ in solar_price_floor_columns)
 
         if cost_neutral_active:
@@ -7356,6 +7426,7 @@ class BatteryOptimizer:
             cost_neutral_day_export_offset,
             cost_neutral_day_export_offset + len(cost_neutral_final_solar_days),
         ))
+        integer_indices.extend(col for pair in ev_boost_start_columns.values() for col in pair)
         solar_tie_columns = {
             ev_solar_source_var(vehicle, t): -p_dt[t]
             for vehicle, plan in ev_optional_plans if plan.solar_economic_alternative
@@ -8739,6 +8810,7 @@ class BatteryOptimizer:
                 dt_hours=dt,
                 max_discharge_kw=self.max_discharge_kw,
                 natural_floor_soc=self_consumption_floor,
+                paid_import=import_prices[t] > 0,
             )
             ev_power_kw = float(ev_slot["load_kw"])
             for vehicle_id, allocation in ev_slot["vehicles"].items():
@@ -10271,6 +10343,7 @@ class BatteryOptimizer:
                 dt_hours=dt,
                 max_discharge_kw=self.max_discharge_kw,
                 natural_floor_soc=self_consumption_floor,
+                paid_import=import_prices[t] > 0,
             )
             ev_power_kw = float(ev_slot["load_kw"])
             ev_floor = float(ev_slot["battery_floor_soc"])

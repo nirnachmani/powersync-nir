@@ -10273,6 +10273,37 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if not forecast_only:
                     pending_plan_refs[str(vehicle_id)] = charging_plan
 
+                initially_charging = bool(getattr(state, "is_charging", False))
+                smart_boost_cutoff = None
+                if (not forecast_only and vehicle_id == selected_shared_profile
+                        and shared_physical_loadpoint == "generic_ev"
+                        and ev_options.get("generic_charger_amps_entity")
+                        and getattr(charging_plan, "priority", None) != "time_critical"):
+                    from ..automations.actions import _generic_evac_boost_cutoff
+
+                    smart_boost_cutoff = _generic_evac_boost_cutoff(self.config_entry)
+                    if smart_boost_cutoff is not None and initially_charging:
+                        from ..automations.external_session_reconciler import (
+                            DEFAULT_FRESHNESS_SECONDS,
+                            generic_stop_observation_from_hass,
+                        )
+
+                        lease = (entry_data.get("ev_ownership") or {}).get("generic_ev") or {}
+                        observation = generic_stop_observation_from_hass(
+                            hass, binding_id="generic_ev",
+                            params={"charger_power_entity": ev_options.get("generic_charger_power_entity")},
+                            stop_at=now - timedelta(seconds=DEFAULT_FRESHNESS_SECONDS + 1), now=now,
+                        )
+                        # A Smart-Solar runtime at 0 A is not an already running
+                        # Smart grid session; a new owner must start the charger.
+                        initially_charging = (
+                            observation.charging is True
+                            and lease.get("owner") == "powersync"
+                            and lease.get("owner_mode") == "smart_schedule"
+                            and lease.get("active_profile_id") == vehicle_id
+                            and not lease.get("stop_settling")
+                        )
+
                 deadline = None
                 raw_target = getattr(charging_plan, "target_time", None)
                 if raw_target:
@@ -10766,7 +10797,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     allow_min_start_solar_exception=allow_min_start_solar_exception,
                     solar_battery_reserve_kw=solar_battery_reserve_kw,
                     window_source=window_sources,
-                    initially_charging=bool(getattr(state, "is_charging", False)),
+                    initially_charging=initially_charging,
+                    smart_boost_cutoff_soc=(None if smart_boost_cutoff is None else smart_boost_cutoff / 100.0),
                     forecast_only=forecast_only,
                     physical_energy_cap_kwh=physical_energy_cap_kwh,
                     smart_solar_preference_per_kwh=smart_solar_preference_by_slot,

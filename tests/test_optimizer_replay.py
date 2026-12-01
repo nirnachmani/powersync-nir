@@ -274,10 +274,18 @@ def test_ev_window_sources_round_trip_in_strict_replay_and_unknown_is_private(ap
     labels = ('solar_surplus', 'grid_offpeak', 'grid_shoulder', 'grid_peak',
               'grid_super_offpeak', 'grid_epex', 'price_blocked', 'demand_blocked', 'solar_only')
     plan = module.EVChargePlan(vehicle_id='VIN_PRIVATE', max_power_kw=(3.0,) * len(labels),
-                               energy_needed_kwh=1.0, window_source=labels)
+                               energy_needed_kwh=1.0, window_source=labels,
+                               smart_boost_cutoff_soc=.40)
     _, bundle, _ = capture_one(api, values={**inputs(), 'ev_plan': [plan]})
     trusted.validate_bundle(bundle)
-    assert contract.decode(bundle['inputs']['ev_plan'], module)[0].window_source == labels
+    [decoded] = contract.decode(bundle['inputs']['ev_plan'], module)
+    assert decoded.window_source == labels
+    assert decoded.smart_boost_cutoff_soc == .40
+    legacy = json.loads(json.dumps(bundle))
+    del legacy['inputs']['ev_plan'][0]['fields']['smart_boost_cutoff_soc']
+    legacy['digest'] = contract.digest({key: value for key, value in legacy.items() if key != 'digest'})
+    trusted.validate_bundle(legacy)
+    assert contract.decode(legacy['inputs']['ev_plan'], module)[0].smart_boost_cutoff_soc is None
     private_plan = module.EVChargePlan(vehicle_id='VIN_PRIVATE', max_power_kw=(3.0,) * 8,
                                        energy_needed_kwh=1.0, window_source=('SECRET_UNKNOWN',))
     recorder = capture.CaptureRecorder(None, currency='AUD', local_diagnostics=True)

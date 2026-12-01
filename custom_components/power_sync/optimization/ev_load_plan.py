@@ -236,6 +236,8 @@ class EVChargePlan:
     # (slot, usable hours) for a departure inside a base slot. Rate limits
     # are instantaneous and must not be scaled down to a slot average.
     partial_departure_slot: tuple[int, float] | None = None
+    # Shared Generic EVAC, paid Smart starts; None keeps ordinary EV policy.
+    smart_boost_cutoff_soc: float | None = None
 
     @property
     def optional_only(self) -> bool:
@@ -329,6 +331,10 @@ def normalize_ev_charge_plan(
     partial = plan.partial_departure_slot
     if partial is not None and not (0 <= partial[0] < n_slots and _finite(partial[1]) > 0):
         partial = None
+    boost_cutoff = (
+        _finite(plan.smart_boost_cutoff_soc, -1.0)
+        if not isinstance(plan.smart_boost_cutoff_soc, bool) else -1.0
+    )
     normalized = EVChargePlan(
         vehicle_id=str(plan.vehicle_id or "_default"),
         forecast_only=bool(getattr(plan, "forecast_only", False)),
@@ -391,6 +397,7 @@ def normalize_ev_charge_plan(
             if plan.forecast_opportunity_min_power_kw is not None else None
         ),
         current_economic_solar=plan.current_economic_solar,
+        smart_boost_cutoff_soc=boost_cutoff if 0 <= boost_cutoff < 1 else None,
     )
     return normalized if normalized.active else None
 
@@ -684,6 +691,7 @@ def ev_plan_from_demand(
     physical_energy_cap_kwh: float | None = None,
     smart_solar_preference_per_kwh: Sequence[float] = (),
     smart_optimizer_only_slots: Sequence[bool] = (),
+    smart_boost_cutoff_soc: float | None = None,
 ) -> EVChargePlan | None:
     """Build one vehicle's LP demand from the EV planner's figures.
 
@@ -775,6 +783,7 @@ def ev_plan_from_demand(
             solar_battery_reserve_kw=tuple(solar_battery_reserve_kw),
             window_source=tuple(window_source),
             initially_charging=bool(initially_charging),
+            smart_boost_cutoff_soc=smart_boost_cutoff_soc,
             deadline_requirements=requirements,
             partial_departure_slot=partial_departure_slot,
             physical_energy_cap_kwh=physical_energy_cap_kwh,
@@ -913,6 +922,7 @@ def expected_ev_policy_profile(
                     normalized.solar_battery_reserve_kw
                 ),
                 "initially_charging": normalized.initially_charging,
+                "smart_boost_cutoff_soc": normalized.smart_boost_cutoff_soc,
             }
         )
         for index, power in enumerate(profile):

@@ -84,6 +84,7 @@ CLASS_FIELDS = {
         "forecast_opportunity_min_power_kw",
         "current_economic_solar",
         "partial_departure_slot",
+        "smart_boost_cutoff_soc",
     ),
     "CostNeutralPlan": (
         "day_ids", "earnings_caps_by_day", "forecast_import_costs_by_day",
@@ -217,6 +218,16 @@ class Codec:
         raise ContractError("unsupported_value")
 
 
+def _valid_dataclass_fields(name, values):
+    if type(name) is not str or name not in CLASS_FIELDS or type(values) is not dict:
+        return False
+    expected = set(CLASS_FIELDS[name])
+    # Earlier v1 captures predate the optional cutoff. All other fields are
+    # still mandatory, and the separate strict source binding is unchanged.
+    return (set(values) == expected or (name == "EVChargePlan"
+            and set(values) == expected - {"smart_boost_cutoff_soc"}))
+
+
 def decode(value, module, depth=0):
     """Reconstruct only reviewed data types from an already validated bundle."""
     if depth > 24:
@@ -238,7 +249,7 @@ def decode(value, module, depth=0):
         return tuple(decode(v, module, depth + 1) for v in value["$tuple"])
     if "$class" in value:
         name = value["$class"]
-        if set(value) != {"$class", "fields"} or name not in CLASS_FIELDS or set(value["fields"]) != set(CLASS_FIELDS[name]):
+        if set(value) != {"$class", "fields"} or not _valid_dataclass_fields(name, value["fields"]):
             raise ContractError("unsupported_dataclass")
         return getattr(module, name)(**{k: decode(v, module, depth + 1) for k, v in value["fields"].items()})
     return {key: decode(v, module, depth + 1) for key, v in value.items()}
@@ -360,7 +371,7 @@ def validate_bundle(bundle):
             encoded(value["$tuple"], field, depth + 1)
         elif "$class" in value:
             name = value["$class"]
-            if type(name) is not str or name not in CLASS_FIELDS or set(value) != {"$class", "fields"} or type(value["fields"]) is not dict or set(value["fields"]) != set(CLASS_FIELDS[name]):
+            if set(value) != {"$class", "fields"} or not _valid_dataclass_fields(name, value["fields"]):
                 raise ContractError("unsupported_dataclass")
             for key, item in value["fields"].items():
                 encoded(item, key, depth + 1)

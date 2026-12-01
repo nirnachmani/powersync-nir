@@ -2352,6 +2352,63 @@ def test_ev_return_question_compares_a_real_solve_without_dispatch(monkeypatch, 
     assert solve.await_count == (0 if stale == 'disabled' else 1)
 
 
+@pytest.mark.parametrize(('owner', 'power_w', 'continuing'), [
+    ('smart_schedule_solar_surplus', 0, False),
+    ('smart_schedule_solar_surplus', 1500, False),
+    ('smart_schedule', 0, False),
+    ('smart_schedule', 1500, True),
+])
+def test_paid_smart_boost_plans_from_physical_session_not_logical_charging_flag(
+    monkeypatch, owner, power_w, continuing,
+):
+    from test_shared_loadpoint_action_guard import _Entry, _Hass
+
+    now = datetime(2026, 12, 2, 0, 5, tzinfo=timezone.utc)
+    monkeypatch.setattr(_ha_dt, 'now', lambda: now)
+    monkeypatch.setattr(_ha_dt, 'parse_datetime', datetime.fromisoformat, raising=False)
+    monkeypatch.setattr(_ha_dt, 'UTC', timezone.utc, raising=False)
+    slots = [now + timedelta(minutes=5 * i) for i in range(3)]
+    hass, entry = _Hass(profile_a_soc='45'), _Entry()
+    entry.options = {**entry.options, 'generic_charger_evac_boost_cutoff_soc': 40}
+    hass.states.get('sensor.connected_vehicle').last_changed = now - timedelta(minutes=5)
+    original_get = hass.states.get
+    meter = SimpleNamespace(state=str(power_w), attributes={'unit_of_measurement': 'W'}, last_reported=now)
+    hass.states.get = lambda entity: meter if entity == 'sensor.shared_ev_power' else original_get(entity)
+    profile = 'shared_ev_profile_a'
+    hass.data['power_sync'][entry.entry_id]['ev_ownership'] = {'generic_ev': {
+        'owner': 'powersync', 'owner_mode': owner, 'active_profile_id': profile,
+    }}
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, ev_planner.ChargingPlanner(hass, entry))
+    executor._settings[profile] = ev_planner.AutoScheduleSettings.from_dict({
+        'vehicle_id': profile, 'enabled': True, 'charger_type': 'generic', 'voltage': 230,
+        'phases': 1, 'min_charge_amps': 6, 'max_charge_amps': 32,
+    })
+    state = executor.get_state(profile)
+    state.is_charging = True
+    state.current_plan = ev_planner.ChargingPlan(profile, 45, 52, slots[1].isoformat(), .6, windows=[
+        ev_planner.PlannedChargingWindow(slots[0].isoformat(), slots[1].isoformat(),
+                                         'grid_offpeak', 7.36, .6, 25., 'legacy'),
+    ])
+    state.current_plan.charger_power_kw = 7.36
+    monkeypatch.setattr(ev_planner, 'get_auto_schedule_executor', lambda: executor)
+    coordinator = SimpleNamespace(hass=hass, config_entry=entry, _ev_integration_enabled=True,
+        _config=SimpleNamespace(interval_minutes=5))
+    [plan] = _extract_coordinator_method('_build_ev_charge_plan')(
+        coordinator, slots, retail_import_prices=[.25] * 3)
+    assert plan.smart_boost_cutoff_soc == pytest.approx(.4)
+    assert plan.initially_charging is continuing
+    if not continuing:
+        module = importlib.import_module('power_sync.optimization.battery_optimizer')
+        result = module.BatteryOptimizer(capacity_wh=40_000, max_charge_w=0,
+            max_discharge_w=10000, interval_minutes=5, horizon_hours=1).optimize(
+            import_prices=[.25] * 3, export_prices=[0.] * 3,
+            solar_forecast=[2.446, 0., 0.], load_forecast=[1.082, 0., 0.],
+            current_soc=.402, allow_grid_charge=False, ev_plan=[plan], schedule_timestamps=slots)
+        assert result.feasible and result.solver_used == 'highs'
+        sources = result.ev_source_by_vehicle_w[profile]
+        assert sources['grid'][0] + sources['solar'][0] >= 1379.8
+
+
 def test_shared_smart_solver_uses_bound_generic_current_floor(monkeypatch):
     from unittest.mock import AsyncMock
     from test_shared_loadpoint_action_guard import _Entry, _Hass, actions

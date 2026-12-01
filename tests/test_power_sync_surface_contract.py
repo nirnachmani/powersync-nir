@@ -407,6 +407,7 @@ _COORDINATOR_FOLLOWUP_DELTAS = (
 
 
 def _coordinator_followups_are_allowlisted(actual: str) -> bool:
+    actual = _before_smart_boost_plan(actual, COORDINATOR)
     sources = [_git_show(revision, COORDINATOR) for revision, _ in _COORDINATOR_FOLLOWUP_DELTAS]
     if not _command_failure_diff_is_allowlisted(sources[0]):
         return False
@@ -521,6 +522,7 @@ _EV_GRID_FREE_FLOOR_DELTA = "f3cd6fb819f03cc070089e187ea5874699e7f6c2f47e0805947
 
 
 def _ev_grid_free_floor_diff_is_allowlisted(actual: str) -> bool:
+    actual = _before_smart_boost_plan(actual, BATTERY_OPTIMIZER)
     previous = _git_show(_EV_GRID_FREE_FLOOR_BASE, BATTERY_OPTIMIZER)
     diff = "\n".join(difflib.unified_diff(
         previous.splitlines(), actual.splitlines(), fromfile="pre_ev_grid_free_floor",
@@ -603,6 +605,7 @@ _EVSE_PLANNING_PATHS = (COORDINATOR, OPTIMIZATION / "ev_load_plan.py")
 
 
 def _evse_planning_delta_is_allowlisted(actual: str, path: Path) -> bool:
+    actual = _before_smart_boost_plan(actual, path)
     if path not in _EVSE_PLANNING_PATHS:
         return False
     previous = _git_show(_EVSE_PLANNING_SOURCE, path)
@@ -1382,6 +1385,35 @@ def _git(*args: str) -> str:
 def _git_show(revision: str, relative_path: Path) -> str:
     """Read a tracked baseline source file with normalized newlines."""
     return _git("show", f"{revision}:{relative_path.as_posix()}")
+
+
+_SMART_BOOST_PLAN_BASE = "1b85d155170e516d427aa4708beafeb29bff26cd"
+_SMART_BOOST_PLAN_DELTAS = {
+    BATTERY_OPTIMIZER: "3cd031a246990828eaa54d20efda7a33698bec08fc243ce8a2eb4989e9f7ff75",
+    COORDINATOR: "ef602f6e2af70bee729b81a1186fe2a63163196ea3437abd68e192cec62e5290",
+    OPTIMIZATION / "ev_load_plan.py": "4f1a8383036033b2e02a2f3a59b5f454c4c369471f5b1fbe5a560d39ab31e8bd",
+}
+
+
+def _smart_boost_plan_diff_is_allowlisted(actual: str, relative_path: Path) -> bool:
+    previous = _git_show(_SMART_BOOST_PLAN_BASE, relative_path)
+    delta = "\n".join(difflib.unified_diff(previous.splitlines(), actual.splitlines(),
+                                          fromfile="nir5", tofile="smart_boost", lineterm=""))
+    return hashlib.sha256(delta.encode()).hexdigest() == _SMART_BOOST_PLAN_DELTAS[relative_path]
+
+
+def _before_smart_boost_plan(actual: str, path: Path) -> str:
+    """Run earlier continuity checks below the exact reviewed new delta."""
+    if path in _SMART_BOOST_PLAN_DELTAS and _smart_boost_plan_diff_is_allowlisted(actual, path):
+        return _git_show(_SMART_BOOST_PLAN_BASE, path)
+    return actual
+
+
+def test_smart_boost_plan_continuity_rejects_additional_optimizer_edits():
+    for path in _SMART_BOOST_PLAN_DELTAS:
+        actual = (ROOT / path).read_text(encoding="utf-8")
+        assert _smart_boost_plan_diff_is_allowlisted(actual, path)
+        assert not _smart_boost_plan_diff_is_allowlisted(actual + "\n# additional change\n", path)
 
 
 def test_core_optimizer_sources_match_the_pre_rename_baseline():
