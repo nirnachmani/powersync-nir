@@ -5914,7 +5914,7 @@ class PowerSyncEVPanel extends HTMLElement {
         }
         .mode-grid {
           display: grid;
-          grid-template-columns: repeat(2, minmax(0, 1fr));
+          grid-template-columns: repeat(auto-fit, minmax(min(100%, max(300px, (100% - 10px) / 2)), 1fr));
           gap: 10px;
           margin-top: 10px;
         }
@@ -5979,8 +5979,7 @@ class PowerSyncEVPanel extends HTMLElement {
         }
         .smart-row {
           display: grid;
-          grid-template-columns: minmax(0, 1fr) auto;
-          align-items: center;
+          grid-template-columns: minmax(0, 1fr);
           gap: 8px;
           min-width: 0;
           padding: 8px;
@@ -5988,6 +5987,23 @@ class PowerSyncEVPanel extends HTMLElement {
           border: 1px solid var(--divider-color);
           background: var(--ha-card-background, var(--card-background-color, #fff));
         }
+        .smart-row-head {
+          display: flex;
+          flex-wrap: wrap;
+          align-items: center;
+          gap: 8px;
+        }
+        .smart-row-head .smart-details { flex: 1 1 175px; min-width: 0; }
+        .smart-row-head .command { max-width: 100%; }
+        .smart-row [data-charge-source-row] {
+          display: flex;
+          flex-wrap: wrap;
+          align-items: center;
+          gap: 8px;
+        }
+        .smart-row [data-charge-source-row] label { min-width: 0; }
+        .smart-row [data-charge-source-row] select { max-width: 100%; }
+        .smart-row [data-charge-source-floor] { width: 5ch; }
         .smart-name {
           color: var(--primary-text-color);
           font-size: 13px;
@@ -6002,7 +6018,15 @@ class PowerSyncEVPanel extends HTMLElement {
           font-weight: 600;
           line-height: 1.25;
         }
-        .smart-card { grid-column: 1 / -1; }
+        .smart-card, .ev-value-card { grid-column: 1 / -1; }
+        .ev-value-profiles {
+          display: grid;
+          grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+          gap: 8px;
+          margin-top: 8px;
+        }
+        .ev-value-card [data-value-preview] svg { display: block; max-width: 100%; height: auto; }
+        .ev-value-card [data-value-save] { justify-self: start; }
         .charging-rules { grid-column: 1 / -1; min-width: 0; }
         .charging-rules summary { cursor: pointer; font-weight: 700; }
         .charging-rules fieldset { border: 1px solid var(--divider-color); border-radius: 8px; min-width: 0; }
@@ -6119,8 +6143,7 @@ class PowerSyncEVPanel extends HTMLElement {
         @media (max-width: 560px) {
           .status,
           .control-row,
-          .commands,
-          .mode-grid {
+          .commands {
             grid-template-columns: 1fr;
           }
           .metrics {
@@ -6620,13 +6643,14 @@ class PowerSyncEVPanel extends HTMLElement {
     if (!configs.length) return '';
     const number = (curve, key, label, max = '') => `<label>${label}<input data-ev-value="${key}"
       type="number" min="0" ${max} step="any" required value="${this._escAttr(curve[key])}"></label>`;
-    return `<section class="smart-row"><div class="smart-name">Opportunistic charging value</div>
+    return `<section class="mode-card ev-value-card"><div class="smart-name">Opportunistic charging value</div>
       <div class="smart-meta">Value per metered AC kWh. Does not change charging eligibility or departure targets.</div>
+      <div class="ev-value-profiles">
       ${configs.map(config => {
         const id = config.vehicle_id;
         const curve = {shape: 'fixed', fixed_cents: 35, below_cutoff_cents: 35, cutoff_soc_percent: 50,
           decline_start_cents: 35, full_soc_cents: 0, ...config.opportunistic_value, ...this._evValueDrafts?.[id]};
-        return `<div data-ev-value-profile="${this._escAttr(id)}" class="smart-details">
+        return `<div data-ev-value-profile="${this._escAttr(id)}" class="smart-row">
           <div class="smart-name">${this._escHtml(config.display_name || id)}</div>
           <div class="capacity-editor"><label>Value curve<select data-ev-value="shape">
             ${['fixed', 'linear', 'logarithmic'].map(shape => `<option value="${shape}" ${curve.shape === shape ? 'selected' : ''}>${this._title(shape)}</option>`).join('')}
@@ -6640,7 +6664,7 @@ class PowerSyncEVPanel extends HTMLElement {
           <div data-value-preview>${this._evValuePreview(curve)}</div>
           <button class="command" data-value-save ${this._savingKey ? 'disabled' : ''}>Save value</button>
         </div>`;
-      }).join('')}</section>`;
+      }).join('')}</div></section>`;
   }
 
   _readEVValue(row) {
@@ -6673,17 +6697,19 @@ class PowerSyncEVPanel extends HTMLElement {
       const sourceLabel = capacitySource === 'manual' ? 'configured' : this._title(capacitySource);
       return `
         <div class="smart-row">
-          <div class="smart-details">
-            <div class="smart-name">${this._escHtml(name)}</div>
-            <div class="smart-meta">Target ${this._escHtml(vehicle.target_soc ?? '--')}% | Departure ${this._escHtml(departure)}</div>
-            <div class="smart-meta">Usable capacity ${this._escHtml(effectiveCapacity ?? 60)} kWh | ${this._escHtml(sourceLabel)}</div>
+          <div class="smart-row-head">
+            <div class="smart-details">
+              <div class="smart-name">${this._escHtml(name)}</div>
+              <div class="smart-meta">Target ${this._escHtml(vehicle.target_soc ?? '--')}% | Departure ${this._escHtml(departure)}</div>
+              <div class="smart-meta">Usable capacity ${this._escHtml(effectiveCapacity ?? 60)} kWh | ${this._escHtml(sourceLabel)}</div>
+            </div>
+            <button class="command" data-smart-toggle="${this._escAttr(vehicleId)}" data-enabled="${enabled ? 'false' : 'true'}" aria-pressed="${enabled}" aria-label="Smart Schedule for ${this._escAttr(name)}" ${this._savingKey ? 'disabled' : ''}>
+              <ha-icon icon="${enabled ? 'mdi:toggle-switch' : 'mdi:toggle-switch-off-outline'}"></ha-icon><span>Smart Schedule ${enabled ? 'On' : 'Off'}</span>
+            </button>
           </div>
-          <button class="command" data-smart-toggle="${this._escAttr(vehicleId)}" data-enabled="${enabled ? 'false' : 'true'}" aria-pressed="${enabled}" aria-label="Smart Schedule for ${this._escAttr(name)}" ${this._savingKey ? 'disabled' : ''}>
-            <ha-icon icon="${enabled ? 'mdi:toggle-switch' : 'mdi:toggle-switch-off-outline'}"></ha-icon><span>Smart Schedule ${enabled ? 'On' : 'Off'}</span>
-          </button>
           ${this._tripAdviceHtml(vehicleId)}
           ${this._chargeSourceHtml(vehicleId, vehicle)}
-          <details class="planned-window" style="grid-column: 1 / -1;">
+          <details class="planned-window">
             <summary>Advanced</summary>
             <div class="capacity-editor">
               <label>Target SOC (%)<input type="number" min="1" max="100" step="1" data-target-input="${this._escAttr(vehicleId)}" value="${this._escAttr(vehicle.target_soc ?? 80)}"></label>
