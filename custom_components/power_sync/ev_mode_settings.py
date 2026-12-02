@@ -107,6 +107,76 @@ _SMART_DAY_FIELDS = {
     "departure_preserve_home_battery": "preserve_home_battery",
 }
 
+SMART_MOBILE_SOURCE_FIELDS = frozenset({
+    "charge_from", "home_battery_floor", "grid_after_floor", "must_reach_by_departure",
+})
+_SMART_MOBILE_COMMON = frozenset({
+    "enabled", "target_soc", "departure_times", "max_grid_price_cents", "auto_apply_suggestions",
+})
+
+
+def smart_mobile_source_view(current: dict) -> dict:
+    """Project vehicle-wide defaults, not a replacement for weekday policies."""
+    priority = current["priority"]
+    no_grid = current["limit_grid_import"]
+    if priority == "solar_only" or (no_grid and current["preserve_home_battery"]):
+        source = "solar_only"
+    elif no_grid:
+        source = "solar_battery"
+    else:
+        source = "cheapest"
+    return {
+        "charge_from": source,
+        "home_battery_floor": current["consume_battery_level"] if source == "solar_battery" else 0,
+        "grid_after_floor": source == "solar_battery" and not current["stop_at_battery_floor"],
+        "must_reach_by_departure": priority == "time_critical",
+        "auto_apply_suggestions": current["auto_apply_suggestions"],
+    }
+
+
+def smart_mobile_settings_patch(current: dict, updates: dict) -> dict:
+    """Translate only edits the fork can apply without reinterpreting energy sources."""
+    source = smart_mobile_source_view(current)
+    allowed = _SMART_MOBILE_COMMON | SMART_MOBILE_SOURCE_FIELDS
+    changes = {}
+    for key, value in updates.items():
+        if key in {"entry_id", "vehicle_id", "expected_settings"}:
+            continue
+        if key not in allowed:
+            # Clients may echo old field values; never mix a canonical edit
+            # with a change to a legacy rule, charger parameter or identity.
+            if key in current and value == current[key]:
+                continue
+            if key == "settings_precondition_supported" and value is True:
+                continue
+            raise ValueError(f"{key} cannot be edited in the mobile Smart Schedule editor; use Home Assistant")
+        if not _valid_guarded_field(key, value):
+            raise ValueError(f"Invalid Smart Schedule setting: {key}")
+        if key in _SMART_MOBILE_COMMON:
+            changes[key] = value
+
+    if "expected_settings" in updates:
+        expected = updates["expected_settings"]
+        if not isinstance(expected, dict) or expected.keys() - allowed:
+            raise ValueError("expected_settings must name editable mobile Smart Schedule fields")
+        check_smart_settings_precondition({**current, **source}, updates)
+
+    edited = {key for key in SMART_MOBILE_SOURCE_FIELDS if key in updates and updates[key] != source[key]}
+    if edited == {"must_reach_by_departure"} and (
+        source["charge_from"] == "cheapest"
+        and current["priority"] in {"cost_optimized", "time_critical"}
+        and not current["preserve_home_battery"]
+        # A global priority toggle cannot replace per-day policy. Keep all
+        # such edits in the detailed editor, including on inactive weekdays.
+        and not any(current[k] for k in _SMART_DAY_FIELDS if k != "departure_times")
+    ):
+        changes["priority"] = "time_critical" if updates["must_reach_by_departure"] else "cost_optimized"
+        edited.clear()
+    if edited:
+        raise ValueError("This charge-source or deadline-policy edit cannot preserve the fork's charging rules. "
+                         "Use the Smart Schedule editor in Home Assistant; nothing was saved.")
+    return changes
+
 
 def _valid_guarded_value(key: str, value: Any) -> bool:
     if key == "max_grid_price_cents":
@@ -114,12 +184,15 @@ def _valid_guarded_value(key: str, value: Any) -> bool:
         return True
     if key == "priority":
         return value in ("solar_only", "solar_preferred", "cost_optimized", "time_critical")
+    if key == "charge_from":
+        return value in ("cheapest", "solar_battery", "solar_only")
     if key == "time":
         return isinstance(value, str) and re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value) is not None
-    if key in ("target_soc", "consume_battery_level", "min_battery_to_start"):
+    if key in ("target_soc", "consume_battery_level", "min_battery_to_start", "home_battery_floor"):
         minimum = 1 if key == "target_soc" else 0
         return type(value) in (int, float) and minimum <= value <= 100 and value == int(value)
-    if key in ("enabled", "preserve_home_battery", "limit_grid_import", "stop_at_battery_floor", "auto_apply_suggestions"):
+    if key in ("enabled", "preserve_home_battery", "limit_grid_import", "stop_at_battery_floor",
+               "auto_apply_suggestions", "grid_after_floor", "must_reach_by_departure"):
         return type(value) is bool
     return False
 

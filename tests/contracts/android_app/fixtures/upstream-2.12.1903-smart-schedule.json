@@ -1,0 +1,18 @@
+{
+  "source": "https://github.com/bolagnaise/PowerSync/pull/244",
+  "evidence": "Upstream server contract, not an Android traffic capture",
+  "settings_route": "/api/power_sync/ev/auto_schedule/settings",
+  "status_route": "/api/power_sync/ev/auto_schedule/status",
+  "source_fields": {
+    "charge_from": "cheapest",
+    "home_battery_floor": 0,
+    "grid_after_floor": false,
+    "must_reach_by_departure": false
+  },
+  "editable_common_fields": {
+    "target_soc": 61,
+    "max_grid_price_cents": 19.5,
+    "departure_times": {"4": "08:15"},
+    "auto_apply_suggestions": false
+  }
+}

@@ -20516,6 +20516,31 @@ class PriceRecommendationView(HomeAssistantView):
             return None
 
 
+def _mobile_smart_settings_supported(entry, vehicle_id):
+    from .automations.shared_loadpoint import (
+        canonical_shared_loadpoint_id, is_retired_shared_vehicle_id,
+    )
+
+    if canonical_shared_loadpoint_id(entry, vehicle_id) is not None:
+        return True
+    if is_retired_shared_vehicle_id(entry, vehicle_id):
+        return False
+    options = {**entry.data, **entry.options}
+    return (
+        vehicle_id == "generic_ev" and bool(options.get("generic_charger_enabled"))
+        or vehicle_id == "sigenergy_charger" and bool(options.get("sigenergy_charger_enabled"))
+        and str(options.get("sigenergy_charger_type") or "evac").lower() == "evac"
+    )
+
+
+def _mobile_smart_settings_view(entry, vehicle_id, vehicle_settings):
+    from .ev_mode_settings import smart_mobile_source_view
+
+    if not _mobile_smart_settings_supported(entry, vehicle_id):
+        return {}
+    return smart_mobile_source_view(vehicle_settings.to_dict())
+
+
 class AutoScheduleSettingsView(HomeAssistantView):
     """API endpoint for auto-schedule settings per vehicle.
 
@@ -20550,7 +20575,8 @@ class AutoScheduleSettingsView(HomeAssistantView):
             for vehicle_id, vehicle_settings in executor._settings.items():
                 executor.resolve_vehicle_capacity(vehicle_id, vehicle_settings)
                 row = vehicle_settings.to_dict()
-                row.pop("auto_apply_suggestions", None)  # Only the opt-in trip status exposes this field.
+                row.pop("auto_apply_suggestions", None)
+                row.update(_mobile_smart_settings_view(self._config_entry, vehicle_id, vehicle_settings))
                 if not is_retired_shared_vehicle_id(self._config_entry, vehicle_id):
                     row["settings_precondition_supported"] = True
                 settings[vehicle_id] = row
@@ -20578,7 +20604,7 @@ class AutoScheduleSettingsView(HomeAssistantView):
 
     async def _post_locked(self, request):
         """Update auto-schedule settings for a vehicle."""
-        from .ev_mode_settings import SmartScheduleSettingsConflict
+        from .ev_mode_settings import SMART_MOBILE_SOURCE_FIELDS, SmartScheduleSettingsConflict
 
         try:
             data = await request.json()
@@ -20605,6 +20631,7 @@ class AutoScheduleSettingsView(HomeAssistantView):
             if store is None:
                 return web.json_response({"success": False, "error": "Storage not available"}, status=503)
             trip_edit = "expected_trip_suggestions" in data or "trip_conflict_resolution" in data
+            mobile = bool(SMART_MOBILE_SOURCE_FIELDS & data.keys())
             if trip_edit:
                 expected = data.get("expected_trip_suggestions")
                 resolution = data.get("trip_conflict_resolution")
@@ -20619,10 +20646,16 @@ class AutoScheduleSettingsView(HomeAssistantView):
                     resolution=resolution,
                 )
             else:
-                if "auto_apply_suggestions" in data and data.get("entry_id") != self._config_entry.entry_id:
+                if mobile:
+                    if ("vehicle_id" not in data or vehicle_id not in executor._settings
+                            or not _mobile_smart_settings_supported(self._config_entry, vehicle_id)):
+                        raise ValueError("Select a configured vehicle to edit its mobile Smart Schedule")
+                    if "entry_id" in data and data["entry_id"] != self._config_entry.entry_id:
+                        raise SmartScheduleSettingsConflict("vehicle_id")
+                elif "auto_apply_suggestions" in data and data.get("entry_id") != self._config_entry.entry_id:
                     raise SmartScheduleSettingsConflict("trip_suggestions")
                 updated_settings, changed = await executor.async_save_settings_update(store, vehicle_id, data)
-            guarded = trip_edit or "expected_settings" in data
+            guarded = trip_edit or mobile or "expected_settings" in data
 
             # Regenerate plan immediately with new settings
             plan_data = None
@@ -20646,6 +20679,7 @@ class AutoScheduleSettingsView(HomeAssistantView):
 
             response_settings = updated_settings.to_dict()
             response_settings.pop("auto_apply_suggestions", None)
+            response_settings.update(_mobile_smart_settings_view(self._config_entry, vehicle_id, updated_settings))
             if guarded:
                 response_settings["settings_precondition_supported"] = True
             return web.json_response({
@@ -20743,6 +20777,7 @@ class AutoScheduleStatusView(HomeAssistantView):
                     "departure_no_grid_import": {str(k): v for k, v in vehicle_settings.departure_limit_grid_import.items()},
                     "departure_home_battery_min": {str(k): v for k, v in vehicle_settings.departure_min_battery_to_start.items()},
                 }
+                settings[vehicle_id].update(_mobile_smart_settings_view(self._config_entry, vehicle_id, vehicle_settings))
                 if not is_retired_shared_vehicle_id(self._config_entry, vehicle_id):
                     settings[vehicle_id]["settings_precondition_supported"] = True
 

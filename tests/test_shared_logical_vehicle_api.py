@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -625,7 +627,8 @@ def test_trip_advice_is_opt_in_to_read_and_guarded_to_exact_entry_and_profile(mo
     status = power_sync.AutoScheduleStatusView(hass, entry)
     settings = power_sync.AutoScheduleSettingsView(hass, entry)
     assert "trip_suggestions" not in asyncio.run(status.get(None))[1]
-    assert "auto_apply_suggestions" not in asyncio.run(settings.get(None))[1]["settings"][a]
+    # The Android settings editor reads the preference, not trip-derived advice.
+    assert "auto_apply_suggestions" in asyncio.run(settings.get(None))[1]["settings"][a]
     result = asyncio.run(status.get(SimpleNamespace(query={"trip_suggestions": "1"})))[1]
     envelope = result["trip_suggestions"]
     assert envelope == {"entry_id": entry.entry_id, "vehicles": {
@@ -642,6 +645,94 @@ def test_trip_advice_is_opt_in_to_read_and_guarded_to_exact_entry_and_profile(mo
     assert saved[a]["target_soc"] == 45
     assert saved[b]["target_soc"] == 80
     executor._regenerate_plan.assert_awaited_once()
+
+
+@pytest.mark.parametrize("backend", ["generic", "evac"])
+def test_canonical_smart_schedule_mobile_contract(monkeypatch, backend):
+    from copy import deepcopy
+    from unittest.mock import AsyncMock
+
+    power_sync = _power_sync_module()
+    smart = importlib.import_module("power_sync.automations.ev_charging_planner")
+    entry = _shared_entry(backend=backend)
+    a, b = "shared_ev_profile_a", "shared_ev_profile_b"
+    other = {"vehicle_id": b, "target_soc": 67, "unrelated": "leave as stored"}
+    stored = {"auto_schedule_settings": {a: {"future_setting": 12}, b: deepcopy(other)}}
+
+    async def save(data):
+        stored.update(deepcopy(data))
+
+    store = SimpleNamespace(async_load=AsyncMock(side_effect=lambda: deepcopy(stored)),
+                            async_save=AsyncMock(side_effect=save))
+    hass = _Hass([], entry_data={"store": store}, config_entries=[entry])
+    executor = smart.AutoScheduleExecutor(hass, entry, smart.ChargingPlanner(hass, entry))
+    executor._regenerate_plan = AsyncMock()
+    runtime = hass.data["power_sync"][entry.entry_id]
+    runtime["auto_schedule_executor"] = executor
+    executor.get_settings(a).departure_priorities = {3: "solar_only"}
+    executor.get_settings(a).min_battery_to_start = 40
+    executor.get_settings(a).consume_battery_level = 35
+    executor.get_settings(a).auto_apply_suggestions = False
+    executor.get_settings(b).target_soc = 67
+    monkeypatch.setattr(power_sync.web, "json_response", lambda body, status=200: (status, body))
+    editor = power_sync.AutoScheduleSettingsView(hass, entry)
+    status = power_sync.AutoScheduleStatusView(hass, entry)
+    contract = json.loads((Path(__file__).parent / "contracts/android_app/fixtures"
+                           / "upstream-2.12.1903-smart-schedule.json").read_text())
+    assert editor.url == contract["settings_route"] and status.url == contract["status_route"]
+
+    async def post(**body):
+        return await editor.post(SimpleNamespace(json=AsyncMock(return_value=body)))
+
+    async def run():
+        source = contract["source_fields"]
+        for view in (editor, status):
+            code, data = await view.get(None)
+            assert code == 200
+            row = data["settings"][a]
+            assert {k: row[k] for k in source} == source
+            assert row["auto_apply_suggestions"] is False
+            assert data["settings"][b]["target_soc"] == 67
+        assert (await post(**source, target_soc=61))[0] == 400  # needs explicit profile
+        assert (await post(vehicle_id="unknown", **source))[0] == 400
+        assert (await post(vehicle_id=a, entry_id="elsewhere", **source))[0] == 409
+        assert (await post(vehicle_id=a, **{**source, "charge_from": "solar_only"}, target_soc=61))[0] == 400
+        assert (await post(vehicle_id=a, **{**source, "charge_from": "solar_battery"}))[0] == 400
+        assert (await post(vehicle_id=a, **{**source, "grid_after_floor": True}))[0] == 400
+        assert (await post(vehicle_id=a, **{**source, "home_battery_floor": True}))[0] == 400
+        assert (await post(vehicle_id=a, **{**source, "must_reach_by_departure": True}))[0] == 400
+        assert (await post(vehicle_id=a, **source, target_soc=61, consume_battery_level=0))[0] == 400
+        store.async_save.assert_not_awaited()
+
+        body = {**source, **contract["editable_common_fields"]}
+        code, result = await post(vehicle_id=a, **body, expected_settings={"charge_from": "cheapest", "target_soc": 80})
+        assert code == 200 and {k: result["settings"][k] for k in body} == body
+        saved = stored["auto_schedule_settings"][a]
+        assert saved["min_battery_to_start"] == 40 and saved["consume_battery_level"] == 35
+        assert saved["departure_priorities"] == {"3": "solar_only"}
+        assert saved["future_setting"] == 12
+        assert not source.keys() & saved.keys()
+        assert stored["auto_schedule_settings"][b] == other
+        assert (await post(vehicle_id=a, **body, expected_settings={"target_soc":80}))[0] == 200
+        assert (await post(vehicle_id=a, **{**body, "target_soc":70}, expected_settings={"target_soc":80}))[0] == 409
+        assert store.async_save.await_count == 1
+        fresh = smart.AutoScheduleSettings.from_dict(saved)
+        assert fresh.get_effective_priority(3) is smart.ChargingPriority.SOLAR_ONLY
+        assert fresh.get_effective_consume_battery_level(4) == 35
+        executor._settings[a] = fresh
+        for view in (editor, status):
+            row = (await view.get(None))[1]["settings"][a]
+            assert {k: row[k] for k in body} == body
+
+        code, result = await post(vehicle_id=b, must_reach_by_departure=True,
+                                  auto_apply_suggestions=False,
+                                  expected_settings={"must_reach_by_departure": False})
+        assert code == 200 and result["settings"]["must_reach_by_departure"] is True
+        assert result["settings"]["auto_apply_suggestions"] is False
+        assert executor.get_settings(b).get_effective_priority(0) is smart.ChargingPriority.TIME_CRITICAL
+        assert stored["auto_schedule_settings"][a] == saved
+
+    asyncio.run(run())
 
 
 def test_concurrent_smart_settings_post_and_toggle_preserve_both_profile_rows(monkeypatch):

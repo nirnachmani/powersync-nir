@@ -52,6 +52,7 @@ focused_tests=(
     tests/test_external_session_reconciler.py
     tests/test_android_app_contract.py
     tests/test_android_app_multi_vehicle_contract.py
+    tests/test_shared_logical_vehicle_api.py
 )
 
 "$PYTHON" -m pytest -q "${focused_tests[@]}"

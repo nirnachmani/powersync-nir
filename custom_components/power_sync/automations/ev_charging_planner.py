@@ -6071,7 +6071,10 @@ class AutoScheduleExecutor:
         """Commit a Smart Schedule patch before exposing it to runtime readers."""
         from copy import deepcopy
         from homeassistant.helpers.storage import Store
-        from ..ev_mode_settings import check_smart_settings_precondition
+        from ..ev_mode_settings import (
+            SMART_MOBILE_SOURCE_FIELDS, check_smart_settings_precondition,
+            smart_mobile_settings_patch,
+        )
         from .ev_store_lock import run_ev_store_transaction
 
         async def commit():
@@ -6081,13 +6084,16 @@ class AutoScheduleExecutor:
             candidate = deepcopy(original)
             patch = {"enabled": not original.enabled} if toggle else updates
             guarded = "expected_settings" in updates
-            if guarded:
+            mobile = bool(SMART_MOBILE_SOURCE_FIELDS & updates.keys()) and not toggle
+            if mobile:
+                patch = smart_mobile_settings_patch(original.to_dict(), updates)
+            elif guarded:
                 if toggle:
                     raise ValueError("A guarded toggle requires an explicit enabled value")
                 check_smart_settings_precondition(original.to_dict(), updates)
                 patch = {key: value for key, value in updates.items() if key != "expected_settings"}
-            self._apply_settings_update(candidate, patch, explicit_battery_rules=guarded)
-            if guarded and previous is not None and candidate == original:
+            self._apply_settings_update(candidate, patch, explicit_battery_rules=guarded or mobile)
+            if (guarded or mobile) and previous is not None and candidate == original:
                 return previous, False
             self.resolve_vehicle_capacity(identifier, candidate)
             changed = candidate != original
@@ -6101,7 +6107,10 @@ class AutoScheduleExecutor:
                 for other_id, settings in self._settings.items():
                     if other_id not in profiles and other_id != identifier:
                         profiles[other_id] = settings.to_dict()
-                profiles[identifier] = candidate.to_dict()
+                if mobile and isinstance(profiles.get(identifier), dict):
+                    profiles[identifier] = {**profiles[identifier], **candidate.to_dict()}
+                else:
+                    profiles[identifier] = candidate.to_dict()
                 stored["auto_schedule_settings"] = profiles
                 await store.async_save(stored)
                 if isinstance(store, Store):
