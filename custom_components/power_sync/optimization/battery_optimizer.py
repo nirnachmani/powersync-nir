@@ -25,7 +25,7 @@ from contextvars import ContextVar
 from functools import partial, wraps
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 from homeassistant.util import dt as dt_util
 
@@ -584,6 +584,11 @@ _SOLVER_BENCHMARK = ContextVar("power_sync_solver_benchmark", default=None)
 # reference grid-to-battery kW. Never carry forecast credit to another run.
 _SMART_SOLAR_GRID_REFERENCE: ContextVar[tuple[float, ...] | None] = ContextVar(
     "power_sync_smart_solar_grid_reference", default=None,
+)
+# None: ordinary solve; False: withhold battery-supported cold starts;
+# result: only admit them against a separately solved, no-Boost site plan.
+_SMART_BOOST_REFERENCE: ContextVar[OptimizerResult | Literal[False] | None] = ContextVar(
+    "power_sync_smart_boost_reference", default=None,
 )
 
 
@@ -1702,6 +1707,17 @@ class BatteryOptimizer:
         suppressed_export_slots: set[int] = set()
         reference_ev_plan = ev_plan
         guard_smart_solar = False
+        guard_smart_boost = ev_plan is not None and any(
+            vehicle.smart_boost_cutoff_soc is not None and not vehicle.optional_only and any(
+                price > 0 and power > 1e-9 and vehicle.min_power_kw > 0
+                and (t > 0 or not vehicle.initially_charging)
+                and vehicle.allow_battery[t] and not vehicle.preserve_home_battery[t]
+                and not vehicle.limit_grid_import[t]
+                and not (vehicle.opportunistic_slots and vehicle.opportunistic_slots[t])
+                for t, (price, power) in enumerate(zip(import_prices, vehicle.max_power_kw))
+            )
+            for vehicle in (ev_plan if isinstance(ev_plan, list) else [ev_plan])
+        )
         if ev_plan and any(
             allow_grid_charge and allowed and not blocked or mode == "charge"
             for allowed, blocked, mode in zip(
@@ -1847,9 +1863,12 @@ class BatteryOptimizer:
                             )
                             if guard_smart_solar:
                                 token = _SMART_SOLAR_GRID_REFERENCE.set(())
+                                boost_token = _SMART_BOOST_REFERENCE.set(False) if guard_smart_boost else None
                                 try:
                                     reference = solve(ev_plan=reference_ev_plan)
                                 finally:
+                                    if boost_token is not None:
+                                        _SMART_BOOST_REFERENCE.reset(boost_token)
                                     _SMART_SOLAR_GRID_REFERENCE.reset(token)
                                 credit = reference.lp_stats.pop("smart_solar_reference_grid_kw", None)
                                 proven = (reference.feasible and not reference.degraded
@@ -1859,13 +1878,40 @@ class BatteryOptimizer:
                                 token = _SMART_SOLAR_GRID_REFERENCE.set(
                                     tuple(credit) if proven else (0.0,) * n_steps,
                                 )
-                                try:
-                                    result = solve(ev_plan=ev_plan)
-                                finally:
-                                    _SMART_SOLAR_GRID_REFERENCE.reset(token)
-                                result.lp_stats["smart_solar_grid_reference_proven"] = proven
                             else:
-                                result = solve(ev_plan=ev_plan)
+                                token = None
+                            try:
+                                if guard_smart_boost:
+                                    boost_token = _SMART_BOOST_REFERENCE.set(False)
+                                    try:
+                                        boost_reference = solve(ev_plan=ev_plan)
+                                    finally:
+                                        _SMART_BOOST_REFERENCE.reset(boost_token)
+                                    boost_proven = (
+                                        boost_reference.feasible and not boost_reference.degraded
+                                        and boost_reference.solver_used == "highs"
+                                        and boost_reference.lp_stats.get("status") == int(highspy.HighsModelStatus.kOptimal)
+                                        and len(boost_reference.schedule.actions) == n_steps
+                                        and len(boost_reference.grid_import_w) == n_steps
+                                    )
+                                    if boost_proven:
+                                        boost_token = _SMART_BOOST_REFERENCE.set(boost_reference)
+                                        try:
+                                            result = solve(ev_plan=ev_plan)
+                                        finally:
+                                            _SMART_BOOST_REFERENCE.reset(boost_token)
+                                    else:
+                                        # A failed reference never confers forecast authority;
+                                        # keep its ordinary feasible routes, if any.
+                                        result = boost_reference
+                                    result.lp_stats["smart_boost_reference_proven"] = boost_proven
+                                else:
+                                    result = solve(ev_plan=ev_plan)
+                            finally:
+                                if token is not None:
+                                    _SMART_SOLAR_GRID_REFERENCE.reset(token)
+                            if guard_smart_solar:
+                                result.lp_stats["smart_solar_grid_reference_proven"] = proven
                             if not self.allow_greedy_fallback and not result.feasible:
                                 return result
                             small_slots = _micro_export_slots(result)
@@ -4833,6 +4879,52 @@ class BatteryOptimizer:
         # the existing controller can actually start. Allocate columns only
         # for plans and periods where battery-powered startup is relevant.
         ev_boost_start_columns = {}
+        boost_reference = _SMART_BOOST_REFERENCE.get()
+        boost_budgets: dict[tuple[int, int], tuple[float, float]] = {}
+
+        def boost_floor_kwh(vehicle: int, t: int, cutoff: float) -> float:
+            return min(1., max(
+                cutoff, self.backup_reserve,
+                p_ev_min_start_soc[vehicle][t], p_ev_battery_floor_soc[vehicle][t],
+            ) + 1e-5) * cap
+
+        if isinstance(boost_reference, OptimizerResult):
+            ref_actions = boost_reference.schedule.actions
+            ref_open_energy = [soc_0 * cap]
+            for action in ref_actions:
+                # Schedule SOC is rounded. Use the rendered power ledger so
+                # rounding near the threshold cannot authorize a pilot.
+                ref_open_energy.append(min(cap, max(0., ref_open_energy[-1] + self.dt_hours / 1000 * (
+                    action.battery_charge_w * eff - action.battery_discharge_w / eff
+                ))))
+            ref_ev_grid = [0.] * n
+            for sources in boost_reference.ev_source_by_vehicle_w.values():
+                for i, watts in enumerate(sources["grid"]):
+                    ref_ev_grid[i] += watts
+            for vehicle, plan in enumerate(ev_plans_lp):
+                if plan.smart_boost_cutoff_soc is None:
+                    continue
+                ref_ev_battery = boost_reference.ev_source_by_vehicle_w.get(plan.vehicle_id, {}).get("battery", ())
+                for t, period in enumerate(periods):
+                    start, end = period.start, period.end
+                    floor = boost_floor_kwh(vehicle, t, plan.smart_boost_cutoff_soc)
+                    discharge_kw = (ref_open_energy[start] - floor) * eff / p_dt[t]
+                    if discharge_kw < p_ev_min_power_by_vehicle[vehicle][t]:
+                        continue
+                    # Replace only this vehicle's reference draw; household
+                    # and other EV demands were already using this battery.
+                    ref_other_draw_kw = math.fsum(
+                        max(0., ref_actions[i].battery_discharge_w
+                            - (ref_ev_battery[i] if ref_ev_battery else 0.))
+                        for i in range(start, end)
+                    ) / (1000 * period.slot_count)
+                    if discharge_kw + 1e-7 < ref_other_draw_kw + p_ev_min_power_by_vehicle[vehicle][t]:
+                        continue
+                    non_ev_grid_kw = math.fsum(
+                        max(0., boost_reference.grid_import_w[i] - ref_ev_grid[i])
+                        for i in range(start, end)
+                    ) / (1000 * period.slot_count)
+                    boost_budgets[vehicle, t] = (discharge_kw, non_ev_grid_kw)
         for vehicle in range(n_ev_vehicles):
             cutoff = ev_plans_lp[vehicle].smart_boost_cutoff_soc
             if cutoff is None:
@@ -5693,6 +5785,7 @@ class BatteryOptimizer:
             A_ub_rows += len(ev_price_gates)
             A_ub_rows += 7 * len(ev_solar_fallback_columns)
             A_ub_rows += 7 * len(ev_boost_start_columns)
+            A_ub_rows += 2 * sum(key in boost_budgets for key in ev_boost_start_columns)
             A_ub_rows += len(solar_priority_price_ceiling)
             A_ub_rows += len(solar_price_floor)
             A_ub_rows += 3 * sum(
@@ -6150,12 +6243,22 @@ class BatteryOptimizer:
                         A_ub[len(b_ub), using_battery] = -capability
                         b_ub.append(capability)
                         cutoff = float(plan.smart_boost_cutoff_soc)
-                        floor_kwh = min(1., max(cutoff, self.backup_reserve,
-                            p_ev_min_start_soc[vehicle][t], p_ev_battery_floor_soc[vehicle][t]) + 1e-5) * cap
                         A_ub[len(b_ub), discharge_var(t)] = p_dt[t] / eff
                         A_ub[len(b_ub), energy_var(t)] = -1.0
-                        A_ub[len(b_ub), using_battery] = floor_kwh
+                        A_ub[len(b_ub), using_battery] = boost_floor_kwh(vehicle, t, cutoff)
                         b_ub.append(0.0)
+                        if (vehicle, t) in boost_budgets:
+                            discharge_kw, non_ev_grid_kw = boost_budgets[vehicle, t]
+                            # More forecast inventory or a grid-funded house
+                            # cannot create extra battery power for this pilot.
+                            A_ub[len(b_ub), discharge_var(t)] = 1.
+                            A_ub[len(b_ub), using_battery] = max(0., self.max_discharge_kw - discharge_kw)
+                            b_ub.append(self.max_discharge_kw)
+                            A_ub[len(b_ub), grid_import_var(t)] = 1.
+                            for other in range(n_ev_vehicles):
+                                A_ub[len(b_ub), ev_grid_source_var(other, t)] = -1.
+                            A_ub[len(b_ub), using_battery] = max(0., max_grid_kw - non_ev_grid_kw)
+                            b_ub.append(max_grid_kw)
 
                     min_start = p_ev_min_start_soc[vehicle][t]
                     solar_fallback = ev_solar_fallback_columns.get((vehicle, t))
@@ -7335,8 +7438,9 @@ class BatteryOptimizer:
                     )
             bounds.extend((0.0, 1.0) for _ in ev_solar_fallback_columns)
             for vehicle, t in ev_boost_start_columns:
-                pilot_allowed = p_ev_allow_grid[vehicle][t]
-                bounds.extend(((0.0, float(pilot_allowed)), (0.0, 1.0)))
+                boost_allowed = boost_reference is None or (vehicle, t) in boost_budgets
+                pilot_allowed = boost_allowed and p_ev_allow_grid[vehicle][t]
+                bounds.extend(((0.0, float(pilot_allowed)), (0.0, float(boost_allowed))))
             bounds.extend((0.0, 1.0) for _ in solar_price_floor_columns)
 
         if cost_neutral_active:
@@ -8281,6 +8385,13 @@ class BatteryOptimizer:
         ev_battery_reallocation_floor: dict[str, list[float | None]] = {}
         ev_smart_overlap_slots: dict[str, list[bool]] = {}
         preserve_ev_slots = [False] * n
+        boost_slot_grid_kw = [0.] * n if boost_reference is not None else None
+        if boost_slot_grid_kw is not None:
+            for (vehicle, t), (_, using_battery) in ev_boost_start_columns.items():
+                if x[ev_start_var(vehicle, t)] > .5 and x[using_battery] < .5:
+                    power_kw = x[ev_grid_source_var(vehicle, t)]
+                    for slot in range(periods[t].start, periods[t].end):
+                        boost_slot_grid_kw[slot] += power_kw
         if ev_charge_active:
             for vehicle in range(n_ev_vehicles):
                 # HiGHS can leave trace power in an inactive period within
@@ -8437,6 +8548,7 @@ class BatteryOptimizer:
             manual_control_slots,
             ev_charge_kw=ev_charge_kw,
             preserve_ev_slots=preserve_ev_slots,
+            boost_slot_grid_kw=boost_slot_grid_kw,
         )
 
         provisional_grid_import, _ = self._grid_flows_from_schedule(
@@ -10982,6 +11094,7 @@ class BatteryOptimizer:
         future_export_source_floor_slots: list[float] | None = None,
         required_charge_kw: list[float] | None = None,
         preserve_ev_slots: list[bool] | None = None,
+        boost_slot_grid_kw: list[float] | None = None,
     ) -> OptimizationSchedule:
         """
         Map LP solution to battery actions.
@@ -11595,7 +11708,10 @@ class BatteryOptimizer:
                     reported_discharge_w = capped_discharge_w
                     power_w = min(power_w, capped_discharge_w)
             elif action == "self_consumption" and discharge_kw >= threshold_kw:
-                net_home_kw = max(0.0, load[t] - solar[t])
+                # For an ordinary startup in a Boost-capable slot, the
+                # already allocated direct EV import is not battery load.
+                direct_ev_grid_kw = boost_slot_grid_kw[t] if boost_slot_grid_kw else 0.
+                net_home_kw = max(0.0, load[t] - solar[t] - direct_ev_grid_kw)
                 natural_room_kw = (
                     max(0.0, soc - natural_floor) * cap * eff / dt
                     if cap > 0 and dt > 0
@@ -11617,12 +11733,13 @@ class BatteryOptimizer:
             ):
                 net_home_kw = load[t] - solar[t]
                 if net_home_kw > threshold_kw:
+                    direct_ev_grid_kw = boost_slot_grid_kw[t] if boost_slot_grid_kw else 0.
                     available_kw = (
                         max(0.0, soc - natural_floor) * cap * eff / dt
                     )
                     natural_discharge_kw = min(
                         self.max_discharge_kw,
-                        net_home_kw,
+                        max(0.0, net_home_kw - direct_ev_grid_kw),
                         max(0.0, available_kw),
                     )
                     reported_discharge_w = natural_discharge_kw * 1000

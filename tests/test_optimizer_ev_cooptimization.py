@@ -1301,6 +1301,85 @@ def test_paid_smart_cold_start_respects_boost_headroom(
         assert first.battery_discharge_w + .2 >= src['battery']
 
 
+@pytest.mark.parametrize('case, soc, buy, sell, load, pv, can_refill, expected_prior_import, expected_sale, boost', [
+    ('paid precharge', .39, .10, 0., 0., 0., True, 0., 0., False),
+    ('earlier household import', .445, .16, 0., 2.5, 0., False, 0., 0., False),
+    ('earlier export', .50, .65, .10, 0., 0., False, 0., 8000., False),
+    ('already eligible', .50, .10, 0., 0., 0., False, 0., 0., True),
+    ('prior solar refill', .39, .10, 0., 0., 2., False, 0., 0., True),
+])
+def test_smart_boost_uses_only_independent_headroom(
+    optimizer_module, case, soc, buy, sell, load, pv, can_refill,
+    expected_prior_import, expected_sale, boost,
+):
+    m = optimizer_module
+    opt = m.BatteryOptimizer(capacity_wh=40_000, max_charge_w=8000,
+        max_discharge_w=8000, max_grid_import_w=12000, backup_reserve=.05,
+        efficiency=1., interval_minutes=60, horizon_hours=3)
+    opt.terminal_weight = 0.
+    plan = m.EVChargePlan(vehicle_id='car', max_power_kw=(0., 1.38, 0.),
+        energy_needed_kwh=1.38, charge_efficiency=1., min_power_kw=1.38,
+        smart_boost_cutoff_soc=.40, allow_grid=(True,) * 3, allow_battery=(True,) * 3,
+        window_source=('grid_cheap',) * 3)
+    result = opt.optimize(import_prices=[buy, .60, .40], export_prices=[sell, 0., 0.],
+        solar_forecast=[pv, 0., 0.], load_forecast=[load, 0., 0.], current_soc=soc,
+        allow_grid_charge=can_refill, grid_charge_allowed=[can_refill, False, False],
+        allow_battery_export=[sell > 0, False, False], disable_idle=True, ev_plan=plan)
+    assert result.feasible and not result.degraded and result.solver_used == 'highs', case
+    source = result.ev_source_by_vehicle_w['car']
+    assert result.grid_import_w[0] == pytest.approx(expected_prior_import, abs=.2), case
+    assert result.grid_export_w[0] == pytest.approx(expected_sale, abs=.2), case
+    assert source['battery'][1] == pytest.approx(1380. if boost else 0., abs=.2), case
+    assert source['grid'][1] == pytest.approx(0. if boost else 1380., abs=.2), case
+    assert result.grid_import_w[1] == pytest.approx(source['grid'][1], abs=.2), case
+
+
+def test_smart_boost_can_use_grid_refill_already_needed_for_the_house(optimizer_module):
+    m = optimizer_module
+    kwargs = dict(import_prices=[.10, .65, .30, .30, .30], export_prices=[0.] * 5,
+        solar_forecast=[0.] * 5, load_forecast=[0., 0., 8., 8., 8.], current_soc=.39,
+        allow_grid_charge=True, grid_charge_allowed=[True, False, False, False, False],
+        allow_battery_export=False, disable_idle=True)
+    plan = m.EVChargePlan(vehicle_id='car', max_power_kw=(0., 1.38, 0., 0., 0.),
+        energy_needed_kwh=1.38, charge_efficiency=1., min_power_kw=1.38,
+        smart_boost_cutoff_soc=.40)
+
+    def solve(ev_plan):
+        opt = m.BatteryOptimizer(capacity_wh=40_000, max_charge_w=8000,
+            max_discharge_w=8000, max_grid_import_w=12000, backup_reserve=.05,
+            efficiency=1., interval_minutes=60, horizon_hours=5, terminal_weight=0.)
+        return opt.optimize(**kwargs, ev_plan=ev_plan)
+
+    house, joint = solve(None), solve(plan)
+    assert house.feasible and joint.feasible
+    assert house.schedule.actions[0].battery_charge_w == pytest.approx(8000., abs=.2)
+    assert joint.schedule.actions[0].battery_charge_w == pytest.approx(
+        house.schedule.actions[0].battery_charge_w, abs=.2)
+    assert joint.ev_source_by_vehicle_w['car']['battery'][1] == pytest.approx(1380., abs=.2)
+
+
+@pytest.mark.parametrize('running', [False, True])
+def test_smart_boost_guard_preserves_house_power_and_existing_session(optimizer_module, running):
+    m = optimizer_module
+    opt = m.BatteryOptimizer(capacity_wh=40_000, max_charge_w=0,
+        max_discharge_w=8000, backup_reserve=.05, efficiency=1.,
+        interval_minutes=5, horizon_hours=1)
+    plan = m.EVChargePlan(vehicle_id='car', max_power_kw=(1.38, 0., 0.),
+        energy_needed_kwh=.115, charge_efficiency=1., min_power_kw=1.38,
+        initially_charging=running, smart_boost_cutoff_soc=.40,
+        allow_grid=(not running,) * 3)
+    house_kw = 0. if running else 2.5
+    result = opt.optimize(import_prices=[.30] * 3, export_prices=[0.] * 3,
+        solar_forecast=[0.] * 3, load_forecast=[house_kw, 0., 0.], current_soc=.407,
+        allow_grid_charge=False, allow_battery_export=False, disable_idle=True, ev_plan=plan)
+    assert result.feasible and result.solver_used == 'highs'
+    src = result.ev_source_by_vehicle_w['car']
+    assert src['battery'][0] == pytest.approx(1380. if running else 0., abs=.2)
+    assert src['grid'][0] == pytest.approx(0. if running else 1380., abs=.2)
+    assert result.grid_import_w[0] == pytest.approx(src['grid'][0], abs=.2)
+    assert result.schedule.actions[0].battery_discharge_w == pytest.approx(house_kw * 1000. + src['battery'][0], abs=.2)
+
+
 def test_smart_solar_floor_does_not_buy_a_grid_topup(optimizer_module):
     m = optimizer_module
     opt = m.BatteryOptimizer(capacity_wh=40_000, max_charge_w=8000,
