@@ -1394,8 +1394,22 @@ _SMART_BOOST_PLAN_DELTAS = {
     OPTIMIZATION / "ev_load_plan.py": "4f1a8383036033b2e02a2f3a59b5f454c4c369471f5b1fbe5a560d39ab31e8bd",
 }
 
+_SMART_SOLAR_GRID_UNLOCK_BASE = "b4bc135f00c6104b1b1c23bae2882d4ffa2cf91d"
+_SMART_SOLAR_GRID_UNLOCK_DELTA = "95ff163f1f30033cb1a87b89698adb72283d8418c7f641dc613e84a408f74381"
+
+
+def _smart_solar_grid_unlock_diff_is_allowlisted(actual: str) -> bool:
+    previous = _git_show(_SMART_SOLAR_GRID_UNLOCK_BASE, BATTERY_OPTIMIZER)
+    delta = "\n".join(difflib.unified_diff(
+        previous.splitlines(), actual.splitlines(),
+        fromfile="nir6", tofile="smart_solar_grid_unlock", lineterm="",
+    ))
+    return hashlib.sha256(delta.encode()).hexdigest() == _SMART_SOLAR_GRID_UNLOCK_DELTA
+
 
 def _smart_boost_plan_diff_is_allowlisted(actual: str, relative_path: Path) -> bool:
+    if relative_path == BATTERY_OPTIMIZER and _smart_solar_grid_unlock_diff_is_allowlisted(actual):
+        actual = _git_show(_SMART_SOLAR_GRID_UNLOCK_BASE, relative_path)
     previous = _git_show(_SMART_BOOST_PLAN_BASE, relative_path)
     delta = "\n".join(difflib.unified_diff(previous.splitlines(), actual.splitlines(),
                                           fromfile="nir5", tofile="smart_boost", lineterm=""))
@@ -1414,6 +1428,12 @@ def test_smart_boost_plan_continuity_rejects_additional_optimizer_edits():
         actual = (ROOT / path).read_text(encoding="utf-8")
         assert _smart_boost_plan_diff_is_allowlisted(actual, path)
         assert not _smart_boost_plan_diff_is_allowlisted(actual + "\n# additional change\n", path)
+
+
+def test_smart_solar_grid_unlock_continuity_rejects_other_optimizer_edits():
+    actual = (ROOT / BATTERY_OPTIMIZER).read_text(encoding="utf-8")
+    assert _smart_solar_grid_unlock_diff_is_allowlisted(actual)
+    assert not _smart_solar_grid_unlock_diff_is_allowlisted(actual + "\n# additional change\n")
 
 
 def test_core_optimizer_sources_match_the_pre_rename_baseline():

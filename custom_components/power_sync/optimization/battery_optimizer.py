@@ -580,6 +580,37 @@ class _LpMatrix:
 # instance or in a previous result that a later pass may replace.
 _SOLVER_CYCLE = ContextVar("power_sync_solver_cycle", default=None)
 _SOLVER_BENCHMARK = ContextVar("power_sync_solver_benchmark", default=None)
+# None: ordinary solve; empty: record the reference; otherwise: base-slot
+# reference grid-to-battery kW. Never carry forecast credit to another run.
+_SMART_SOLAR_GRID_REFERENCE: ContextVar[tuple[float, ...] | None] = ContextVar(
+    "power_sync_smart_solar_grid_reference", default=None,
+)
+
+
+def _smart_solar_start_floor(plan: EVChargePlan, slot: int) -> bool:
+    """The Smart Solar start floor, not the EVAC boost or discharge floor."""
+    return (
+        not plan.optional_only and plan.max_power_kw[slot] > 1e-6
+        and not (plan.opportunistic_slots and plan.opportunistic_slots[slot])
+        and plan.window_source[slot] == "solar_surplus"
+        and plan.min_start_soc[slot] > 0 and plan.allow_solar[slot]
+        and not plan.allow_grid[slot] and not plan.allow_battery[slot]
+        and not plan.allow_min_start_solar_exception[slot]
+    )
+
+
+def _without_floor_gated_smart_solar(plan: EVChargePlan) -> EVChargePlan:
+    """Withhold that start route, not the EV's other deadline routes."""
+    overlap = plan.smart_overlap
+    return replace(
+        plan,
+        max_power_kw=tuple(
+            # Slot zero starts from observed SoC, not a forecast top-up.
+            0.0 if t > 0 and _smart_solar_start_floor(plan, t) else power
+            for t, power in enumerate(plan.max_power_kw)
+        ),
+        smart_overlap=_without_floor_gated_smart_solar(overlap) if overlap else None,
+    )
 
 
 def _finite_stat(value):
@@ -1669,6 +1700,22 @@ class BatteryOptimizer:
 
         fallback_details = {"fallback_reason": "highs_unavailable"}
         suppressed_export_slots: set[int] = set()
+        reference_ev_plan = ev_plan
+        guard_smart_solar = False
+        if ev_plan and any(
+            allow_grid_charge and allowed and not blocked or mode == "charge"
+            for allowed, blocked, mode in zip(
+                grid_charge_allowed[:-1], block_battery_charge[:-1], manual_mode_slots[:-1],
+            )
+        ):
+            original_plans = ev_plan if isinstance(ev_plan, list) else [ev_plan]
+            reference_plans = [_without_floor_gated_smart_solar(plan) for plan in original_plans]
+            guard_smart_solar = reference_plans != original_plans
+            if guard_smart_solar:
+                reference_ev_plan = [
+                    normalized for plan in reference_plans
+                    if (normalized := normalize_ev_charge_plan(plan, n_steps)) is not None
+                ] or None
 
         def _native_fallback(stats: dict[str, Any]) -> OptimizerResult:
             hold = self._solve_self_consumption_hold(
@@ -1765,7 +1812,7 @@ class BatteryOptimizer:
                         # power. Re-solve under the existing physical and daily
                         # settlement constraints, with bounded extra work.
                         for micro_pass in range(4):
-                            result = self._solve_lp(
+                            solve = partial(self._solve_lp,
                                 n_steps,
                                 import_prices,
                                 export_prices,
@@ -1795,10 +1842,30 @@ class BatteryOptimizer:
                                 manual_mode_slots,
                                 manual_required_charge_kw,
                                 manual_required_discharge_kw,
-                                ev_plan,
-                                price_valid_slots,
-                                negative_import_pv_slots,
+                                price_valid_slots=price_valid_slots,
+                                negative_import_pv_slots=negative_import_pv_slots,
                             )
+                            if guard_smart_solar:
+                                token = _SMART_SOLAR_GRID_REFERENCE.set(())
+                                try:
+                                    reference = solve(ev_plan=reference_ev_plan)
+                                finally:
+                                    _SMART_SOLAR_GRID_REFERENCE.reset(token)
+                                credit = reference.lp_stats.pop("smart_solar_reference_grid_kw", None)
+                                proven = (reference.feasible and not reference.degraded
+                                    and reference.solver_used == "highs"
+                                    and reference.lp_stats.get("status") == int(highspy.HighsModelStatus.kOptimal)
+                                    and credit is not None and len(credit) == n_steps)
+                                token = _SMART_SOLAR_GRID_REFERENCE.set(
+                                    tuple(credit) if proven else (0.0,) * n_steps,
+                                )
+                                try:
+                                    result = solve(ev_plan=ev_plan)
+                                finally:
+                                    _SMART_SOLAR_GRID_REFERENCE.reset(token)
+                                result.lp_stats["smart_solar_grid_reference_proven"] = proven
+                            else:
+                                result = solve(ev_plan=ev_plan)
                             if not self.allow_greedy_fallback and not result.feasible:
                                 return result
                             small_slots = _micro_export_slots(result)
@@ -2017,7 +2084,7 @@ class BatteryOptimizer:
                 manual_mode_slots,
                 manual_required_charge_kw,
                 manual_required_discharge_kw,
-                ev_plan,
+                reference_ev_plan,
             )
             result.lp_stats.update(fallback_details)
             result = _finish_micro_exports(result, cost_neutral_plan)
@@ -4918,6 +4985,17 @@ class BatteryOptimizer:
         next_offset += len(smart_used_columns)
         refill_pair_offset = next_offset
         next_offset += len(refill_pairs)
+        smart_solar_credit = _SMART_SOLAR_GRID_REFERENCE.get()
+        guarded_solar_starts = {
+            (v, t) for v, plan in enumerate(ev_plans_lp) for t, period in enumerate(periods)
+            if t > 0 and _smart_solar_start_floor(plan, period.start)
+        } if smart_solar_credit else set()
+        solar_credit_offset = next_offset
+        solar_credit_horizon = max((t for _, t in guarded_solar_starts), default=-1) + 1
+        max_earlier_charge_kwh = [0.0]
+        for hours in p_dt[:max(0, solar_credit_horizon - 1)]:
+            max_earlier_charge_kwh.append(max_earlier_charge_kwh[-1] + hours * self.max_charge_kw * eff)
+        next_offset += solar_credit_horizon
         energy_offset = next_offset
         num_vars = energy_offset + p_n + 1
 
@@ -5592,6 +5670,7 @@ class BatteryOptimizer:
                     pre_window_effective_target = min(pre_window_effective_target, projected_deadline_soc_limit)
                 A_ub_rows += 1
 
+        A_ub_rows += len(guarded_solar_starts) + 3 * max(0, solar_credit_horizon - 1)
         no_grid_floor_periods = [
             (vehicle, t) for vehicle in range(n_ev_vehicles) for t in range(p_n)
             if p_ev_max_by_vehicle[vehicle][t] > 1e-6
@@ -6090,6 +6169,18 @@ class BatteryOptimizer:
                     b_ub.append(cap - min_start * cap)
 
                     raw_floor = p_ev_battery_floor_soc[vehicle][t]
+                    if (vehicle, t) in guarded_solar_starts:
+                        # Keep the ordinary physical SoC check above. Only
+                        # this mode's permission discounts extra grid energy.
+                        margin = cap + max_earlier_charge_kwh[t]
+                        row = len(b_ub)
+                        A_ub[row, energy_var(t)] = -1.0
+                        A_ub[row, solar_credit_offset + t] = 1.0
+                        A_ub[row, ev_start_var(vehicle, t)] = margin
+                        A_ub[row, ev_solar_exception_var(vehicle, t)] = -margin
+                        if solar_fallback is not None:
+                            A_ub[row, solar_fallback] = -margin
+                        b_ub.append(margin - min_start * cap)
                     stop_floor = ev_stop_floor_soc(vehicle, t)
                     A_ub[len(b_ub), energy_var(t + 1)] = -1.0
                     A_ub[len(b_ub), ev_on_var(vehicle, t)] = cap
@@ -6761,6 +6852,26 @@ class BatteryOptimizer:
             "acquisition_blocked_periods": acquisition_blocked_periods,
         }
 
+        if smart_solar_credit:
+            for t in range(solar_credit_horizon - 1):
+                period = periods[t]
+                duration = p_dt[t] * eff
+                reference = math.fsum(smart_solar_credit[period.start:period.end]) / (period.end - period.start)
+                # Accumulate only increases above independently planned grid
+                # charging. A skipped refill elsewhere cannot cancel them.
+                # PV needed by the house cannot be relabelled as surplus by
+                # importing on the house's behalf.
+                for column, credit_kw in (
+                    (None, 0.0), (grid_charge_var(t), reference),
+                    (charge_var(t), reference + max(0.0, p_solar[t] - p_load[t])),
+                ):
+                    row = len(b_ub)
+                    A_ub[row, solar_credit_offset + t] = 1.0
+                    A_ub[row, solar_credit_offset + t + 1] = -1.0
+                    if column is not None:
+                        A_ub[row, column] = duration
+                    b_ub.append(credit_kw * duration)
+
         smart_target_rows = {}
         if ev_charge_active:
             for vehicle, branch in overlap_by_vehicle.items():
@@ -7281,6 +7392,7 @@ class BatteryOptimizer:
         bounds.extend((0.0, 1.0) for _ in smart_used_columns)
         bounds.extend((0.0, None) for _ in refill_pairs)
 
+        bounds.extend((0.0, limit) for limit in max_earlier_charge_kwh[:solar_credit_horizon])
         bounds.append((soc_0 * cap, soc_0 * cap))
         for t in range(1, p_n + 1):
             upper_soc = solar_prefill_ceilings[t]
@@ -8086,6 +8198,12 @@ class BatteryOptimizer:
                 }
                 return hold
             # Fall back to greedy
+            fallback_ev_plan = ev_plan
+            if smart_solar_credit and ev_plan:
+                fallback_ev_plan = [
+                    safe for plan in (ev_plan if isinstance(ev_plan, list) else [ev_plan])
+                    if (safe := normalize_ev_charge_plan(_without_floor_gated_smart_solar(plan), n)) is not None
+                ] or None
             greedy = self._solve_greedy(
                 n, import_prices, export_prices, solar, load, soc_0, cost_function,
                 acquisition_cost_kwh,
@@ -8109,7 +8227,7 @@ class BatteryOptimizer:
                 manual_control_slots,
                 required_charge_kw,
                 required_discharge_kw,
-                ev_plan,
+                fallback_ev_plan,
             )
             greedy.lp_stats = {**lp_stats, "fallback_reason": "solver_failed"}
             return greedy
@@ -8122,6 +8240,14 @@ class BatteryOptimizer:
         period_grid_import = [x[grid_import_var(t)] for t in range(p_n)]
         period_grid_export = [x[grid_export_var(t)] for t in range(p_n)]
         period_battery_charge = [x[charge_var(t)] for t in range(p_n)]
+        if smart_solar_credit == ():
+            lp_stats["smart_solar_reference_grid_kw"] = self._expand_period_values(periods, [
+                min(period_battery_charge[t], period_grid_import[t], max(
+                    max(0.0, period_battery_charge[t] - max(0.0, p_solar[t] - p_load[t])),
+                    x[grid_charge_var(t)] if ev_charge_active or grid_charge_cap_active
+                        or (refill_requires_source_split and t in refill_by_charge) else 0.0,
+                )) for t in range(p_n)
+            ], n)
         period_battery_discharge = [x[discharge_var(t)] for t in range(p_n)]
         period_solar_curtailment = [x[curtail_var(t)] for t in range(p_n)]
         period_battery_to_grid = (
@@ -8358,6 +8484,24 @@ class BatteryOptimizer:
         grid_import, grid_export = self._grid_flows_from_schedule(
             schedule, n, solar, load
         )
+        if smart_solar_credit == ():
+            lp_stats["smart_solar_reference_grid_kw"] = [
+                min(raw, grid_import[t], schedule.actions[t].battery_charge_w / 1000.0)
+                for t, raw in enumerate(lp_stats["smart_solar_reference_grid_kw"])
+            ]
+        elif smart_solar_credit:
+            starts: dict[int, float] = {}
+            for v, t in guarded_solar_starts:
+                fallback = ev_solar_fallback_columns.get((v, t))
+                if (x[ev_start_var(v, t)] > .5 and x[ev_solar_exception_var(v, t)] < .5
+                        and (fallback is None or x[fallback] < .5)):
+                    slot = periods[t].start
+                    starts[slot] = max(starts.get(slot, 0.0), p_ev_min_start_soc[v][t])
+            if starts:
+                lp_stats["smart_solar_start_floors"] = starts
+                lp_stats["smart_solar_grid_credit_kw"] = smart_solar_credit[:max(starts)]
+                if not self._smart_solar_starts_remain_eligible(lp_stats, schedule, solar, load):
+                    raise ValueError("rendered schedule lost Smart Solar start eligibility")
         battery_grid_charge_allowed = []
         if ev_charge_active and cost_neutral_active:
             battery_grid_charge_allowed = [
@@ -12209,6 +12353,28 @@ class BatteryOptimizer:
             last_updated=schedule.last_updated,
         ), planned_earnings
 
+    def _smart_solar_starts_remain_eligible(self, stats, schedule, solar, load) -> bool:
+        """Check battery commands after the LP is rendered or overlaid."""
+        floors = stats.get("smart_solar_start_floors", {})
+        if not floors:
+            return True
+        credit = stats["smart_solar_grid_credit_kw"]
+        actions = schedule.actions
+        if max(floors) >= len(actions):
+            return False
+        extra_stored_kwh = 0.0
+        for t, reference_kw in enumerate(credit):
+            action = actions[t]
+            surplus_kw = max(0.0, solar[t] - load[t])
+            extra_kw = max(0.0, action.battery_charge_w / 1000 - surplus_kw - reference_kw)
+            extra_stored_kwh += extra_kw * self.dt_hours * self.efficiency
+            floor = floors.get(t + 1)
+            # ScheduleAction.soc is rounded to 4 decimal places.
+            if floor is not None and (action.soc is None or
+                    action.soc + .000051 - extra_stored_kwh / self.capacity_kwh < floor):
+                return False
+        return True
+
     @_record_schedule_stage("schedule_reconciliation_time_s")
     def reconcile_result_with_schedule(
         self,
@@ -12532,6 +12698,12 @@ class BatteryOptimizer:
                 predicted_savings=schedule.predicted_savings,
                 last_updated=schedule.last_updated,
             )
+
+        if not self._smart_solar_starts_remain_eligible(result.lp_stats, schedule, solar, load):
+            # Reject the overlay, not the jointly solved controls. The
+            # original rendered schedule already passed the same check.
+            result.lp_stats["smart_solar_rejected_overlay"] = True
+            return result
 
         n = min(
             len(schedule.actions or []),
