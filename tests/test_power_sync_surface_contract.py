@@ -1398,9 +1398,22 @@ _SMART_SOLAR_GRID_UNLOCK_BASE = "b4bc135f00c6104b1b1c23bae2882d4ffa2cf91d"
 _SMART_SOLAR_GRID_UNLOCK_DELTA = "95ff163f1f30033cb1a87b89698adb72283d8418c7f641dc613e84a408f74381"
 _SMART_BOOST_INDEPENDENT_HEADROOM_BASE = "048848846884d3c738778d82dc60d0434292cce9"
 _SMART_BOOST_INDEPENDENT_HEADROOM_DELTA = "50eab131e21e1bc706ec51afc80a5ba0a3dab80af93ee83b4b1b50e8ef43e1ff"
+_PRECISE_PROJECTION_AND_BOOST_SOURCE_BASE = "acaa235ef10221b1c3e03d8807f365e2d8e9976d"
+_PRECISE_PROJECTION_AND_BOOST_SOURCE_DELTA = "8a6b78ee3d9441f981a2dacbcf6d836a689ae4494e04aac5ceddb4bedd99795d"
+
+
+def _precise_projection_and_boost_source_is_allowlisted(actual: str) -> bool:
+    previous = _git_show(_PRECISE_PROJECTION_AND_BOOST_SOURCE_BASE, BATTERY_OPTIMIZER)
+    delta = "\n".join(difflib.unified_diff(
+        previous.splitlines(), actual.splitlines(), fromfile="nir8",
+        tofile="precise_projection_and_boost_source", lineterm="",
+    ))
+    return hashlib.sha256(delta.encode()).hexdigest() == _PRECISE_PROJECTION_AND_BOOST_SOURCE_DELTA
 
 
 def _smart_boost_independent_headroom_diff_is_allowlisted(actual: str) -> bool:
+    if _precise_projection_and_boost_source_is_allowlisted(actual):
+        actual = _git_show(_PRECISE_PROJECTION_AND_BOOST_SOURCE_BASE, BATTERY_OPTIMIZER)
     previous = _git_show(_SMART_BOOST_INDEPENDENT_HEADROOM_BASE, BATTERY_OPTIMIZER)
     delta = "\n".join(difflib.unified_diff(
         previous.splitlines(), actual.splitlines(),
@@ -1458,6 +1471,20 @@ def test_smart_boost_independent_headroom_continuity_rejects_other_optimizer_edi
     assert edited != actual
     assert not check(edited)
     assert not _smart_solar_grid_unlock_diff_is_allowlisted(edited)
+
+
+def test_precise_projection_and_boost_source_accepts_only_reviewed_delta():
+    actual = (ROOT / BATTERY_OPTIMIZER).read_text(encoding="utf-8")
+    assert _precise_projection_and_boost_source_is_allowlisted(actual)
+    for before, after in (
+        ("projection_discharge_w.append(reported_discharge_w)", "projection_discharge_w.append(round(reported_discharge_w, 1))"),
+        ("-budget_kw", "-1e4"),
+        ("max(0., max_grid_kw - house_grid_kw)", "0."),
+    ):
+        mutated = actual.replace(before, after, 1)
+        assert mutated != actual
+        assert not _precise_projection_and_boost_source_is_allowlisted(mutated)
+        assert not _smart_boost_independent_headroom_diff_is_allowlisted(mutated)
 
 
 def test_core_optimizer_sources_match_the_pre_rename_baseline():
@@ -1930,7 +1957,7 @@ def test_ev_grid_free_floor_allowlist_rejects_refill_and_household_projection_mu
     assert _ev_grid_free_floor_diff_is_allowlisted(source)
     for old, new in (
         ("A_ub[row, grid_charge_var(earlier)] = grid_charge_hours[earlier]", "pass"),
-        ("- min(max(0.0, ev_battery_w), float(action.ev_charge_w or 0.0))", "- float(action.ev_charge_w or 0.0)"),
+        ("physical_discharge_w - max(0.0, ev_battery_w)", "physical_discharge_w - float(action.ev_charge_w or 0.0)"),
     ):
         assert source.count(old) == 1
         assert not _ev_grid_free_floor_diff_is_allowlisted(source.replace(old, new, 1))

@@ -3348,11 +3348,13 @@ def test_realistic_48_hour_flow_power_shape_does_not_collapse_to_greedy(
     assert len(result.schedule.actions) == n
 
 
-def test_infeasible_later_mode_pass_keeps_last_feasible_highs_plan(
+@pytest.mark.parametrize('inject_infeasible_projection', [False, True])
+def test_no_idle_projection_converges_or_retains_feasible_plan_on_infeasibility(
     battery_optimizer_module,
     monkeypatch,
+    inject_infeasible_projection,
 ):
-    """A projected No-Idle pass cannot erase an already feasible two-day plan."""
+    """The rounded witness no longer fails; a truly infeasible pass still falls back."""
     module = battery_optimizer_module
     _select_backend(module, monkeypatch, "highs")
     n = 576
@@ -3395,6 +3397,19 @@ def test_infeasible_later_mode_pass_keeps_last_feasible_highs_plan(
         terminal_weight=0.30,
     )
 
+    if inject_infeasible_projection:
+        solve = optimizer._solve_lp_inner
+
+        def fail_projected_pass(*args, **kwargs):
+            result = solve(*args, **kwargs)
+            if kwargs.get('mode_slots') is not None:
+                result.solver_used = 'self_consumption_hold'
+                result.feasible = False
+                result.lp_stats['status'] = int(module.highspy.HighsModelStatus.kInfeasible)
+            return result
+
+        monkeypatch.setattr(optimizer, '_solve_lp_inner', fail_projected_pass)
+
     result = optimizer.optimize(
         import_prices=import_prices,
         export_prices=export_prices,
@@ -3412,9 +3427,12 @@ def test_infeasible_later_mode_pass_keeps_last_feasible_highs_plan(
 
     assert result.solver_used == "highs"
     assert result.feasible is True
-    assert result.lp_stats["fallback_reason"] == (
-        "mode_projection_infeasible_projected_highs"
-    )
+    if inject_infeasible_projection:
+        assert result.lp_stats['fallback_reason'] == 'mode_projection_infeasible_projected_highs'
+        assert not result.lp_stats['mode_converged']
+    else:
+        assert result.lp_stats['mode_converged']
+        assert 'fallback_reason' not in result.lp_stats
     assert any(action.action == "charge" for action in result.schedule.actions)
 
 

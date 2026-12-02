@@ -344,6 +344,7 @@ def _reconcile_ev_sources_to_schedule(
     max_grid_import_kw: float | None = None,
     battery_grid_charge_allowed: list[bool] | None = None,
     ev_battery_reallocation_floor: dict[str, list[float | None]] | None = None,
+    guarded_battery_slots: dict[str, dict[int, tuple[float, float, float]]] | None = None,
 ) -> dict[str, dict[str, list[float]]] | None:
     """Reattribute EV draw to sources available in the emitted schedule.
 
@@ -465,6 +466,8 @@ def _reconcile_ev_sources_to_schedule(
                 "solar": target if can_use_solar else 0.0,
                 "battery": target if can_add_battery or incumbent["battery"] > 1e-9 else 0.0,
             }
+            if slot in (guarded_battery_slots or {}).get(car, {}):
+                limits[car]["battery"] = min(target, incumbent["battery"])
         allocated = _allocate_ev_sources_for_slot(target_by_vehicle, prior, limits, budgets)
         if (
             allocated is None
@@ -585,8 +588,8 @@ _SOLVER_BENCHMARK = ContextVar("power_sync_solver_benchmark", default=None)
 _SMART_SOLAR_GRID_REFERENCE: ContextVar[tuple[float, ...] | None] = ContextVar(
     "power_sync_smart_solar_grid_reference", default=None,
 )
-# None: ordinary solve; False: withhold battery-supported cold starts;
-# result: only admit them against a separately solved, no-Boost site plan.
+# None: no active reference; False: withhold guarded Smart battery supply;
+# result: only admit it against a separately solved, no-Boost site plan.
 _SMART_BOOST_REFERENCE: ContextVar[OptimizerResult | Literal[False] | None] = ContextVar(
     "power_sync_smart_boost_reference", default=None,
 )
@@ -616,6 +619,21 @@ def _without_floor_gated_smart_solar(plan: EVChargePlan) -> EVChargePlan:
         ),
         smart_overlap=_without_floor_gated_smart_solar(overlap) if overlap else None,
     )
+
+
+def _without_unproven_smart_boost(plans: EVChargePlan | list[EVChargePlan] | None) -> list[EVChargePlan] | None:
+    """Legacy/fallback routes have no independently proven Boost allowance."""
+    def strip(plan: EVChargePlan) -> EVChargePlan:
+        overlap = strip(plan.smart_overlap) if plan.smart_overlap is not None else None
+        if plan.smart_boost_cutoff_soc is None or plan.optional_only:
+            return plan if overlap is plan.smart_overlap else replace(plan, smart_overlap=overlap)
+        allow = tuple(
+            allowed and bool(plan.opportunistic_slots and plan.opportunistic_slots[t])
+            for t, allowed in enumerate(plan.allow_battery)
+        )
+        return replace(plan, allow_battery=allow, smart_overlap=overlap)
+
+    return [strip(plan) for plan in (plans if isinstance(plans, list) else [plans])] if plans else None
 
 
 def _finite_stat(value):
@@ -1106,6 +1124,9 @@ class OptimizerResult:
     ev_smart_overlap_slots: dict[str, list[bool]] = field(default_factory=dict)
     # Solver evidence for the local recorder; not an actuator directive or API stat.
     ev_solver_deadlines: dict[str, list[tuple[int, float, float]]] = field(default_factory=dict)
+    # Internal command-projection witness. Published schedule watts stay rounded.
+    _projection_discharge_w: list[float] = field(default_factory=list, repr=False)
+    _boost_source_limits: dict[str, dict[int, tuple[float, float, float]]] = field(default_factory=dict, repr=False)
 
 
 class BatteryOptimizer:
@@ -1707,16 +1728,16 @@ class BatteryOptimizer:
         suppressed_export_slots: set[int] = set()
         reference_ev_plan = ev_plan
         guard_smart_solar = False
-        guard_smart_boost = ev_plan is not None and any(
+        boost_plans = ev_plan if isinstance(ev_plan, list) else [ev_plan] if ev_plan else []
+        boost_plans = boost_plans + [plan.smart_overlap for plan in boost_plans if plan.smart_overlap is not None]
+        guard_smart_boost = any(
             vehicle.smart_boost_cutoff_soc is not None and not vehicle.optional_only and any(
-                price > 0 and power > 1e-9 and vehicle.min_power_kw > 0
-                and (t > 0 or not vehicle.initially_charging)
-                and vehicle.allow_battery[t] and not vehicle.preserve_home_battery[t]
-                and not vehicle.limit_grid_import[t]
+                power > 1e-9 and vehicle.allow_battery[t]
+                and not vehicle.preserve_home_battery[t]
                 and not (vehicle.opportunistic_slots and vehicle.opportunistic_slots[t])
-                for t, (price, power) in enumerate(zip(import_prices, vehicle.max_power_kw))
+                for t, power in enumerate(vehicle.max_power_kw)
             )
-            for vehicle in (ev_plan if isinstance(ev_plan, list) else [ev_plan])
+            for vehicle in boost_plans
         )
         if ev_plan and any(
             allow_grid_charge and allowed and not blocked or mode == "charge"
@@ -1742,7 +1763,7 @@ class BatteryOptimizer:
                 import_bonus_prices=import_bonus_prices,
                 import_bonus_cap_kwh=import_bonus_cap_kwh,
                 schedule_timestamps=schedule_timestamps,
-                ev_plan=ev_plan,
+                ev_plan=_without_unproven_smart_boost(ev_plan) if guard_smart_boost else ev_plan,
             )
             hold.lp_stats = stats
             return hold
@@ -1900,6 +1921,11 @@ class BatteryOptimizer:
                                             result = solve(ev_plan=ev_plan)
                                         finally:
                                             _SMART_BOOST_REFERENCE.reset(boost_token)
+                                        if not self._smart_boost_sources_remain_eligible(
+                                            result, result.schedule, result.grid_import_w,
+                                        ):
+                                            result = replace(boost_reference, lp_stats={**boost_reference.lp_stats,
+                                                "smart_boost_rejected_rendered_dispatch": True})
                                     else:
                                         # A failed reference never confers forecast authority;
                                         # keep its ordinary feasible routes, if any.
@@ -2130,7 +2156,7 @@ class BatteryOptimizer:
                 manual_mode_slots,
                 manual_required_charge_kw,
                 manual_required_discharge_kw,
-                reference_ev_plan,
+                _without_unproven_smart_boost(reference_ev_plan) if guard_smart_boost else reference_ev_plan,
             )
             result.lp_stats.update(fallback_details)
             result = _finish_micro_exports(result, cost_neutral_plan)
@@ -3272,6 +3298,7 @@ class BatteryOptimizer:
         schedule: OptimizationSchedule,
         n: int,
         ev_sources_w: dict[str, dict[str, list[float]]] | None = None,
+        discharge_w: list[float] | None = None,
     ) -> tuple[list[str], list[float]]:
         """Return command modes and required natural discharge from a schedule."""
         modes = ["idle"] * n
@@ -3293,11 +3320,12 @@ class BatteryOptimizer:
                     battery[idx] for sources in (ev_sources_w or {}).values()
                     if len(battery := sources.get("battery", ())) > idx
                 )
-                required_self_use_kw[idx] = max(
-                    0.0,
-                    (float(action.battery_discharge_w or 0.0)
-                     - min(max(0.0, ev_battery_w), float(action.ev_charge_w or 0.0))) / 1000.0,
-                )
+                if discharge_w is not None and idx < len(discharge_w):
+                    physical_discharge_w = discharge_w[idx]
+                else:
+                    physical_discharge_w = float(action.battery_discharge_w or 0.0)
+                    ev_battery_w = min(ev_battery_w, float(action.ev_charge_w or 0.0))
+                required_self_use_kw[idx] = max(0.0, physical_discharge_w - max(0.0, ev_battery_w)) / 1000.0
         return modes, required_self_use_kw
 
     @staticmethod
@@ -3597,6 +3625,7 @@ class BatteryOptimizer:
                     result.schedule,
                     n,
                     result.ev_source_by_vehicle_w,
+                    result._projection_discharge_w,
                 )
                 for idx, fixed_mode in enumerate(fixed_manual_modes[:n]):
                     if fixed_mode is not None:
@@ -3736,6 +3765,7 @@ class BatteryOptimizer:
             max_grid_import_kw=self.max_grid_import_kw,
             battery_grid_charge_allowed=result.battery_grid_charge_allowed,
             ev_battery_reallocation_floor=result.ev_battery_reallocation_floor,
+            guarded_battery_slots=result._boost_source_limits,
         )
         if sources is None:
             return False
@@ -4881,6 +4911,8 @@ class BatteryOptimizer:
         ev_boost_start_columns = {}
         boost_reference = _SMART_BOOST_REFERENCE.get()
         boost_budgets: dict[tuple[int, int], tuple[float, float]] = {}
+        boost_source_slots: dict[tuple[int, int], float] = {}
+        boost_source_budgets: dict[tuple[int, int], tuple[float, float]] = {}
 
         def boost_floor_kwh(vehicle: int, t: int, cutoff: float) -> float:
             return min(1., max(
@@ -4891,11 +4923,14 @@ class BatteryOptimizer:
         if isinstance(boost_reference, OptimizerResult):
             ref_actions = boost_reference.schedule.actions
             ref_open_energy = [soc_0 * cap]
-            for action in ref_actions:
+            for idx, action in enumerate(ref_actions):
                 # Schedule SOC is rounded. Use the rendered power ledger so
                 # rounding near the threshold cannot authorize a pilot.
                 ref_open_energy.append(min(cap, max(0., ref_open_energy[-1] + self.dt_hours / 1000 * (
-                    action.battery_charge_w * eff - action.battery_discharge_w / eff
+                    action.battery_charge_w * eff - (
+                        boost_reference._projection_discharge_w[idx]
+                        if len(boost_reference._projection_discharge_w) == n else action.battery_discharge_w
+                    ) / eff
                 ))))
             ref_ev_grid = [0.] * n
             for sources in boost_reference.ev_source_by_vehicle_w.values():
@@ -4927,9 +4962,32 @@ class BatteryOptimizer:
                     boost_budgets[vehicle, t] = (discharge_kw, non_ev_grid_kw)
         for vehicle in range(n_ev_vehicles):
             cutoff = ev_plans_lp[vehicle].smart_boost_cutoff_soc
-            if cutoff is None:
+            if cutoff is None or ev_plans_lp[vehicle].optional_only:
                 continue
             for t in range(p_n):
+                if (p_ev_allow_battery[vehicle][t] and not p_ev_preserve_battery[vehicle][t]
+                        and p_ev_max_by_vehicle[vehicle][t] > 1e-9
+                        and not is_opportunistic_period(vehicle, t)):
+                    floor_kwh = min(1., max(cutoff, self.backup_reserve,
+                        p_ev_battery_floor_soc[vehicle][t]) + 1e-5) * cap
+                    boost_source_slots[vehicle, t] = floor_kwh
+                    if isinstance(boost_reference, OptimizerResult) and boost_reference.lp_stats.get("mode_converged"):
+                        period = periods[t]
+                        # The reference cannot use the guarded EV battery route.
+                        # Consume only the power and energy left after its site use.
+                        exact_w = boost_reference._projection_discharge_w
+                        budget_kw = min(
+                            min(self.max_discharge_kw,
+                                (ref_open_energy[i] - floor_kwh) * eff / self.dt_hours)
+                            - (exact_w[i] if len(exact_w) == n else ref_actions[i].battery_discharge_w) / 1000.
+                            for i in range(period.start, period.end)
+                        )
+                        non_ev_grid_kw = min(
+                            max(0., boost_reference.grid_import_w[i] - ref_ev_grid[i]) / 1000.
+                            for i in range(period.start, period.end)
+                        )
+                        if budget_kw > 1e-6:
+                            boost_source_budgets[vehicle, t] = (budget_kw, non_ev_grid_kw)
                 if (p_import[t] > 0 and p_ev_allow_battery[vehicle][t]
                         and not p_ev_preserve_battery[vehicle][t]
                         and not p_ev_limit_grid_import[vehicle][t]
@@ -4938,6 +4996,8 @@ class BatteryOptimizer:
                         and not is_opportunistic_period(vehicle, t)):
                     ev_boost_start_columns[vehicle, t] = (next_offset, next_offset + 1)
                     next_offset += 2
+        boost_source_columns = {key: next_offset + idx for idx, key in enumerate(boost_source_budgets)}
+        next_offset += len(boost_source_columns)
 
         # At a positive recovery-only tariff, forecast Solar takes priority
         # if it can reach the charger's minimum. Keep ordinary opportunity
@@ -5831,8 +5891,27 @@ class BatteryOptimizer:
             for t in cost_neutral_mode_periods
         )
 
+        A_ub_rows += 3 * len(boost_source_columns)
         A_ub = _LpMatrix((A_ub_rows, num_vars), dtype=float)
         b_ub: list[float] = []
+        for (vehicle, t), source_on in boost_source_columns.items():
+            budget_kw, house_grid_kw = boost_source_budgets[vehicle, t]
+            A_ub[len(b_ub), ev_battery_source_var(vehicle, t)] = 1.
+            A_ub[len(b_ub), source_on] = -budget_kw
+            b_ub.append(0.)
+            # Do not cross the hardware cutoff while allocating battery power
+            # to the EV. Count the entire site discharge, not only the EV.
+            A_ub[len(b_ub), discharge_var(t)] = p_dt[t] / eff
+            A_ub[len(b_ub), energy_var(t)] = -1.
+            A_ub[len(b_ub), source_on] = boost_source_slots[vehicle, t]
+            b_ub.append(0.)
+            # Nor may the solve buy extra power for non-EV load to free up
+            # that headroom. The EV's independently permitted grid is separate.
+            A_ub[len(b_ub), grid_import_var(t)] = 1.
+            for other in range(n_ev_vehicles):
+                A_ub[len(b_ub), ev_grid_source_var(other, t)] = -1.
+            A_ub[len(b_ub), source_on] = max(0., max_grid_kw - house_grid_kw)
+            b_ub.append(max_grid_kw)
 
         for t, earlier_solar in solar_backed_priority_exports.items():
             # A cumulative output budget prevents one real solar charge from
@@ -7401,9 +7480,10 @@ class BatteryOptimizer:
                 for vehicle in range(n_ev_vehicles):
                     capability = p_ev_max_by_vehicle[vehicle]
                     for t in range(p_n):
-                        bounds.append(
-                            (0.0, capability[t] if permissions[vehicle][t] else 0.0)
-                        )
+                        permitted = permissions[vehicle][t]
+                        if permissions is p_ev_allow_battery and (vehicle, t) in boost_source_slots:
+                            permitted = permitted and (vehicle, t) in boost_source_columns
+                        bounds.append((0.0, capability[t] if permitted else 0.0))
             # Charger on.
             for vehicle in range(n_ev_vehicles):
                 for t in range(p_n):
@@ -7441,6 +7521,7 @@ class BatteryOptimizer:
                 boost_allowed = boost_reference is None or (vehicle, t) in boost_budgets
                 pilot_allowed = boost_allowed and p_ev_allow_grid[vehicle][t]
                 bounds.extend(((0.0, float(pilot_allowed)), (0.0, float(boost_allowed))))
+            bounds.extend((0., 1.) for _ in boost_source_columns)
             bounds.extend((0.0, 1.0) for _ in solar_price_floor_columns)
 
         if cost_neutral_active:
@@ -7643,6 +7724,7 @@ class BatteryOptimizer:
             cost_neutral_day_export_offset + len(cost_neutral_final_solar_days),
         ))
         integer_indices.extend(col for pair in ev_boost_start_columns.values() for col in pair)
+        integer_indices.extend(boost_source_columns.values())
         solar_tie_columns = {
             ev_solar_source_var(vehicle, t): -p_dt[t]
             for vehicle, plan in ev_optional_plans if plan.solar_economic_alternative
@@ -8292,7 +8374,7 @@ class BatteryOptimizer:
                     import_bonus_cap_kwh,
                     schedule_timestamps,
                     disable_idle=disable_idle,
-                    ev_plan=ev_plan,
+                    ev_plan=_without_unproven_smart_boost(ev_plan) if boost_source_slots else ev_plan,
                 )
                 hold.lp_stats = {
                     **lp_stats,
@@ -8331,7 +8413,7 @@ class BatteryOptimizer:
                 manual_control_slots,
                 required_charge_kw,
                 required_discharge_kw,
-                fallback_ev_plan,
+                _without_unproven_smart_boost(fallback_ev_plan) if boost_source_slots else fallback_ev_plan,
             )
             greedy.lp_stats = {**lp_stats, "fallback_reason": "solver_failed"}
             return greedy
@@ -8385,13 +8467,16 @@ class BatteryOptimizer:
         ev_battery_reallocation_floor: dict[str, list[float | None]] = {}
         ev_smart_overlap_slots: dict[str, list[bool]] = {}
         preserve_ev_slots = [False] * n
-        boost_slot_grid_kw = [0.] * n if boost_reference is not None else None
+        boost_source_limits: dict[str, dict[int, tuple[float, float, float]]] = {}
+        boost_slot_grid_kw = [0.] * n if boost_source_slots else None
         if boost_slot_grid_kw is not None:
-            for (vehicle, t), (_, using_battery) in ev_boost_start_columns.items():
-                if x[ev_start_var(vehicle, t)] > .5 and x[using_battery] < .5:
-                    power_kw = x[ev_grid_source_var(vehicle, t)]
-                    for slot in range(periods[t].start, periods[t].end):
-                        boost_slot_grid_kw[slot] += power_kw
+            for (vehicle, t), floor_kwh in boost_source_slots.items():
+                power_kw = x[ev_grid_source_var(vehicle, t)]
+                budget_kw, house_grid_kw = boost_source_budgets.get((vehicle, t), (0., 0.))
+                limits = boost_source_limits.setdefault(str(ev_plans_lp[vehicle].vehicle_id), {})
+                for slot in range(periods[t].start, periods[t].end):
+                    boost_slot_grid_kw[slot] += power_kw
+                    limits[slot] = (floor_kwh / cap, budget_kw * 1000., house_grid_kw * 1000.)
         if ev_charge_active:
             for vehicle in range(n_ev_vehicles):
                 # HiGHS can leave trace power in an inactive period within
@@ -8533,7 +8618,8 @@ class BatteryOptimizer:
             [value + max(0.0, ev_charge_kw[t]) for t, value in enumerate(load)],
         )
 
-        # Build schedule with action mapping
+        # Keep display rounding out of the next command-projection solve.
+        projection_discharge_w: list[float] = []
         schedule = self._build_schedule(
             n, grid_import, grid_export, battery_charge, battery_discharge,
             solar, load, soc_0, import_prices, effective_export_prices,
@@ -8549,6 +8635,7 @@ class BatteryOptimizer:
             ev_charge_kw=ev_charge_kw,
             preserve_ev_slots=preserve_ev_slots,
             boost_slot_grid_kw=boost_slot_grid_kw,
+            projection_discharge_w=projection_discharge_w,
         )
 
         provisional_grid_import, _ = self._grid_flows_from_schedule(
@@ -8585,6 +8672,11 @@ class BatteryOptimizer:
             earnings_caps_by_day=effective_cost_neutral_caps,
             planned_earnings_by_day=planned_cost_neutral_by_day,
         )
+
+        # Settlement may alter individual actions; retain their actual dispatch.
+        for i, action in enumerate(schedule.actions[:len(projection_discharge_w)]):
+            if action.battery_discharge_w != round(projection_discharge_w[i], 1):
+                projection_discharge_w[i] = action.battery_discharge_w
 
         # _build_schedule re-models "hold" slots (LP imports to serve load while
         # the battery idles) as natural self-consumption discharge, and clamps
@@ -8632,6 +8724,7 @@ class BatteryOptimizer:
                 max_grid_import_kw=self.max_grid_import_kw,
                 battery_grid_charge_allowed=battery_grid_charge_allowed,
                 ev_battery_reallocation_floor=ev_battery_reallocation_floor,
+                guarded_battery_slots=boost_source_limits,
             )
             if reconciled_sources is None:
                 raise ValueError(
@@ -8760,6 +8853,8 @@ class BatteryOptimizer:
             solar_curtailment_w=[value * 1000 for value in solar_curtailment],
             ev_smart_overlap_slots=ev_smart_overlap_slots,
             ev_solver_deadlines=smart_deadline_evidence,
+            _projection_discharge_w=projection_discharge_w,
+            _boost_source_limits=boost_source_limits,
             ev_charge_by_vehicle_w={
                 vehicle_id: [value * 1000 for value in series]
                 for vehicle_id, series in ev_charge_kw_by_vehicle.items()
@@ -8971,7 +9066,7 @@ class BatteryOptimizer:
         schedule_timestamps: list[datetime] | None = None,
         priority_export_slots: list[bool] | None = None,
         disable_idle: bool = False,
-        ev_plan: EVChargePlan | None = None,
+        ev_plan: EVChargePlan | list[EVChargePlan] | None = None,
     ) -> OptimizerResult:
         """Safe fallback when the LP is infeasible: hold in self-consumption.
 
@@ -9236,7 +9331,7 @@ class BatteryOptimizer:
         manual_control_slots: list[str | None] | None = None,
         required_charge_kw: list[float] | None = None,
         required_discharge_kw: list[float] | None = None,
-        ev_plan: EVChargePlan | None = None,
+        ev_plan: EVChargePlan | list[EVChargePlan] | None = None,
     ) -> OptimizerResult:
         """
         Greedy fallback optimizer.
@@ -11095,6 +11190,7 @@ class BatteryOptimizer:
         required_charge_kw: list[float] | None = None,
         preserve_ev_slots: list[bool] | None = None,
         boost_slot_grid_kw: list[float] | None = None,
+        projection_discharge_w: list[float] | None = None,
     ) -> OptimizationSchedule:
         """
         Map LP solution to battery actions.
@@ -11916,6 +12012,8 @@ class BatteryOptimizer:
                     ),
                 )
 
+            if projection_discharge_w is not None:
+                projection_discharge_w.append(reported_discharge_w)
             actions.append(ScheduleAction(
                 timestamp=ts,
                 action=action,
@@ -12492,6 +12590,30 @@ class BatteryOptimizer:
                 return False
         return True
 
+    @staticmethod
+    def _smart_boost_sources_remain_eligible(
+        result: OptimizerResult, schedule: OptimizationSchedule, grid_import_w: list[float],
+    ) -> bool:
+        """Do not let rendering or an overlay invent a Boost contribution."""
+        for car, slots in getattr(result, "_boost_source_limits", {}).items():
+            battery = result.ev_source_by_vehicle_w.get(car, {}).get("battery", [])
+            for slot, (floor, budget, house_grid) in slots.items():
+                if slot >= len(battery) or battery[slot] <= .2:
+                    continue
+                if slot >= len(schedule.actions) or slot >= len(grid_import_w):
+                    return False
+                action = schedule.actions[slot]
+                ev_grid = math.fsum(
+                    grid[slot] for sources in result.ev_source_by_vehicle_w.values()
+                    if slot < len(grid := sources.get("grid", []))
+                )
+                if (action.soc is None or action.soc + .000051 < floor
+                        or battery[slot] > budget + .2
+                        or battery[slot] > action.battery_discharge_w + .2
+                        or grid_import_w[slot] - ev_grid > house_grid + .2):
+                    return False
+        return True
+
     @_record_schedule_stage("schedule_reconciliation_time_s")
     def reconcile_result_with_schedule(
         self,
@@ -12837,6 +12959,9 @@ class BatteryOptimizer:
             solar,
             load,
         )
+        if not self._smart_boost_sources_remain_eligible(result, schedule, [kw * 1000. for kw in grid_import]):
+            result.lp_stats["smart_boost_rejected_overlay"] = True
+            return result
         bonus_export = self._allocate_capped_bonus(
             grid_export,
             export_bonus_prices,
@@ -12947,6 +13072,7 @@ class BatteryOptimizer:
                 max_grid_import_kw=self.max_grid_import_kw,
                 battery_grid_charge_allowed=battery_grid_charge_allowed,
                 ev_battery_reallocation_floor=result.ev_battery_reallocation_floor,
+                guarded_battery_slots=result._boost_source_limits,
             )
             if reconciled_sources is None:
                 _LOGGER.warning(
