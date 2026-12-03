@@ -9789,7 +9789,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             if extra and source is not None
                         )
                         selector_changed = None
-                        if extra_starts:
+                        pending_selector = getattr(self, "_pending_smart_selector", None)
+                        if extra_starts or (pending_selector and pending_selector[0] == vehicle_id):
                             from ..automations.shared_loadpoint import (
                                 binding_for_entry, resolve_active_shared_profile,
                             )
@@ -9802,7 +9803,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 selector = hass.states.get(binding.connected_vehicle_entity)
                                 selector_changed = getattr(selector, "last_changed", None)
                             if (selector_changed is None or binding is None
-                                    or getattr(self, "_pending_smart_selector", None) != (
+                                    or pending_selector != (
                                         vehicle_id, binding.connected_vehicle_entity, selector_changed,
                                     )):
                                 continue
@@ -10213,7 +10214,6 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             from ..const import DOMAIN
             from ..solar_surplus_config import (
                 forecast_ev_surplus_kw,
-                get_parallel_charge_rate_kw,
                 get_stored_solar_surplus_config,
             )
             from .ev_load_plan import ev_plan_from_demand, smart_schedule_charger_limits_kw
@@ -10410,13 +10410,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 allow_grid = ()
                 allow_solar = ()
                 allow_battery = ()
-                min_start_soc = ()
                 battery_floor_soc = ()
                 stop_at_floor = ()
                 preserve_home_battery = ()
                 limit_grid_import = ()
-                allow_min_start_solar_exception = ()
-                solar_battery_reserve_kw = ()
                 window_sources = ()
                 optimizer_only_slots = []
                 smart_solar_preference_by_slot = []
@@ -10425,13 +10422,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     grid_values: list[bool] = []
                     solar_values: list[bool] = []
                     battery_values: list[bool] = []
-                    start_values: list[float] = []
                     floor_values: list[float] = []
                     stop_values: list[bool] = []
                     preserve_values: list[bool] = []
                     limit_values: list[bool] = []
-                    solar_exception_values: list[bool] = []
-                    solar_reserve_values: list[float] = []
                     source_values: list[str] = []
 
                     parsed_windows = []
@@ -10622,21 +10616,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 False,
                             )
                         )
-                        minimum_start = max(
-                            0.0,
-                            min(
-                                1.0,
-                                float(
-                                    _effective(
-                                        "get_effective_min_battery_to_start",
-                                        "min_battery_to_start",
-                                        0,
-                                    )
-                                    or 0
-                                )
-                                / 100.0,
-                            ),
-                        )
+
                         limit_grid = bool(
                             _effective(
                                 "get_effective_limit_grid_import",
@@ -10651,13 +10631,6 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 True,
                             )
                         )
-                        solar_exception = bool(
-                            is_solar
-                            and solar_surplus_config.get(
-                                "allow_parallel_charging", False
-                            )
-                        )
-                        solar_reserve_kw = get_parallel_charge_rate_kw(solar_surplus_config) if solar_exception else 0.0
 
                         window_power_kw = forecast_power_kw
                         if active_window is not None:
@@ -10705,13 +10678,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 or limit_grid
                             )
                         )
-                        start_values.append(minimum_start)
                         floor_values.append(consume_floor)
                         stop_values.append(stop_at_floor_value)
                         preserve_values.append(preserve)
                         limit_values.append(limit_grid)
-                        solar_exception_values.append(solar_exception)
-                        solar_reserve_values.append(solar_reserve_kw)
                         source_values.append(source)
                         smart_solar_preference_by_slot.append(
                             smart_solar_preference if can_use_window and
@@ -10722,13 +10692,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     allow_grid = grid_values
                     allow_solar = solar_values
                     allow_battery = battery_values
-                    min_start_soc = start_values
                     battery_floor_soc = floor_values
                     stop_at_floor = stop_values
                     preserve_home_battery = preserve_values
                     limit_grid_import = limit_values
-                    allow_min_start_solar_exception = solar_exception_values
-                    solar_battery_reserve_kw = solar_reserve_values
                     window_sources = source_values
                     if (
                         power_values
@@ -10754,9 +10721,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             "allow_grid": bool(allow_grid[index]),
                             "allow_solar": bool(allow_solar[index]),
                             "allow_battery": bool(allow_battery[index]),
-                            "min_start_soc_pct": round(
-                                float(min_start_soc[index]) * 100, 1
-                            ),
+                            "min_start_soc_pct": 0.0,
                             "battery_floor_soc_pct": round(
                                 float(battery_floor_soc[index]) * 100, 1
                             ),
@@ -10832,13 +10797,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     allow_grid=allow_grid,
                     allow_solar=allow_solar,
                     allow_battery=allow_battery,
-                    min_start_soc=min_start_soc,
+                    # Smart starts do not depend on the legacy home-SoC
+                    # minimum. Keep the distinct consume floor and all source
+                    # permissions; the inverter manages native discharge.
                     battery_floor_soc=battery_floor_soc,
                     stop_at_battery_floor=stop_at_floor,
                     preserve_home_battery=preserve_home_battery,
                     limit_grid_import=limit_grid_import,
-                    allow_min_start_solar_exception=allow_min_start_solar_exception,
-                    solar_battery_reserve_kw=solar_battery_reserve_kw,
                     window_source=window_sources,
                     initially_charging=initially_charging,
                     smart_boost_cutoff_soc=(None if smart_boost_cutoff is None else smart_boost_cutoff / 100.0),
@@ -10858,7 +10823,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # window where only one car would really charge, and had no
             # per-vehicle identity to publish.
             plans = [plan for plan in plans if plan is not None]
-            if selector_changed is not None and any(plan.smart_optimizer_only_slots for plan in plans):
+            if selector_changed is not None and any(
+                not plan.forecast_only and plan.vehicle_id == selected_shared_profile for plan in plans
+            ):
                 self._pending_smart_selector = (selected_shared_profile, selector_entity, selector_changed)
             self._pending_smart_plan_refs = pending_plan_refs
             if policy_diagnostics_out is not None:

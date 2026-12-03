@@ -7584,7 +7584,7 @@ def test_auto_schedule_grid_start_prefers_tesla_site_meter_limit(monkeypatch, fa
     assert "max_grid_import_kw" not in params  # Hardware and site caps resolve at execution.
 
 
-def test_auto_schedule_solar_uses_smart_schedule_battery_floor(monkeypatch, fake_actions):
+def test_auto_schedule_solar_start_ignores_legacy_home_battery_minimum(monkeypatch, fake_actions):
     start_calls: list[str] = []
 
     async def at_home(*args, **kwargs):
@@ -7639,7 +7639,7 @@ def test_auto_schedule_solar_uses_smart_schedule_battery_floor(monkeypatch, fake
             VIN,
             settings,
             {
-                "battery_soc": 50,
+                "battery_soc": 39,
                 "solar_power": 7000,
                 "load_power": 1000,
                 "grid_power": -1000,
@@ -8163,7 +8163,7 @@ def test_auto_schedule_active_solar_session_delegates_low_surplus_stop(
     )
 
 
-def test_auto_schedule_solar_allows_strict_surplus_below_battery_floor(monkeypatch, fake_actions):
+def test_auto_schedule_solar_with_parallel_enabled_ignores_legacy_start_floor(monkeypatch, fake_actions):
     start_calls: list[str] = []
 
     async def at_home(*args, **kwargs):
@@ -8231,9 +8231,7 @@ def test_auto_schedule_solar_allows_strict_surplus_below_battery_floor(monkeypat
 
     assert start_calls == ["solar_surplus"]
     assert state.last_decision == "started"
-    assert state.last_decision_reason == (
-        "Strict solar surplus: total 9.0kW, battery reserve 3.0kW, EV gets 6.0kW"
-    )
+    assert state.last_decision_reason == "solar surplus available"
 
 
 def test_auto_schedule_deadline_uses_vehicle_max_amps(monkeypatch, fake_actions):
@@ -9910,8 +9908,8 @@ def test_smart_schedule_unknown_home_battery_preserves_only_allowed_charge(
 
 
 @pytest.mark.parametrize('backend, physical', [('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger')])
-@pytest.mark.parametrize('soc, running, expect_start', [(19, False, False), (20, False, True), (19, True, False)])
-def test_smart_grid_requires_start_floor_without_stopping_a_running_charge(
+@pytest.mark.parametrize('soc, running, expect_start', [(19, False, True), (20, False, True), (19, True, False)])
+def test_smart_grid_ignores_battery_source_start_floor(
     monkeypatch, backend, physical, soc, running, expect_start,
 ):
     hass, entry = _FakeHass(), _FakeConfigEntry()

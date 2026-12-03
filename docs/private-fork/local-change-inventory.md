@@ -457,9 +457,10 @@ caller and port only the missing outcome; don't copy a second planning path.
 - Upstream `2600e248`: a positive Price-Level home-battery minimum now waits
   for a reading before starting Generic or EVAC. Unknown SoC alone does not
   stop an exact running lease or authorize a fresh opportunity; a real 0%
-  or a tariff cutoff still stops it. Smart grid starts honor the configured
-  start floor, including fallback from a solar window. The existing consume
-  floor, Solar parallel exception, source checks and stop/readback are kept.
+  or a tariff cutoff still stops it. Smart Schedule does not apply the legacy
+  home-battery minimum to new starts. Its separate consume floor, source checks
+  and stop/readback are retained. Standalone Solar and Price-Level keep their
+  own floor policies.
 
 - Upstream `87249937`: ordinary shared Generic/EVAC teardown can settle its
   own native zero-export discovery. Bind the original trial ID to the

@@ -914,6 +914,14 @@ class ChargingPlan:
     available_from: Optional[datetime] = field(default=None, init=False)
     charger_power_kw: Optional[float] = field(default=None, init=False)
     charging_power_step_kw: Optional[float] = field(default=None, init=False)
+    settings_revision: int = field(default=0, init=False, repr=False)
+
+    def execution_demand(self) -> tuple:
+        """Identity of the request, excluding regenerated forecast windows."""
+        return (self.vehicle_id, self.settings_revision, self.current_soc, self.target_soc,
+                self.target_time, self.energy_needed_kwh, self.effective_battery_capacity_kwh,
+                self.priority, self.max_grid_price_cents, self.available_from,
+                self.charger_power_kw, self.charging_power_step_kw)
 
     def to_dict(self) -> dict:
         """Convert to dictionary for API response."""
@@ -4831,7 +4839,7 @@ class AutoScheduleSettings:
     departure_priorities: Dict[int, str] = field(default_factory=dict)  # {day_index: "priority"} e.g. {0: "time_critical", 5: "solar_only"}
 
     # Battery constraints
-    min_battery_to_start: int = 20  # Don't START EV charging unless home battery >= this %
+    min_battery_to_start: int = 20  # Legacy Smart setting retained for app/storage compatibility
     consume_battery_level: int = 0  # Discharge home battery to X% for EV (0 = disabled)
     stop_at_battery_floor: bool = True  # When battery hits consume level, stop EV (no grid fallback)
     limit_grid_import: bool = False  # Dynamically adjust EV charge amps to match inverter capacity
@@ -6323,11 +6331,18 @@ class AutoScheduleExecutor:
             return draft
         record = (getattr(coordinator, "_adopted_smart_handover", None) or {}).get(vehicle_id) or {}
         updated = record.get("schedule_updated")
-        if (updated is not None and record.get("input_plan") is draft
+        original = record.get("input_plan")
+        same_request = original is draft
+        if isinstance(original, ChargingPlan) and isinstance(draft, ChargingPlan):
+            # A new preview is advisory. Retain the exact solved schedule and
+            # its source permissions, never promote the new preview itself.
+            same_request = (original.settings_revision == state.settings_revision
+                            and original.execution_demand() == draft.execution_demand())
+        if (updated is not None and same_request
                 and updated == getattr(getattr(coordinator, "_current_schedule", None), "last_updated", None)
                 and -60 <= (dt_util.now() - updated).total_seconds()
                 <= 120 * getattr(getattr(coordinator, "_config", None), "interval_minutes", 5)):
-            if record.get("optimizer_only_starts"):
+            if record.get("optimizer_only_starts") or record.get("selector_changed") is not None:
                 from .shared_loadpoint import binding_for_entry, resolve_active_shared_profile
 
                 binding = binding_for_entry(self.config_entry)
@@ -7711,9 +7726,8 @@ class AutoScheduleExecutor:
         except ValueError:
             current_price_cents = None
 
-        # Note: min_battery_soc affects surplus calculation (prevents discharge),
-        # but does NOT block EV charging from solar or grid.
-        # The Powerwall's own backup reserve handles discharge protection.
+        # Keep the legacy start minimum for diagnostics/clients, not for
+        # Smart start authorization. The inverter handles native discharge.
         # Use the departure-day policy that built the current plan. Falling
         # back to the current HA-local day preserves behavior when there is
         # no deadline or when an older plan has no target timestamp.
@@ -7847,7 +7861,7 @@ class AutoScheduleExecutor:
             }
             and (effective_charger_type != "sigenergy"
                  or str(opts.get("sigenergy_charger_type") or "evac").lower() == "evac")
-            and battery_soc is not None and battery_soc >= effective_home_min
+            and battery_soc is not None
             and soc_hold is None and availability.reason is None
         )
         if (
@@ -7865,8 +7879,11 @@ class AutoScheduleExecutor:
             else:
                 from .actions import _calculate_solar_surplus
 
-                solar_config = await self._get_solar_surplus_config()
-                solar_config["min_battery_soc"] = effective_home_min
+                solar_config = {
+                    **await self._get_solar_surplus_config(),
+                    "home_battery_minimum": 0,
+                    "min_battery_soc": 0,
+                }
                 available_surplus_kw = _calculate_solar_surplus(
                     live_status, (live_status.get("ev_power") or 0) / 1000,
                     solar_config, self.hass,
@@ -7977,112 +7994,43 @@ class AutoScheduleExecutor:
                 )
                 return True
 
-            # Smart Schedule owns the home-battery start floor here. Solar
-            # surplus settings still provide parallel-charge reserve behavior.
-            solar_config = await self._get_solar_surplus_config()
-            min_battery_for_ev = effective_home_min
-            allow_parallel = solar_config.get("allow_parallel_charging", False)
-            max_battery_charge_kw = solar_config.get("max_battery_charge_rate_kw", 5.0)
+            # Smart Solar does not spend the home battery. The controller
+            # still checks live surplus, reserve and sustained-start timing.
+            min_surplus = settings.get_min_surplus_kw()
+            active_owner_mode = None
+            from .actions import _dynamic_ev_state
+            runtime = (_dynamic_ev_state.get(self.config_entry.entry_id, {}).get(shared_owner_id, {})
+                       if shared_owner_id else {})
+            runtime_params = runtime.get("params") or {}
+            matching_runtime = bool(
+                runtime.get("active")
+                and runtime.get("active_profile_id") == vehicle_id
+                and runtime_params.get("owner_mode") == "smart_schedule_solar_surplus"
+            )
+            # The executor flag can lag an established controller's stop grace.
+            active_runtime = matching_runtime and bool(
+                runtime.get("charging_started") or runtime.get("current_amps", 0) > 0
+            )
+            preserve_smart_owner = (
+                active_runtime or bool(runtime.get("smart_solar_optimizer_pause"))
+                if matching_runtime else state.is_charging
+            )
+            if preserve_smart_owner:
+                from .ev_ownership import get_active_ev_owner_mode
 
-            # Check if battery needs priority (battery below threshold)
-            if battery_soc is not None and battery_soc < min_battery_for_ev:
-                # Check if strict solar surplus is available after reserving the
-                # configured battery charge rate.
-                parallel_available = allow_parallel and current_surplus_kw > max_battery_charge_kw
-
-                if parallel_available:
-                    ev_surplus_kw = current_surplus_kw - max_battery_charge_kw
-                    min_surplus = settings.get_min_surplus_kw()
-
-                    if ev_surplus_kw >= min_surplus:
-                        reason = (
-                            f"Strict solar surplus: total {current_surplus_kw:.1f}kW, "
-                            f"battery reserve {max_battery_charge_kw:.1f}kW, "
-                            f"EV gets {ev_surplus_kw:.1f}kW"
-                        )
-                        _LOGGER.info(
-                            f"Auto-schedule: Strict solar surplus available below battery floor - "
-                            f"battery at {battery_soc:.0f}%, surplus {current_surplus_kw:.1f}kW, "
-                            f"battery reserve {max_battery_charge_kw:.1f}kW"
-                        )
-                    else:
-                        if not _use_deadline_grid_fallback():
-                            should_charge = False
-                            reason = (
-                                f"Strict solar surplus {ev_surplus_kw:.1f}kW < min {min_surplus:.1f}kW "
-                                f"(total {current_surplus_kw:.1f}kW - battery reserve {max_battery_charge_kw:.1f}kW)"
-                            )
-                else:
-                    if not _use_deadline_grid_fallback():
-                        should_charge = False
-                        if allow_parallel:
-                            reason = (
-                                f"Battery {battery_soc:.0f}% < {min_battery_for_ev}%, "
-                                f"surplus {current_surplus_kw:.1f}kW <= battery reserve {max_battery_charge_kw:.1f}kW"
-                            )
-                        else:
-                            reason = f"Battery {battery_soc:.0f}% < {min_battery_for_ev}% (charging battery first)"
-                        _LOGGER.info(
-                            f"Auto-schedule: Solar surplus blocked - battery at {battery_soc:.0f}% "
-                            f"needs to reach {min_battery_for_ev}% before EV charging"
-                        )
-            else:
-                # Battery is above threshold, check surplus requirement
-                min_surplus = settings.get_min_surplus_kw()
-                active_owner_mode = None
-                from .actions import _dynamic_ev_state
-                physical = shared_owner_id
-                runtime = (_dynamic_ev_state.get(self.config_entry.entry_id, {}).get(physical, {})
-                           if physical else {})
-                runtime_params = runtime.get("params") or {}
-                matching_runtime = bool(
-                    runtime.get("active")
-                    and runtime.get("active_profile_id") == vehicle_id
-                    and runtime_params.get("owner_mode") == "smart_schedule_solar_surplus"
+                active_owner_mode = get_active_ev_owner_mode(self.hass, self.config_entry, owner_lookup_id)
+            stop_delay_elapsed = bool(matching_runtime and runtime.get("smart_solar_stop_delay_elapsed"))
+            if _should_block_smart_schedule_solar_start(
+                current_surplus_kw, min_surplus, active_owner_mode, stop_delay_elapsed=stop_delay_elapsed,
+            ):
+                if not _use_deadline_grid_fallback():
+                    should_charge = False
+                    reason = f"Surplus {current_surplus_kw:.1f}kW < min {min_surplus:.1f}kW"
+            elif current_surplus_kw < min_surplus:
+                reason = (
+                    f"Active Solar Surplus session controls low-surplus stop "
+                    f"({current_surplus_kw:.1f}kW < {min_surplus:.1f}kW)"
                 )
-                # An executor flag can lag its controller; protect an actually
-                # started matching controller's existing surplus stop grace.
-                active_runtime = matching_runtime and bool(
-                    runtime.get("charging_started") or runtime.get("current_amps", 0) > 0
-                )
-                preserve_smart_owner = (
-                    active_runtime or bool(runtime.get("smart_solar_optimizer_pause"))
-                    if matching_runtime else state.is_charging
-                )
-                if preserve_smart_owner:
-                    from .ev_ownership import get_active_ev_owner_mode
-
-                    active_owner_mode = get_active_ev_owner_mode(
-                        self.hass,
-                        self.config_entry,
-                        owner_lookup_id,
-                    )
-                stop_delay_elapsed = bool(matching_runtime and runtime.get("smart_solar_stop_delay_elapsed"))
-                if _should_block_smart_schedule_solar_start(
-                    current_surplus_kw,
-                    min_surplus,
-                    active_owner_mode,
-                    stop_delay_elapsed=stop_delay_elapsed,
-                ):
-                    if not _use_deadline_grid_fallback():
-                        should_charge = False
-                        reason = f"Surplus {current_surplus_kw:.1f}kW < min {min_surplus:.1f}kW"
-                        _LOGGER.info(
-                            f"Auto-schedule: In solar window but no surplus - "
-                            f"solar={solar_power_kw:.1f}kW, load={load_power_kw:.1f}kW, "
-                            f"surplus={current_surplus_kw:.1f}kW < {min_surplus:.1f}kW needed "
-                            f"(phases={settings.phases})"
-                        )
-                elif current_surplus_kw < min_surplus:
-                    reason = (
-                        f"Active Solar Surplus session controls low-surplus stop "
-                        f"({current_surplus_kw:.1f}kW < {min_surplus:.1f}kW)"
-                    )
-                    _LOGGER.debug(
-                        "Auto-schedule: %s for %s",
-                        reason,
-                        vehicle_id,
-                    )
 
         # A running controller must follow the selected source. A source-family
         # replacement is a new start; do not grant it with unknown battery SoC.
@@ -8105,10 +8053,6 @@ class AutoScheduleExecutor:
                 reason = "Waiting for missing data before changing charging source" if data_hold else (
                     "Waiting for the home battery level before changing charging source"
                 )
-        if (should_charge and source != "solar_surplus" and not state.is_charging
-                and battery_soc is not None and battery_soc < effective_home_min):
-            should_charge = False
-            reason = f"Home battery {battery_soc:.0f}% < {effective_home_min}% minimum to start"
         if should_charge and data_hold:
             current_runtime, current_scope = _running_policy_gap_scope(
                 self.hass, self.config_entry, vehicle_id, "smart_schedule",
@@ -8544,6 +8488,8 @@ class AutoScheduleExecutor:
 
             if getattr(state, "settings_revision", 0) != settings_revision:
                 return
+            if isinstance(plan, ChargingPlan):
+                plan.settings_revision = settings_revision
             state.current_plan = plan
             state.last_plan_update = now
 
@@ -9504,12 +9450,8 @@ class AutoScheduleExecutor:
             ),
             "charger_type": charger_type,
             "require_physical_start_confirmation": charger_type == "tesla",
-            "min_battery_soc": settings.get_effective_min_battery_to_start(dt_util.now().weekday()),
-            "pause_below_soc": (
-                settings.get_effective_consume_battery_level(dt_util.now().weekday())
-                if settings.get_effective_consume_battery_level(dt_util.now().weekday()) > 0
-                else max(0, settings.get_effective_min_battery_to_start(dt_util.now().weekday()) - 10)
-            ),
+            "min_battery_soc": 0,
+            "pause_below_soc": settings.get_effective_consume_battery_level(dt_util.now().weekday()),
             "stop_at_battery_floor": settings.get_effective_stop_at_battery_floor(dt_util.now().weekday()),
             "charger_switch_entity": settings.charger_switch_entity,
             "charger_amps_entity": settings.charger_amps_entity,

@@ -2041,7 +2041,7 @@ def test_time_critical_adopted_above_cap_still_obeys_live_limits(
         actions._smart_schedule_effective_authorizations.clear()
 
 
-def _adopt_solved_smart_overlap(monkeypatch, hass, entry, *, battery_only=False, slot_kw=2.):
+def _adopt_solved_smart_overlap(monkeypatch, hass, entry, *, battery_only=False, slot_kw=2., draft_factory=None):
     import importlib
     from test_ev_load_profile_bucketing import _extract_coordinator_method
 
@@ -2055,7 +2055,8 @@ def _adopt_solved_smart_overlap(monkeypatch, hass, entry, *, battery_only=False,
     monkeypatch.setattr(actions.dt_util, 'UTC', timezone.utc, raising=False)
     battery = importlib.import_module('power_sync.optimization.battery_optimizer')
     ev_load = importlib.import_module('power_sync.optimization.ev_load_plan')
-    draft = ev_planner.ChargingPlan(profile, 14, 15, stamps[2].isoformat(), slot_kw / 12)
+    draft = (draft_factory(profile, now) if draft_factory else
+             ev_planner.ChargingPlan(profile, 14, 15, stamps[2].isoformat(), slot_kw / 12))
     smart = battery.EVChargePlan(profile, (0., slot_kw, 0.), slot_kw / 12, charge_efficiency=1.,
         min_power_kw=min(1.38, slot_kw), deadline_requirements=((1, slot_kw / 12),), allow_battery=(False, battery_only, False),
         smart_optimizer_only_slots=(False, True, False))
@@ -2084,6 +2085,9 @@ def _adopt_solved_smart_overlap(monkeypatch, hass, entry, *, battery_only=False,
         _last_planned_ev_load_forecast_w=None, _last_effective_ev_load_forecast_w=None)
     _extract_coordinator_method('_adopt_solved_ev_series')(coordinator, result)
     hass.data['power_sync'][entry.entry_id]['optimization_coordinator'] = coordinator
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, planner=SimpleNamespace())
+    executor.get_state(profile).current_plan = draft
+    monkeypatch.setattr(ev_planner, '_auto_schedule_executor', executor)
     adopted = coordinator._adopted_smart_handover[profile]
     assert adopted['optimizer_only_starts'] == frozenset({now})
     return coordinator, adopted, now
@@ -2265,7 +2269,19 @@ def test_generic_evac_boost_only_starts_and_keeps_a_verified_minimum_rate(monkey
                 **_generic_params(), 'vehicle_id': profile, 'dynamic_mode': 'solar_surplus',
                 'owner_mode': 'solar_surplus', 'notify_on_start': False,
             })
-        optimizer_coordinator, adopted, slot_at = _adopt_solved_smart_overlap(monkeypatch, hass, entry, battery_only=True)
+        def draft_for_retry(profile, slot_at):
+            limit = slot_at + timedelta(minutes=15)
+            draft = ev_planner.ChargingPlan(profile, 44, 52, limit.isoformat(), 2. / 12, windows=[
+                ev_planner.PlannedChargingWindow(slot_at.isoformat(), limit.isoformat(),
+                                                'grid_offpeak', 7.36, 2. / 12, 25., 'test'),
+            ])
+            draft.charger_power_kw = 7.36
+            return draft
+
+        optimizer_coordinator, adopted, slot_at = _adopt_solved_smart_overlap(
+            monkeypatch, hass, entry, battery_only=True,
+            draft_factory=draft_for_retry if result in ('replan_cutoff', 'planner_cutoff') else None,
+        )
         now = datetime.now(timezone.utc)
         snapshot = {'solar_power': 0, 'grid_power': 0, 'battery_power': 0, 'battery_soc': 70,
                     'site_observed_at': now, 'evac_plant_observed_at': now}
@@ -2338,13 +2354,7 @@ def test_generic_evac_boost_only_starts_and_keeps_a_verified_minimum_rate(monkey
             })
             executor._settings[profile] = settings
             monkeypatch.setattr(ev_planner, 'get_auto_schedule_executor', lambda: executor)
-            limit = slot_at + timedelta(minutes=15)
-            draft = ev_planner.ChargingPlan(profile, 44, 52, limit.isoformat(), 2. / 12, windows=[
-                ev_planner.PlannedChargingWindow(slot_at.isoformat(), limit.isoformat(),
-                                                'grid_offpeak', 7.36, 2. / 12, 25., 'test'),
-            ])
-            draft.charger_power_kw = 7.36
-            executor.get_state(profile).current_plan = draft
+            executor.get_state(profile).current_plan = adopted['input_plan']
             build = _extract_coordinator_method('_build_ev_charge_plan')
             stamps = [slot_at + timedelta(minutes=5 * i) for i in range(3)]
             prices = [.25, .29, .29]
@@ -2502,6 +2512,11 @@ def test_smart_takeover_uses_matching_adopted_plan(monkeypatch, outgoing_mode, u
         from power_sync.automations.shared_loadpoint import resolve_shared_loadpoint_command
         resolved = resolve_shared_loadpoint_command(hass, entry, 'shared_ev_profile_a', incoming)
         assert actions._shared_smart_handover_adopted(hass, entry, 'generic_ev', resolved)
+        executor = ev_planner.get_auto_schedule_executor()
+        smart_state = executor.get_state('shared_ev_profile_a')
+        smart_state.settings_revision += 1
+        assert not actions._shared_smart_handover_adopted(hass, entry, 'generic_ev', resolved)
+        smart_state.settings_revision -= 1
         selector = hass.states.get('sensor.connected_vehicle')
         previous_change = selector.last_changed
         selector.last_changed = now + timedelta(milliseconds=1)

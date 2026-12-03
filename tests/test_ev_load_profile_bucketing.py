@@ -2461,9 +2461,8 @@ def test_shared_smart_solver_uses_bound_generic_current_floor(monkeypatch):
 
 
 @pytest.mark.parametrize('solar_refill', [False, True])
-def test_smart_solar_start_floor_through_rolling_adoption(monkeypatch, solar_refill):
+def test_smart_solar_starts_without_battery_refill_through_rolling_adoption(monkeypatch, solar_refill):
     from test_shared_loadpoint_action_guard import _Entry, _Hass
-    from dataclasses import replace
     from unittest.mock import AsyncMock
     battery = importlib.import_module('power_sync.optimization.battery_optimizer')
 
@@ -2505,26 +2504,13 @@ def test_smart_solar_start_floor_through_rolling_adoption(monkeypatch, solar_ref
         clock[0] = stamps[i]
         coordinator._last_display_import_prices = buy[i:]
         [intent] = build(coordinator, stamps[i:], retail_import_prices=buy[i:])
-        assert intent.min_start_soc[2 - i] == .40
+        assert intent.min_start_soc[2 - i] == 0.
         assert not intent.allow_grid[2 - i] and not intent.allow_battery[2 - i]
         options = dict(import_prices=buy[i:], export_prices=[.02] * (5-i))
         result = opt.optimize(**options, solar_forecast=pv[i:], load_forecast=[0.] * (5-i),
             current_soc=soc, allow_battery_export=False, ev_plan=[intent], schedule_timestamps=stamps[i:])
         assert result.feasible and not result.degraded and result.solver_used == 'highs'
-        if i == 0 and solar_refill:
-            # Emulate a later schedule overlay replacing natural PV with a
-            # grid top-up at an earlier time. Same final SoC, wrong source.
-            earlier, solar = result.schedule.actions[:2]
-            changed = replace(result.schedule, actions=[
-                replace(earlier, action='charge', power_w=solar.battery_charge_w,
-                        battery_charge_w=solar.battery_charge_w),
-                replace(solar, action='solar_export', power_w=0., battery_charge_w=0.),
-                *result.schedule.actions[2:],
-            ])
-            original = result.schedule
-            result = opt.reconcile_result_with_schedule(result, changed, **options,
-                solar=pv[i:], load=[0.] * (5-i), initial_soc=soc)
-            assert result.lp_stats['smart_solar_rejected_overlay'] and result.schedule is original
+
         final = opt.reconcile_result_with_schedule(result, result.schedule, **options,
             solar=pv[i:], load=[0.] * (5-i), initial_soc=soc)
         assert max(final.grid_import_w) < 1.
@@ -2533,20 +2519,71 @@ def test_smart_solar_start_floor_through_rolling_adoption(monkeypatch, solar_ref
         coordinator._pending_ev_charge_plan = [intent]
         adopt(coordinator, final)
         adopted = executor.get_execution_plan(profile, state)
-        assert bool(adopted.windows) is solar_refill
+        assert adopted.windows
         if i == 2:
-            assert bool(final.schedule.actions[0].ev_charge_w > 1000) is solar_refill
+            assert final.schedule.actions[0].ev_charge_w == pytest.approx(2500, abs=1.)
             decision = asyncio.run(planner.should_charge_now(profile, adopted, 3., 33., soc * 100,
                 min_battery_soc=40, priority=ev_planner.ChargingPriority.SOLAR_ONLY))
-            assert decision[0] is solar_refill
+            assert decision[0]
         else:
             assert final.schedule.actions[0].action != 'charge'
             # Simulate only the first emitted battery action before replanning.
             soc = final.schedule.actions[0].soc
 
 
+@pytest.mark.parametrize('home_soc, max_discharge_w, expected_source', [
+    (.38, 0, 'grid'), (.38, 8000, 'battery'), (.34, 8000, None),
+])
+def test_smart_grid_window_ignores_start_minimum_but_keeps_consume_floor(
+    monkeypatch, home_soc, max_discharge_w, expected_source,
+):
+    from test_shared_loadpoint_action_guard import _Entry, _Hass
+    from power_sync.optimization.battery_optimizer import BatteryOptimizer
+
+    now = datetime(2026, 8, 21, tzinfo=timezone.utc)
+    monkeypatch.setattr(_ha_dt, 'now', lambda: now)
+    monkeypatch.setattr(_ha_dt, 'parse_datetime', datetime.fromisoformat, raising=False)
+    monkeypatch.setattr(_ha_dt, 'UTC', timezone.utc, raising=False)
+    stamps = [now + timedelta(minutes=5 * i) for i in range(3)]
+    hass, entry = _Hass(profile_a_soc='45'), _Entry()
+    hass.states.get('sensor.connected_vehicle').last_changed = now
+    profile = 'shared_ev_profile_a'
+    planner = ev_planner.ChargingPlanner(hass, entry)
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, planner)
+    executor._settings[profile] = ev_planner.AutoScheduleSettings(
+        vehicle_id=profile, enabled=True, min_battery_to_start=40,
+        consume_battery_level=35, max_grid_price_cents=35.)
+    draft = ev_planner.ChargingPlan(profile, 45, 50, stamps[1].isoformat(), .12,
+        windows=[ev_planner.PlannedChargingWindow(stamps[0].isoformat(), stamps[1].isoformat(),
+                                                   'grid_offpeak', 3., .12, 25., 'paid')])
+    draft.charger_power_kw = 3.
+    executor.get_state(profile).current_plan = draft
+    monkeypatch.setattr(ev_planner, 'get_auto_schedule_executor', lambda: executor)
+    coordinator = SimpleNamespace(hass=hass, config_entry=entry, _ev_integration_enabled=True,
+        _enabled=True, _config=SimpleNamespace(interval_minutes=5))
+    prices = [.25] * 3
+    [intent] = _extract_coordinator_method('_build_ev_charge_plan')(
+        coordinator, stamps, retail_import_prices=prices)
+    opt = BatteryOptimizer(capacity_wh=40_000, max_charge_w=0, max_discharge_w=max_discharge_w,
+        backup_reserve=.05, efficiency=1., interval_minutes=5, horizon_hours=1, terminal_weight=0.)
+    result = opt.optimize(import_prices=prices, export_prices=[0.] * 3, solar_forecast=[0.] * 3,
+        load_forecast=[0.] * 3, current_soc=home_soc, allow_grid_charge=False,
+        allow_battery_export=False, disable_idle=True, ev_plan=intent, schedule_timestamps=stamps)
+    assert result.feasible and not result.degraded and result.solver_used == 'highs'
+    sources = result.ev_source_by_vehicle_w[profile]
+    if expected_source is None:
+        assert result.schedule.actions[0].ev_charge_w == pytest.approx(0., abs=.2)
+        return
+    assert sources[expected_source][0] >= 1379.8
+    assert sources['battery' if expected_source == 'grid' else 'grid'][0] == pytest.approx(0., abs=.2)
+    assert result.grid_import_w[0] == pytest.approx(sources['grid'][0], abs=.2)
+    assert result.schedule.actions[0].battery_discharge_w == pytest.approx(sources['battery'][0], abs=.2)
+
+
 @pytest.mark.parametrize('opportunity_value,weekday_cap', [(None, None), (.05, None), (.35, None), (None, 10.0)])
 def test_real_smart_solve_drives_the_display_and_live_window(monkeypatch, opportunity_value, weekday_cap):
+    from copy import copy
+    from dataclasses import replace
     from unittest.mock import AsyncMock
     from test_shared_loadpoint_action_guard import _Entry, _Hass
 
@@ -2611,11 +2648,17 @@ def test_real_smart_solve_drives_the_display_and_live_window(monkeypatch, opport
     result.schedule.last_updated = now
     coordinator._current_schedule = result.schedule
     coordinator._pending_ev_charge_plan = [intent]
+    # The five-minute preview can refresh while the real solve works with
+    # the prior draft. Its changing forecast is not dispatch authority.
+    refreshed = copy(draft)
+    refreshed.windows = [replace(draft.windows[0], price_cents_kwh=22.0)]
+    state.current_plan = refreshed
     _extract_coordinator_method("_adopt_solved_ev_series")(coordinator, result)
     hass.data["power_sync"][entry.entry_id]["optimization_coordinator"] = coordinator
     monkeypatch.setattr(planner, "_get_solar_surplus_config", AsyncMock(return_value={}))
     adopted = executor.get_execution_plan(profile, state)
-    assert state.current_plan is draft
+    assert state.current_plan is refreshed
+    assert adopted is not refreshed
     if price_wins:
         assert adopted.can_meet_target and not adopted.windows
         monkeypatch.setattr(_ha_dt, "now", lambda: stamps[1])
@@ -2638,8 +2681,15 @@ def test_real_smart_solve_drives_the_display_and_live_window(monkeypatch, opport
     # Live free grid keeps its own authorization even inside an optimizer window.
     assert asyncio.run(planner.should_charge_now(profile, adopted, 0.0, 0.0, 100))[2] == "grid_free"
     selector = hass.states.get('sensor.connected_vehicle')
+    state.current_plan = replace(refreshed, target_time=stamps[2].isoformat())
+    assert executor.get_execution_plan(profile, state) is state.current_plan
+    state.current_plan = refreshed
+    state.settings_revision += 1
+    assert executor.get_execution_plan(profile, state) is refreshed
+    state.settings_revision -= 1
+    assert executor.get_execution_plan(profile, state) is adopted
     selector.last_changed = stamps[1]  # Even a switch away and back invalidates the plan.
-    assert executor.get_execution_plan(profile, state) is draft
+    assert executor.get_execution_plan(profile, state) is refreshed
     _extract_coordinator_method("_adopt_solved_ev_series")(coordinator, result)
     assert profile not in coordinator._adopted_smart_handover
 

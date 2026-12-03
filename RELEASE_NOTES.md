@@ -1,3 +1,10 @@
+<!-- release: v2.12.1895-nir.16 -->
+
+## v2.12.1895-nir.16 — Smart Schedule starts and handover
+
+- Allow Smart Schedule grid and solar starts below the legacy home-battery start minimum. The inverter can use its battery under its own settings; the separate Smart Schedule consume floor and the standalone Solar Surplus and Price-Level settings are unchanged.
+- Keep an accepted optimizer schedule executable when the preview refreshes during a solve. A change to the charge request, settings or selected vehicle still invalidates the old handover.
+
 <!-- release: v2.12.1895-nir.1 -->
 
 ## v2.12.1895-nir.1 — reviewed upstream catch-up

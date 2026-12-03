@@ -11572,6 +11572,13 @@ def _shared_smart_handover_adopted(hass, config_entry, vehicle_id, params):
     adopted = (getattr(coordinator, "_adopted_smart_handover", {}) or {}).get(profile)
     if not adopted or adopted.get("plan") is None:
         return False
+    from .ev_charging_planner import ChargingPlan, get_auto_schedule_executor
+
+    if isinstance(adopted.get("input_plan"), ChargingPlan):
+        executor = get_auto_schedule_executor()
+        if (executor is None or executor.config_entry is not config_entry
+                or executor.get_execution_plan(profile, executor.get_state(profile)) is not adopted["plan"]):
+            return False
     schedule = getattr(coordinator, "_current_schedule", None)
     slot = _optimizer_ev_slot(hass, config_entry, vehicle_id, params)
     current_source = _adopted_smart_slot_source(adopted, slot[2] if slot else None)
@@ -11587,7 +11594,9 @@ def _shared_smart_handover_adopted(hass, config_entry, vehicle_id, params):
         binding = binding_for_entry(config_entry)
         selector = hass.states.get(binding.connected_vehicle_entity) if binding else None
         changed = getattr(selector, "last_changed", None)
-        if changed is None or changed > adopted["schedule_updated"]:
+        selection = adopted.get("selector_changed")
+        if (changed is None or changed > adopted["schedule_updated"]
+                or (selection is not None and changed != selection)):
             return False
     planned_kw = _optimizer_planned_ev_charge_kw(hass, config_entry, vehicle_id, params)
     return _optimizer_ev_ceiling_amps(
@@ -12606,9 +12615,8 @@ def _refresh_solar_surplus_runtime_params(
             "max_export_price_cents": get_solar_surplus_max_export_price_cents(config),
         }
     )
-    # Smart Schedule supplies the home-battery floor for its solar-surplus
-    # handoff. Do not let the standalone Solar Surplus store (including a
-    # disabled/stale value) overwrite that policy on the next update tick.
+    # Smart Solar uses its own consume-floor policy and has no SoC start
+    # gate. Do not import the standalone Solar Surplus mode's thresholds.
     if params.get("owner_mode") != "smart_schedule_solar_surplus":
         min_battery_soc = get_solar_surplus_min_battery_soc(config)
         params.update(

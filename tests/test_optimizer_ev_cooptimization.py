@@ -2525,16 +2525,17 @@ def test_optimizer_plan_uses_smart_schedule_windows_and_policy(
     assert all(plan.allow_grid[index] for index in grid_slots)
     assert all(plan.allow_battery[index] for index in grid_slots)
     assert all(plan.battery_floor_soc[index] == pytest.approx(0.30) for index in grid_slots)
-    assert all(plan.min_start_soc[index] == pytest.approx(0.20) for index in grid_slots)
+    assert all(plan.min_start_soc[index] == 0.0 for index in grid_slots)
     assert all(not plan.allow_grid[index] for index in solar_slots)
     assert all(not plan.allow_battery[index] for index in solar_slots)
-    assert all(plan.min_start_soc[index] == pytest.approx(0.20) for index in solar_slots)
+    assert all(plan.min_start_soc[index] == 0.0 for index in solar_slots)
     assert all(
         not plan.allow_min_start_solar_exception[index]
         for index in solar_slots
     )
     assert all(plan.limit_grid_import[index] for index in grid_slots + solar_slots)
     policy_segments = policy_diagnostics["veh-1"]["segments"]
+    assert all(segment["min_start_soc_pct"] == 0.0 for segment in policy_segments)
     assert {segment["window_source"] for segment in policy_segments} >= {
         "grid_offpeak",
         "solar_surplus",

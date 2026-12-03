@@ -321,7 +321,24 @@ _EARLY_HELD_RETRY_DELTAS = {
 }
 
 
+_SMART_START_AND_HANDOVER_BASE = "9510e579a145cbcaf3bad31ba81a4c53db2f6002"
+_SMART_START_AND_HANDOVER_DELTA = "37665d8f7bfa9679f1bbce97f7185bb27fd0076c6f1e204dc4a683764aaa0365"
+
+
+def _before_smart_start_and_handover(actual: str, path: Path) -> str:
+    # Peel only the reviewed Smart start floor removal and selector fencing.
+    if path != COORDINATOR:
+        return actual
+    previous = _git_show(_SMART_START_AND_HANDOVER_BASE, path)
+    delta = "\n".join(difflib.unified_diff(
+        previous.splitlines(), actual.splitlines(), fromfile="nir15",
+        tofile="smart_schedule_start_and_handover", lineterm="",
+    ))
+    return previous if hashlib.sha256(delta.encode()).hexdigest() == _SMART_START_AND_HANDOVER_DELTA else actual
+
+
 def _before_early_held_retry(actual: str, path: Path) -> str:
+    actual = _before_smart_start_and_handover(actual, path)
     if path not in _EARLY_HELD_RETRY_DELTAS:
         return actual
     previous = _git_show(_EARLY_HELD_RETRY_BASE, path)
@@ -2169,6 +2186,7 @@ def test_coordinator_followups_reject_mutated_smart_solar_or_tariff_authority():
     source = (ROOT / COORDINATOR).read_text(encoding="utf-8")
     assert _coordinator_followups_are_allowlisted(source)
     for old, new in (
+        ("not plan.forecast_only and plan.vehicle_id == selected_shared_profile", "True"),
         ("pv / 1000, house / 1000, solar_surplus_config,", "pv / 1000, 0.0, solar_surplus_config,"),
         ("priced_mask[pos] = True", "priced_mask[:] = [True] * len(priced_mask)"),
         ("forecast_only=forecast_only,", "forecast_only=False,"),
