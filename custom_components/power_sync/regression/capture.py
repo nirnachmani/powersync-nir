@@ -202,7 +202,7 @@ class CaptureRecorder:
             self.capture_seconds += time.monotonic() - start
 
     @expendable
-    def finish(self, ticket, optimizer, result=None, error=None):
+    def finish(self, ticket, optimizer, result=None, error=None, *, discard=False):
         start = time.monotonic()
         try:
             if ticket is None:
@@ -211,6 +211,10 @@ class CaptureRecorder:
             if cycle is not self.active or ticket["generation"] != cycle["generation"] or not cycle["complete"]:
                 return
             cycle["outstanding"] -= 1
+            if discard:
+                # This coordinator-only interruption cannot be replayed as a
+                # standalone optimizer failure. Capture the serial retry.
+                return
             codec = ticket["codec"]
             check = Codec()
             check.aliases = dict(codec.aliases)
@@ -387,7 +391,11 @@ def capture_attempt(function):
             result = function(self, *args, **kwargs)
         except BaseException as error:
             try:
-                recorder.finish(ticket, self, error=error)
+                from ..optimization.planning_run import HeldSolveRequiresIsolation
+                if isinstance(error, HeldSolveRequiresIsolation):
+                    recorder.finish(ticket, self, discard=True)
+                else:
+                    recorder.finish(ticket, self, error=error)
             except Exception as capture_error:
                 recorder._note_error(_safe_error_reason(capture_error))
                 recorder._drop()

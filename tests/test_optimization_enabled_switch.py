@@ -322,9 +322,10 @@ def test_auto_apply_reserve_recommendation_uses_manual_reference_floor():
     assert "reference_reserve_floor = (" in coordinator_source
     assert 'getattr(self, "_manual_backup_reserve", None)' in coordinator_source
     assert "solve_reserve_override = (" in coordinator_source
+    assert "result: OptimizerResult = await _run_optimizer_once(solve_reserve_override)" in coordinator_source
     assert (
-        "result: OptimizerResult = await _run_optimizer_once(\n"
-        "                solve_reserve_override"
+        "result = await parallel_solar.solve_held(\n"
+        "                    lambda: _run_optimizer_once(solve_reserve_override),"
     ) in coordinator_source
     assert "used_reference_override = solve_reserve_override is not None" in coordinator_source
     assert "staged_reserve = self._prepare_auto_reserve_recommendation(result)" in coordinator_source

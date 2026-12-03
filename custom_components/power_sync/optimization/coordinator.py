@@ -8404,12 +8404,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     _LOGGER.debug("Could not start speculative solar solve", exc_info=True)
 
             # Run LP in executor thread to avoid blocking event loop
-            result: OptimizerResult = await _run_optimizer_once(
-                solve_reserve_override
-            )
-            if parallel_solar is not None:
-                result = await parallel_solar.retry_held_if_limited(
-                    result, lambda: _run_optimizer_once(solve_reserve_override),
+            if parallel_solar is None:
+                result: OptimizerResult = await _run_optimizer_once(solve_reserve_override)
+            else:
+                result = await parallel_solar.solve_held(
+                    lambda: _run_optimizer_once(solve_reserve_override),
                 )
                 if parallel_solar.worker_run.superseded.is_set():
                     parallel_solar = None

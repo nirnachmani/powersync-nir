@@ -29,6 +29,16 @@ class OptimizerPlanSuperseded(Exception):
     """A different economic mode now owns the next plan."""
 
 
+class HeldSolveRequiresIsolation(OptimizerPlanSuperseded):
+    """The speculative held attempt must be discarded and rerun serially."""
+
+
+def _required_held_limit(solves):
+    return next((s for s in solves
+                 if s.get("role") != "ev_solar_economic_tiebreak"
+                 and s.get("message") in ("Time limit reached", "Iteration limit reached")), None)
+
+
 class OptimizerDispatchSuperseded(asyncio.CancelledError):
     """An obsolete action reached a write boundary without dispatching."""
 
@@ -71,6 +81,13 @@ class OptimizationRun:
     # The owning worker's completed, optimal native results. The speculative
     # worker owns a separate OptimizationRun; no solver result crosses runs.
     native_proofs: dict[bytes, Any] = field(default_factory=dict, repr=False)
+    abort_limited_held_pass: bool = False
+
+    def check_held_pass(self, solves, first_solve):
+        if self.abort_limited_held_pass:
+            limit = _required_held_limit(solves[first_solve:])
+            if limit is not None:
+                raise HeldSolveRequiresIsolation(limit.get("role"))
 
     def check_current(self):
         if self.superseded.is_set():
@@ -198,14 +215,31 @@ class SolarComparison:
         # when it cannot prove a better solar tie. It isn't authority for EV
         # dispatch or a required part of the held plan's economic proof.
         # Keep the stricter speculative adoption policy in consume().
-        if any(s.get("role") != "ev_solar_economic_tiebreak"
-               and s.get("message") in ("Time limit reached", "Iteration limit reached")
-               for s in solves):
-            _LOGGER.debug("Retrying held solar plan serially after a required solver limit")
-            await self.drain(discard=True)
-            self.run.check_current()
-            return await retry()
+        limit = _required_held_limit(solves)
+        if limit is not None:
+            return await self._retry_held(retry, limit.get("role"), early=False)
         return result
+
+    async def solve_held(self, solve):
+        """End an already doomed held attempt before its remaining passes."""
+        # Recovery state can be cleared by a completed trajectory. Keep the
+        # existing finish-then-retry behavior while that state is active.
+        self.run.abort_limited_held_pass = getattr(self.before, "_below_reserve_recovery_target", None) is None
+        try:
+            try:
+                result = await solve()
+            finally:
+                self.run.abort_limited_held_pass = False
+        except HeldSolveRequiresIsolation as error:
+            return await self._retry_held(solve, error.args[0], early=True)
+        return await self.retry_held_if_limited(result, solve)
+
+    async def _retry_held(self, retry, role, *, early):
+        _LOGGER.debug("Retrying held solar plan serially after a required solver limit (role=%s early=%s)",
+                      role, early)
+        await self.drain(discard=True)
+        self.run.check_current()
+        return await retry()
 
     async def consume(self, optimizer, arguments, submit):
         if not self.matches(optimizer, arguments):

@@ -1024,6 +1024,32 @@ def test_partial_cycle_is_discarded_and_snapshot_finish_cannot_contaminate_next_
     assert recorder.errors == 1 and recorder.dropped == 2
 
 
+def test_discarded_parallel_attempt_is_not_recorded_as_a_replayable_failure(api):
+    module, capture, _ = api
+    from power_sync.optimization.planning_run import HeldSolveRequiresIsolation
+
+    _, _, baseline = capture_one(api)
+    recorder = capture.CaptureRecorder(baseline.source, currency="AUD")
+    optimizer = module.BatteryOptimizer(interval_minutes=60, horizon_hours=8)
+    original = optimizer._solve_lp
+
+    def discarded(*_args, **_kwargs):
+        raise HeldSolveRequiresIsolation("primary")
+
+    with capture.record_cycle(optimizer, recorder):
+        optimizer._solve_lp = discarded
+        with pytest.raises(HeldSolveRequiresIsolation):
+            optimizer.optimize(**inputs())
+        assert recorder.active["outstanding"] == 0 and not recorder.pending
+        assert not recorder.active["attempts"]
+        optimizer._solve_lp = original
+        assert optimizer.optimize(**inputs()).feasible
+    [cycle] = recorder.export()["cycles"]
+    [attempt] = cycle["attempts"]
+    assert attempt["result"]["exception"] is None
+    trusted.validate_bundle(attempt)
+
+
 def test_worker_hash_seed_and_pre_dispatch_source_approval(tmp_path, monkeypatch):
     spec = importlib.util.spec_from_file_location("trusted_replay_cli_seed_test", ROOT / "scripts/replay_optimizer.py")
     cli = importlib.util.module_from_spec(spec)

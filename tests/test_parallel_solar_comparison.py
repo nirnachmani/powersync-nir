@@ -214,3 +214,59 @@ def test_a_limited_incumbent_is_not_a_reusable_proof(optimizer_module, monkeypat
         assert solve().stats['proof_reused'] and calls == 2
 
     m.OptimizationRun().solve(scenario)
+
+
+@pytest.mark.parametrize('role', ['primary', 'ev_independent_opportunity', 'ev_solar_economic_tiebreak'])
+def test_speculative_held_stops_at_first_limited_required_pass(optimizer_module, monkeypatch, role):
+    m = optimizer_module
+    from power_sync.optimization.planning_run import SolarComparison
+
+    original_highs = m.highspy.Highs
+    calls = []
+
+    class FirstStatusLimited(original_highs):
+        def getModelStatus(self):
+            if len(calls) == 1:
+                return m.highspy.HighsModelStatus.kTimeLimit
+            return super().getModelStatus()
+
+    monkeypatch.setattr(m.highspy, 'Highs', FirstStatusLimited)
+    matrix = m._LpMatrix((0, 1))
+
+    @m._record_lp_pass
+    def solve_pass(self, solve_role):
+        calls.append(solve_role)
+        result = m._solve_lp_highs([-1.0], matrix, [], matrix, [], [(0, 1)], 5.0,
+                                  integer_indices=[0], solve_role=solve_role)
+        return SimpleNamespace(lp_stats=result.stats, solver_used='highs')
+
+    @m._record_optimizer_cycle
+    def held(self):
+        solve_pass(self, role)
+        return solve_pass(self, 'primary')
+
+    async def scenario():
+        run = m.OptimizationRun()
+        worker = asyncio.get_running_loop().create_future()
+        worker.set_result(None)
+        worker_run = m.OptimizationRun(parent=run)
+        comparison = SolarComparison(run, worker_run, worker, None, None, (), None)
+        launched = []
+
+        async def attempt():
+            launched.append(worker_run.superseded.is_set())
+            return run.solve(held, None)
+
+        result = await comparison.solve_held(attempt)
+        assert result.lp_stats['message'] == 'Optimal'
+        if role == 'ev_solar_economic_tiebreak':
+            assert launched == [False]
+            assert calls == [role, 'primary']
+            assert not worker_run.superseded.is_set()
+        else:
+            assert launched == [False, True]
+            # Exactly one pass in the discarded attempt, then both serial passes.
+            assert calls == [role, role, 'primary']
+            assert worker_run.superseded.is_set()
+
+    asyncio.run(scenario())

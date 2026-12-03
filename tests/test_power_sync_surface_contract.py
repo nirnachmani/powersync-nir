@@ -313,6 +313,34 @@ _PARALLEL_SOLAR_DELTAS = {
 }
 
 
+_EARLY_HELD_RETRY_BASE = "c3a344baaf0533925c5c81c191ea1dd1c083d27d"
+_EARLY_HELD_RETRY_DELTAS = {
+    BATTERY_OPTIMIZER: "f9eb5d51d2c594455361e3f731b8dcd0f7f5c1b3043661964b6b7199240163cf",
+    COORDINATOR: "33727234d91fcd955c0c903a2961ca772db39e627bbfa6392d48cad992bb869a",
+    _PLANNING_RUN_MODULE: "5812eb555bd04d5d34e25ba76a6e0340e40beddb87f734054ace6a4adb0b2865",
+}
+
+
+def _before_early_held_retry(actual: str, path: Path) -> str:
+    if path not in _EARLY_HELD_RETRY_DELTAS:
+        return actual
+    previous = _git_show(_EARLY_HELD_RETRY_BASE, path)
+    delta = "\n".join(difflib.unified_diff(previous.splitlines(), actual.splitlines(),
+                                          fromfile="nir14", tofile="early_held_retry", lineterm=""))
+    return previous if hashlib.sha256(delta.encode()).hexdigest() == _EARLY_HELD_RETRY_DELTAS[path] else actual
+
+
+def test_early_held_retry_continuity_keeps_serial_proofs_and_drain():
+    for path, marker in ((BATTERY_OPTIMIZER, 'work.check_held_pass(trace["solves"], first_solve)'),
+                         (COORDINATOR, "await parallel_solar.solve_held("),
+                         (_PLANNING_RUN_MODULE, "await self.drain(discard=True)")):
+        actual = (ROOT / path).read_text(encoding="utf-8")
+        assert _before_early_held_retry(actual, path) == _git_show(_EARLY_HELD_RETRY_BASE, path)
+        assert marker in actual
+        edited = actual.replace(marker, "pass", 1)
+        assert _before_early_held_retry(edited, path) == edited
+
+
 _EV_NATIVE_REUSE_BASE = "c3c585d819a922c63e87db800d6ffe49f7901d87"
 _EV_NATIVE_REUSE_DELTAS = {
     BATTERY_OPTIMIZER: "4dbe31a23c7942c736e4347f29375440b556582227628b1bd82892428380e6c8",
@@ -322,6 +350,7 @@ _EV_NATIVE_REUSE_DELTAS = {
 
 
 def _before_ev_native_reuse(actual: str, path: Path) -> str:
+    actual = _before_early_held_retry(actual, path)
     if path not in _EV_NATIVE_REUSE_DELTAS:
         return actual
     previous = _git_show(_EV_NATIVE_REUSE_BASE, path)

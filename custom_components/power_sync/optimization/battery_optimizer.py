@@ -724,8 +724,11 @@ def _record_lp_pass(method):
         previous = trace.get("pass")
         trace["pass"] = entry["id"]
         started = time.monotonic()
+        first_solve = len(trace["solves"])
         try:
             result = method(self, *args, **kwargs)
+            if work is not None:
+                work.check_held_pass(trace["solves"], first_solve)
             entry.update({key: result.lp_stats[key] for key in (
                 "formulation_time_s", "solver_time_s", "base_steps", "period_count",
                 "variables", "constraints", "nonzeros", "status", "message",
