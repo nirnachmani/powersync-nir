@@ -19,12 +19,14 @@ from __future__ import annotations
 import logging
 import math
 import time
+from array import array
 from collections import deque
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import partial, wraps
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from hashlib import sha256
 from typing import Any, Literal
 
 from homeassistant.util import dt as dt_util
@@ -885,6 +887,40 @@ def _effective_feasibility_tolerance(h, integer_indices):
     return max(values)
 
 
+def _native_mip_key(c, a_ub, b_ub, a_eq, b_eq, bounds, integers, role, start):
+    """Fingerprint ordered coefficients, bounds, integrality and submitted start."""
+    digest = sha256(role.encode())
+
+    def add(values, code="d"):
+        data = array(code, values)
+        digest.update(len(data).to_bytes(8, "little"))
+        digest.update(data.tobytes())
+
+    for values in (c, b_eq, b_ub):
+        add(values)
+    add((lo if lo is not None else -highspy.kHighsInf for lo, _ in bounds))
+    add((hi if hi is not None else highspy.kHighsInf for _, hi in bounds))
+    add(sorted(integers), "Q")
+    digest.update(b"\x00" if start is None else b"\x01")
+    if start is not None:
+        add(start)
+    for matrix in (a_eq, a_ub):
+        offsets, indices, coefficients = [0], [], []
+        for _, columns, values in matrix.iter_rows():
+            indices.extend(columns)
+            coefficients.extend(values)
+            offsets.append(len(indices))
+        add(matrix.shape, "Q")
+        add(offsets, "Q")
+        add(indices, "Q")
+        add(coefficients)
+    return digest.digest()
+
+
+_REUSABLE_MIP_ROLES = frozenset(("primary", "ev_independent_opportunity", "ev_solar_economic_tiebreak"))
+_NATIVE_PROOF_CACHE_SIZE = 48
+
+
 def _solve_lp_highs(
     c, A_ub, b_ub, A_eq, b_eq, bounds, time_limit, integer_indices=None,
     *, solve_role="primary", initial_solution=None, allow_cost_neutral_gap=False,
@@ -906,6 +942,21 @@ def _solve_lp_highs(
     try:
         if deadline is not None and started >= deadline:
             return _HighsResult(None, False, "Preference time expired", None, None, stats)
+        proof_key = None
+        benchmark = _SOLVER_BENCHMARK.get()
+        if (work is not None and integers and deadline is None and benchmark is None
+                and (trace is None or trace.get("reuse_ev_mip_proofs"))
+                and not allow_cost_neutral_gap and solve_role in _REUSABLE_MIP_ROLES
+                and isinstance(A_eq, _LpMatrix) and isinstance(A_ub, _LpMatrix)
+                and math.isfinite(time_limit) and time_limit > 0):
+            proof_key = _native_mip_key(c, A_ub, b_ub, A_eq, b_eq, bounds,
+                                        integers, solve_role, initial_solution)
+            proof = work.native_proofs.get(proof_key)
+            if proof is not None and proof[3] <= time_limit:
+                work.check_current()
+                point, status, objective, _, native_stats = proof
+                stats.update(native_stats, time_limit_s=float(time_limit), proof_reused=True)
+                return _HighsResult(list(point), True, stats["message"], status, objective, stats)
         h = highspy.Highs()
         for name, value in (("output_flag", False), ("log_to_console", False),
                             ("time_limit", float(time_limit))):
@@ -920,7 +971,6 @@ def _solve_lp_highs(
             # relative percentage of the whole horizon's objective.
             _check_highs_status(h.setOptionValue("mip_abs_gap", COST_NEUTRAL_MIP_ABS_GAP))
             _check_highs_status(h.setOptionValue("mip_rel_gap", 0.0))
-        benchmark = _SOLVER_BENCHMARK.get()
         if benchmark is not None:
             _check_highs_status(h.setOptionValue("random_seed", benchmark["seed"]))
             stats["seed"] = benchmark["seed"]
@@ -1005,6 +1055,15 @@ def _solve_lp_highs(
         x = list(h.getSolution().col_value) if success else None
         fun = float(h.getObjectiveValue()) if success else None
         stats["objective"] = _finite_stat(fun)
+        if (proof_key is not None and optimal and x is not None and fun is not None
+                and math.isfinite(fun) and all(math.isfinite(v) for v in x)
+                and stats["start"] in ("submitted", "not_requested")):
+            retained = {k: v for k, v in stats.items() if k not in (
+                "id", "chain", "pass", "packing_time_s", "load_time_s", "native_time_s",
+            )}
+            if len(work.native_proofs) >= _NATIVE_PROOF_CACHE_SIZE and proof_key not in work.native_proofs:
+                work.native_proofs.pop(next(iter(work.native_proofs)))
+            work.native_proofs[proof_key] = (array("d", x), int(model_status), fun, stats["native_time_s"], retained)
         return _HighsResult(x=x, success=success, message=message,
                             status=int(model_status), fun=fun, stats=stats)
     except Exception as error:
@@ -7762,6 +7821,10 @@ class BatteryOptimizer:
         ))
         integer_indices.extend(col for pair in ev_boost_start_columns.values() for col in pair)
         integer_indices.extend(boost_source_columns.values())
+        if cycle := _SOLVER_CYCLE.get():
+            # Leave Cost Neutral's wall-time preference policy and battery-only
+            # solves unchanged, including during their repeated passes.
+            cycle["reuse_ev_mip_proofs"] = ev_charge_active and not cost_neutral_active
         solar_tie_columns = {
             ev_solar_source_var(vehicle, t): -p_dt[t]
             for vehicle, plan in ev_optional_plans if plan.solar_economic_alternative

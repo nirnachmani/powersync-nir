@@ -14,6 +14,7 @@ import logging
 import math
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Sequence
 
 if TYPE_CHECKING:
@@ -7545,6 +7546,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         from .ev_return_prompt import modeled_powers
         from .planning_run import OptimizationRun, OptimizerPlanSuperseded, SolarComparison
 
+        request_started = monotonic()
         await self._optimization_lock.acquire()
         planning_run = OptimizationRun()
         parallel_solar = None
@@ -9145,6 +9147,14 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self._execute_current_action_and_publish(
                 current_action,
                 execution_trigger=execution_trigger,
+            )
+            _DECISION_LOGGER.info(
+                "Optimization published: request_s=%.2f feasible=%s degraded=%s "
+                "selected_solve_s=%.2f parallel_solar=%s selected_proof_reuses=%d",
+                monotonic() - request_started, result.feasible, result.degraded,
+                result.solve_time_s, parallel_solar_used,
+                sum(bool(item.get("proof_reused"))
+                    for item in result.lp_stats.get("cycle", {}).get("solves", ())),
             )
             # The comparison is advisory and runs only after adopting and
             # dispatching the real plan. Refuse inputs that cannot be toggled

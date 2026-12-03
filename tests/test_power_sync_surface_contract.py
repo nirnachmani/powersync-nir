@@ -313,7 +313,36 @@ _PARALLEL_SOLAR_DELTAS = {
 }
 
 
+_EV_NATIVE_REUSE_BASE = "c3c585d819a922c63e87db800d6ffe49f7901d87"
+_EV_NATIVE_REUSE_DELTAS = {
+    BATTERY_OPTIMIZER: "4dbe31a23c7942c736e4347f29375440b556582227628b1bd82892428380e6c8",
+    COORDINATOR: "f27b62174a9d07b7515d7f08505b164a13c27e31517b396640f58fcf4b70ecdf",
+    _PLANNING_RUN_MODULE: "5831e0ea8df91366190aaa9bbf662866419d5c34e568a3b149cec431ab663047",
+}
+
+
+def _before_ev_native_reuse(actual: str, path: Path) -> str:
+    if path not in _EV_NATIVE_REUSE_DELTAS:
+        return actual
+    previous = _git_show(_EV_NATIVE_REUSE_BASE, path)
+    delta = "\n".join(difflib.unified_diff(previous.splitlines(), actual.splitlines(),
+                                          fromfile="nir13", tofile="ev_native_reuse", lineterm=""))
+    return previous if hashlib.sha256(delta.encode()).hexdigest() == _EV_NATIVE_REUSE_DELTAS[path] else actual
+
+
+def test_ev_native_proof_reuse_continuity_requires_exact_input_and_optimal_status():
+    for path, marker in ((BATTERY_OPTIMIZER, "proof_key is not None and optimal"),
+                         (_PLANNING_RUN_MODULE, 's.get("role") != "ev_solar_economic_tiebreak"'),
+                         (COORDINATOR, "monotonic() - request_started")):
+        actual = (ROOT / path).read_text(encoding="utf-8")
+        assert _before_ev_native_reuse(actual, path) == _git_show(_EV_NATIVE_REUSE_BASE, path)
+        assert marker in actual
+        edited = actual.replace(marker, "True", 1)
+        assert _before_ev_native_reuse(edited, path) == edited
+
+
 def _before_parallel_solar(actual: str, path: Path) -> str:
+    actual = _before_ev_native_reuse(actual, path)
     if path not in _PARALLEL_SOLAR_DELTAS:
         return actual
     previous = _git_show(_PARALLEL_SOLAR_BASE, path)
@@ -1436,6 +1465,7 @@ _SMART_SOLAR_PROJECTION_RETRY_DELTA = "80f62100e33417e8fa178f5dad17f96eb62a183f3
 
 
 def _smart_solar_projection_retry_is_allowlisted(actual: str) -> bool:
+    actual = _before_ev_native_reuse(actual, BATTERY_OPTIMIZER)
     previous = _git_show(_SMART_SOLAR_PROJECTION_RETRY_BASE, BATTERY_OPTIMIZER)
     delta = "\n".join(difflib.unified_diff(
         previous.splitlines(), actual.splitlines(), fromfile="nir11",

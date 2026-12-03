@@ -107,3 +107,110 @@ def test_held_solve_timeout_retires_speculation_and_retries_in_isolation(optimiz
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('limit_role,should_retry', [
+    ('ev_solar_economic_tiebreak', False),
+    ('primary', True),
+    ('ev_independent_opportunity', True),
+    ('smart_deadline', True),
+    (None, True),
+])
+def test_held_retry_preserves_required_proof_but_ignores_optional_solar_limit(
+    optimizer_module, limit_role, should_retry,
+):
+    from power_sync.optimization.planning_run import OptimizationRun, SolarComparison
+
+    async def scenario():
+        run = OptimizationRun()
+        worker_run = OptimizationRun(parent=run)
+        worker = asyncio.get_running_loop().create_future()
+        worker.set_result(None)
+        comparison = SolarComparison(run, worker_run, worker, None, None, (), None)
+        result = SimpleNamespace(feasible=True, degraded=False, solver_used='highs', lp_stats={
+            'message': 'Optimal', 'cycle': {'solves': [
+                {'role': 'primary', 'message': 'Optimal'},
+                {'role': limit_role, 'message': 'Time limit reached'},
+            ]},
+        })
+        isolated = object()
+
+        async def retry():
+            assert worker_run.superseded.is_set()
+            return isolated
+
+        assert await comparison.retry_held_if_limited(result, retry) is (isolated if should_retry else result)
+        assert worker_run.superseded.is_set() == should_retry
+
+    asyncio.run(scenario())
+
+
+def test_equivalent_native_proof_reuse_is_exact_and_local(optimizer_module, monkeypatch):
+    m = optimizer_module
+    highs_cls = m.highspy.Highs
+    calls = 0
+
+    class CountedHighs(highs_cls):
+        def run(self):
+            nonlocal calls
+            calls += 1
+            return super().run()
+
+    monkeypatch.setattr(m.highspy, 'Highs', CountedHighs)
+
+    def solve(rhs=1.0, initial=(0.0, 1.0), swap=False):
+        aeq, aub = m._LpMatrix((1, 2)), m._LpMatrix((0, 2))
+        for i in (1, 0) if swap else (0, 1):
+            aeq[0, i] = 1.0
+        return m._solve_lp_highs([-2.0, -1.0], aub, [], aeq, [rhs], [(0, 1)] * 2,
+                                 5.0, integer_indices=[0, 1],
+                                 solve_role='primary', initial_solution=initial)
+
+    def within_request():
+        first = solve()
+        assert first.success and first.x == [1.0, 0.0]
+        first.x[0] = 0.0  # The caller cannot mutate the stored proof.
+        second = solve()
+        assert second.success and second.x == [1.0, 0.0]
+        assert calls == 1 and second.stats['proof_reused'] is True
+        assert not second.stats.get('native_time_s', 0)
+        assert solve(rhs=2.0).x == [1.0, 1.0]
+        assert solve(initial=(1.0, 0.0)).x == [1.0, 0.0]
+        assert solve(swap=True).x == [1.0, 0.0]
+        assert calls == 4  # Never reuse on changed rows or start.
+
+    m.OptimizationRun().solve(within_request)
+    assert m.OptimizationRun().solve(solve).success
+    assert calls == 5
+
+
+def test_a_limited_incumbent_is_not_a_reusable_proof(optimizer_module, monkeypatch):
+    m = optimizer_module
+    highs_cls = m.highspy.Highs
+    calls = 0
+
+    class LimitedOnceHighs(highs_cls):
+        def run(self):
+            nonlocal calls
+            calls += 1
+            return super().run()
+
+        def getModelStatus(self):
+            if calls == 1:
+                return m.highspy.HighsModelStatus.kTimeLimit
+            return super().getModelStatus()
+
+    monkeypatch.setattr(m.highspy, 'Highs', LimitedOnceHighs)
+
+    def scenario():
+        matrix = m._LpMatrix((0, 1))
+        def solve():
+            return m._solve_lp_highs([-1.0], matrix, [], matrix, [], [(0, 1)], 5.0,
+                                     integer_indices=[0])
+        limited = solve()
+        assert limited.success and limited.x == [1.0] and limited.message == 'Time limit reached'
+        assert not limited.stats.get('proof_reused')
+        assert solve().message == 'Optimal' and calls == 2
+        assert solve().stats['proof_reused'] and calls == 2
+
+    m.OptimizationRun().solve(scenario)

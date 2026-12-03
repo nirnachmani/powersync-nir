@@ -68,6 +68,9 @@ class OptimizationRun:
     preference_skips: int = 0
     superseded: Event = field(default_factory=Event)
     parent: OptimizationRun | None = field(default=None, repr=False)
+    # The owning worker's completed, optimal native results. The speculative
+    # worker owns a separate OptimizationRun; no solver result crosses runs.
+    native_proofs: dict[bytes, Any] = field(default_factory=dict, repr=False)
 
     def check_current(self):
         if self.superseded.is_set():
@@ -191,7 +194,14 @@ class SolarComparison:
     async def retry_held_if_limited(self, result, retry):
         """Don't let contention turn a serial proof into a timed incumbent."""
         solves = result.lp_stats.get("cycle", {}).get("solves", ())
-        if any(s.get("message") in ("Time limit reached", "Iteration limit reached") for s in solves):
+        # This optional preference returns the already optimal economic point
+        # when it cannot prove a better solar tie. It isn't authority for EV
+        # dispatch or a required part of the held plan's economic proof.
+        # Keep the stricter speculative adoption policy in consume().
+        if any(s.get("role") != "ev_solar_economic_tiebreak"
+               and s.get("message") in ("Time limit reached", "Iteration limit reached")
+               for s in solves):
+            _LOGGER.debug("Retrying held solar plan serially after a required solver limit")
             await self.drain(discard=True)
             self.run.check_current()
             return await retry()
