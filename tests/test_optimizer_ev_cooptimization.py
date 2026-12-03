@@ -1452,6 +1452,22 @@ def test_running_smart_boost_only_uses_independent_battery_headroom(
         assert rebuilt.schedule is original
 
 
+@pytest.mark.parametrize('opening, ready', [(1.0, True), (.35, False)])
+def test_smart_solar_floor_counts_energy_accepted_not_free_charge_command(optimizer_module, opening, ready):
+    m = optimizer_module
+    opt = m.BatteryOptimizer(capacity_wh=40000, max_charge_w=20000,
+        efficiency=1., interval_minutes=60, horizon_hours=4)
+    actions = [m.ScheduleAction(timestamp=m.dt_util.now(), action='charge',
+        power_w=20000, battery_charge_w=20000, soc=min(1., opening + (i+1)*.5)) for i in range(3)]
+    schedule = m.OptimizationSchedule(actions=actions, predicted_cost=0.,
+        predicted_savings=0., last_updated=m.dt_util.now())
+    # Both slots request full-rate charging, but a full battery cannot store
+    # it. If it started at 35%, however, an uncredited refill cannot clear 40%.
+    stats = {'smart_solar_start_floors': {2: .40}, 'smart_solar_grid_credit_kw': (0., 0.),
+             'smart_solar_opening_soc': opening}
+    assert opt._smart_solar_starts_remain_eligible(stats, schedule, [0., 0.], [0., 0.]) is ready
+
+
 def test_smart_solar_floor_does_not_buy_a_grid_topup(optimizer_module):
     m = optimizer_module
     opt = m.BatteryOptimizer(capacity_wh=40_000, max_charge_w=8000,

@@ -10907,6 +10907,48 @@ def _unmodeled_solar_schedule(hass, entry, vehicle_id, params):
     return None
 
 
+def _shared_solar_discovery_allowed_at_zero(hass, config_entry, vehicle_id, params):
+    """A power ceiling is not a PV measurement; preserve an audited Solar deferral."""
+    if (not params.get('shared_loadpoint_binding')
+            or params.get('owner_mode') not in {'solar_surplus', 'smart_schedule_solar_surplus'}):
+        return False
+    from .ev_pricing import get_automation_import_price
+    from .shared_loadpoint import binding_for_entry, resolve_active_shared_profile
+    from .shared_opportunity import opportunity_is_in_first_slot, opportunity_is_recent
+
+    data = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {})
+    coordinator = data.get('optimization_coordinator')
+    adopted = getattr(coordinator, '_adopted_shared_opportunity', None) or {}
+    request = data.get('_shared_opportunity_request')
+    if (not isinstance(request, dict) or adopted.get('request') is not request
+            or adopted.get('economic_zero') is not True
+            or (request.get('mode') != 'solar_surplus' and request.get('economic_solar') is None)):
+        return True
+    slot = _optimizer_ev_slot(hass, config_entry, vehicle_id, params)
+    if slot is None or slot[2:] != (0, 0.0):
+        return True
+    schedule = coordinator._current_schedule
+    binding = binding_for_entry(config_entry)
+    selector = hass.states.get(binding.connected_vehicle_entity) if binding else None
+    selected = resolve_active_shared_profile(hass, config_entry)
+    changed = getattr(selector, 'last_changed', None)
+    stored = getattr(data.get('automation_store'), '_data', {}) or {}
+    now = dt_util.now()
+    deferral_current = (
+        selected == slot[1] == request.get('profile')
+        and changed is not None and changed == request.get('selection_changed')
+        and adopted.get('schedule_updated') == schedule.last_updated
+        and opportunity_is_recent(now, request.get('decided_at'))
+        and opportunity_is_in_first_slot([action.timestamp for action in schedule.actions[:2]],
+                                         now=now, decided_at=request.get('decided_at'))
+        and request.get('solar_config') == (stored.get('solar_surplus_config') or {})
+        and (not request.get('solar_arbitrated') or (
+            request.get('price_cents') == get_automation_import_price(data)
+            and request.get('price_config') == (stored.get('price_level_charging') or {})))
+    )
+    return not deferral_current
+
+
 def _smart_paid_grid_share(hass, config_entry, vehicle_id, params, *, starting=False):
     """Keep a mixed Smart authorization until an exact newer solve replaces it."""
     if (params.get("owner_mode") != "smart_schedule"
@@ -14012,8 +14054,13 @@ async def _dynamic_ev_update_surplus_impl(
             if _session_was_replaced("headroom observation"):
                 return
             if headroom.lease is not lease or headroom.phase == "closing":
+                if effective_current_amps == 0:
+                    state["high_surplus_start"] = None
                 return  # Wait for a post-closure sample before another command.
-        elif (unmodeled_schedule is None and gap_reason is None and battery_soc is not None and not lease and optimizer_ceiling_amps != 0
+        elif (unmodeled_schedule is None and gap_reason is None and battery_soc is not None and not lease
+              and (optimizer_ceiling_amps != 0 or (effective_current_amps == 0
+                   and current_vehicle_power_available and observed_current_power_kw <= 0.05
+                   and _shared_solar_discovery_allowed_at_zero(hass, config_entry, vehicle_id, params)))
               and executable_available_amps < effective_current_amps + 1
               and (effective_current_amps == 0 or current_vehicle_power_available)
               and effective_current_amps < max_amps):
@@ -14034,6 +14081,8 @@ async def _dynamic_ev_update_surplus_impl(
                 baseline_power_kw=observed_current_power_kw if current_vehicle_power_available else 0,
             ):
                 if not _session_was_replaced("headroom discovery"):
+                    if effective_current_amps == 0:
+                        state["high_surplus_start"] = None
                     state["reason"] = "Discovering solar headroom under a bounded export-limit lease"
                 return
 
@@ -14095,7 +14144,20 @@ async def _dynamic_ev_update_surplus_impl(
         # immediately while leaving the owned controller alive for a later
         # positive slot.
         state["low_surplus_start"] = None
-        state["high_surplus_start"] = None
+        # The elapsed live surplus is evidence even while a bounded native
+        # lease is waiting for adoption. A zero still forbids all EV writes.
+        discovery = headroom.candidate if headroom is not None else None
+        lease_sample = (headroom.lease or {}).get('last_sample') if headroom is not None else None
+        if (load_probe_amps is None and headroom is not None and discovery
+                and discovery[0] == vehicle_id and discovery[1] is state
+                and lease_sample == live_status.get('site_observed_at')
+                and is_current_ev_power_observation(lease_sample, at=headroom.utcnow())
+                and current_vehicle_power_available and effective_current_amps == 0
+                and available_amps >= min_amps and gap_reason is None):
+            if state.get("high_surplus_start") is None:
+                state["high_surplus_start"] = datetime.now()
+        else:
+            state["high_surplus_start"] = None
         new_amps = 0
     elif executable_available_amps + 1e-9 < min_amps:
         # A later start requires a fresh uninterrupted surplus window.

@@ -3108,6 +3108,103 @@ def test_shared_price_projection_collects_only_selected_profile(monkeypatch, sel
     assert [s.vehicle_id for s in snapshots] == expected
 
 
+@pytest.mark.parametrize('backend, status, expected', [
+    ('generic', 'stopped', True), ('generic', 'disconnected', False),
+    ('generic', 'unavailable', False), ('sigenergy', True, True), ('sigenergy', None, False),
+])
+def test_shared_projection_uses_bound_charger_instead_of_tesla_location(monkeypatch, backend, status, expected):
+    from unittest.mock import AsyncMock
+
+    profile = 'shared_ev_profile_a'
+    now = _ha_dt.now()
+    entry = SimpleNamespace(entry_id='entry', data={}, options={
+        'shared_loadpoint_connected_vehicle_entity': 'sensor.selected',
+        'shared_loadpoint_profile_a_name': 'A', 'shared_loadpoint_profile_a_state': 'a',
+        'shared_loadpoint_profile_b_name': 'B', 'shared_loadpoint_profile_b_state': 'b',
+        'generic_charger_enabled': backend == 'generic', 'generic_charger_status_entity': 'sensor.connector',
+        'generic_charger_amps_entity': 'number.current',
+        'sigenergy_charger_enabled': backend == 'sigenergy', 'sigenergy_charger_type': 'evac',
+    })
+    configs = [{'vehicle_id': profile, 'charger_type': backend, 'battery_capacity_kwh': 37.1,
+                **({'max_charge_amps': 32} if backend == 'sigenergy' else {})}]
+    states = {'sensor.selected': SimpleNamespace(state='a', last_changed=now),
+              'sensor.connector': SimpleNamespace(state=status),
+              'number.current': SimpleNamespace(state='6', attributes={'min': 6, 'max': 30})}
+    hass = SimpleNamespace(data={'power_sync': {'entry': {'automation_store':
+                           SimpleNamespace(_data={'vehicle_charging_configs': configs})}}},
+                           states=SimpleNamespace(get=states.get))
+    monkeypatch.setattr(ev_planner, 'get_ev_location', AsyncMock(return_value='unknown'))
+    monkeypatch.setattr(ev_planner, 'is_ev_plugged_in', AsyncMock(return_value=False))
+    monkeypatch.setattr(ev_planner, '_read_sigenergy_charger_plugged_state', AsyncMock(return_value=status))
+    monkeypatch.setattr(ev_planner, 'discover_all_tesla_vehicles', AsyncMock(return_value=[]))
+    monkeypatch.setattr(ev_planner, '_configured_ble_prefixes', lambda *a, **k: [])
+    monkeypatch.setattr(ev_planner, 'get_auto_schedule_executor', lambda: None)
+    executor = ev_planner.PriceLevelChargingExecutor(hass, entry)
+    monkeypatch.setattr(executor, '_get_ev_soc', AsyncMock(return_value=33))
+    monkeypatch.setattr(executor, '_get_home_battery_soc', AsyncMock(return_value=100))
+    snapshot, = asyncio.run(executor.collect_projection_snapshots())
+    opportunistic_headroom_kwh = importlib.import_module(
+        'power_sync.optimization.price_level_projection').opportunistic_headroom_kwh
+    assert (opportunistic_headroom_kwh(snapshot) is not None) is expected
+    if expected:
+        assert snapshot.location == 'home'
+        assert dict(snapshot.options)['min_power_w'] == 1380
+        assert snapshot.charger_power_w == (6900 if backend == 'generic' else 7360)
+        # Exercise the existing economic pair with the real connected snapshot,
+        # a live, Solar-eligible request, and a full home battery. The future
+        # forecast never grants authority on its own.
+        mod = importlib.import_module('power_sync.optimization.price_level_projection')
+        battery = importlib.import_module('power_sync.optimization.battery_optimizer')
+        build = _extract_coordinator_method('_build_price_level_projection')
+        merge = _extract_coordinator_method('_merge_shared_opportunity')
+        adopt = _extract_coordinator_method('_adopt_solved_ev_series')
+        monkeypatch.setitem(build.__globals__, 'build_price_level_projection', mod.build_price_level_projection)
+        monkeypatch.setitem(build.__globals__, 'PriceLevelProjection', mod.PriceLevelProjection)
+        monkeypatch.setattr(ev_planner, 'get_price_level_executor', lambda: executor)
+        monkeypatch.setattr(executor, '_get_settings', lambda: {
+            'enabled': True, 'recovery_soc': 50, 'recovery_price_cents': 10, 'opportunity_price_cents': 5,
+        })
+        monkeypatch.setattr(executor, 'is_grid_charging_blocked_at', lambda _: False)
+        ev_pricing = importlib.import_module('power_sync.automations.ev_pricing')
+        monkeypatch.setattr(ev_pricing, 'get_automation_import_price', lambda *_: 1.)
+        entry.options.update(solar_opportunistic_policy='economic', price_level_timing='optimize_timing')
+        runtime = hass.data['power_sync']['entry']
+        stored = runtime['automation_store']._data
+        stored['solar_surplus_config'] = {'enabled': True, 'home_battery_minimum': 80, 'household_buffer_kw': .5}
+        stored['price_level_charging'] = {'enabled': True}
+        lucky_now = now.replace(second=0, microsecond=0)
+        stamps = [lucky_now + timedelta(minutes=5*i) for i in range(4)]
+        monkeypatch.setattr(_ha_dt, 'now', lambda: lucky_now)
+        prices = [.01, .60, .60, .60]
+        coordinator = SimpleNamespace(hass=hass, config_entry=entry, _enabled=True,
+            _last_display_import_prices=prices, _price_timestamps=lambda _: stamps,
+            _config=SimpleNamespace(interval_minutes=5), _last_planned_ev_load_forecast_w=None,
+            _last_effective_ev_load_forecast_w=None)
+        runtime['optimization_coordinator'] = coordinator
+        projection = asyncio.run(build(coordinator, len(stamps)))
+        joint, = projection.joint_price_plans
+        assert joint.max_power_kw[0] == 0. and joint.optional_capacity_kwh > 0
+        request = {'mode': 'price_level_recovery', 'profile': profile, 'generation':'test',
+            'decided_at': lucky_now, 'selection_changed': now, 'allow_grid': False, 'allow_battery': False,
+            'power_kw': 3., 'min_power_kw': 1.38, 'solar_arbitrated': True, 'price_cents': 1.,
+            'price_level_timing':'optimize_timing', 'price_config': stored['price_level_charging'],
+            'solar_config': stored['solar_surplus_config'],
+            'economic_solar': (6.9, 1.38, .8, .7, .5, False, 0.)}
+        runtime['_shared_opportunity_request'] = request
+        plans = merge(coordinator, [joint], stamps)
+        assert plans[0].current_economic_solar is not None
+        coordinator._pending_ev_charge_plan = plans
+        result = battery.BatteryOptimizer(interval_minutes=5, horizon_hours=1, max_charge_w=0,
+            max_discharge_w=0).optimize(import_prices=prices, export_prices=[0.]*4,
+            solar_forecast=[7.5, 0., 0., 0.], load_forecast=[1.]*4, current_soc=1.,
+            allow_grid_charge=False, allow_battery_export=False, ev_plan=plans, schedule_timestamps=stamps)
+        assert result.feasible and not result.degraded
+        adopt(coordinator, result)
+        assert coordinator._adopted_shared_opportunity['winning_mode'] == 'solar_surplus'
+        sources = result.ev_source_by_vehicle_w[profile]
+        assert sources['solar'][0] >= 1380 and sources['battery'][0] == sources['grid'][0] == 0.
+
+
 def test_shared_optimizer_loadpoint_aliases_are_canonicalized():
     canonical = _extract_coordinator_method("_canonical_ev_loadpoint_ids")
     entry = SimpleNamespace(data={}, options={

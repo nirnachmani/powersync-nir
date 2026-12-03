@@ -8704,6 +8704,7 @@ class BatteryOptimizer:
             if starts:
                 lp_stats["smart_solar_start_floors"] = starts
                 lp_stats["smart_solar_grid_credit_kw"] = smart_solar_credit[:max(starts)]
+                lp_stats["smart_solar_opening_soc"] = soc_0
                 if not self._smart_solar_starts_remain_eligible(lp_stats, schedule, solar, load):
                     raise ValueError("rendered schedule lost Smart Solar start eligibility")
         battery_grid_charge_allowed = []
@@ -12578,16 +12579,26 @@ class BatteryOptimizer:
         if max(floors) >= len(actions):
             return False
         extra_stored_kwh = 0.0
+        opening_soc = stats["smart_solar_opening_soc"]
         for t, reference_kw in enumerate(credit):
             action = actions[t]
+            if action.soc is None:
+                return False
+            # Free-import actions can retain a full-rate command even when the
+            # battery is full. Discount only energy it can physically store,
+            # conservatively allowing for the displayed opening SoC rounding.
+            room = max(0.0, 1.0 - opening_soc) * self.capacity_kwh
+            discharge = action.battery_discharge_w / 1000 * self.dt_hours / self.efficiency
+            accepted_kw = min(action.battery_charge_w / 1000,
+                              (room + discharge) / (self.dt_hours * self.efficiency))
             surplus_kw = max(0.0, solar[t] - load[t])
-            extra_kw = max(0.0, action.battery_charge_w / 1000 - surplus_kw - reference_kw)
+            extra_kw = max(0.0, accepted_kw - surplus_kw - reference_kw)
             extra_stored_kwh += extra_kw * self.dt_hours * self.efficiency
             floor = floors.get(t + 1)
             # ScheduleAction.soc is rounded to 4 decimal places.
-            if floor is not None and (action.soc is None or
-                    action.soc + .000051 - extra_stored_kwh / self.capacity_kwh < floor):
+            if floor is not None and action.soc + .000051 - extra_stored_kwh / self.capacity_kwh < floor:
                 return False
+            opening_soc = max(0.0, action.soc - .00005)
         return True
 
     @staticmethod

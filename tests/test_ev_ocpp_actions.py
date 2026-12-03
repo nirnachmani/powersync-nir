@@ -2665,10 +2665,51 @@ def test_solar_surplus_keeps_idle_probe_separate_from_measured_capacity():
     assert surplus_kw == 0
 
 
+@pytest.mark.parametrize("change,allowed", [
+    (None, False), ("old_request", True), ("new_selector_episode", True),
+    ("slot_boundary", True), ("new_policy", True), ("unshared", False),
+])
+def test_shared_zero_discovery_respects_only_a_current_solar_deferral(monkeypatch, change, allowed):
+    shared_loadpoint = importlib.import_module("power_sync.automations.shared_loadpoint")
+
+    now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    hass, entry = _Hass([]), _Entry()
+    profile = "shared_ev_profile_a"
+    selector = SimpleNamespace(last_changed=now - timedelta(minutes=5))
+    config = {"enabled": True}
+    schedule = SimpleNamespace(last_updated=now, actions=[
+        SimpleNamespace(timestamp=now + timedelta(minutes=5*i)) for i in range(2)
+    ])
+    request = {"mode": "solar_surplus", "profile": profile, "decided_at": now,
+               "selection_changed": selector.last_changed, "solar_config": config}
+    adopted = {"request": request, "economic_zero": True, "schedule_updated": now}
+    hass.data["power_sync"][entry.entry_id].update(
+        _shared_opportunity_request=request,
+        optimization_coordinator=SimpleNamespace(_current_schedule=schedule, _adopted_shared_opportunity=adopted),
+        automation_store=SimpleNamespace(_data={"solar_surplus_config": config}),
+    )
+    monkeypatch.setattr(shared_loadpoint, "binding_for_entry", lambda _: SimpleNamespace(connected_vehicle_entity="sensor.selector"))
+    monkeypatch.setattr(shared_loadpoint, "resolve_active_shared_profile", lambda *_: profile)
+    monkeypatch.setattr(hass.states, "get", lambda _: selector)
+    monkeypatch.setattr(actions, "_optimizer_ev_slot", lambda *_: (schedule, profile, 0, 0.0))
+    monkeypatch.setattr(actions.dt_util, "now", lambda: now)
+    if change == "old_request":
+        adopted["request"] = dict(request)
+    elif change == "new_selector_episode":
+        selector.last_changed = now
+    elif change == "slot_boundary":
+        now += timedelta(minutes=5)
+    elif change == "new_policy":
+        request["solar_config"] = {"enabled": False}
+    params = {"shared_loadpoint_binding": change != "unshared", "owner_mode": "solar_surplus"}
+    assert actions._shared_solar_discovery_allowed_at_zero(hass, entry, "generic_ev", params) is allowed
+
+
 @pytest.mark.parametrize("potential_solar_kw,expect_charge", [(6.0, True), (1.35, False)])
 @pytest.mark.parametrize("sustained_minutes", [0, 2])
+@pytest.mark.parametrize("shared_zero", [False, True])
 def test_native_headroom_discovery_preserves_bootstrap_ramp_and_closes_export(
-    monkeypatch, potential_solar_kw, expect_charge, sustained_minutes,
+    monkeypatch, potential_solar_kw, expect_charge, sustained_minutes, shared_zero,
 ):
     """Real EV loop + native handler: strong PV ramps; ticket160 stays at zero."""
     import ast
@@ -2791,10 +2832,21 @@ def test_native_headroom_discovery_preserves_bootstrap_ramp_and_closes_export(
         clock=lambda: plant["seconds"], utcnow=utcnow,
     )
     entry_data["solar_ev_headroom"] = runtime
+    adopt_at = 130 if sustained_minutes else 70
+    if shared_zero:
+        state["params"].update(shared_loadpoint_binding=True, owner_mode="solar_surplus",
+                               active_logical_vehicle_id="shared_ev_profile_a")
+        monkeypatch.setattr(actions, "_optimizer_planned_ev_charge_kw",
+                            lambda *_: 0. if plant["seconds"] < adopt_at else 3.)
 
     async def scenario():
         for _ in range(16):
             await actions._dynamic_ev_update_surplus(hass, entry, entry.entry_id, vehicle_id)
+            if shared_zero and plant["seconds"] == 0:
+                assert plant["export_limit"] == 12600  # Discovery only; no allocation yet.
+                assert rates == []
+            if shared_zero and plant["seconds"] < adopt_at:
+                assert rates == []
             plant["seconds"] += 10
         if not expect_charge:
             assert rates == []

@@ -1400,9 +1400,22 @@ _SMART_BOOST_INDEPENDENT_HEADROOM_BASE = "048848846884d3c738778d82dc60d0434292cc
 _SMART_BOOST_INDEPENDENT_HEADROOM_DELTA = "50eab131e21e1bc706ec51afc80a5ba0a3dab80af93ee83b4b1b50e8ef43e1ff"
 _PRECISE_PROJECTION_AND_BOOST_SOURCE_BASE = "acaa235ef10221b1c3e03d8807f365e2d8e9976d"
 _PRECISE_PROJECTION_AND_BOOST_SOURCE_DELTA = "8a6b78ee3d9441f981a2dacbcf6d836a689ae4494e04aac5ceddb4bedd99795d"
+_SMART_SOLAR_ACCEPTED_ENERGY_BASE = "0eeaf74098b94061156aafd16f93a6520b7b770a"
+_SMART_SOLAR_ACCEPTED_ENERGY_DELTA = "7ec66137d33b4fdcf24dafb71379d691bed0ff2d261581f2cd0f87ef794373be"
+
+
+def _smart_solar_accepted_energy_is_allowlisted(actual: str) -> bool:
+    previous = _git_show(_SMART_SOLAR_ACCEPTED_ENERGY_BASE, BATTERY_OPTIMIZER)
+    delta = "\n".join(difflib.unified_diff(
+        previous.splitlines(), actual.splitlines(), fromfile="nir10",
+        tofile="smart_solar_accepted_energy", lineterm="",
+    ))
+    return hashlib.sha256(delta.encode()).hexdigest() == _SMART_SOLAR_ACCEPTED_ENERGY_DELTA
 
 
 def _precise_projection_and_boost_source_is_allowlisted(actual: str) -> bool:
+    if _smart_solar_accepted_energy_is_allowlisted(actual):
+        actual = _git_show(_SMART_SOLAR_ACCEPTED_ENERGY_BASE, BATTERY_OPTIMIZER)
     previous = _git_show(_PRECISE_PROJECTION_AND_BOOST_SOURCE_BASE, BATTERY_OPTIMIZER)
     delta = "\n".join(difflib.unified_diff(
         previous.splitlines(), actual.splitlines(), fromfile="nir8",
@@ -1485,6 +1498,19 @@ def test_precise_projection_and_boost_source_accepts_only_reviewed_delta():
         assert mutated != actual
         assert not _precise_projection_and_boost_source_is_allowlisted(mutated)
         assert not _smart_boost_independent_headroom_diff_is_allowlisted(mutated)
+
+
+def test_smart_solar_accepted_energy_continuity_keeps_refill_and_capacity_checks():
+    actual = (ROOT / BATTERY_OPTIMIZER).read_text(encoding="utf-8")
+    assert _smart_solar_accepted_energy_is_allowlisted(actual)
+    for before, after in (
+        ("(room + discharge) / (self.dt_hours * self.efficiency)", "1e6"),
+        ("accepted_kw - surplus_kw - reference_kw", "0."),
+    ):
+        mutated = actual.replace(before, after, 1)
+        assert mutated != actual
+        assert not _smart_solar_accepted_energy_is_allowlisted(mutated)
+        assert not _precise_projection_and_boost_source_is_allowlisted(mutated)
 
 
 def test_core_optimizer_sources_match_the_pre_rename_baseline():

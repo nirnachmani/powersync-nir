@@ -12811,9 +12811,12 @@ class PriceLevelChargingExecutor:
             resolve_active_shared_profile,
         )
         shared_binding = binding_for_entry(self.config_entry)
+        selected = physical = selection_changed = None
         if shared_binding is not None:
             selected = resolve_active_shared_profile(self.hass, self.config_entry)
             physical = canonical_shared_loadpoint_id(self.config_entry, PROFILE_A_ID)
+            selection = self.hass.states.get(shared_binding.connected_vehicle_entity)
+            selection_changed = getattr(selection, 'last_changed', None)
             configs = [
                 config for config in configs
                 if config.get("vehicle_id") not in {PROFILE_A_ID, PROFILE_B_ID, physical}
@@ -12982,6 +12985,32 @@ class PriceLevelChargingExecutor:
                 binding_for_entry(self.config_entry)
                 and vehicle_id in (PROFILE_A_ID, PROFILE_B_ID)
             )
+            if logical_profile and vehicle_id == selected and physical:
+                from .actions import (
+                    _effective_max_charge_amps, _effective_min_charge_amps,
+                    _generic_charger_entity_bounds,
+                )
+
+                charger_type = 'generic' if physical == 'generic_ev' else 'sigenergy'
+                bound = _with_configured_charger_entities(
+                    self.hass, {**charger_params, 'vehicle_id': vehicle_id, 'charger_type': charger_type},
+                    opts, charger_type,
+                )
+                try:
+                    watts_per_amp = float(bound['voltage']) * float(bound['phases'])
+                    if not math.isfinite(watts_per_amp) or watts_per_amp <= 0:
+                        raise ValueError('invalid charger voltage or phases')
+                    min_amps = _effective_min_charge_amps(bound, self.hass)
+                    max_amps = _effective_max_charge_amps(bound, self.hass)
+                    if charger_type == 'generic':
+                        _min, entity_max, valid = _generic_charger_entity_bounds(
+                            self.hass, str(bound.get('charger_amps_entity') or ''),
+                        )
+                        charger_power_known = valid and (charger_power_known or entity_max is not None)
+                    charger_power_known = charger_power_known and 0 < min_amps <= max_amps
+                    charger_min_power_w, charger_power_w = min_amps * watts_per_amp, max_amps * watts_per_amp
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    charger_power_known = False
             anonymous = charger_type in {
                 "generic",
                 "ocpp",
@@ -13022,22 +13051,48 @@ class PriceLevelChargingExecutor:
                 capacity_source = None
                 capacity_kwh = None
 
-            try:
-                location = await get_ev_location(
-                    self.hass, self.config_entry, vehicle_id
-                )
-            except Exception:
-                location = "unknown"
-            try:
-                plugged_in = await is_ev_plugged_in(
-                    self.hass, self.config_entry, vehicle_id
-                )
-            except Exception:
-                plugged_in = None
+            location, plugged_in = 'unknown', None
+            if logical_profile:
+                if vehicle_id == selected and physical and selection_changed is not None:
+                    # A verified cable at the selected, fixed home loadpoint
+                    # is location evidence. A logical profile is not a Tesla VIN.
+                    if physical == 'generic_ev':
+                        from .ocpp_status import OCPP_VEHICLE_PRESENT_STATES, normalize_ocpp_status
+
+                        entity = opts.get('generic_charger_status_entity') or ''
+                        state = self.hass.states.get(entity) if entity else None
+                        status = normalize_ocpp_status(getattr(state, 'state', None))
+                        if entity.startswith('binary_sensor.'):
+                            plugged_in = {'on': True, 'off': False}.get(status)
+                        elif status in OCPP_VEHICLE_PRESENT_STATES | {'connected', 'stopped', 'evready'}:
+                            plugged_in = True
+                        elif status in {'available', 'disconnected', 'notpluggedin', 'unplugged'}:
+                            plugged_in = False
+                    else:
+                        plugged_in = await _read_sigenergy_charger_plugged_state(self.config_entry, self.hass)
+                    if plugged_in is True:
+                        location = 'home'
+            else:
+                try:
+                    location = await get_ev_location(self.hass, self.config_entry, vehicle_id)
+                except Exception:
+                    pass
+                try:
+                    plugged_in = await is_ev_plugged_in(self.hass, self.config_entry, vehicle_id)
+                except Exception:
+                    pass
             try:
                 ev_soc = await self._get_ev_soc(vehicle_id)
             except Exception:
                 ev_soc = None
+            if logical_profile and (shared_binding is None
+                or resolve_active_shared_profile(self.hass, self.config_entry) != vehicle_id
+                or binding_for_entry(self.config_entry) != shared_binding
+                or canonical_shared_loadpoint_id(self.config_entry, vehicle_id) != physical
+                or getattr(self.hass.states.get(shared_binding.connected_vehicle_entity), 'last_changed', None)
+                != selection_changed
+            ):
+                continue
             try:
                 owner_mode = get_active_ev_owner_mode(
                     self.hass, self.config_entry, loadpoint_id
