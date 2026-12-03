@@ -1166,6 +1166,7 @@ async def test_real_coordinator_closure_records_override_and_restores_on_error(a
     module, capture, _ = api
     tree = ast.parse((COMPONENT / "optimization/coordinator.py").read_text())
     method = next(n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == "_run_optimizer_once")
+    arguments = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "solve_arguments")
     optimizer = module.BatteryOptimizer(interval_minutes=60, horizon_hours=8)
     async def executor(function, *arguments):
         return function(*arguments)
@@ -1189,15 +1190,18 @@ async def test_real_coordinator_closure_records_override_and_restores_on_error(a
         "cost_neutral_plan": None, "profit_max_solar_export_slots": None,
         "manual_control_payload": None, "ev_charge_plan": None, "limits_w": None,
         "rollover_prepared": None}
-    exec(compile(ast.Module(body=[method], type_ignores=[]), "coordinator-closure", "exec"), namespace)
+    wrapper = ast.parse("def make_solver():\n    parallel_solar = None\n    parallel_solar_used = False\n    return _run_optimizer_once\n")
+    wrapper.body[0].body[-1:-1] = [arguments, method]
+    exec(compile(wrapper, "coordinator-closure", "exec"), namespace)
+    run_optimizer_once = namespace["make_solver"]()
     rec = capture.CaptureRecorder(source_binding(COMPONENT, module), currency="AUD")
     with capture.record_cycle(optimizer, rec):
-        await namespace["_run_optimizer_once"](reserve_floor=0.35)
+        await run_optimizer_once(reserve_floor=0.35)
         assert optimizer.backup_reserve == 0.2
         original = optimizer._align_forecasts
         optimizer._align_forecasts = lambda *args: (_ for _ in ()).throw(RuntimeError("synthetic"))
         with pytest.raises(RuntimeError):
-            await namespace["_run_optimizer_once"](reserve_floor=0.4)
+            await run_optimizer_once(reserve_floor=0.4)
         optimizer._align_forecasts = original
         assert optimizer.backup_reserve == 0.2
     attempts = rec.export()["cycles"][0]["attempts"]
