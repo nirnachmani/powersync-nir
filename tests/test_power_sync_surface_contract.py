@@ -306,7 +306,36 @@ _ECONOMIC_MODE_REVISION_DELTAS = {
 }
 
 
+_PARALLEL_SOLAR_BASE = "f2ec65dc23c01314ac1bf6d1a2c18eee521bb99c"
+_PARALLEL_SOLAR_DELTAS = {
+    COORDINATOR: "5c5d9ddc690c4648f7f37b73b3e1d965b15f5e48fb30ec3ab6ff70d53046203c",
+    _PLANNING_RUN_MODULE: "b1199a96318c8c553646ab65549447646fad55e81e74b2a23226f7a5ad9c3f1b",
+}
+
+
+def _before_parallel_solar(actual: str, path: Path) -> str:
+    if path not in _PARALLEL_SOLAR_DELTAS:
+        return actual
+    previous = _git_show(_PARALLEL_SOLAR_BASE, path)
+    delta = "\n".join(difflib.unified_diff(previous.splitlines(), actual.splitlines(),
+                                          fromfile="nir12", tofile="parallel_solar", lineterm=""))
+    return previous if hashlib.sha256(delta.encode()).hexdigest() == _PARALLEL_SOLAR_DELTAS[path] else actual
+
+
+def test_parallel_solar_continuity_rejects_unguarded_reuse():
+    for path, old, changed in (
+        (COORDINATOR, "and rollover_prepared is None and cost_neutral_plan is None", "and True"),
+        (_PLANNING_RUN_MODULE, "if not self.matches(optimizer, arguments):", "if False:"),
+    ):
+        actual = (ROOT / path).read_text(encoding="utf-8")
+        assert _before_parallel_solar(actual, path) == _git_show(_PARALLEL_SOLAR_BASE, path)
+        assert old in actual
+        edited = actual.replace(old, changed, 1)
+        assert _before_parallel_solar(edited, path) == edited
+
+
 def _economic_mode_revision_diff_is_allowlisted(actual: str, path: Path) -> bool:
+    actual = _before_parallel_solar(actual, path)
     previous = _git_show(_ECONOMIC_MODE_REVISION_BASE, path)
     diff = "\n".join(difflib.unified_diff(
         previous.splitlines(), actual.splitlines(), fromfile="pre_economic_mode_revision",
@@ -1460,6 +1489,7 @@ def _smart_solar_grid_unlock_diff_is_allowlisted(actual: str) -> bool:
 
 
 def _smart_boost_plan_diff_is_allowlisted(actual: str, relative_path: Path) -> bool:
+    actual = _before_parallel_solar(actual, relative_path)
     if relative_path == BATTERY_OPTIMIZER and _smart_solar_grid_unlock_diff_is_allowlisted(actual):
         actual = _git_show(_SMART_SOLAR_GRID_UNLOCK_BASE, relative_path)
     previous = _git_show(_SMART_BOOST_PLAN_BASE, relative_path)

@@ -5,9 +5,17 @@ from __future__ import annotations
 import asyncio
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import copy, deepcopy
 from dataclasses import dataclass, field
+from datetime import datetime
+from inspect import signature
+import logging
+import os
 from threading import Event
 import time
+from typing import Any
+
+_LOGGER = logging.getLogger(__name__)
 
 
 FREE_PREFERENCE_DEADLINE: ContextVar[float | None] = ContextVar(
@@ -59,10 +67,13 @@ class OptimizationRun:
     preference_attempts: int = 0
     preference_skips: int = 0
     superseded: Event = field(default_factory=Event)
+    parent: OptimizationRun | None = field(default=None, repr=False)
 
     def check_current(self):
         if self.superseded.is_set():
             raise OptimizerPlanSuperseded
+        if self.parent is not None:
+            self.parent.check_current()
 
     def solve(self, optimize, *args, **kwargs):
         token = OPTIMIZATION_RUN.set(self)
@@ -128,3 +139,116 @@ class OptimizationRun:
 OPTIMIZATION_RUN: ContextVar[OptimizationRun | None] = ContextVar(
     "power_sync_optimization_run", default=None,
 )
+
+
+# optimize() overwrites these from explicit input before reading them.
+_SOLVE_INPUT_DERIVED = frozenset({"_acquisition_cost_known_zero", "_initial_solar_energy_kwh"})
+_SOLVE_OUTPUT_STATE = _SOLVE_INPUT_DERIVED | {
+    "_last_grid_export_limits_w", "_below_reserve_recovery_target",
+}
+
+
+def _optimizer_state(optimizer):
+    return {k: v for k, v in vars(optimizer).items() if k != "_regression_recorder"}
+
+
+@dataclass
+class SolarComparison:
+    """One isolated, optional no-hold calculation owned by the current run."""
+
+    run: OptimizationRun
+    worker_run: OptimizationRun
+    worker: asyncio.Future
+    before: Any
+    after: Any
+    arguments: tuple
+    decision_time: datetime | None
+
+    @staticmethod
+    def cpu_available() -> bool:
+        return (getattr(os, "process_cpu_count", os.cpu_count)() or 1) > 1
+
+    @classmethod
+    def start(cls, run, optimizer, arguments, reserve, submit, *, decision_time=None):
+        run.check_current()
+        before = copy(optimizer)
+        before.__dict__ = deepcopy(_optimizer_state(optimizer))
+        if reserve is not None:
+            before.update_config(backup_reserve=reserve)
+        after = copy(before)
+        after.__dict__ = deepcopy(vars(before))
+        arguments = deepcopy(arguments)
+        # The coordinator excludes Cost Neutral: its budget must not be raced.
+        worker_run = OptimizationRun(parent=run)
+        worker = asyncio.ensure_future(submit(worker_run.solve, after.optimize, *deepcopy(arguments)))
+        return cls(run, worker_run, worker, before, after, arguments, decision_time)
+
+    def matches(self, optimizer, arguments):
+        return arguments == self.arguments and {
+            k: v for k, v in _optimizer_state(optimizer).items() if k not in _SOLVE_INPUT_DERIVED
+        } == {k: v for k, v in vars(self.before).items() if k not in _SOLVE_INPUT_DERIVED}
+
+    async def retry_held_if_limited(self, result, retry):
+        """Don't let contention turn a serial proof into a timed incumbent."""
+        solves = result.lp_stats.get("cycle", {}).get("solves", ())
+        if any(s.get("message") in ("Time limit reached", "Iteration limit reached") for s in solves):
+            await self.drain(discard=True)
+            self.run.check_current()
+            return await retry()
+        return result
+
+    async def consume(self, optimizer, arguments, submit):
+        if not self.matches(optimizer, arguments):
+            return None
+        try:
+            result = await self.run.await_worker(self.worker)
+        except OptimizerPlanSuperseded:
+            raise
+        except Exception:
+            _LOGGER.debug("Speculative solar solve failed; using serial comparison", exc_info=True)
+            return None
+        if not self.matches(optimizer, arguments):
+            return None
+        solves = result.lp_stats.get("cycle", {}).get("solves", ())
+        if (not result.feasible or result.degraded or result.solver_used != "highs"
+                or not solves or any(s.get("message") != "Optimal" for s in solves)):
+            return None
+        self.run.check_current()
+        recorder = getattr(optimizer, "_regression_recorder", None)
+        if recorder is not None and self.decision_time is not None:
+            await self.run.await_worker(submit(self._record, recorder, result))
+        self.run.check_current()
+        if not self.matches(optimizer, arguments):
+            return None
+        # Transfer only solve outputs, never a snapshot of live configuration.
+        for field in _SOLVE_OUTPUT_STATE:
+            if field in vars(self.after):
+                vars(optimizer)[field] = vars(self.after)[field]
+        return result
+
+    def _record(self, recorder, result):
+        # Serialize after the held worker finishes, so capture aliases and
+        # byte accounting never race. Keep the original snapshot and time.
+        from ..regression.capture import _safe_error_reason
+
+        try:
+            bound = signature(self.before.optimize).bind(*self.arguments)
+            provided = list(bound.arguments)
+            bound.apply_defaults()
+            ticket = recorder.begin(self.before, bound.arguments, provided_inputs=provided,
+                                    decision_time=self.decision_time)
+            recorder.finish(ticket, self.after, result=result)
+        except Exception as error:
+            recorder._note_error(_safe_error_reason(error))
+            recorder._drop()
+
+    async def drain(self, *, discard=False):
+        """Join even unused work before the coordinator releases its lock."""
+        if discard:
+            self.worker_run.superseded.set()
+        try:
+            await self.run.await_worker(self.worker)
+        except OptimizerPlanSuperseded:
+            pass
+        except Exception:
+            _LOGGER.debug("Discarded speculative solar solve failed", exc_info=True)

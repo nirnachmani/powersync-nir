@@ -369,7 +369,8 @@ def test_high_feed_in_hold_survives_the_guard_and_still_pays(
     assert chosen_mask == held_mask
 
 
-def test_discretionary_export_counterfactual_keeps_matching_ev_plan(optimizer_module, coordinator_methods):
+@pytest.mark.parametrize('parallel', (False, True))
+def test_discretionary_export_counterfactual_keeps_matching_ev_plan(optimizer_module, coordinator_methods, parallel):
     """An economically eligible later EV can consume the battery's future replenishment."""
     from test_run_optimization_atomicity import _publication_pipeline
 
@@ -398,14 +399,58 @@ def test_discretionary_export_counterfactual_keeps_matching_ev_plan(optimizer_mo
     )
     assert held_slots == [False, True] + [False] * 6
 
-    def solve(blocked, holds):
-        return optimizer.optimize(import_prices=imports, export_prices=exports,
+    from inspect import signature
+    from datetime import datetime, timedelta, timezone
+    from power_sync.optimization.planning_run import OptimizationRun, SolarComparison
+
+    start = datetime(2026, 8, 19, tzinfo=timezone.utc)
+    times = [start + timedelta(hours=i) for i in range(8)]
+    def arguments(blocked, holds):
+        bound = signature(optimizer.optimize).bind(import_prices=imports, export_prices=exports,
             solar_forecast=solar, load_forecast=load, current_soc=.45,
             allow_battery_export=[True] + [False] * 7, allow_grid_charge=False,
             prevent_simultaneous_grid_flow=True, block_battery_charge=blocked,
-            profit_max_solar_export_slots=holds, ev_plan=ev)
+            profit_max_solar_export_slots=holds, ev_plan=ev, schedule_timestamps=times)
+        bound.apply_defaults()
+        return tuple(bound.arguments.values())
 
-    held = solve(held_slots, held_slots)
+    async def compared():
+        loop = asyncio.get_running_loop()
+        submit = lambda f, *args: loop.run_in_executor(None, f, *args)
+        run = OptimizationRun()
+        rec = None
+        if parallel:
+            from power_sync.regression.capture import CaptureRecorder
+            rec = CaptureRecorder(None, currency='AUD', local_diagnostics=True)
+            rec.start_cycle()
+            optimizer._regression_recorder = rec
+        worker = SolarComparison.start(run, optimizer, arguments(hard_blocks, hard_blocks),
+                                       None, submit, decision_time=start) if parallel else None
+        held = await run.await_worker(submit(run.solve, optimizer.optimize, *arguments(held_slots, held_slots)))
+
+        async def rerun(_reserve, *, charge_blocked_slots, solar_export_slots):
+            assert charge_blocked_slots == solar_export_slots == hard_blocks
+            args = arguments(charge_blocked_slots, solar_export_slots)
+            if worker is None:
+                return await run.await_worker(submit(run.solve, optimizer.optimize, *args))
+            reused = await worker.consume(optimizer, args, submit)
+            assert reused is not None
+            return reused
+
+        try:
+            chosen, mask = await coordinator_methods['_check_solar_export_counterfactual'](
+                coordinator, held, held_slots, hard_blocks, rerun, None)
+            if rec is not None:
+                assert len(rec.active['attempts']) == 2
+                assert all(a['coverage']['complete'] for a in rec.active['attempts'])
+                assert rec.errors == 0 and rec.dropped == 0
+            return held, chosen, mask
+        finally:
+            if worker is not None:
+                await worker.drain(discard=True)
+            optimizer._regression_recorder = None
+
+    held, chosen, holds = asyncio.run(compared())
     assert held.feasible and not held.degraded and held.solver_used == 'highs'
     assert held.ev_charge_by_vehicle_w['car'][2] == pytest.approx(4000)
     assert held.grid_export_w[0] == pytest.approx(0)
@@ -417,12 +462,6 @@ def test_discretionary_export_counterfactual_keeps_matching_ev_plan(optimizer_mo
         coordinator, held, imports, exports, held_slots,
     ) == held_slots
 
-    async def rerun(_reserve, *, charge_blocked_slots, solar_export_slots):
-        assert charge_blocked_slots == solar_export_slots == hard_blocks
-        return solve(charge_blocked_slots, solar_export_slots)
-
-    chosen, holds = asyncio.run(coordinator_methods['_check_solar_export_counterfactual'](
-        coordinator, held, held_slots, hard_blocks, rerun, None))
     assert holds == hard_blocks
     assert chosen.feasible and not chosen.degraded and chosen.solver_used == 'highs'
     assert chosen.objective_value < held.objective_value - .01

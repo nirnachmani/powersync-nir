@@ -46,6 +46,7 @@ core_tests=(
     tests/test_optimizer_restore_retry.py
     tests/test_profit_max_charge_hold_capabilities.py
     tests/test_profit_max_solar_export_guard.py
+    tests/test_parallel_solar_comparison.py
     tests/test_quota_optimizer_constraints.py
     tests/test_run_optimization_atomicity.py
     tests/test_schedule_soc_export_floor_clamp.py

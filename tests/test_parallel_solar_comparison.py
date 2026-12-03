@@ -1,0 +1,109 @@
+"""Exercise speculative comparison workers, including real HiGHS and stale inputs."""
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from types import SimpleNamespace
+
+import pytest
+
+from test_optimizer_ev_cooptimization import optimizer_module  # noqa: F401
+
+
+@pytest.mark.parametrize('change', [None, 'inputs', 'configuration', 'recovery', 'unproven'])
+def test_counterfactual_overlaps_main_but_only_reuses_current_proven_work(optimizer_module, change):
+    from power_sync.optimization.planning_run import OptimizationRun, SolarComparison
+    run = OptimizationRun()
+    gate = Barrier(2, timeout=5)
+
+    class Optimizer:
+        config = 5
+
+        def __init__(self):
+            self.config = 5
+            self._below_reserve_recovery_target: float | None = None
+
+        def optimize(self, tariff):
+            gate.wait()
+            self._initial_solar_energy_kwh = 3.0
+            return SimpleNamespace(feasible=True, degraded=False, solver_used='highs',
+                lp_stats={'cycle': {'solves': [{'message': 'Time limit reached' if change == 'unproven' else 'Optimal'}]}},
+                tariff=tariff)
+
+    async def scenario():
+        optimizer = Optimizer()
+        loop = asyncio.get_running_loop()
+        job = lambda fn, *args: loop.run_in_executor(pool, fn, *args)
+        comparison = SolarComparison.start(run, optimizer, (1,), None, job)
+        await job(gate.wait)
+        assert not hasattr(optimizer, '_initial_solar_energy_kwh')
+        if change == 'configuration':
+            optimizer.config = 6
+        if change == 'recovery':
+            optimizer._below_reserve_recovery_target = .4
+        value = await comparison.consume(optimizer, (2 if change == 'inputs' else 1,), job)
+        await comparison.drain()
+        if change is None:
+            assert value.tariff == 1 and optimizer._initial_solar_energy_kwh == 3.0
+        else:
+            assert value is None and not hasattr(optimizer, '_initial_solar_energy_kwh')
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        asyncio.run(scenario())
+
+
+def test_comparison_cancellation_drains_worker_without_publishing(optimizer_module):
+    from power_sync.optimization.planning_run import OptimizationRun, SolarComparison
+    loop_ready = Barrier(2, timeout=5)
+    finish = Barrier(2, timeout=5)
+
+    class Optimizer:
+        def optimize(self):
+            loop_ready.wait()
+            finish.wait()
+            return None
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        job = lambda fn, *args: loop.run_in_executor(pool, fn, *args)
+        run = OptimizationRun()
+        opt = Optimizer()
+        comparison = SolarComparison.start(run, opt, (), None, job)
+        await job(loop_ready.wait)
+        task = asyncio.create_task(comparison.consume(opt, (), job))
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        await job(finish.wait)
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert comparison.worker.done() and run.superseded.is_set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        asyncio.run(scenario())
+
+
+def test_held_solve_timeout_retires_speculation_and_retries_in_isolation(optimizer_module):
+    from power_sync.optimization.planning_run import OptimizationRun, SolarComparison
+    gate = Barrier(2, timeout=5)
+
+    class Optimizer:
+        def optimize(self):
+            gate.wait()
+            return SimpleNamespace()
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        job = lambda fn, *args: loop.run_in_executor(pool, fn, *args)
+        opt, run = Optimizer(), OptimizationRun()
+        comparator = SolarComparison.start(run, opt, (), None, job)
+        await job(gate.wait)
+        partial = SimpleNamespace(lp_stats={"cycle": {"solves": [{"message": "Time limit reached"}]}})
+        async def retry():
+            assert comparator.worker.done()
+            assert not run.superseded.is_set()
+            return 'serial proof'
+        assert await comparator.retry_held_if_limited(partial, retry) == 'serial proof'
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        asyncio.run(scenario())

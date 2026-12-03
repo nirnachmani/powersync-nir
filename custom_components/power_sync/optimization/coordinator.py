@@ -7543,10 +7543,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return False
             _LOGGER.debug("Optimization in progress — queuing forced re-optimization")
         from .ev_return_prompt import modeled_powers
-        from .planning_run import OptimizationRun, OptimizerPlanSuperseded
+        from .planning_run import OptimizationRun, OptimizerPlanSuperseded, SolarComparison
 
         await self._optimization_lock.acquire()
         planning_run = OptimizationRun()
+        parallel_solar = None
+        parallel_solar_used = False
         regression_recorder = getattr(self, "_regression_recorder", None)
         diagnostic_recorder = None
         diagnostic_observer = None
@@ -8309,6 +8311,28 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 except Exception:
                     regression_recorder = None
 
+            def solve_arguments(plan, export_reserve_floor=None, charge_blocked_slots=None,
+                                solar_export_slots=None, grid_charge_slots=None):
+                return (
+                    import_prices, export_prices, solar_forecast, load_forecast, soc,
+                    self._cost_function.value, acq_cost, battery_export_allowed,
+                    charge_blocked_slots or battery_charge_blocked,
+                    self._config.allow_grid_charge, grid_charge_slots or grid_charge_allowed,
+                    self._last_zerohero_bonus_prices, self._last_zerohero_bonus_cap_kwh,
+                    self._last_zerocharge_bonus_prices, self._last_zerocharge_bonus_cap_kwh,
+                    export_reserve_floor, schedule_timestamps, priority_export_slots,
+                    any(priority_export_slots), self._should_disable_idle_schedule(),
+                    grid_export_limits_w,
+                    bool(self._last_import_bonus_group_ids or self._last_export_bonus_group_ids),
+                    cost_neutral_cap, cost_neutral_slots, cost_neutral_forecast_import_cost,
+                    cost_neutral_fixed_cost_allowance, cost_neutral_plan,
+                    solar_export_slots or profit_max_solar_export_slots, manual_control_payload,
+                    plan, self._last_optimizer_price_valid_slots,
+                    bool(getattr(self, "_last_acquisition_cost_known_zero", False)),
+                    self._battery_provenance_solar_kwh if self._battery_provenance_is_usable() else 0.0,
+                    [price < 0 for price in import_prices] if limits_w is not None else None,
+                )
+
             async def _run_optimizer_once(
                 reserve_floor: float | None = None,
                 export_reserve_floor: float | list[float] | None = None,
@@ -8317,61 +8341,32 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 grid_charge_slots: list[bool] | None = None,
                 ev_plan_override=None,
             ) -> OptimizerResult:
+                nonlocal parallel_solar, parallel_solar_used
                 planning_run.check_current()
                 if reserve_floor is not None:
                     self._optimizer.update_config(backup_reserve=reserve_floor)
                 try:
                     async def solve_with_plan(plan):
+                        nonlocal parallel_solar, parallel_solar_used
+                        arguments = solve_arguments(plan, export_reserve_floor, charge_blocked_slots,
+                                                    solar_export_slots, grid_charge_slots)
+                        if parallel_solar is not None and solar_export_slots is not None:
+                            worker = parallel_solar
+                            cached = await worker.consume(self._optimizer, arguments,
+                                                          self.hass.async_add_executor_job)
+                            await worker.drain(discard=cached is None)
+                            parallel_solar = None
+                            if cached is not None:
+                                parallel_solar_used = True
+                                return cached
+                            # Re-read the ordinary path's inputs after waiting
+                            # on stale or unproven speculative work.
+                            arguments = solve_arguments(plan, export_reserve_floor, charge_blocked_slots,
+                                                        solar_export_slots, grid_charge_slots)
                         return await planning_run.await_worker(self.hass.async_add_executor_job(
                             planning_run.solve,
                             self._optimizer.optimize,
-                            import_prices,
-                            export_prices,
-                            solar_forecast,
-                            load_forecast,
-                            soc,
-                            self._cost_function.value,
-                            acq_cost,
-                            battery_export_allowed,
-                            charge_blocked_slots or battery_charge_blocked,
-                            self._config.allow_grid_charge,
-                            grid_charge_slots or grid_charge_allowed,
-                            self._last_zerohero_bonus_prices,
-                            self._last_zerohero_bonus_cap_kwh,
-                            self._last_zerocharge_bonus_prices,
-                            self._last_zerocharge_bonus_cap_kwh,
-                            export_reserve_floor,
-                            schedule_timestamps,
-                            priority_export_slots,
-                            any(priority_export_slots),
-                            self._should_disable_idle_schedule(),
-                            grid_export_limits_w,
-                            bool(
-                                self._last_import_bonus_group_ids
-                                or self._last_export_bonus_group_ids
-                            ),
-                            cost_neutral_cap,
-                            cost_neutral_slots,
-                            cost_neutral_forecast_import_cost,
-                            cost_neutral_fixed_cost_allowance,
-                            cost_neutral_plan,
-                            solar_export_slots or profit_max_solar_export_slots,
-                            manual_control_payload,
-                            plan,
-                            self._last_optimizer_price_valid_slots,
-                            bool(
-                                getattr(
-                                    self,
-                                    "_last_acquisition_cost_known_zero",
-                                    False,
-                                )
-                            ),
-                            (
-                                self._battery_provenance_solar_kwh
-                                if self._battery_provenance_is_usable()
-                                else 0.0
-                            ),
-                            [price < 0 for price in import_prices] if limits_w is not None else None,
+                            *arguments,
                         ))
                     if rollover_prepared is None:
                         return await solve_with_plan(ev_charge_plan if ev_plan_override is None else ev_plan_override)
@@ -8386,10 +8381,36 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             backup_reserve=self._config.backup_reserve
                         )
 
+            # Precompute only the independent no-hold alternative. Rollover,
+            # Cost Neutral's shared preference budget and the reserve replan
+            # retain their original sequencing.
+            if (any(profit_max_solar_export_slots) and schedule_timestamps
+                    and rollover_prepared is None and cost_neutral_plan is None
+                    and cost_neutral_cap is None and SolarComparison.cpu_available()):
+                try:
+                    parallel_solar = SolarComparison.start(
+                        planning_run, self._optimizer,
+                        solve_arguments(ev_charge_plan,
+                                        charge_blocked_slots=list(hard_battery_charge_blocked),
+                                        solar_export_slots=[False] * len(import_prices)),
+                        solve_reserve_override, self.hass.async_add_executor_job,
+                        decision_time=dt_util.now(),
+                    )
+                except OptimizerPlanSuperseded:
+                    raise
+                except Exception:
+                    _LOGGER.debug("Could not start speculative solar solve", exc_info=True)
+
             # Run LP in executor thread to avoid blocking event loop
             result: OptimizerResult = await _run_optimizer_once(
                 solve_reserve_override
             )
+            if parallel_solar is not None:
+                result = await parallel_solar.retry_held_if_limited(
+                    result, lambda: _run_optimizer_once(solve_reserve_override),
+                )
+                if parallel_solar.worker_run.superseded.is_set():
+                    parallel_solar = None
             if (
                 not result.feasible
                 and any(profit_max_solar_export_slots)
@@ -8560,6 +8581,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     current_soc=soc,
                 )
             )
+            if parallel_solar is not None:
+                await parallel_solar.drain(discard=True)
+                parallel_solar = None
             if checked_solar_export_slots != profit_max_solar_export_slots:
                 profit_max_solar_export_slots = checked_solar_export_slots
                 battery_charge_blocked = list(hard_battery_charge_blocked)
@@ -9096,7 +9120,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _DECISION_LOGGER.info(
                 "Optimization complete (%s, %.2fs): "
                 "daily_cost=$%.2f (actual=$%.2f + remaining=$%.2f), "
-                "daily_savings=$%.2f, %d steps [%s]",
+                "daily_savings=$%.2f, %d steps [%s], parallel_solar=%s",
                 result.solver_used,
                 result.solve_time_s,
                 self._get_daily_cost(),
@@ -9105,6 +9129,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._get_daily_savings(),
                 len(result.schedule.actions),
                 action_summary,
+                parallel_solar_used,
             )
 
             # Execute the current action immediately so the battery responds
@@ -9143,6 +9168,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _LOGGER.error("Optimization failed: %s", e, exc_info=True)
             return False
         finally:
+            cancelled_during_drain = False
+            if parallel_solar is not None:
+                # Join unused work before releasing the lock on every exit.
+                try:
+                    await parallel_solar.drain(discard=True)
+                except asyncio.CancelledError:
+                    cancelled_during_drain = True
             if getattr(self, "_active_optimization_run", None) is planning_run:
                 self._active_optimization_run = None
                 self._planning_started_at = None
@@ -9162,6 +9194,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._pending_price_timestamps = None
             self._pending_amber_forecast_confidence = None
             self._optimization_lock.release()
+            if cancelled_during_drain:
+                raise asyncio.CancelledError
 
     async def _execute_current_action_and_publish(
         self,
