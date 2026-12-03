@@ -1402,9 +1402,22 @@ _PRECISE_PROJECTION_AND_BOOST_SOURCE_BASE = "acaa235ef10221b1c3e03d8807f365e2d8e
 _PRECISE_PROJECTION_AND_BOOST_SOURCE_DELTA = "8a6b78ee3d9441f981a2dacbcf6d836a689ae4494e04aac5ceddb4bedd99795d"
 _SMART_SOLAR_ACCEPTED_ENERGY_BASE = "0eeaf74098b94061156aafd16f93a6520b7b770a"
 _SMART_SOLAR_ACCEPTED_ENERGY_DELTA = "7ec66137d33b4fdcf24dafb71379d691bed0ff2d261581f2cd0f87ef794373be"
+_SMART_SOLAR_PROJECTION_RETRY_BASE = "064d8b59912ffc482c4b0f65513b9eaa2a753ec2"
+_SMART_SOLAR_PROJECTION_RETRY_DELTA = "80f62100e33417e8fa178f5dad17f96eb62a183f3768170bc96b0ccad513e516"
+
+
+def _smart_solar_projection_retry_is_allowlisted(actual: str) -> bool:
+    previous = _git_show(_SMART_SOLAR_PROJECTION_RETRY_BASE, BATTERY_OPTIMIZER)
+    delta = "\n".join(difflib.unified_diff(
+        previous.splitlines(), actual.splitlines(), fromfile="nir11",
+        tofile="smart_solar_projection_retry", lineterm="",
+    ))
+    return hashlib.sha256(delta.encode()).hexdigest() == _SMART_SOLAR_PROJECTION_RETRY_DELTA
 
 
 def _smart_solar_accepted_energy_is_allowlisted(actual: str) -> bool:
+    if _smart_solar_projection_retry_is_allowlisted(actual):
+        actual = _git_show(_SMART_SOLAR_PROJECTION_RETRY_BASE, BATTERY_OPTIMIZER)
     previous = _git_show(_SMART_SOLAR_ACCEPTED_ENERGY_BASE, BATTERY_OPTIMIZER)
     delta = "\n".join(difflib.unified_diff(
         previous.splitlines(), actual.splitlines(), fromfile="nir10",
@@ -1511,6 +1524,20 @@ def test_smart_solar_accepted_energy_continuity_keeps_refill_and_capacity_checks
         assert mutated != actual
         assert not _smart_solar_accepted_energy_is_allowlisted(mutated)
         assert not _precise_projection_and_boost_source_is_allowlisted(mutated)
+
+
+def test_smart_solar_projection_retry_continuity_rejects_bypassed_guards():
+    actual = (ROOT / BATTERY_OPTIMIZER).read_text(encoding="utf-8")
+    assert _smart_solar_projection_retry_is_allowlisted(actual)
+    for before, after in (
+        ('lp_stats["smart_solar_projection_ineligible"] = True', 'pass'),
+        ('self._verify_retained_deadline_plan(reference, solar_forecast, load_forecast)', 'True'),
+        ('rejected_solar_result.feasible = False', 'rejected_solar_result.feasible = True'),
+    ):
+        edited = actual.replace(before, after, 1)
+        assert edited != actual
+        assert not _smart_solar_projection_retry_is_allowlisted(edited)
+        assert not _smart_solar_accepted_energy_is_allowlisted(edited)
 
 
 def test_core_optimizer_sources_match_the_pre_rename_baseline():

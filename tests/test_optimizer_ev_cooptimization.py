@@ -1468,6 +1468,29 @@ def test_smart_solar_floor_counts_energy_accepted_not_free_charge_command(optimi
     assert opt._smart_solar_starts_remain_eligible(stats, schedule, [0., 0.], [0., 0.]) is ready
 
 
+@pytest.mark.parametrize('projection_passes', [8, 1], ids=['repair', 'bounded-reference'])
+def test_smart_solar_projection_replans_after_native_household_discharge(
+    optimizer_module, monkeypatch, projection_passes,
+):
+    m = optimizer_module
+    monkeypatch.setattr(m, 'MODE_PROJECTION_MAX_ITERATIONS', projection_passes)
+    opt = m.BatteryOptimizer(capacity_wh=40000, max_charge_w=4000, max_discharge_w=6000,
+        backup_reserve=.05, efficiency=1., interval_minutes=60, horizon_hours=5,
+        terminal_weight=0., allow_greedy_fallback=False)
+    plan = m.EVChargePlan(vehicle_id='car', max_power_kw=(0., 0., 2.5, 0., 0.),
+        energy_needed_kwh=2.5, min_power_kw=1.38, charge_efficiency=1.,
+        min_start_soc=(.4,) * 5, allow_grid=(False,) * 5, allow_battery=(False,) * 5,
+        window_source=('solar_surplus',) * 5)
+    result = opt.optimize(import_prices=[.12, .12, .25, .25, .25], export_prices=[.01] * 5,
+        solar_forecast=[0., 0., 2.7, 0., 0.], load_forecast=[.8, .8, .5, .8, .8],
+        current_soc=.4, allow_battery_export=[False, False, True, False, False],
+        disable_idle=True, ev_plan=plan)
+    assert result.feasible and not result.degraded and result.solver_used == 'highs', result.lp_stats.get('message')
+    assert result.schedule.actions[1].soc < .4
+    assert result.schedule.actions[2].ev_charge_w == pytest.approx(0., abs=.1)
+    assert max(result.grid_import_w[:2]) == pytest.approx(0., abs=.1)
+
+
 def test_smart_solar_floor_does_not_buy_a_grid_topup(optimizer_module):
     m = optimizer_module
     opt = m.BatteryOptimizer(capacity_wh=40_000, max_charge_w=8000,

@@ -1882,6 +1882,8 @@ class BatteryOptimizer:
                                 price_valid_slots=price_valid_slots,
                                 negative_import_pv_slots=negative_import_pv_slots,
                             )
+                            reference = None
+                            proven = False
                             if guard_smart_solar:
                                 token = _SMART_SOLAR_GRID_REFERENCE.set(())
                                 boost_token = _SMART_BOOST_REFERENCE.set(False) if guard_smart_boost else None
@@ -1936,6 +1938,17 @@ class BatteryOptimizer:
                             finally:
                                 if token is not None:
                                     _SMART_SOLAR_GRID_REFERENCE.reset(token)
+                            if result.lp_stats.get("smart_solar_projection_ineligible"):
+                                # The already solved reference excludes the
+                                # unproven starts, not the rest of site dispatch.
+                                # It also grants no unproven Smart Boost.
+                                if (reference is not None and proven
+                                        and self._schedule_meets_effective_deadline(reference.schedule, reference.lp_stats)
+                                        and self._verify_retained_deadline_plan(reference, solar_forecast, load_forecast)):
+                                    result = reference
+                                    result.lp_stats["smart_solar_used_projected_reference"] = True
+                                else:
+                                    return _native_fallback(result.lp_stats)
                             if guard_smart_solar:
                                 result.lp_stats["smart_solar_grid_reference_proven"] = proven
                             if not self.allow_greedy_fallback and not result.feasible:
@@ -3501,6 +3514,7 @@ class BatteryOptimizer:
             requested_deadline_target: float | None = None
             projected_deadline_soc_limit: float | None = None
             deadline_limit_plan: OptimizerResult | None = None
+            rejected_solar_result: OptimizerResult | None = None
             for iteration in range(MODE_PROJECTION_MAX_ITERATIONS):
                 solve = partial(
                     self._solve_lp_inner,
@@ -3543,7 +3557,8 @@ class BatteryOptimizer:
                     projected_deadline_soc_limit=projected_deadline_soc_limit,
                 )
                 result = solve()
-                if result.lp_stats.get("ev_smart_completion") == "base_intervals_required":
+                if (result.lp_stats.get("ev_smart_completion") == "base_intervals_required"
+                        and not result.lp_stats.get("smart_solar_projection_ineligible")):
                     # Keep the usual resolution unless the strict solve falls
                     # short. Use the existing per-pass budget for the retry.
                     remaining = LP_SOLVER_TIME_LIMIT_SECONDS - result.lp_stats["solver_time_s"]
@@ -3552,6 +3567,7 @@ class BatteryOptimizer:
                         before = result.lp_stats["ev_smart_shortfalls_kwh"]
                         after = refined.lp_stats.get("ev_smart_shortfalls_kwh", [])
                         if (refined.solver_used == "highs" and refined.feasible
+                                and not refined.lp_stats.get("smart_solar_projection_ineligible")
                                 and len(after) == len(before)
                                 and all(y <= x + 1e-6 for x, y in zip(before, after))
                                 and any(y < x - 1e-6 for x, y in zip(before, after))):
@@ -3614,6 +3630,8 @@ class BatteryOptimizer:
                             )
                             last_result.reserve_recommendation = {}
                         return last_result
+                    if rejected_solar_result is not None:
+                        break
                     return result
 
                 if requested_deadline_target is not None:
@@ -3630,13 +3648,23 @@ class BatteryOptimizer:
                 for idx, fixed_mode in enumerate(fixed_manual_modes[:n]):
                     if fixed_mode is not None:
                         next_modes[idx] = fixed_mode
-                if mode_slots is not None and self._mode_constraints_match(
+                modes_match = mode_slots is not None and self._mode_constraints_match(
                     mode_slots,
                     required_self_use_kw or [0.0] * n,
                     next_modes,
                     next_required,
                     self.dt_hours,
-                ):
+                )
+                if result.lp_stats.get("smart_solar_projection_ineligible"):
+                    # This trajectory cannot authorize a start. Its rendered
+                    # modes still tell the LP what the inverter will do, so
+                    # feed them back before abandoning the bounded projection.
+                    rejected_solar_result = result
+                    if modes_match:
+                        break
+                    mode_slots, required_self_use_kw = next_modes, next_required
+                    continue
+                if modes_match:
                     result.lp_stats["mode_converged"] = True
                     if projected_deadline_soc_limit is not None and not self._schedule_meets_effective_deadline(
                         result.schedule, result.lp_stats,
@@ -3674,6 +3702,15 @@ class BatteryOptimizer:
                 required_self_use_kw = next_required
                 last_result = result
 
+            if last_result is None and rejected_solar_result is not None:
+                # This is internal diagnostic data, not EV authority. The
+                # caller substitutes the proven reference or native fallback.
+                rejected_solar_result.feasible = False
+                rejected_solar_result.lp_stats.update(
+                    fallback_reason="smart_solar_projection_no_eligible_schedule",
+                    mode_converged=False,
+                )
+                return rejected_solar_result
             # Every pass is rendered through _build_schedule(), which caps the
             # chronological trajectory to the physical and export floors. If
             # the command projection cycles, retain that last feasible projected
@@ -8706,7 +8743,7 @@ class BatteryOptimizer:
                 lp_stats["smart_solar_grid_credit_kw"] = smart_solar_credit[:max(starts)]
                 lp_stats["smart_solar_opening_soc"] = soc_0
                 if not self._smart_solar_starts_remain_eligible(lp_stats, schedule, solar, load):
-                    raise ValueError("rendered schedule lost Smart Solar start eligibility")
+                    lp_stats["smart_solar_projection_ineligible"] = True
         battery_grid_charge_allowed = []
         if ev_charge_active and cost_neutral_active:
             battery_grid_charge_allowed = [
