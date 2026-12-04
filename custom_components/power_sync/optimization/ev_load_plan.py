@@ -662,6 +662,17 @@ def _match_awareness(value, reference):
     return value
 
 
+def minimum_horizon_energy_kwh(energy_kwh, power_kw, efficiency, deadline, horizon_end):
+    """Minimum progress now, assuming only physical charging capacity after the horizon.
+
+    Both endpoints must be on the same absolute timeline (UTC for aware times).
+    """
+    if deadline is None or horizon_end is None:
+        return energy_kwh
+    later_hours = max(0.0, (deadline - horizon_end).total_seconds() / 3600)
+    return max(0.0, energy_kwh - later_hours * power_kw * efficiency)
+
+
 def ev_plan_from_demand(
     *,
     vehicle_id: str,
@@ -729,12 +740,9 @@ def ev_plan_from_demand(
         last_usable_slot = max((i for i, ts in enumerate(instants) if ts < deadline), default=-1)
         if last_usable_slot < 0:
             return None
-        required_in_horizon = energy_kwh
-        if horizon_end is not None:
-            future_hours = max(0.0, (deadline - horizon_end).total_seconds() / 3600)
-            # Assume no post-horizon prices or PV. The charger rate is the
-            # physical upper bound on what could still be delivered later.
-            required_in_horizon -= future_hours * power_kw * _finite(charge_efficiency, 0.9)
+        required_in_horizon = minimum_horizon_energy_kwh(
+            energy_kwh, power_kw, _finite(charge_efficiency, 0.9), deadline, horizon_end,
+        )
         if required_in_horizon <= 1e-6:
             return None
         requirements = ((last_usable_slot, required_in_horizon),)

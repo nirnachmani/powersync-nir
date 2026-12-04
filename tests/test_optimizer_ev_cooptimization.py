@@ -2450,6 +2450,46 @@ def test_rolling_solve_uses_live_time_for_in_progress_ev_slot(
     assert plan.allow_grid == (bool(first_slot_kw), True, False)
 
 
+@pytest.mark.parametrize(('days', 'needed', 'allow'), [(4, 14., True), (1, 0., True), (1, 14., False)])
+def test_smart_policy_without_required_progress_admits_one_independent_ev(
+    build_ev_charge_plan, days, needed, allow,
+):
+    """Keep an actual blocked deadline distinct from a loadpoint with no obligation."""
+    import ast
+    from power_sync.optimization.ev_load_plan import EVChargePlan
+
+    build, holder, warnings = build_ev_charge_plan
+    vehicle = 'shared_ev_profile_a'
+    holder['selected_profile'] = vehicle
+    executor = holder['executor'] = _ev_executor((_NOW + timedelta(days=days)).isoformat())
+    state = executor._state[vehicle] = executor._state.pop('veh-1')
+    executor._settings[vehicle] = executor._settings.pop('veh-1')
+    state.current_plan.energy_needed_kwh = needed
+    state.current_plan.windows = []
+    times = _solve_timestamps(96)
+    canonical = lambda ids: {key: 'generic_ev' for key in ids}
+    coordinator = types.SimpleNamespace(config_entry=_ENTRY, _ev_integration_enabled=True,
+                                        _canonical_ev_loadpoint_ids=canonical)
+    policy = {}
+    smart = build(coordinator, times, policy_diagnostics_out=policy)
+    assert not warnings and not smart and vehicle in policy
+    source = (COMPONENT_ROOT / 'optimization' / 'coordinator.py').read_text()
+    node = next(n for n in ast.walk(ast.parse(source)) if isinstance(n, ast.FunctionDef)
+                and n.name == '_admit_joint_price_plans')
+    ns = dict(build.__globals__)
+    exec(compile(ast.Module([node], []), '<joint admission>', 'exec'), ns)
+    candidate = EVChargePlan(vehicle_id=vehicle, max_power_kw=(0., 4.), energy_needed_kwh=0.,
+                             optional_capacity_kwh=5.)
+    admit = ns['_admit_joint_price_plans']
+    assert admit(coordinator, smart, [candidate, candidate], policy_loadpoints=policy) == (
+        [candidate] if allow else []
+    )
+    # An evaluated profile must never free up its charger for a sibling alias.
+    from dataclasses import replace
+    assert not admit(coordinator, smart, [replace(candidate, vehicle_id='shared_ev_profile_b')],
+                     policy_loadpoints=policy)
+
+
 def test_optimizer_plan_uses_smart_schedule_windows_and_policy(
     build_ev_charge_plan,
 ):

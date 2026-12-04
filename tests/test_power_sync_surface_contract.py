@@ -325,7 +325,31 @@ _SMART_START_AND_HANDOVER_BASE = "9510e579a145cbcaf3bad31ba81a4c53db2f6002"
 _SMART_START_AND_HANDOVER_DELTA = "37665d8f7bfa9679f1bbce97f7185bb27fd0076c6f1e204dc4a683764aaa0365"
 
 
+_INDEPENDENT_OPPORTUNITY_DELTAS = {
+    COORDINATOR: '09acf91cf780cfa1bcca474d096f4739531021ae77c48e901c23959a9521287e',
+    OPTIMIZATION / 'ev_load_plan.py': 'bce4064556d93e7c70a57393075209813b151ad05db2dfc760871f9ef89fd556',
+}
+
+
+def _before_independent_opportunity(actual: str, path: Path) -> str:
+    if path not in _INDEPENDENT_OPPORTUNITY_DELTAS:
+        return actual
+    previous = _git_show('b4db825b74b6487296ddd9243e01f3399b38be5b', path)
+    delta = '\n'.join(difflib.unified_diff(previous.splitlines(), actual.splitlines(),
+                                          fromfile='nir16', tofile='independent_ev_opportunity', lineterm=''))
+    return previous if hashlib.sha256(delta.encode()).hexdigest() == _INDEPENDENT_OPPORTUNITY_DELTAS[path] else actual
+
+
+def test_opportunity_admission_allowlist_rejects_unreviewed_edits():
+    for path in _INDEPENDENT_OPPORTUNITY_DELTAS:
+        actual = (ROOT / path).read_text(encoding='utf-8')
+        assert _before_independent_opportunity(actual, path) != actual
+        edited = actual + '\n# unrelated edit\n'
+        assert _before_independent_opportunity(edited, path) == edited
+
+
 def _before_smart_start_and_handover(actual: str, path: Path) -> str:
+    actual = _before_independent_opportunity(actual, path)
     # Peel only the reviewed Smart start floor removal and selector fencing.
     if path != COORDINATOR:
         return actual

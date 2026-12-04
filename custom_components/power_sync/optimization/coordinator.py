@@ -9848,7 +9848,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         canonical = self._canonical_ev_loadpoint_ids([
             *ids, *(plan.vehicle_id for plan in candidates),
         ])
-        occupied = {canonical.get(identifier, identifier) for identifier in ids}
+        occupied = {canonical.get(plan.vehicle_id, plan.vehicle_id) for plan in admitted}
+        policy_owners = {}
+        for identifier in policy_loadpoints:
+            policy_owners.setdefault(canonical.get(identifier, identifier), set()).add(identifier)
         deadline_index = {plan.vehicle_id: i for i, plan in enumerate(admitted)}
         for plan in candidates:
             physical = canonical.get(plan.vehicle_id, plan.vehicle_id)
@@ -9857,6 +9860,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if not admitted[index].opportunistic_slots:
                     admitted[index] = merge_deadline_opportunity(admitted[index], plan)
             elif physical not in occupied:
+                owners = policy_owners.get(physical)
+                if owners and not (
+                    owners == {plan.vehicle_id} and isinstance(policy_loadpoints, dict)
+                    and policy_loadpoints[plan.vehicle_id].get("no_horizon_requirement") is True
+                ):
+                    continue
                 admitted.append(plan)
                 occupied.add(physical)
         return admitted
@@ -10216,7 +10225,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 forecast_ev_surplus_kw,
                 get_stored_solar_surplus_config,
             )
-            from .ev_load_plan import ev_plan_from_demand, smart_schedule_charger_limits_kw
+            from .ev_load_plan import (
+                ev_plan_from_demand, minimum_horizon_energy_kwh, smart_schedule_charger_limits_kw,
+            )
             from .price_level_projection import CHARGING_EFFICIENCY, FULL_EV_SOC
 
             executor = get_auto_schedule_executor()
@@ -10812,6 +10823,17 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     smart_solar_preference_per_kwh=smart_solar_preference_by_slot,
                     smart_optimizer_only_slots=(optimizer_only_slots if any(optimizer_only_slots) else ()),
                 )
+                # Keep Smart's fixed overlay suppressed even when it needs no energy
+                # yet. Only its selected profile may offer an independent joint plan.
+                energy = getattr(charging_plan, "energy_needed_kwh", None)
+                if (intent is None and not forecast_only and vehicle_id == selected_shared_profile
+                        and str(vehicle_id) in policy_diagnostics and deadline_utc is not None
+                        and horizon_end.tzinfo is not None and charger_power_kw > 0
+                        and type(energy) in (int, float) and math.isfinite(energy) and energy >= 0
+                        and minimum_horizon_energy_kwh(
+                            energy, charger_power_kw, charge_efficiency, deadline_utc, horizon_end,
+                        ) <= 1e-6):
+                    policy_diagnostics[str(vehicle_id)]["no_horizon_requirement"] = True
                 if preview_only:
                     if intent is not None and ev_return_previews is not None:
                         ev_return_previews[vehicle_id] = intent
