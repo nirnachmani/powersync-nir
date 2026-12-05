@@ -687,6 +687,31 @@ def test_self_consumption_heading_follows_measured_battery_flow():
         assert sample["headline"] == expected, sample
 
 
+def test_planned_charge_heading_follows_measured_battery_flow():
+    out = _run_board(r"""
+  const st = (state, attributes = {unit_of_measurement: 'kW'}) => ({state: String(state), attributes});
+  const output = [];
+  for (const [mode, battery] of [['normal', 2.5], ['normal', 0], ['normal', 'unavailable'],
+                                  ['normal', -3], ['force_charge', 0]]) {
+    const card = new T.PsNowCard();
+    card._config = {weather: false, entities: {battery: 'b', solar: 's', home: 'h', grid: 'g', mode: 'm'}};
+    card._hass = {config: {}, locale: {}, states: {
+      b: st(battery), s: st(4.6), h: st(1.9), g: st(-5.2), m: st(mode, {remaining_minutes: 3}),
+    }};
+    card._api = () => ({enabled: true, current_action: 'charge', effective_current_action: 'charge'});
+    card._render();
+    output.push({headline: card.innerHTML.split('<h1>')[1].split('</h1>')[0],
+      disagreement: card.innerHTML.includes('The plan is to charge now, but the battery is not charging.')});
+  }
+  console.log(JSON.stringify(output));
+""")
+    assert out[0] == {"headline": "The battery is discharging and the site is exporting.", "disagreement": True}
+    assert out[1] == {"headline": "The battery is idle.", "disagreement": True}
+    assert out[2]["headline"].startswith("Charging") and not out[2]["disagreement"]
+    assert out[3]["headline"].startswith("Charging") and not out[3]["disagreement"]
+    assert out[4] == {"headline": "Charge requested.", "disagreement": False}
+
+
 def test_right_now_in_monitoring_describes_battery_and_planned_action():
     """In monitoring mode nothing executes, so effective_current_action is the
     safe default (self_consumption). Observed 2026-11-01: the board said "The
