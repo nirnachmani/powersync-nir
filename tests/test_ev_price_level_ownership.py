@@ -10682,6 +10682,82 @@ def test_price_level_retail_gap_holds_owned_session_without_eligibility(monkeypa
 
 
 @pytest.mark.parametrize('backend, physical', [('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger')])
+def test_running_shared_price_level_updates_grid_rule_without_restart(monkeypatch, backend, physical):
+    actions = importlib.import_module('power_sync.automations.actions')
+    ownership = importlib.import_module('power_sync.automations.ev_ownership')
+    profile = 'shared_ev_profile_a'
+    mode = 'price_level_opportunity'
+    hass = _FakeHass(states={'sensor.selected': 'a', 'sensor.soc_a': '55', 'sensor.soc_b': '60'})
+    selector = hass.states.get('sensor.selected')
+    assert selector is not None
+    selector.last_changed = datetime(2026, 9, 17, 12, tzinfo=timezone.utc)
+    entry = _FakeConfigEntry()
+    entry.options = {f'{backend}_charger_enabled': True, 'sigenergy_charger_type': 'evac',
+                     'shared_loadpoint_connected_vehicle_entity': 'sensor.selected',
+                     'shared_loadpoint_profile_a_name': 'A', 'shared_loadpoint_profile_a_state': 'a',
+                     'shared_loadpoint_profile_b_name': 'B', 'shared_loadpoint_profile_b_state': 'b',
+                     'shared_loadpoint_profile_a_soc_entity': 'sensor.soc_a',
+                     'shared_loadpoint_profile_b_soc_entity': 'sensor.soc_b'}
+    settings = {'enabled': True, 'no_grid_import': False, 'opportunity_price_cents': 5}
+    hass.data['power_sync'][entry.entry_id]['automation_store']._data['price_level_charging'] = settings
+    params = {'charger_type': backend, 'sigenergy_charger_type': 'evac', 'vehicle_id': physical,
+              'owner_mode': mode, 'active_logical_vehicle_id': profile, '_opportunity_generation': 7,
+              'dynamic_mode': 'battery_target', 'target_battery_charge_kw': 0, 'shared_loadpoint_binding': True,
+              'min_charge_amps': 6, 'max_charge_amps': 10, 'voltage': 240, 'phases': 1}
+    runtime = {'active': True, 'charging_started': True, 'current_amps': 10, 'session_id': 'running',
+               'active_profile_id': profile, 'params': params}
+    ownership.claim_ev_ownership(hass, entry, physical, owner_mode=mode, session_id='running',
+                                  extra={'active_profile_id': profile})
+    monkeypatch.setitem(actions._dynamic_ev_state, entry.entry_id, {physical: runtime})
+    monkeypatch.setattr(ev_planner, 'discover_all_tesla_vehicles', AsyncMock(return_value=[]))
+    executor = ev_planner.PriceLevelChargingExecutor(hass, entry)
+    monkeypatch.setattr(executor, 'get_charging_decision', AsyncMock(return_value=(True, 'Cheap', mode)))
+    monkeypatch.setattr(executor, '_retire_ended_generic_session', Mock())
+    monkeypatch.setattr(executor, 'apply_preserve_home_battery', AsyncMock())
+    start, stop = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(executor, '_start_charging', start)
+    monkeypatch.setattr(executor, '_stop_charging', stop)
+    monkeypatch.setattr(actions, '_get_tesla_live_status', AsyncMock(return_value={
+        'solar_power': 0, 'battery_power': 0, 'grid_power': 2900, 'load_power': 500,
+        'ev_power': 2400, 'battery_soc': 60, 'home_load_basis': 'excludes_ev',
+    }))
+    set_amps = AsyncMock(return_value=True)
+    monkeypatch.setattr(actions, '_set_vehicle_amps', set_amps)
+    state = executor._get_or_create_vehicle_state(profile)
+    state.is_charging, state.charging_mode = True, mode
+
+    async def scenario():
+        await executor.evaluate_all_vehicles(5)
+        assert not runtime['params'].get('no_grid_import', False)
+        await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
+        assert runtime['current_amps'] == 10
+        set_amps.assert_not_awaited()
+        settings['no_grid_import'] = True
+        await executor.evaluate_all_vehicles(5)
+        assert runtime['params']['no_grid_import'] is True
+        assert runtime['params']['_opportunity_generation'] == 7
+        assert runtime['session_id'] == 'running'
+        selector.state = 'b'
+        settings['no_grid_import'] = False
+        await ev_planner._coordinated_live_decision(executor, 5, profile, 'price_level')
+        assert runtime['params']['no_grid_import'] is True
+        selector.state = 'a'
+        await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
+        assert runtime['current_amps'] == 0
+        assert [call.args[3] for call in set_amps.await_args_list] == [0]
+        # Updating an exact retained zero-rate session does not authorize it
+        # to resume or to take the running-session telemetry exception.
+        await executor.evaluate_all_vehicles(5)
+        assert not runtime['params'].get('no_grid_import', False)
+        assert runtime['current_amps'] == 0
+        assert executor.get_charging_decision.await_args.kwargs == {}
+        start.assert_not_awaited()
+        stop.assert_not_awaited()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('backend, physical', [('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger')])
 @pytest.mark.parametrize('cutoff', ['expired', 'window-ended', 'expensive'])
 def test_scheduled_retail_gap_holds_only_inside_the_owned_window(monkeypatch, backend, physical, cutoff):
     actions = importlib.import_module('power_sync.automations.actions')

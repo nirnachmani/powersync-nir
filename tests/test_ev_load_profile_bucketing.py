@@ -1762,6 +1762,10 @@ def test_adopted_opportunity_rejects_stale_or_wrong_profile(monkeypatch):
     hass.data['power_sync'][entry.entry_id]['automation_store']._data['price_level_charging']['enabled'] = False
     assert not actions._shared_opportunity_handover_adopted(hass, entry, 'generic_ev', params)
     hass.data['power_sync'][entry.entry_id]['automation_store']._data['price_level_charging']['enabled'] = True
+    settings = hass.data['power_sync'][entry.entry_id]['automation_store']._data['price_level_charging']
+    settings['no_grid_import'] = True
+    assert not actions._shared_opportunity_handover_adopted(hass, entry, 'generic_ev', params)
+    settings.pop('no_grid_import')
     selector.last_changed = datetime(2026, 8, 22, tzinfo=timezone.utc)
     assert not actions._shared_opportunity_handover_adopted(hass, entry, 'generic_ev', params)
     selector.last_changed = request['selection_changed']

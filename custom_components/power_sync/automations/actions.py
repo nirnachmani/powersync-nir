@@ -12912,7 +12912,7 @@ async def _dynamic_ev_update_surplus(
             state.pop('_solar_opportunity_cycle', None)
 
 
-def _running_ev_gap_scope(hass, config_entry, physical, params, state) -> tuple | None:
+def _running_ev_gap_scope(hass, config_entry, physical, params, state, *, allow_zero_rate=False) -> tuple | None:
     """Identify a running Generic/EVAC lease, not authority to command it."""
     from .ev_ownership import get_ev_ownership
     from .shared_loadpoint import binding_for_entry, resolve_active_shared_profile
@@ -12922,7 +12922,8 @@ def _running_ev_gap_scope(hass, config_entry, physical, params, state) -> tuple 
         return None
     if charger == "sigenergy" and params.get("sigenergy_charger_type") != "evac":
         return None
-    if (not state.get("active") or not state.get("charging_started") or state.get("current_amps", 0) <= 0
+    if (not state.get("active") or not state.get("charging_started")
+            or (not allow_zero_rate and state.get("current_amps", 0) <= 0)
             or state.get("paused") or state.get("external_manual_override") or state.get("external_generic_session")
             or state.get("pending_stop") or state.get("handoff_settling") or state.get("stop_outcome")):
         return None

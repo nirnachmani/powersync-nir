@@ -10551,7 +10551,7 @@ def _restore_active_smart_preserve(hass: Any, config_entry: Any, state: dict) ->
     return True
 
 
-def _running_policy_gap_scope(hass, entry, vehicle_id, family):
+def _running_policy_gap_scope(hass, entry, vehicle_id, family, *, allow_zero_rate=False):
     """Read the exact existing runtime and lease; never create a session."""
     from . import actions
     from .ev_ownership import owner_family
@@ -10574,7 +10574,9 @@ def _running_policy_gap_scope(hass, entry, vehicle_id, family):
     if physical == "sigenergy_charger" and params.get("sigenergy_charger_type") != "evac":
         return None, None
     resolver = getattr(actions, "_running_ev_gap_scope", None)
-    return runtime, resolver(hass, entry, physical, params, runtime) if resolver is not None else None
+    if resolver is None:
+        return runtime, None
+    return runtime, resolver(hass, entry, physical, params, runtime, allow_zero_rate=allow_zero_rate)
 
 
 class _RunningAvailabilityCheck:
@@ -10609,6 +10611,19 @@ async def _coordinated_live_decision(executor, price, vehicle_id, family):
     """Apply the usual policy before allowing continuation, not a new Start."""
     hass, entry = getattr(executor, "hass", None), getattr(executor, "config_entry", None)
     check = _RunningAvailabilityCheck(hass, entry, vehicle_id, family) if hass is not None and entry is not None else None
+    if family == "price_level" and check is not None:
+        # A retained zero-rate session may update its rule too, but it must
+        # not inherit the running-session availability exception below.
+        runtime, scope = (check.runtime, check.scope) if check.scope is not None else _running_policy_gap_scope(
+            hass, entry, vehicle_id, family, allow_zero_rate=True,
+        )
+        if runtime is not None and scope is not None:
+            # A rule update is not command authority. Rate callbacks still
+            # fence old decisions and the optimizer must adopt changed requests.
+            current = runtime["params"]
+            limit_grid = bool(executor._get_settings().get("no_grid_import", False))
+            if bool(current.get("no_grid_import", False)) != limit_grid:
+                runtime["params"] = {**current, "no_grid_import": limit_grid}
     if check is None or check.scope is None or check.runtime is None:
         return await executor.get_charging_decision(price), None
     decision = await executor.get_charging_decision(price, _availability=check)
