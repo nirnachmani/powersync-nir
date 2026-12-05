@@ -126,10 +126,10 @@ SMART_LEGACY_DAY_KEYS = frozenset(_SMART_DAY_FIELDS) - {"departure_times"} | {
 def canonical_smart_source(legacy: dict) -> dict:
     """Convert a saved legacy policy once, using upstream's source precedence."""
     no_grid = legacy.get("limit_grid_import", legacy.get("no_grid_import", False))
-    if no_grid and not legacy.get("preserve_home_battery"):
-        source = "solar_battery"
-    elif no_grid or legacy.get("priority") == "solar_only":
+    if legacy.get("priority") == "solar_only" or (no_grid and legacy.get("preserve_home_battery")):
         source = "solar_only"
+    elif no_grid:
+        source = "solar_battery"
     else:
         source = "cheapest"
     return {

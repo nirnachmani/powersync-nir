@@ -715,7 +715,8 @@ def test_approved_vehicle_wide_policy_migrates_on_load_and_round_trips(monkeypat
             "consume_battery_level": 35, "min_battery_to_start": 40,
             "departure_priorities": {"3": "solar_only", "5": "solar_only"},
             "departure_times": {"3": "07:30", "5": "08:00"}, "max_grid_price_cents": 35},
-        b: {"enabled": False, "target_soc": 67},
+        b: {"enabled": False, "target_soc": 67, "priority": "solar_only",
+            "limit_grid_import": True, "consume_battery_level": 35},
     }, "cached_vehicle_soc": {
         key: {"soc": soc, "updated": datetime.now(timezone.utc).isoformat()}
         for key, soc in ((a, 43), (b, 58))
@@ -744,6 +745,9 @@ def test_approved_vehicle_wide_policy_migrates_on_load_and_round_trips(monkeypat
         assert "departure_priorities" not in stored["auto_schedule_settings"][a]
         sibling = deepcopy(stored["auto_schedule_settings"][b])
         assert sibling["target_soc"] == 67 and not sibling["enabled"]
+        assert sibling["charge_from"] == "solar_only"
+        assert executor.get_settings(b).get_effective_preserve_home_battery(5)
+        assert executor.get_settings(b).get_effective_consume_battery_level(5) == 0
         assert store.async_save.await_count == 1
 
         editor = power_sync.AutoScheduleSettingsView(hass, entry)
