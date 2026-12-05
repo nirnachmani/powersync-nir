@@ -735,6 +735,22 @@ def test_fast_ac_refresh_does_not_overwrite_an_unconfirmed_restore(kind, initial
     assert commands == updates == []
 
 
+@pytest.mark.parametrize("mode,target", [("load_following", 2361), ("shutdown", 0), ("normal", None)])
+def test_confirmed_ac_control_state_supersedes_pending_restore(mode, target):
+    runtime = {"inverter_restore_pending": True}
+    namespace = {
+        "_aemo_dispatch_entry_data": lambda: runtime,
+        "INVERTER_CONTROL_MODE_NORMAL": "normal",
+        "INVERTER_CONTROL_MODE_CURTAILED": "curtailed",
+        "INVERTER_CONTROL_MODES": {"normal", "load_following", "shutdown", "curtailed"},
+    }
+    exec(_function_source("_set_inverter_control_state"), namespace)
+    namespace["_set_inverter_control_state"](mode, target)
+    assert not runtime.get("inverter_restore_pending")
+    assert runtime["inverter_control_mode"] == mode
+    assert runtime["inverter_power_limit_w"] == target
+
+
 def test_load_following_fails_closed_for_incomplete_home_load():
     _result, status_calls, controller_calls, _state_calls, _replacement = (
         _run_fast_load_following_case(
