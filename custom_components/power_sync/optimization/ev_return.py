@@ -18,6 +18,11 @@ RETURN_MODES = ("auto", "not_home", "home_at")
 LATE_ARRIVAL_GRACE = timedelta(hours=1)
 
 
+def _next_morning(now):
+    morning = now.replace(hour=10, minute=0, second=0, microsecond=0)
+    return morning if morning > now + timedelta(hours=1) else morning + timedelta(days=1)
+
+
 def _tracker_on_soc_device(registry, soc_id):
     registration = registry.entities.get(soc_id) if soc_id else None
     if not registration or not registration.device_id or getattr(registration, "disabled_by", None):
@@ -63,6 +68,7 @@ class ReturnAnswer:
     mode: str
     until: datetime
     set_at: datetime
+    flexible: bool = False
 
     @classmethod
     def parse(cls, raw):
@@ -75,13 +81,16 @@ class ReturnAnswer:
             return None
         if until.tzinfo is None or set_at.tzinfo is None:
             return None
-        return cls(raw["mode"], until, set_at)
+        return cls(raw["mode"], until, set_at, raw["mode"] == "home_at" and raw.get("flexible") is True)
 
     def active(self, now):
+        if self.flexible:
+            return now < _next_morning(self.set_at.astimezone(now.tzinfo))
         return now < self.until + (timedelta(days=1) if self.mode == "home_at" else timedelta())
 
     def as_dict(self):
-        return {"mode": self.mode, "until": self.until.isoformat(), "set_at": self.set_at.isoformat()}
+        answer = {"mode": self.mode, "until": self.until.isoformat(), "set_at": self.set_at.isoformat()}
+        return answer | {"flexible": True} if self.flexible else answer
 
 
 def build_answer(mode, when, now):
@@ -89,15 +98,17 @@ def build_answer(mode, when, now):
         return None
     if mode not in RETURN_MODES:
         raise ValueError("Select a supported return mode")
+    flexible = mode == "home_at" and when is None
     if mode == "not_home" and when is None:
-        when = now.replace(hour=10, minute=0, second=0, microsecond=0)
-        if when <= now + timedelta(hours=1):
-            when += timedelta(days=1)
+        when = _next_morning(now)
+    elif flexible:
+        evening = now.replace(hour=18, minute=0, second=0, microsecond=0)
+        when = now if now.hour < 9 else max(now, evening)
     if when is None or when.tzinfo is None:
         raise ValueError("A time with a time zone is required")
     if mode == "not_home" and when <= now:
         raise ValueError("The 'not home until' time must be in the future")
-    return ReturnAnswer(mode, when, now)
+    return ReturnAnswer(mode, when, now, flexible)
 
 
 class ReturnAnswers:
@@ -213,8 +224,8 @@ async def collect_away_demand(hass, entry, executor, learned_plans, now):
         reason = "learned" if key in learned_plans else "no_return_evidence"
         if answer is not None:
             reason = "owner_not_home" if answer.mode == "not_home" else "owner_home_at_overdue"
-            if answer.mode == "home_at" and now <= answer.until + LATE_ARRIVAL_GRACE:
-                reason = "owner_home_at"
+            if answer.mode == "home_at" and (answer.flexible or now <= answer.until + LATE_ARRIVAL_GRACE):
+                reason = "owner_home_tonight" if answer.flexible else "owner_home_at"
                 arrival = max(now, answer.until)
                 level = valid_soc(getattr(hass.states.get(source.soc), "state", None))
                 if level is not None and (not shared or key == selected):

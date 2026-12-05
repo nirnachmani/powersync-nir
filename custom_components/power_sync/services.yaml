@@ -584,7 +584,8 @@ set_ev_return:
   description: >-
     Set the expected return for a Smart Schedule vehicle with its own location
     tracker. Not home excludes demand until the given time (by default 10:00
-    local the next morning). Home at estimates demand from that time. Automatic
+    local the next morning). Home at estimates demand from that time; omit the
+    time for Home tonight (18:00 local, or now if it is already late). Automatic
     clears the answer. This action never starts or stops a charger.
   fields:
     entry_id:
@@ -612,6 +613,6 @@ set_ev_return:
               value: home_at
     time:
       name: Return time
-      description: Required for Home at; optional for Not home until.
+      description: Optional. Home at without a time means Home tonight.
       selector:
         datetime:

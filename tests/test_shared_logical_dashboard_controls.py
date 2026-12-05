@@ -48,10 +48,13 @@ panel._runCommand = async (key, path, payload) => { calls.push({key, path, paylo
     panel._attachEvents();
     await panel._setEvReturn('other-entry', id, 'not_home');
     await button.click();
+    await panel._setEvReturn('other-entry', id, 'home_at');
+    await panel._setEvReturn(entryId, id, 'home_at');
     slider.input();
     await slider.change();
     evReturn[id].away = false;
     await button.click();
+    await panel._setEvReturn(entryId, id, 'home_at');
     await slider.change();
     const withoutOptimization = await panel._fetchBundle();
     console.log(JSON.stringify({html, calls, serviceCalls, label, withoutOptimization}));
@@ -150,12 +153,14 @@ def test_away_car_advice_uses_exact_entry_and_never_calls_a_charger_route():
     })
     html = result["html"]
     assert 'data-away-car="shared_ev_profile_a"' in html
+    assert 'data-ev-return="home_at"' in html
     assert b not in html and "&lt;Tank&gt;" in html
     assert "1.80 AUD" in html and "Never ask" in html
     assert result["label"] == {"textContent": "0.50 AUD"}
-    assert result["serviceCalls"] == [[
-        "power_sync", "set_ev_return", {"entry_id": "entry-1", "vehicle_id": a, "mode": "not_home"},
-    ]]
+    assert result["serviceCalls"] == [
+        ["power_sync", "set_ev_return", {"entry_id": "entry-1", "vehicle_id": a, "mode": mode}]
+        for mode in ("not_home", "home_at")
+    ]
     assert result["calls"] == [{"key": f"return-threshold:{a}", "path": "power_sync/ev/vehicle_config",
                                 "payload": {"entry_id": "entry-1", "vehicle_id": a, "return_prompt_threshold": 0.5}}]
     assert "evReturn" not in result["withoutOptimization"]

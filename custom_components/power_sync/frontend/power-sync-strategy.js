@@ -5227,6 +5227,7 @@ const EV_PANEL_PATHS = {
 const EV_RETURN_SUMMARY = {
   owner_not_home: 'You said it is not home tonight.',
   owner_home_at: 'Expected at the time you gave.',
+  owner_home_tonight: 'You said it is home tonight. This affects the forecast only.',
   owner_home_at_overdue: 'Your arrival time passed. Waiting for the car to arrive.',
   learned: 'Uses the car’s usual return pattern.',
   no_return_evidence: 'No expected return. Waiting for the car to arrive.',
@@ -6273,6 +6274,7 @@ class PowerSyncEVPanel extends HTMLElement {
           ${!owner && car.question_at && Number.isFinite(car.question_value)
             ? `<div class="smart-meta">Confirming return could change the plan by about ${this._escHtml(this._returnThresholdLabel(car.question_value))}.</div>` : ''}
           <div class="capacity-editor">
+            ${!['owner_home_tonight', 'owner_home_at'].includes(car.source) ? button('home_at', 'Home tonight') : ''}
             ${car.source !== 'owner_not_home' ? button('not_home', 'Not home tonight') : ''}
             ${owner ? button('auto', 'Back to automatic') : ''}
           </div>
@@ -6289,13 +6291,14 @@ class PowerSyncEVPanel extends HTMLElement {
   async _setEvReturn(entryId, vehicleId, mode) {
     const current = this._data?.evReturn?.[vehicleId];
     if (this._savingKey || !entryId || current?.entry_id !== entryId || current?.away !== true
-        || !['auto', 'not_home'].includes(mode) || typeof this._hass?.callService !== 'function') return;
+        || !['auto', 'not_home', 'home_at'].includes(mode) || typeof this._hass?.callService !== 'function') return;
     this._savingKey = `ev-return:${vehicleId}`;
     this._notice = null;
     this._scheduleRender();
     try {
       await this._hass.callService('power_sync', 'set_ev_return', { entry_id: entryId, vehicle_id: vehicleId, mode });
-      this._notice = { type: '', message: mode === 'auto' ? 'Back to automatic' : 'Saved: not home tonight' };
+      const message = {auto: 'Back to automatic', not_home: 'Saved: not home tonight', home_at: 'Saved: home tonight'};
+      this._notice = { type: '', message: message[mode] };
       this._lastFetch = 0;
       this._lastRequestStartedAt = 0;
       EV_PANEL_CACHE.delete(this._cacheKey());

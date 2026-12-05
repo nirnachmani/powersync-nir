@@ -2112,14 +2112,15 @@ def test_shared_smart_native_battery_supply_is_planned_only_when_permitted(
 
 
 @pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
-def test_return_answer_shapes_one_forecast_without_adopting_an_away_ev(monkeypatch, backend):
+@pytest.mark.parametrize("home_tonight", [False, True])
+def test_return_answer_shapes_one_forecast_without_adopting_an_away_ev(monkeypatch, backend, home_tonight):
     from unittest.mock import AsyncMock
     from test_ev_price_level_ownership import _FakeHass, _FakeConfigEntry
 
     battery = importlib.import_module('power_sync.optimization.battery_optimizer')
     ev_return = importlib.import_module('power_sync.optimization.ev_return')
 
-    now = datetime(2026, 11, 20, 12, tzinfo=timezone.utc)
+    now = datetime(2026, 11, 20, 16, tzinfo=timezone.utc)
     monkeypatch.setattr(_ha_dt, 'now', lambda: now)
     monkeypatch.setattr(_ha_dt, 'parse_datetime', datetime.fromisoformat, raising=False)
     monkeypatch.setattr(_ha_dt, 'UTC', timezone.utc, raising=False)
@@ -2219,11 +2220,18 @@ def test_return_answer_shapes_one_forecast_without_adopting_an_away_ev(monkeypat
         assert not charge_plan(coordinator, times)
         assert overlay(coordinator, len(times)) == {}
 
-        await answers.set(a, ev_return.build_answer('home_at', times[2], now))
+        answer = ev_return.build_answer('home_at', None if home_tonight else times[2], now)
+        assert answer.until == times[2]
+        assert ev_return.ReturnAnswer.parse(answer.as_dict()) == answer
+        if home_tonight:
+            assert answer.active(now + timedelta(hours=8))
+            assert not answer.active(now + timedelta(hours=18))
+        await answers.set(a, answer)
         await refresh(coordinator)
         [expected] = charge_plan(coordinator, times)
         assert expected.forecast_only and expected.vehicle_id == a
         assert expected.max_power_kw[:3] == (0, 0, 2.4)
+        assert coordinator._ev_return_status[a]['source'] == ('owner_home_tonight' if home_tonight else 'owner_home_at')
         assert overlay(coordinator, len(times)) == {a: [0, 0, 2400, 0]}
         optimizer = battery.BatteryOptimizer(capacity_wh=10000, max_grid_import_w=3000,
                                              interval_minutes=60, horizon_hours=4)

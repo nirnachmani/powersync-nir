@@ -74,11 +74,31 @@ def test_trip_advice_history_continuity_rejects_identity_and_retention_changes()
 
 _EV_RETURN_MODULE = OPTIMIZATION / "ev_return.py"
 _EV_RETURN_SHA256 = "49d007a81a52e9bd2cc29eacb01c51480c4846b112383af2b2d8490f20d3fec0"
+_EV_HOME_TONIGHT_BASE = "6f234f7630a816c4d9fabf9c1620748b16cd2d56"
+_EV_HOME_TONIGHT_DELTA = "ab8cf5a23fce3547efedd2f2137f00397f2b9589e44aebd85052cdfafcabbbee"
 _EV_RETURN_PROMPT_MODULE = OPTIMIZATION / "ev_return_prompt.py"
 _EV_RETURN_PROMPT_SHA256 = "2aca21d303e05d515ccac9c49da77937de3b4a359d8e898f9a51ef33df689b63"
 _EV_RETURN_PROJECTION = OPTIMIZATION / "price_level_projection.py"
 _EV_RETURN_BASE = "f478b9954f8d7a8a12dcb7dc6ed5365aa653c85c"
 _EV_RETURN_PROJECTION_DELTA = "3e1a4aff66df8856bdabc6ab17431d0bcf6df6fa7c446e5148d35b096082f052"
+
+
+def _before_home_tonight(actual: str) -> str:
+    previous = _git_show(_EV_HOME_TONIGHT_BASE, _EV_RETURN_MODULE)
+    diff = "\n".join(difflib.unified_diff(
+        previous.splitlines(), actual.splitlines(), fromfile="pre_home_tonight", tofile="home_tonight", lineterm="",
+    ))
+    return previous if hashlib.sha256(diff.encode()).hexdigest() == _EV_HOME_TONIGHT_DELTA else actual
+
+
+def test_home_tonight_allowlist_preserves_exact_profile_and_detached_forecast():
+    actual = (ROOT / _EV_RETURN_MODULE).read_text(encoding="utf-8")
+    assert _before_home_tonight(actual) != actual
+    for old, new in (("not shared or key == selected", "True"),
+                     ("state = AutoScheduleState(vehicle_id=key)", "state = executor.get_state(key)")):
+        changed = actual.replace(old, new, 1)
+        assert changed != actual
+        assert _before_home_tonight(changed) == changed
 
 
 def _ev_return_projection_diff_is_allowlisted(actual: str) -> bool:
@@ -1763,7 +1783,8 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
             assert _trip_advice_history_diff_is_allowlisted((ROOT / module).read_text(encoding="utf-8"))
         else:
             assert hashlib.sha256((ROOT / module).read_bytes()).hexdigest() == digest
-    assert hashlib.sha256((ROOT / _EV_RETURN_MODULE).read_bytes()).hexdigest() == _EV_RETURN_SHA256
+    current_return = (ROOT / _EV_RETURN_MODULE).read_text(encoding="utf-8")
+    assert hashlib.sha256(_before_home_tonight(current_return).encode()).hexdigest() == _EV_RETURN_SHA256
     assert hashlib.sha256((ROOT / _EV_RETURN_PROMPT_MODULE).read_bytes()).hexdigest() == _EV_RETURN_PROMPT_SHA256
     for module, digest in _SOLAR_SITE_MODULES.items():
         assert hashlib.sha256((ROOT / module).read_bytes()).hexdigest() == digest
