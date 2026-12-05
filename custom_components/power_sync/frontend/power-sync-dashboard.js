@@ -2362,6 +2362,7 @@ const PS_DETAIL = {
   grid: { title: 'Grid', fields: ['grid_import', 'grid_export'], labels: ['Imported', 'Exported'], colors: ['--cyan', '--red'], links: ['tariff', 'prices'] },
 };
 const PS_DETAIL_PERIODS = { day: 'Day', week: 'Week', month: 'Month', year: 'Year' };
+const PS_DETAIL_RETRY_MS = 60_000;
 const psDetailDate = date => new Date(`${date}T00:00:00Z`);
 function psDetailShift(date, period, n) {
   const d = psDetailDate(date), day = d.getUTCDate();
@@ -2400,7 +2401,7 @@ function psDetailRange(period, date) {
 }
 
 class PsDetailDialog extends PsCardBase {
-  constructor() { super(); this._wantsResize = true; }
+  constructor() { super(); this._wantsResize = true; this._revision = 0; }
 
   open(hass, metric, entities, opener, cards) {
     this._metric = metric;
@@ -2440,7 +2441,8 @@ class PsDetailDialog extends PsCardBase {
   }
 
   _signature() {
-    return `${super._signature()}|${this._period}|${this._date}|${psApiPeek('power_sync/optimization')?.last_optimization}`;
+    const expired = this._hist?.refreshAt && Date.now() >= this._hist.refreshAt;
+    return `${super._signature()}|${this._period}|${this._date}|${expired}|${psApiPeek('power_sync/optimization')?.last_optimization}`;
   }
 
   _render() {
@@ -2471,9 +2473,9 @@ class PsDetailDialog extends PsCardBase {
     }
     this.querySelector('[data-live]').textContent = `Now: ${live.join(' · ')}`;
     const key = `${this._period}|${this._date}`;
-    if (this._hist?.key !== key && this._request?.key !== key) this._load(key);
     const hist = this._hist?.key === key ? this._hist : null;
-    const sig = `${key}|${!!hist}`;
+    if (this._request?.key !== key && (!hist || (hist.refreshAt && Date.now() >= hist.refreshAt))) this._load(key, !!hist);
+    const sig = `${key}|${hist?.revision || 0}`;
     if (this._shown === sig) return;
     this._shown = sig;
     const section = this.querySelector('[data-history]');
@@ -2491,28 +2493,33 @@ class PsDetailDialog extends PsCardBase {
       ${!hist || hist.error ? `<p class="hint" role="status">${psEsc(hist?.error || 'Loading history…')}</p>`
         : day && !hist.points.length ? '<p class="hint">No recorded power for this day.</p>'
           : `<h3>${title}</h3><svg class="chart" role="img" aria-label="${title}"></svg>${cfg.fields.length > 1 ? `<p class="hint">${cfg.labels[0]} above zero; ${cfg.labels[1].toLowerCase()} below zero.</p>` : ''}`}
-      ${rows.length ? `<dl class="kv">${rows.map(([label, value]) => `<dt>${label}</dt><dd>${value}</dd>`).join('')}</dl>` : ''}`;
+      ${hist?.partial ? '<p class="hint" role="status">Some history could not be loaded. PowerSync will retry.</p>' : ''}
+      ${rows.length ? `<h3>Totals${hist?.partial ? ' (incomplete)' : ''}</h3><dl class="kv">${rows.map(([label, value]) => `<dt>${label}</dt><dd>${value}</dd>`).join('')}</dl>` : ''}`;
     if (restore) {
       const target = section.querySelector(restore);
       (target?.disabled ? section.querySelector('[data-step="-1"]') : target)?.focus();
     }
   }
 
-  async _load(key) {
+  async _load(key, force = false) {
     const request = { key };
     this._request = request;
+    const [period, date] = key.split('|');
     let result;
-    try { result = await this._fetch(...key.split('|')); }
-    catch (_) { result = { error: 'History is unavailable right now.' }; }
+    try { result = await this._fetch(period, date, force); }
+    catch (_) { result = { error: 'History is unavailable right now.', retry: true }; }
     if (this._request !== request) return;
     this._request = null;
-    this._hist = { key, ...result };
+    if (key !== `${this._period}|${this._date}`) return;
+    const refreshIn = result.retry || result.partial ? PS_DETAIL_RETRY_MS
+      : date === psWxDay(this._hass, Date.now()) ? PS_HISTORY_TTL_MS : 0;
+    this._hist = { key, ...result, revision: ++this._revision, refreshAt: refreshIn ? Date.now() + refreshIn : 0 };
     this._invalidate();
   }
 
-  async _calendar(period, date, ttl) {
+  async _calendar(period, date, ttl, force) {
     const path = `power_sync/calendar_history?period=${period}&end_date=${date}`;
-    let result = await psApi(this._hass, path, ttl);
+    let result = await psApi(this._hass, path, ttl, force);
     if (result?.reason === 'loading') {
       await new Promise(resolve => setTimeout(resolve, 2500));
       if (this.isConnected) result = await psApi(this._hass, path, ttl, true);
@@ -2520,34 +2527,49 @@ class PsDetailDialog extends PsCardBase {
     return result?.success !== false && Array.isArray(result?.time_series) ? result.time_series : null;
   }
 
-  async _dayPower(date, ttl) {
+  async _dayPower(date, ttl, force) {
     const hass = this._hass, id = this.ents[this._metric];
     const start = psDetailMidnight(hass, date), end = psDetailMidnight(hass, psDetailShift(date, 'day', 1));
     const result = { start, hours: (end - start) / 3_600_000, points: [] };
     if (!id || start >= end) return result;
-    const raw = await psApi(hass, `history/period/${new Date(start).toISOString()}?end_time=${new Date(end).toISOString()}&filter_entity_id=${encodeURIComponent(id)}&minimal_response&no_attributes`, ttl);
-    const series = Array.isArray(raw) ? raw.find(s => Array.isArray(s) && s[0]?.entity_id === id) : null;
+    const raw = await psApi(hass, `history/period/${new Date(start).toISOString()}?end_time=${new Date(end).toISOString()}&filter_entity_id=${encodeURIComponent(id)}&minimal_response&no_attributes`, ttl, force);
+    if (!Array.isArray(raw)) return { ...result, failed: true };
+    const series = raw.find(s => Array.isArray(s) && s[0]?.entity_id === id);
     const unit = String(psState(hass, id)?.attributes?.unit_of_measurement || '').toLowerCase();
     const scale = unit === 'w' ? 0.001 : unit === 'mw' ? 1000 : 1;
+    const points = (series || []).map(row => [
+      typeof row.lu === 'number' ? row.lu * 1000 : Date.parse(row.last_changed || row.last_updated),
+      psWxNum(row.s ?? row.state) * scale,
+    ]).filter(([t]) => Number.isFinite(t)).sort(([a], [b]) => a - b);
+    const cut = Math.min(end, Date.now()), bucketMs = 300_000;
     const sums = new Map();
-    for (const row of series || []) {
-      const v = psWxNum(row.s ?? row.state), t = typeof row.lu === 'number' ? row.lu * 1000 : Date.parse(row.last_changed || row.last_updated);
-      if (!Number.isFinite(v) || !Number.isFinite(t) || t >= end) continue;
-      const key = Math.floor((Math.max(t, start) - start) / 300_000);
-      const [sum, n] = sums.get(key) || [0, 0];
-      sums.set(key, [sum + v * scale, n + 1]);
+    let imported = 0, exported = 0;
+    // Recorder stores changes, not evenly sampled measurements. A value holds
+    // until the next change (including unavailable), or until now/end of day.
+    for (let i = 0; i < points.length; i++) {
+      const [t, kw] = points[i], a = Math.max(t, start), b = Math.min(points[i + 1]?.[0] ?? cut, cut);
+      if (!Number.isFinite(kw) || b <= a) continue;
+      const kwh = kw * (b - a) / 3_600_000;
+      imported += Math.max(kwh, 0); exported += Math.max(-kwh, 0);
+      for (let x = a; x < b;) {
+        const key = Math.floor((x - start) / bucketMs), edge = Math.min(b, start + (key + 1) * bucketMs);
+        const [sum, ms] = sums.get(key) || [0, 0];
+        sums.set(key, [sum + kw * (edge - x), ms + edge - x]);
+        x = edge;
+      }
     }
-    result.points = [...sums].sort(([a], [b]) => a - b).map(([i, [sum, n]]) => [i / 12, sum / n]);
+    result.points = [...sums].map(([i, [sum, ms]]) => [i / 12, sum / ms]);
+    result.fallbackTotals = sums.size ? { up: imported, down: PS_DETAIL[this._metric].fields.length > 1 ? exported : 0 } : null;
     return result;
   }
 
-  async _fetch(period, date) {
+  async _fetch(period, date, force = false) {
     const hass = this._hass, ttl = date >= psWxDay(hass, Date.now()) ? PS_HISTORY_TTL_MS : 3_600_000;
-    const { start, ends } = psDetailRange(period, date), power = period === 'day' ? this._dayPower(date, ttl) : null;
-    const parts = await Promise.all(ends.map(end => this._calendar(period, end, ttl)));
+    const { start, ends } = psDetailRange(period, date), power = period === 'day' ? this._dayPower(date, ttl, force) : null;
+    const parts = await Promise.all(ends.map(end => this._calendar(period, end, ttl, force)));
     const groups = new Map(), [up, down] = PS_DETAIL[this._metric].fields;
-    // Missing data from either server calendar segment is not a complete total.
-    if (parts.every(Array.isArray)) for (const row of parts.flat()) {
+    const missing = parts.some(p => !p);
+    for (const row of parts.flatMap(p => p || [])) {
       const t = Date.parse(row?.timestamp), label = Number.isFinite(t) ? psWxDay(hass, t) : null;
       if (!label || label < start || label > date) continue;
       const key = period === 'year' ? `${label.slice(0, 7)}-01` : label;
@@ -2557,10 +2579,11 @@ class PsDetailDialog extends PsCardBase {
       groups.set(key, item);
     }
     const buckets = [...groups.values()].sort((a, b) => a.date.localeCompare(b.date));
-    const totals = buckets.length ? buckets.reduce((a, b) => ({ up: a.up + b.up, down: a.down + b.down }), { up: 0, down: 0 }) : null;
     const measured = await power;
-    if (!totals && !measured?.points.length) return { error: parts.some(p => !p) ? 'History is unavailable right now.' : 'No history for this period.' };
-    return { ...measured, buckets, totals };
+    const totals = buckets.length ? buckets.reduce((a, b) => ({ up: a.up + b.up, down: a.down + b.down }), { up: 0, down: 0 }) : measured?.fallbackTotals || null;
+    const partial = missing || !!measured?.failed;
+    if (!totals && !measured?.points.length) return { error: partial ? 'History is unavailable right now.' : 'No history for this period.', retry: partial };
+    return { ...measured, buckets, totals, partial };
   }
 
   _draw() {

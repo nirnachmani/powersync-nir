@@ -778,6 +778,32 @@ def test_right_now_ev_tiles_only_show_selected_shared_profile_and_measured_power
     assert 'data-goto="ev"' not in out["unknown"]
 
 
+def test_right_now_history_weights_recorder_duration_and_exposes_partial_week():
+    out = _run_board(r"""
+  (async () => {
+    const dialog = new (context.customElements.get('ps-detail-dialog'))();
+    dialog._metric = 'grid';
+    dialog._config = {entities:{grid:'sensor.grid'}};
+    const base = Date.parse('2026-11-30T00:00:00Z');
+    const rows = [[0,'2000'], [1,'1000'], [60,'-3000'], [80,'unavailable'], [180,'0']].map(([minute,state]) =>
+      ({entity_id:'sensor.grid',s:state,lu:(base + minute * 60_000) / 1000}));
+    dialog._hass = {states:{'sensor.grid':{attributes:{unit_of_measurement:'W'}}}, callApi: async (method,path) => {
+      if (method !== 'GET') throw Error('history is read only');
+      if (path.startsWith('history/')) return [rows];
+      if (path.includes('end_date=2026-11-29')) throw Error('one unavailable calendar segment');
+      return {success:true, time_series:path.includes('period=day') ? [] : [{timestamp:'2026-11-30T00:00:00Z',grid_import:9000}]};
+    }};
+    const day = await dialog._fetch('day','2026-11-30');
+    const week = await dialog._fetch('week','2026-11-30');
+    console.log(JSON.stringify({totals:day.totals, first:day.points?.[0], gap:!day.points?.some(([h]) => h >= 1.5 && h < 3), partial:week.partial, week:week.totals}));
+  })().catch(e => {console.error(e);process.exitCode=1;});
+""")
+    assert out["totals"] == {"up": pytest.approx(61 / 60), "down": 1}
+    assert out["first"] == [0, 1.2]
+    assert out["gap"] is True
+    assert out["partial"] is True and out["week"] == {"up": 9, "down": 0}
+
+
 def test_right_now_modal_opens_once_and_restores_focus_or_jumps():
     out = _run_board(r"""
   const board = new T.PowerSyncBoard(), events = {};
