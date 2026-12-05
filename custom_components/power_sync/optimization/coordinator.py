@@ -44,6 +44,7 @@ from .cost_neutral import (
     elapsed_settlement_seconds,
 )
 from .coalescing_store import CoalescingStore
+from .export_buyback import estimate_export_buyback
 from .export_policy import (
     battery_export_allowed_slots,
     export_price_allows_battery_export,
@@ -7160,6 +7161,33 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             unknown_carry_over_kwh=current_stored_energy_kwh,
         )
 
+    def _record_export_buyback(self, result, timestamps, import_prices, export_prices) -> None:
+        """Observe the adopted plan without altering its dispatch or objective."""
+        if not result.feasible or result.degraded:
+            return
+        actions = result.schedule.actions
+        if len(actions) != len(timestamps) or any(
+            action.timestamp != stamp for action, stamp in zip(actions, timestamps, strict=True)
+        ):
+            return
+        reported = estimate_export_buyback(
+            result.battery_to_grid_w, result.grid_import_w,
+            [action.battery_charge_w for action in actions], import_prices, export_prices,
+            self._config.interval_minutes / 60, self._last_optimizer_price_valid_slots,
+        )
+        if reported is None:
+            return
+        kwh, extra_cost = reported
+        result.lp_stats.update(export_bought_back_kwh=kwh, export_bought_back_cost=extra_cost)
+        now = time.monotonic()
+        last_warning = getattr(self, "_export_buyback_warned_at", float("-inf"))
+        if kwh >= 0.5 and now - last_warning >= 6 * 3600:
+            self._export_buyback_warned_at = now
+            _LOGGER.warning(
+                "Optimizer: adopted plan exports battery energy then imports %.1f kWh at a higher tariff "
+                "before refilling (estimated price difference %.2f)", kwh, extra_cost,
+            )
+
     def _optimizer_solve_debug_record(
         self,
         *,
@@ -8934,6 +8962,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._adopt_solved_ev_series(result, fixed_ev_load_w=fixed_ev_load_w)
             self._commit_price_forecast_cache(import_prices, export_prices)
             self._last_update_time = dt_util.now()
+            self._record_export_buyback(
+                result, schedule_timestamps, cost_neutral_import_prices, cost_neutral_export_prices,
+            )
             # Record the adopted schedule before a later persistence failure
             # or cancellation could be mistaken for rejection of this plan.
             if regression_recorder is not None:

@@ -30,6 +30,39 @@ COORDINATOR_PATH = (
     ROOT / "custom_components" / "power_sync" / "optimization" / "coordinator.py"
 )
 
+
+def test_export_buyback_estimate_counts_only_later_import_before_refill(caplog):
+    estimator = runpy.run_path(str(COORDINATOR_PATH.with_name("export_buyback.py")))["estimate_export_buyback"]
+    purchases = [1000, 1000, 3000, 1000, 4000, 0, 1200]
+    sales = [4000, 0, 0, 0, 0, 500, 0]
+    buy_prices = [.31, .05, .31, .51, .31, .31, .31]
+    sell_prices = [.08] * len(purchases)
+    charge = [0, 0, 0, 0, 4000, 0, 0]
+    valid = [True] * 5 + [False, True]
+    assert estimator(sales, purchases, charge, buy_prices, sell_prices, .5, valid) == (2.0, .56)
+    assert estimator(sales, purchases, charge, buy_prices, sell_prices[:-1], .5, valid) is None
+
+    module = ast.parse(COORDINATOR_PATH.read_text())
+    [recorder] = [node for node in ast.walk(module) if isinstance(node, ast.FunctionDef)
+                  and node.name == "_record_export_buyback"]
+    namespace = {"estimate_export_buyback": estimator, "_LOGGER": logging.getLogger(__name__),
+                 "time": SimpleNamespace(monotonic=lambda: 1.0)}
+    exec(compile(ast.Module(body=[recorder], type_ignores=[]), str(COORDINATOR_PATH), "exec"), namespace)
+    observe = namespace["_record_export_buyback"]
+    timestamps = [datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(minutes=30*i)
+                  for i in range(len(purchases))]
+    actions = [SimpleNamespace(timestamp=ts, battery_charge_w=w) for ts, w in zip(timestamps, charge)]
+    result = SimpleNamespace(feasible=True, degraded=False, lp_stats={}, battery_to_grid_w=sales,
+                             grid_import_w=purchases, schedule=SimpleNamespace(actions=actions))
+    site = SimpleNamespace(_config=SimpleNamespace(interval_minutes=30), _last_optimizer_price_valid_slots=valid)
+    observe(site, result, timestamps[::-1], buy_prices, sell_prices)
+    assert not result.lp_stats
+    observe(site, result, timestamps, buy_prices, sell_prices)
+    observe(site, result, timestamps, buy_prices, sell_prices)
+    assert result.lp_stats == {"export_bought_back_kwh": 2.0, "export_bought_back_cost": .56}
+    assert sum("adopted plan exports battery energy" in rec.message for rec in caplog.records) == 1
+
+
 # Disable Idle is solver-native. These are the remaining physical overlays,
 # in the order _run_optimization applies them before one reconciliation.
 _OVERLAY_CALL_MARKERS = (
@@ -210,6 +243,7 @@ def _publication_pipeline(*, rerun=True, rollover_prepared=None, rollover_result
                      manual_control_projection=None, octopus_revision=None,
                      cost_neutral_cap=None, cost_neutral_forecast_import_cost=None,
                      cost_neutral_fixed_cost_allowance=None, cost_neutral_plan=None,
+                     cost_neutral_import_prices=[], cost_neutral_export_prices=[],
                      solve_timestamp=None, historical_ev_generation=0, smart_availability_generation=0,
                      lifecycle_generation=0, cost_neutral_status={},
                      planning_run=SimpleNamespace(check_current=lambda: None),
@@ -273,6 +307,7 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
                                 reserve_recommendation={}, feasible=True, degraded=False)
         old_time = datetime(2025, 12, 31, tzinfo=timezone.utc)
         adopted = []
+        observed_buyback = []
         committed_prices = []
         subject = SimpleNamespace(
             _enabled=True, _lifecycle_generation=0,
@@ -300,6 +335,7 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
             _restore_bridged_export_gap_provenance=lambda *args: None,
             _set_forecast_bridge_reserve_recommendation=lambda *args: None,
             _adopt_solved_ev_series=lambda result, **_: adopted.append(result),
+            _record_export_buyback=lambda result, *_: observed_buyback.append(result),
             _commit_price_forecast_cache=lambda *args: committed_prices.append(args),
             _reserve_ratio=lambda value, default: default if value is None else value,
             _last_zerohero_bonus_prices=[], _last_zerohero_bonus_cap_kwh=None,
@@ -595,6 +631,7 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
                 assert commit_calls == [(rollover, 'price', final)]
             assert len(committed_prices) == 1
         assert resource_commits == ([(resource_allocation, resource_ledger)] if adopted else [])
+        assert observed_buyback == adopted
         assert reserve_writes == ([0.45] if adopted and rerun and final.feasible else [])
 
     asyncio.run(run())

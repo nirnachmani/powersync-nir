@@ -37,6 +37,8 @@ _AMBER_FORECAST_CONFIDENCE_SHA256 = (
 
 # Exact upstream ad8b870e bounded HA Store writer; not an optimizer control module.
 _BOUNDED_ACCOUNTING_STORE_MODULE = OPTIMIZATION / "coalescing_store.py"
+_EXPORT_BUYBACK_MODULE = OPTIMIZATION / "export_buyback.py"
+_EXPORT_BUYBACK_SHA256 = "d226319c1ebb61223da64866ac033b6c3ed8e2d9c362e839ff56b927d17d681d"
 _BOUNDED_ACCOUNTING_STORE_SHA256 = (
     "792662bdf59bc0e6971c99cb2b203fd5ec25b40c44e1d959e04b7251733e9c39"
 )
@@ -355,6 +357,26 @@ _SIGENERGY_EXPORT_HANDOFF_BASE = 'd4d9d56314d4ab4ab37941c814cb522ac5418108'
 _SIGENERGY_EXPORT_HANDOFF_DELTA = '43483ebeee5f6b0264f3e62003d01d2a0a37301cbecc750a7a2c70641124de42'
 
 
+def _before_export_buyback_observation(actual: str) -> str:
+    # Upstream 5b5e2384: local economics diagnostics run after adoption only.
+    previous = _git_show("3393410df266906d49d62c9ce56a17b2dbe4c055", COORDINATOR)
+    diff = "\n".join(difflib.unified_diff(
+        previous.splitlines(), actual.splitlines(), fromfile="before_export_buyback_observation",
+        tofile="export_buyback_observation", lineterm="",
+    ))
+    expected = "ba175f2294788e07d4a3f1b27942677a23a56bad882d5cf63d0826deab1970ed"
+    return previous if hashlib.sha256(diff.encode()).hexdigest() == expected else actual
+
+
+def test_export_buyback_allowlist_rejects_acceptance_gate_mutation():
+    actual = (ROOT / COORDINATOR).read_text(encoding="utf-8")
+    assert _before_export_buyback_observation(actual) != actual
+    edited = actual.replace('if not result.feasible or result.degraded:\n            return\n        actions =',
+                            'if False:\n            return\n        actions =', 1)
+    assert edited != actual
+    assert _before_export_buyback_observation(edited) == edited
+
+
 def _before_unshared_battery_grid_window(actual: str) -> str:
     # Upstream 5b5e2384: extend the already-planned source only to standalone
     # Generic/EVAC Smart grid windows, without changing recovery or dispatch.
@@ -368,7 +390,7 @@ def _before_unshared_battery_grid_window(actual: str) -> str:
 
 
 def test_unshared_battery_grid_window_allowlist_rejects_ev_policy_bypasses():
-    actual = (ROOT / COORDINATOR).read_text(encoding="utf-8")
+    actual = _before_export_buyback_observation((ROOT / COORDINATOR).read_text(encoding="utf-8"))
     assert _before_unshared_battery_grid_window(actual) != actual
     for old, new in (("and not retry_without_battery", "and True"),
                      ("unshared_native_ev and source.startswith(\"grid\")", "unshared_native_ev")):
@@ -380,6 +402,7 @@ def test_unshared_battery_grid_window_allowlist_rejects_ev_policy_bypasses():
 def _before_mains_charge_limit(actual: str) -> str:
     # Upstream 53ae7e89: the adopted schedule stays unchanged; only command
     # power and restore behavior under a configured live mains limit may differ.
+    actual = _before_unshared_battery_grid_window(_before_export_buyback_observation(actual))
     previous = _git_show("0388221b3198877e18df66d1a9b2fb7b71b2e9ca", COORDINATOR)
     diff = "\n".join(difflib.unified_diff(
         previous.splitlines(), actual.splitlines(), fromfile="pre_mains_charge_limit",
@@ -390,7 +413,9 @@ def _before_mains_charge_limit(actual: str) -> str:
 
 
 def test_mains_charge_allowlist_rejects_grid_headroom_and_restore_bypasses():
-    actual = _before_unshared_battery_grid_window((ROOT / COORDINATOR).read_text(encoding="utf-8"))
+    actual = _before_unshared_battery_grid_window(_before_export_buyback_observation(
+        (ROOT / COORDINATOR).read_text(encoding="utf-8"),
+    ))
     assert _before_mains_charge_limit(actual) != actual
     for old, new in (("return min(command_w, limit_w)", "return command_w"),
                      ("if restored is False:\n                            _LOGGER.warning(\"Optimizer: Mains charge",
@@ -412,7 +437,7 @@ def _before_grid_charge_cap_units(actual: str) -> str:
 
 
 def test_grid_charge_cap_units_allowlist_rejects_scale_and_gate_mutations():
-    actual = _before_mains_charge_limit(_before_unshared_battery_grid_window((ROOT / COORDINATOR).read_text(encoding="utf-8")))
+    actual = _before_mains_charge_limit((ROOT / COORDINATOR).read_text(encoding="utf-8"))
     assert _before_grid_charge_cap_units(actual) != actual
     for old, new in (("return round(parsed / 100.0, 8)", "return parsed"),
                      ("def _grid_charge_allowed_slots(", "def _unreviewed_grid_charge_allowed_slots(")):
@@ -424,7 +449,7 @@ def test_grid_charge_cap_units_allowlist_rejects_scale_and_gate_mutations():
 def _before_sigenergy_export_handoffs(actual: str, path: Path) -> str:
     if path != COORDINATOR:
         return actual
-    actual = _before_grid_charge_cap_units(_before_mains_charge_limit(_before_unshared_battery_grid_window(actual)))
+    actual = _before_grid_charge_cap_units(_before_mains_charge_limit(actual))
     previous = _git_show(_SIGENERGY_EXPORT_HANDOFF_BASE, path)
     delta = '\n'.join(difflib.unified_diff(previous.splitlines(), actual.splitlines(),
                                           fromfile='nir17', tofile='sigenergy_export_handoffs', lineterm=''))
@@ -1826,6 +1851,7 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
         if path.relative_to(ROOT) not in EXPLANATION_ONLY_MODULES
         and path.relative_to(ROOT) != _AMBER_FORECAST_CONFIDENCE_MODULE
         and path.relative_to(ROOT) != _BOUNDED_ACCOUNTING_STORE_MODULE
+        and path.relative_to(ROOT) != _EXPORT_BUYBACK_MODULE
         and path.relative_to(ROOT) not in _HISTORICAL_EV_MODULES
         and path.relative_to(ROOT) != _EV_RETURN_MODULE
         and path.relative_to(ROOT) != _EV_RETURN_PROMPT_MODULE
@@ -1845,6 +1871,7 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
     assert hashlib.sha256(
         (ROOT / _BOUNDED_ACCOUNTING_STORE_MODULE).read_bytes()
     ).hexdigest() == _BOUNDED_ACCOUNTING_STORE_SHA256
+    assert hashlib.sha256((ROOT / _EXPORT_BUYBACK_MODULE).read_bytes()).hexdigest() == _EXPORT_BUYBACK_SHA256
     for module, digest in _HISTORICAL_EV_MODULES.items():
         if module == _TRIP_ADVICE_HISTORY_RECORDER:
             assert _trip_advice_history_diff_is_allowlisted((ROOT / module).read_text(encoding="utf-8"))
