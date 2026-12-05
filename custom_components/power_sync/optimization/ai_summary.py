@@ -8,7 +8,7 @@ validates the structured response, and keeps only an in-memory cache.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 import codecs
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
@@ -46,8 +46,8 @@ AI_SUMMARY_MODELS = {
     "local_openai_compatible": "",
 }
 EXPLAINER_CONTRACT_VERSION = "powersync.optimizer-explainer.v4"
-PROMPT_VERSION = "4"
-SCHEMA_VERSION = "4"
+PROMPT_VERSION = "5"
+SCHEMA_VERSION = "5"
 MAX_CONTEXT_WINDOWS = 24
 MAX_ACTION_EXPLANATIONS = 3
 MAX_NARRATIVE_WORDS = 140
@@ -165,8 +165,12 @@ is available. Do not create a forecast-to-decision link from any other fact.
 
 First, in day_ahead, tell a short day-ahead story (at most 70 words) from
 day_story only. Cite the supplied IDs in fact_ids and use the exact supplied
-local time labels and currency units. Describe forecast prices and planned
-actions as estimates, not measured delivery. If day_story.status is not
+local time and range labels and currency units. Describe forecast prices and
+planned actions as estimates, not measured delivery. When amber_label is
+"potential", say Amber flags a potential spike; when it is "spike", say Amber
+flags a spike. Otherwise say prices are forecast to jump. A spike is never
+guaranteed. Use day_summary.today_vs_baseline_text for today's comparison,
+and do not say what an export is worth. If day_story.status is not
 "available", return empty text and fact_ids. Never write raw ISO dates.
 
 For the existing decision fields, write in this priority order:
@@ -834,11 +838,13 @@ def _story_timestamp(value: Any) -> datetime | None:
     return parsed if parsed.tzinfo is not None else None
 
 
-def _story_time_label(moment: datetime | None, first_date: date | None) -> str | None:
+def _story_time_label(moment: datetime | None, first_date: date | None, *, compact: bool = False) -> str | None:
     if moment is None or first_date is None:
         return None
     suffix = "am" if moment.hour < 12 else "pm"
-    label = f"{moment.hour % 12 or 12}:{moment.minute:02d} {suffix}"
+    hour = moment.hour % 12 or 12
+    clock = str(hour) if compact and moment.minute == 0 else f"{hour}:{moment.minute:02d}"
+    label = f"{clock} {suffix}"
     return label if moment.date() == first_date else f"{label} {_STORY_WEEKDAYS[moment.weekday()]}"
 
 
@@ -865,7 +871,8 @@ def _story_runs(indices: list[int]) -> list[list[int]]:
 
 
 def build_day_story(
-    snapshot: Mapping[str, Any], windows: list[Mapping[str, Any]], units: Mapping[str, Any],
+    snapshot: Mapping[str, Any], windows: Sequence[Mapping[str, Any]], units: Mapping[str, Any],
+    plan_summary: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Derive bounded facts directly from the accepted schedule, never live SOC."""
     schedule = snapshot.get("schedule")
@@ -888,7 +895,14 @@ def build_day_story(
     indices = [i for i, end in enumerate(ends) if end.timestamp() - first.timestamp() <= 24 * 3600]
 
     def label(index: int, *, end: bool = False) -> str | None:
-        return _story_time_label((ends if end else moments)[index], first.date())
+        return _story_time_label((ends if end else moments)[index], first.date(), compact=True)
+
+    def range_label(slots: list[int]) -> str:
+        start, end = moments[slots[0]], ends[slots[-1]]
+        start_label = label(slots[0])
+        if start.date() == end.date() and start.hour // 12 == end.hour // 12:
+            start_label = (start_label or "").partition(" ")[0]
+        return f"{start_label} to {label(slots[-1], end=True)}"
 
     def aligned(key: str) -> list[float | None]:
         values = schedule.get(key)
@@ -897,6 +911,16 @@ def build_day_story(
         return [_finite_number(value, 6) for value in values]
 
     imports, exports, soc = (aligned(key) for key in ("import_price", "export_price", "soc"))
+
+    def spike_labels(key: str) -> list[str | None]:
+        values = schedule.get(key)
+        if not isinstance(values, list) or len(values) != len(moments):
+            return [None] * len(moments)
+        return [value if value in ("spike", "potential") else None for value in values]
+
+    import_labels = spike_labels("import_spike_status")
+    export_labels = spike_labels("export_spike_status")
+    band = schedule.get("price_forecast_band")
     flows = {f"{key}_kwh": aligned(f"{source}_w") for key, source in (
         ("grid_import", "grid_import"), ("grid_export", "grid_export"),
         ("battery_charge", "charge"), ("battery_discharge", "discharge"),
@@ -910,16 +934,12 @@ def build_day_story(
                 continue
             energy = math.fsum(energies.values())
             fact[key] = round(energy, 1)
-            price_series = exports if key == "grid_export_kwh" else imports if key == "grid_import_kwh" else None
-            if energy <= 0 or price_series is None:
+            if energy <= 0 or key != "grid_export_kwh":
                 continue
             active = {i: amount for i, amount in energies.items() if amount > 0}
-            priced = [amount * price for i, amount in active.items() if (price := price_series[i]) is not None]
+            priced = [amount * price for i, amount in active.items() if (price := exports[i]) is not None]
             if len(priced) == len(active):
-                value = math.fsum(priced)
-                fact["export_value_text" if key == "grid_export_kwh" else "import_cost_text"] = _story_money(value, units)
-                if key == "grid_export_kwh":
-                    fact["average_export_price_text"] = _story_money(value / energy, units, price=True)
+                fact["average_export_price_text"] = _story_money(math.fsum(priced) / energy, units, price=True)
 
     events: list[dict[str, Any]] = []
     for kind, series, floor in (("export", exports, .50), ("import", imports, 1.00)):
@@ -933,13 +953,23 @@ def build_day_story(
                        "time_label": label(peak), "price": prices[peak],
                        "price_text": _story_money(prices[peak], units, price=True),
                        "typical_price_text": _story_money(typical, units, price=True)})
-        spikes = _story_runs([i for i, price in prices.items() if price >= max(floor, 3 * typical)])
+        labels = ([own or other for own, other in zip(export_labels, import_labels, strict=True)]
+                  if kind == "export" else import_labels)
+        spikes = _story_runs([i for i, price in prices.items()
+                             if price >= max(floor, 3 * typical) or (labels[i] and price > typical)])
         for run in sorted(spikes, key=lambda run: -max(prices[i] for i in run))[:3]:
             peak = max(run, key=lambda i: prices[i])
-            events.append({"kind": f"{kind}_price_spike", "start_label": label(run[0]),
+            event = {"kind": f"{kind}_price_spike", "start_label": label(run[0]),
                            "end_label": label(run[-1], end=True), "peak_time_label": label(peak),
+                           "range_label": range_label(run),
                            "peak_price": prices[peak], "peak_price_text": _story_money(prices[peak], units, price=True),
-                           "typical_price_text": _story_money(typical, units, price=True)})
+                           "typical_price_text": _story_money(typical, units, price=True)}
+            run_labels = {labels[i] for i in run} - {None}
+            if run_labels:
+                event["amber_label"] = "spike" if "spike" in run_labels else "potential"
+                if band in ("low", "predicted", "high"):
+                    event["forecast_band"] = band
+            events.append(event)
         if kind == "import":
             for run in _story_runs([i for i, price in prices.items() if price < 0])[:2]:
                 lowest = min(prices[i] for i in run)
@@ -968,7 +998,8 @@ def build_day_story(
         start_soc = soc[slots[0] - 1] if slots[0] > 0 else None
         end_soc = soc[slots[-1]]
         fact = {"action": action, "action_label": _STORY_ACTION_LABELS[action],
-                "start_label": label(slots[0]), "end_label": label(slots[-1], end=True), "window_ids": ids}
+                "start_label": label(slots[0]), "end_label": label(slots[-1], end=True),
+                "range_label": range_label(slots), "window_ids": ids}
         if start_soc is not None and 0 <= start_soc <= 1:
             fact["start_battery_percent"] = round(start_soc * 100)
         if end_soc is not None and 0 <= end_soc <= 1:
@@ -985,6 +1016,12 @@ def build_day_story(
         return {"status": "unavailable", "reason": "no_material_facts"}
     summary: dict[str, Any] = {"id": "d1", "from_label": label(indices[0]), "to_label": label(indices[-1], end=True)}
     with_energy(summary, indices)
+    savings = _finite_number(plan_summary.get("predicted_savings_today"), 2)
+    if savings == 0:
+        summary["today_vs_baseline_text"] = "the same as the baseline"
+    elif savings is not None and (amount := _story_money(abs(savings), units)):
+        direction = "better" if savings > 0 else "worse"
+        summary["today_vs_baseline_text"] = f"{amount} {direction} than the baseline"
     end_soc = soc[indices[-1]]
     if end_soc is not None and 0 <= end_soc <= 1:
         summary["end_battery_percent"] = round(end_soc * 100)
@@ -1303,7 +1340,7 @@ def build_compact_context(snapshot: Mapping[str, Any]) -> dict[str, Any]:
             ),
         },
         "action_windows": windows,
-        "day_story": build_day_story(snapshot, windows, units),
+        "day_story": build_day_story(snapshot, windows, units, plan_summary),
         "price_summary": {
             "import": import_price_summary,
             "export": export_price_summary,
@@ -1492,6 +1529,12 @@ _STORY_24H_TIME = re.compile(r"\b\d{1,2}:\d{2}\b")
 # A dash following a number joins range endpoints; a sign at the start of a
 # number (including a negative tariff) is still part of that number.
 _STORY_NUMBER = re.compile(r"(?:(?<![\w.])-)?\d+(?:,\d{3})*(?:\.\d+)?")
+_STORY_COMPACT_RANGE = re.compile(
+    r"\b(\d{1,2}(?::\d{2})?)\s*(?:to|and|[-–—])\s*"
+    r"(\d{1,2}(?::\d{2})?)\s*(am|pm)\b(?:\s+(Mon|Tue|Wed|Thu|Fri|Sat|Sun)\b)?", re.I,
+)
+_STORY_CURRENCY_PREFIX = re.compile(r"(?P<minus>-)?(?:[$£€]|\b[A-Z]{3}\s+)\s*$")
+_STORY_MINOR_UNIT = re.compile(r"\s*[cp¢](?![a-z])", re.I)
 
 
 def _story_time_key(match: re.Match[str]) -> tuple[int, int, str, str]:
@@ -1513,16 +1556,32 @@ def day_ahead_grounded(text: str, fact_ids: list[str], story: Mapping[str, Any])
         return False
     allowed_times: set[tuple[int, int, str, str]] = set()
     allowed_numbers: set[float] = set()
+    allowed_rates: set[float] = set()
+    allowed_totals: set[float] = set()
     for fact_id in fact_ids:
         for key, field in facts[fact_id].items():
             if isinstance(field, str) and key.endswith("_label"):
                 allowed_times.update(_story_time_key(m) for m in _STORY_TIME.finditer(field))
             elif isinstance(field, str) and key.endswith("_text"):
-                allowed_numbers.update(float(m[0].replace(",", "")) for m in _STORY_NUMBER.finditer(field))
+                for match in _STORY_NUMBER.finditer(field):
+                    number = float(match[0].replace(",", ""))
+                    allowed_numbers.add(number)
+                    prefix = _STORY_CURRENCY_PREFIX.search(field[:match.start()])
+                    if _STORY_MINOR_UNIT.match(field[match.end():]):
+                        allowed_rates.add(number / 100)
+                    elif prefix:
+                        pool = allowed_rates if "price" in key else allowed_totals
+                        pool.add(-abs(number) if prefix["minus"] else number)
             elif not isinstance(field, bool) and isinstance(field, (int, float)):
                 allowed_numbers.add(field)
                 if "price" in key:
                     allowed_numbers.add(field * 100)
+
+    def expand_range(match: re.Match[str]) -> str:
+        suffix = f" {match[4]}" if match[4] else ""
+        return f"{match[1]} {match[3]}{suffix} to {match[2]} {match[3]}{suffix}"
+
+    text = _STORY_COMPACT_RANGE.sub(expand_range, text)
     if any(_story_time_key(m) not in allowed_times for m in _STORY_TIME.finditer(text)):
         return False
     remaining = _STORY_TIME.sub(" ", text)
@@ -1532,7 +1591,17 @@ def day_ahead_grounded(text: str, fact_ids: list[str], story: Mapping[str, Any])
         number = match[0].replace(",", "")
         value = float(number)
         tolerance = 0.5 * 10 ** -len(number.partition(".")[2]) + 1e-9
-        if not any(abs(value - allowed) <= tolerance for allowed in allowed_numbers):
+        prefix = _STORY_CURRENCY_PREFIX.search(remaining[:match.start()])
+        after = remaining[match.end():]
+        if _STORY_MINOR_UNIT.match(after):
+            pool, value, tolerance = allowed_rates, value / 100, tolerance / 100
+        elif prefix:
+            pool = allowed_rates if re.match(r"\s*/\s*kWh\b", after, re.I) else allowed_totals
+            if prefix["minus"]:
+                value = -abs(value)
+        else:
+            pool = allowed_numbers
+        if not any(abs(value - allowed) <= tolerance for allowed in pool):
             return False
     return True
 
@@ -1547,8 +1616,14 @@ def _template_day_ahead(story: Mapping[str, Any]) -> dict[str, Any] | None:
     spike = next((e for e in events if e["kind"] in {"export_price_spike", "import_price_spike"} and e.get("peak_price_text")), None)
     peak = next((e for e in events if e["kind"] == "export_price_peak" and e.get("price_text")), None)
     if spike:
-        tariff = "Export" if spike["kind"].startswith("export") else "Import"
-        sentences.append(f"{tariff} prices are forecast to spike to {spike['peak_price_text']} around {spike['peak_time_label']}.")
+        tariff = "export" if spike["kind"].startswith("export") else "import"
+        where = f"{spike['peak_price_text']} around {spike['peak_time_label']}"
+        if spike.get("amber_label") == "potential":
+            sentences.append(f"Amber flags a potential {tariff} price spike to {where}.")
+        elif spike.get("amber_label") == "spike":
+            sentences.append(f"Amber flags an {tariff} price spike to {where}.")
+        else:
+            sentences.append(f"{tariff.capitalize()} prices are forecast to jump to {where}.")
         used.append(spike["id"])
     elif peak and peak["price_text"] != peak.get("typical_price_text"):
         sentences.append(f"The forecast export price peaks at {peak['price_text']} around {peak['time_label']}.")
@@ -1560,16 +1635,15 @@ def _template_day_ahead(story: Mapping[str, Any]) -> dict[str, Any] | None:
         if action == "charge" and milestone.get("end_battery_percent") is not None:
             sentences.append(f"The plan charges the battery to {milestone['end_battery_percent']}% by {milestone['end_label']}.")
         elif action == "export" and milestone.get("grid_export_kwh"):
-            sentence = (f"The plan exports about {milestone['grid_export_kwh']:g} kWh from "
-                        f"{milestone['start_label']} to {milestone['end_label']}")
-            if milestone.get("export_value_text"):
-                sentence += f", worth about {milestone['export_value_text']}"
-            sentences.append(sentence + ".")
+            sentences.append(f"The plan exports about {milestone['grid_export_kwh']:g} kWh from {milestone['range_label']}.")
         else:
             continue
         used.append(milestone["id"])
     summary = story.get("day_summary", {})
-    if len(sentences) < 3 and summary.get("end_battery_percent") is not None:
+    if summary.get("today_vs_baseline_text"):
+        sentences.append(f"Overall, today is expected to come out {summary['today_vs_baseline_text']}.")
+        used.append(summary["id"])
+    elif len(sentences) < 3 and summary.get("end_battery_percent") is not None:
         sentences.append(f"The battery is planned to be at {summary['end_battery_percent']}% by {summary['to_label']}.")
         used.append(summary["id"])
     return {"text": " ".join(sentences), "fact_ids": used, "source": "plan"} if sentences else None

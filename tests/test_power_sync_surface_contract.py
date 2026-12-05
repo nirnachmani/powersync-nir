@@ -376,8 +376,30 @@ def test_efficiency_midpoint_allowlist_does_not_relax_sample_acceptance():
     assert _before_efficiency_midpoint(edited) == edited
 
 
+def _before_amber_story_labels(actual: str) -> str:
+    # Upstream 01598542: only metadata for the exact adopted retail intervals.
+    previous = _git_show("a1f0c2e6b62608ca5fdb853b12b9042cd524dda6", COORDINATOR)
+    diff = "\n".join(difflib.unified_diff(
+        previous.splitlines(), actual.splitlines(), fromfile="before_amber_story",
+        tofile="amber_story", lineterm="",
+    ))
+    expected = "589892d8565e3674c27ce6e032581518ada4f179e0fdd9993a5d2e2ea0b67442"
+    return previous if hashlib.sha256(diff.encode()).hexdigest() == expected else actual
+
+
+def test_amber_story_allowlist_rejects_unadopted_labels_and_tariff_changes():
+    actual = (ROOT / COORDINATOR).read_text(encoding="utf-8")
+    assert _before_amber_story_labels(actual) != actual
+    for old, new in (("if timestamps != [ts.isoformat() for ts in adopted]:", "if False:"),
+                     ("import_slots[pos] = price_dollar", "import_slots[pos] = 0")):
+        edited = actual.replace(old, new, 1)
+        assert edited != actual
+        assert _before_amber_story_labels(edited) == edited
+
+
 def _before_export_buyback_observation(actual: str) -> str:
     # Upstream 5b5e2384: local economics diagnostics run after adoption only.
+    actual = _before_amber_story_labels(actual)
     previous = _git_show("3393410df266906d49d62c9ce56a17b2dbe4c055", COORDINATOR)
     diff = "\n".join(difflib.unified_diff(
         previous.splitlines(), actual.splitlines(), fromfile="before_export_buyback_observation",
@@ -388,7 +410,7 @@ def _before_export_buyback_observation(actual: str) -> str:
 
 
 def test_export_buyback_allowlist_rejects_acceptance_gate_mutation():
-    actual = (ROOT / COORDINATOR).read_text(encoding="utf-8")
+    actual = _before_amber_story_labels((ROOT / COORDINATOR).read_text(encoding="utf-8"))
     assert _before_export_buyback_observation(actual) != actual
     edited = actual.replace('if not result.feasible or result.degraded:\n            return\n        actions =',
                             'if False:\n            return\n        actions =', 1)

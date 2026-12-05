@@ -3676,6 +3676,35 @@ def test_solve_captures_the_acquisition_reference_through_the_priced_mask(
     assert "self._last_priced_import_mask = None" in source
 
 
+def test_amber_explanation_labels_follow_the_adopted_prices(opt_module, monkeypatch):
+    now = datetime(2026, 5, 3, 8, 30, tzinfo=timezone.utc)
+    monkeypatch.setattr(opt_module.dt_util, "now", lambda: now)
+    future = now + timedelta(minutes=30)
+    forecast = [
+        {**_dynamic_price_entry(now, 40, "general", advanced_price=40), "spikeStatus": "spike"},
+        {**_dynamic_price_entry(future, 40, "general", advanced_price=40), "spikeStatus": "potential"},
+        {**_dynamic_price_entry(future, 40, "feedIn", advanced_price=-40), "descriptor": "spike"},
+    ]
+    current = [_dynamic_price_entry(now, 20, "general", interval_type="CurrentInterval")]
+    coordinator = _coordinator_with_dynamic_price_provider(opt_module, "amber", forecast, current, horizon_hours=2)
+    prices = asyncio.run(coordinator._get_price_forecast())
+    coordinator._commit_price_forecast_cache(*prices)
+    timestamps = [ts.isoformat() for ts in coordinator._last_price_timestamps]
+    labels = coordinator._adopted_amber_spike_labels(timestamps)
+    assert labels["import_spike_status"] == [None] * 6 + ["potential"] * 6 + [None] * 12
+    assert labels["export_spike_status"] == [None] * 6 + ["spike"] * 6 + [None] * 12
+    assert labels["price_forecast_band"] == "predicted"
+    forecast[1]["spikeStatus"] = "spike"
+    refreshed = asyncio.run(coordinator._get_price_forecast())
+    assert coordinator._adopted_amber_spike_labels(timestamps) == labels
+    assert not coordinator._adopted_amber_spike_labels(timestamps[1:])
+    coordinator._commit_price_forecast_cache(*refreshed)
+    assert coordinator._adopted_amber_spike_labels(timestamps)["import_spike_status"][6] == "spike"
+    coordinator._entry.options["electricity_provider"] = "octopus"
+    coordinator._commit_price_forecast_cache(*asyncio.run(coordinator._get_price_forecast()))
+    assert coordinator._adopted_amber_spike_labels(timestamps) == {}
+
+
 @pytest.mark.parametrize("profit_max", [False, True])
 def test_amber_confidence_weights_source_intervals_before_overlays_and_gap_fill(opt_module, monkeypatch, profit_max):
     now = datetime(2026, 5, 3, 8, 30, tzinfo=timezone.utc)

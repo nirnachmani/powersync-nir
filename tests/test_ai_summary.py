@@ -186,10 +186,12 @@ def test_day_story_computes_aligned_plan_facts_without_live_soc():
     story = context["day_story"]
     assert story["status"] == "available"
     spike = next(event for event in story["price_events"] if event["kind"] == "export_price_spike")
-    assert (spike["start_label"], spike["end_label"], spike["peak_price_text"]) == ("1:00 pm", "2:00 pm", "70c/kWh")
+    assert (spike["start_label"], spike["end_label"], spike["peak_price_text"]) == ("1 pm", "2 pm", "70c/kWh")
     charge, export = story["milestones"]
     assert charge["end_battery_percent"] == 35 and "start_battery_percent" not in charge
-    assert export["grid_export_kwh"] == 3.0 and export["export_value_text"] == "$2.05"
+    assert export["grid_export_kwh"] == 3.0 and "export_value_text" not in export
+    assert export["average_export_price_text"] == "68.33c/kWh"
+    assert story["day_summary"]["today_vs_baseline_text"] == "$2.30 better than the baseline"
     assert context["next_material_action"]["time_label"] == "1:00 pm"
     snapshot["battery_soc_percent"] = 80.0
     updated = module.build_compact_context(snapshot)
@@ -233,6 +235,29 @@ def test_day_ahead_accepts_cited_range_dashes_but_preserves_negative_price_signs
     assert not module.day_ahead_grounded("The plan exports 10-14 kWh.", ["m1", "m2"], story)
     assert not module.day_ahead_grounded("Import is -5c/kWh.", ["e1"], story)
     assert module.day_ahead_grounded("Import is -5c/kWh.", ["e2"], story)
+
+
+@pytest.mark.parametrize("savings,comparison", [(2.3, "$2.30 better than the baseline"),
+    (-1.04, "$1.04 worse than the baseline"), (0, "the same as the baseline")])
+def test_day_ahead_uses_today_baseline_and_compact_ranges(savings, comparison):
+    module = _load_module()
+    snapshot = _snapshot()
+    snapshot["predicted_savings"] = savings
+    snapshot["schedule"].update(grid_export_w=[0, 0, 2000, 4000],
+                                export_price=[.03, .04, .04, .30],
+                                import_spike_status=[None, None, None, "potential"],
+                                price_forecast_band="high")
+    context = module.build_compact_context(snapshot)
+    story = context["day_story"]
+    assert story["day_summary"]["today_vs_baseline_text"] == comparison
+    spike = next(f for f in story["price_events"] if f["kind"] == "export_price_spike")
+    assert (spike["amber_label"], spike["forecast_band"]) == ("potential", "high")
+    result = module.prepare_model_output(_model_output(), context)["day_ahead"]
+    assert "Amber flags a potential export price spike" in result["text"]
+    assert "from 1 to 2 pm" in result["text"] and comparison in result["text"]
+    assert module.day_ahead_grounded(result["text"], result["fact_ids"], story)
+    assert not module.day_ahead_grounded("Exports 3 kWh worth $3.", ["m2"], story)
+    assert not module.day_ahead_grounded("Exports 3 kWh from 11 to 2 pm.", ["m2"], story)
 
 
 def test_context_is_compact_deterministic_and_excludes_private_fields():
@@ -400,11 +425,11 @@ def test_context_treats_configured_ev_without_active_plan_as_valid_empty_state()
     assert "ev_plan" not in context["missing_inputs"]
 
 
-def test_v4_prompt_is_provider_neutral_decision_first_and_descriptive_only():
+def test_prompt_is_provider_neutral_decision_first_and_descriptive_only():
     module = _load_module()
 
-    assert module.PROMPT_VERSION == "4"
-    assert module.SCHEMA_VERSION == "4"
+    assert module.PROMPT_VERSION == "5"
+    assert module.SCHEMA_VERSION == "5"
     assert "day_ahead" in module.MODEL_OUTPUT_SCHEMA["required"]
     assert "fact_ids" in module.SYSTEM_PROMPT
     assert "PowerSync Optimizer Explainer contract" in module.SYSTEM_PROMPT

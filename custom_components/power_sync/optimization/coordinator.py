@@ -4657,10 +4657,28 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if pending_timestamps is not None:
             self._last_price_timestamps = pending_timestamps
         self._pending_price_timestamps = None
+        self._last_amber_spike_labels = getattr(self, "_pending_amber_spike_labels", None)
+        self._pending_amber_spike_labels = None
         self._last_amber_forecast_confidence = dict(
             getattr(self, "_pending_amber_forecast_confidence", None) or {}
         )
         self._pending_amber_forecast_confidence = None
+
+    def _adopted_amber_spike_labels(self, timestamps: list[str]) -> dict[str, Any]:
+        """Describe only the Amber intervals used by this accepted plan."""
+        labels = getattr(self, "_last_amber_spike_labels", None)
+        if not labels or not timestamps:
+            return {}
+        count = len(timestamps)
+        adopted = self._last_price_timestamps[:count]
+        if timestamps != [ts.isoformat() for ts in adopted]:
+            return {}
+        imports, exports, band = labels
+        return {
+            "import_spike_status": imports[:count],
+            "export_spike_status": exports[:count],
+            "price_forecast_band": band,
+        }
 
     def _adopted_display_prices(self) -> tuple[list[float], list[float]]:
         """Tariffs aligned with the adopted schedule, not the latest settlement feed."""
@@ -7603,6 +7621,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._planning_started_at = dt_util.now()
             self._optimizer.terminal_weight = self._profit_max_terminal_weight()
             self._pending_price_timestamps = None
+            self._pending_amber_spike_labels = None
             self._pending_amber_forecast_confidence = None
 
             # Retry battery auto-detection if still on defaults
@@ -9232,6 +9251,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     pass
             self._decision_diagnostic_trace_id = None
             self._pending_price_timestamps = None
+            self._pending_amber_spike_labels = None
             self._pending_amber_forecast_confidence = None
             self._optimization_lock.release()
             if cancelled_during_drain:
@@ -18662,6 +18682,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         For dynamic providers (Amber, Flow Power): reads from price_coordinator.
         For static TOU providers (GloBird, etc.): generates from tariff_schedule.
         """
+        self._pending_amber_spike_labels: tuple[list[str | None], list[str | None], str] | None = None
         self._pending_amber_forecast_confidence = {
             "enabled": self.amber_forecast_confidence_enabled,
             "used": False,
@@ -18948,6 +18969,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     entry_expands_general = []  # parallel: actual expand count per entry
                     write_cursor = 0
                     last_import_slot = 0
+                    amber_import_labels: list[str | None] | None = [None] * n_steps if _provider == "amber" else None
+                    amber_export_labels: list[str | None] | None = [None] * n_steps if _provider == "amber" else None
+
+                    def amber_label(entry: dict) -> str | None:
+                        status = entry.get("spikeStatus")
+                        if status in ("spike", "potential"):
+                            return status
+                        return "spike" if entry.get("descriptor") == "spike" else None
+
                     for e in general:
                         dur = e.get("duration", 30)
                         slot_bounds = self._entry_slot_bounds(
@@ -19049,6 +19079,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         for pos in range(start_idx, end_idx):
                             import_slots[pos] = price_dollar
                             priced_mask[pos] = True
+                        if amber_import_labels is not None:
+                            amber_import_labels[start_idx:end_idx] = [amber_label(e)] * (end_idx - start_idx)
                         last_import_slot = max(last_import_slot, end_idx)
 
                     slots_per_day = (24 * 60) // interval if (24 * 60) % interval == 0 else 0
@@ -19109,6 +19141,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         for pos in range(start_idx, end_idx):
                             export_slots[pos] = lp_price
                             display_export_slots[pos] = display_price
+                        if amber_export_labels is not None:
+                            amber_export_labels[start_idx:end_idx] = [amber_label(e)] * (end_idx - start_idx)
 
                     export_prices = self._fill_price_gaps_daily_tail(export_slots, slots_per_day)
                     display_export_raw = self._fill_price_gaps_daily_tail(
@@ -19277,6 +19311,17 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         # position. Stage a fresh grid every run so a successful
                         # provider switch cannot retain static-TOU metadata.
                         self._pending_price_timestamps = price_timestamps
+                        if (
+                            amber_import_labels is not None
+                            and amber_export_labels is not None
+                            and epex_import_override is None
+                            and epex_override is None
+                            and self._epex_export_source() != "custom_entity"
+                        ):
+                            self._pending_amber_spike_labels = (
+                                amber_import_labels, amber_export_labels,
+                                amber_forecast_type or "predicted",
+                            )
 
                         _price_label = "Flow Power" if is_flow_power else "Dynamic"
                         _LOGGER.debug(
@@ -23899,6 +23944,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 api_response["import_price"] = display_import[:n_sched]
             if display_export:
                 api_response["export_price"] = display_export[:n_sched]
+            api_response.update(self._adopted_amber_spike_labels(api_response["timestamps"]))
             if self._last_planned_ev_load_forecast_w:
                 api_response["planned_ev_load_w"] = (
                     self._last_planned_ev_load_forecast_w[:n_sched]
