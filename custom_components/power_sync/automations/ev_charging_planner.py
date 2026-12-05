@@ -6413,6 +6413,55 @@ class AutoScheduleExecutor:
             return record["plan"]
         return draft
 
+    async def preview_saved_schedule(
+        self, vehicle_id: str, current_soc: int | None, target_soc: int,
+        *, target_time: datetime | None, priority: ChargingPriority | None,
+    ) -> ChargingPlan | None:
+        """Project the exact saved request without editing settings or live state."""
+        from copy import deepcopy
+        from .shared_loadpoint import binding_for_entry, resolve_active_shared_profile
+
+        settings = self._settings.get(vehicle_id)
+        if settings is None or not settings.enabled or current_soc is None or settings.target_soc != target_soc:
+            return None
+        state = self._state.get(vehicle_id)
+        if state is not None and state.settings_write_pending:
+            return None
+        revision = state.settings_revision if state is not None else 0
+
+        def matches(plan):
+            if not isinstance(plan, ChargingPlan) or (plan.vehicle_id, plan.current_soc, plan.target_soc) != (
+                vehicle_id, current_soc, target_soc,
+            ):
+                return False
+            weekday = _plan_policy_weekday(plan, dt_util.now().weekday())
+            if priority is not None and priority != settings.get_effective_priority(weekday):
+                return False
+            try:
+                deadline = _forecast_instant(plan.target_time) if plan.target_time else None
+                if target_time is not None and deadline != _forecast_instant(target_time.isoformat()):
+                    return False
+                return deadline is None or deadline > _planning_now_utc(None)
+            except (TypeError, ValueError):
+                return False
+
+        if state is not None and (
+            binding_for_entry(self.config_entry) is None
+            or resolve_active_shared_profile(self.hass, self.config_entry) == vehicle_id
+        ):
+            plan = self.get_execution_plan(vehicle_id, state)
+            if getattr(state.current_plan, "settings_revision", None) == revision and matches(plan):
+                return plan
+
+        detached = AutoScheduleState(vehicle_id=vehicle_id, settings_revision=revision)
+        preview_settings = deepcopy(settings)
+        self._sync_charger_params_from_vehicle_configs(vehicle_id, preview_settings)
+        await self._regenerate_plan(vehicle_id, preview_settings, detached, current_soc=current_soc)
+        if (self._settings.get(vehicle_id) is not settings or self._state.get(vehicle_id) is not state
+                or (state is not None and (state.settings_write_pending or state.settings_revision != revision))):
+            return None
+        return detached.current_plan if matches(detached.current_plan) else None
+
     def get_all_states(self, *, enabled_only: bool = False) -> Dict[str, dict]:
         """Get API-safe vehicle states, optionally limited to enabled schedules."""
         states: Dict[str, dict] = {}

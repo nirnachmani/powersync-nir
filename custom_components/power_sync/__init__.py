@@ -18787,13 +18787,8 @@ class ChargingScheduleView(HomeAssistantView):
                 except ValueError:
                     pass
 
-            max_grid_price_cents = self._get_effective_max_grid_price(
-                vehicle_id,
-                target_time,
-            )
-
             # Parse priority
-            from .automations.ev_charging_planner import ChargingPriority
+            from .automations.ev_charging_planner import ChargingPriority, get_auto_schedule_executor
             try:
                 priority = ChargingPriority(priority_str)
             except ValueError:
@@ -18815,16 +18810,6 @@ class ChargingScheduleView(HomeAssistantView):
                         charger_power_kw = (max_amps * voltage * phases) / 1000
                         break
 
-            # The app's preview endpoint historically stopped at the stored
-            # charger ceiling above. That made a Tesla moved from a 32A Wall
-            # Connector to a 10A UMC display a late 32A plan even though the
-            # executor had already adopted the live 10A pilot. Resolve through
-            # the same VIN-scoped capability path used by execution.
-            charger_power_kw = await self._get_vehicle_planning_charger_power_kw(
-                vehicle_id,
-                charger_power_kw,
-            )
-
             from .automations.ev_vehicle_capacity import resolve_ev_battery_capacity
             from .const import CONF_GENERIC_CHARGER_BATTERY_CAPACITY_KWH
 
@@ -18842,6 +18827,22 @@ class ChargingScheduleView(HomeAssistantView):
                     "success": False,
                     "error": "Select a logical EV for the charging schedule preview",
                 }, status=409)
+            executor = get_auto_schedule_executor()
+            if (executor is not None and executor.hass is self._hass
+                    and entries and executor.config_entry.entry_id == entries[0].entry_id
+                    and (not target_time_str or target_time is not None)):
+                preview_saved = getattr(executor, "preview_saved_schedule", None)
+                if callable(preview_saved):
+                    plan = await preview_saved(
+                        vehicle_id, current_soc, target_soc, target_time=target_time,
+                        priority=priority if "priority" in request.query else None,
+                    )
+                    if plan is not None:
+                        return web.json_response({"success": True, "schedule": plan.to_dict()})
+            # A custom preview still uses the same vehicle-specific tariff and
+            # charger capability as execution.
+            max_grid_price_cents = self._get_effective_max_grid_price(vehicle_id, target_time)
+            charger_power_kw = await self._get_vehicle_planning_charger_power_kw(vehicle_id, charger_power_kw)
             logical_profile = bool(
                 shared_entry and vehicle_id in (PROFILE_A_ID, PROFILE_B_ID)
             )

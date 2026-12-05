@@ -544,6 +544,59 @@ def test_charging_schedule_preview_uses_each_logical_evs_capacity(monkeypatch):
         )
 
 
+@pytest.mark.parametrize("backend", ["generic", "evac"])
+def test_android_schedule_preview_reuses_exact_adopted_plan_without_mutating_drafts(monkeypatch, backend):
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import AsyncMock
+
+    power_sync = _power_sync_module()
+    smart = importlib.import_module("power_sync.automations.ev_charging_planner")
+    entry = _shared_entry(backend=backend)
+    a, b = "shared_ev_profile_a", "shared_ev_profile_b"
+    hass = _Hass([_State("select.connected_ev", "tank")], config_entries=[entry])
+    executor = smart.AutoScheduleExecutor(hass, entry, planner=SimpleNamespace())
+    now = datetime(2026, 7, 24, 4, tzinfo=timezone.utc)
+    monkeypatch.setattr(smart.dt_util, "now", lambda: now)
+    opts = {"enabled": True, "target_soc": 80, "priority": smart.ChargingPriority.COST_OPTIMIZED}
+    executor._settings = {key: smart.AutoScheduleSettings(vehicle_id=key, **opts) for key in (a, b)}
+    state = executor.get_state(a)
+    sibling_state = executor.get_state(b)
+    target = (now + timedelta(hours=2)).isoformat()
+    draft = state.current_plan = smart.ChargingPlan(a, 40, 80, target, 2.4, estimated_grid_kwh=2.4)
+    adopted = smart.ChargingPlan(a, 40, 80, target, 2.4, estimated_solar_kwh=2.4)
+    runtime = hass.data.setdefault("power_sync", {}).setdefault(entry.entry_id, {})
+    runtime["optimization_coordinator"] = SimpleNamespace(
+        _enabled=True, _current_schedule=SimpleNamespace(last_updated=now),
+        _adopted_smart_handover={a: {"input_plan": draft, "plan": adopted, "schedule_updated": now}},
+    )
+
+    async def regenerate(vehicle, settings, detached, **kwargs):
+        assert vehicle == b and detached is not sibling_state
+        assert settings is not executor._settings[b]
+        detached.current_plan = smart.ChargingPlan(b, kwargs["current_soc"], 80, target, 4.8)
+
+    monkeypatch.setattr(executor, "_regenerate_plan", regenerate)
+    monkeypatch.setattr(smart, "get_auto_schedule_executor", lambda: executor)
+    monkeypatch.setattr(power_sync.web, "json_response", lambda body, **_kwargs: body)
+    view = power_sync.ChargingScheduleView(hass)
+    fallback = AsyncMock(return_value=smart.ChargingPlan(a, 40, 90, None, 9.0))
+    view._get_planner = lambda: SimpleNamespace(plan_charging=fallback)
+    view._get_vehicle_planning_charger_power_kw = AsyncMock(return_value=7.0)
+
+    def query(vehicle, target_soc):
+        return asyncio.run(view.get(SimpleNamespace(query={
+            "vehicle_id": vehicle, "current_soc": "40", "target_soc": str(target_soc),
+        })))
+
+    assert query(a, 80) == {"success": True, "schedule": adopted.to_dict()}
+    assert query(b, 80)["schedule"]["energy_needed_kwh"] == 4.8
+    fallback.assert_not_awaited()
+    assert executor.get_state(a).current_plan is draft
+    assert executor.get_state(b).current_plan is None
+    assert query(a, 90)["schedule"]["target_soc"] == 90
+    fallback.assert_awaited_once()
+
+
 @pytest.mark.parametrize("mode,view_name,executor_name,corrupt,price_field", [
     ("scheduled_charging", "ScheduledChargingSettingsView", "ScheduledChargingExecutor",
      {"start_time": "24:00"}, "max_price_cents"),
