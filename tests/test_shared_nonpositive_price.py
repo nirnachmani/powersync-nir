@@ -4,10 +4,11 @@ import ast
 import json
 import logging
 import re
+import sys
 from datetime import datetime, timedelta, timezone
 from importlib import import_module
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, Mock
 
@@ -19,6 +20,37 @@ from test_shared_loadpoint_action_guard import _Entry, _Hass, actions
 from test_shared_pause_evac_behavior import FakeEvac
 from test_shared_stop_storage import Store
 from test_sigenergy_ev_charger import charger_module
+
+
+class _PowerReportBus:
+    """Mirror HA's changed and unchanged StateMachine report deliveries."""
+
+    def __init__(self, telemetry):
+        self.telemetry = telemetry
+        self.listeners = []
+
+    def async_listen(self, event_type, listener, event_filter=None):
+        assert event_filter is not None
+        item = event_type, listener, event_filter
+        self.listeners.append(item)
+        return lambda: self.listeners.remove(item)
+
+    def report(self, entity, value):
+        old = self.telemetry.get(entity)
+        reported = datetime.now(timezone.utc)
+        if old is not None and old.state == value:
+            event_type = 'state_reported'
+            new = old
+            new.last_reported = reported
+        else:
+            event_type = 'state_changed'
+            new = SimpleNamespace(state=value, attributes=old.attributes if old else {}, last_reported=reported)
+            self.telemetry[entity] = new
+        data = {'entity_id': entity, 'new_state': new}
+        for topic, callback, match in self.listeners[:]:
+            if topic == event_type and match(data):
+                callback(SimpleNamespace(data=data))
+        return new
 
 
 async def _price_status(hass, entry):
@@ -35,6 +67,27 @@ async def _price_status(hass, entry):
     code, response = await view.get(None)
     assert code == 200 and response['success']
     return response['status']
+
+
+async def _solar_status(hass, entry):
+    api = Path(__file__).resolve().parents[1] / 'custom_components/power_sync/__init__.py'
+    handler, = (node for node in ast.parse(api.read_text()).body
+                if isinstance(node, ast.ClassDef) and node.name == 'SolarSurplusStatusView')
+    env = {'__name__': 'power_sync', '__package__': 'power_sync', 'DOMAIN': 'power_sync',
+           '_LOGGER': logging.getLogger(__name__), 'HomeAssistantView': object, 'HomeAssistant': object,
+           'dt_util': SimpleNamespace(utcnow=lambda: datetime.now(timezone.utc)),
+           'web': SimpleNamespace(Request=object, Response=object,
+                                  json_response=lambda result, status=200: (status, result)),
+           '_get_ev_vehicle_status': lambda *_args: {'ev_power_kw': 1.25, 'ev_soc': 60}}
+    exec(compile(ast.Module(body=[handler], type_ignores=[]), str(api), 'exec'), env)
+    hass.config_entries = SimpleNamespace(async_entries=lambda domain: [entry] if domain == 'power_sync' else [])
+    view = env['SolarSurplusStatusView'](hass)
+    assert view.url == '/api/power_sync/ev/solar_surplus_status' and view.requires_auth
+    code, response = await view.get(None)
+    assert code == 200 and response['success'] and response['ev_power_kw'] == 1.25, response
+    row, = response['vehicles']
+    assert row['vehicle_id'] == 'generic_ev' and row['vehicle_name'] == 'Tank'
+    return row
 
 
 async def _shared_charging_display(hass, entry, profile, *, charging, native_reader=None, power_kw=None):
@@ -114,13 +167,16 @@ async def _shared_charging_display(hass, entry, profile, *, charging, native_rea
                        'retained_meter_outage', 'retained_meter_reconfigured', 'retained_meter_replaced_lease',
                        'retained_meter_selector_bounce', 'lost_meter', 'lost_feedback',
                        'new_status', 'expired_conflict', 'expired_replacement', 'established_outage',
-                       'lost_without_conflict')),
+                       'lost_without_conflict', 'between_cycles_no_read', 'between_cycles_with_read',
+                       'between_cycles_replacement', 'between_cycles_expired', 'between_cycles_established',
+                       'retained_meter_between_cycles_established', 'retained_meter_between_cycles_no_read')),
 ])
 def test_nonpositive_price_requires_usable_site_grant(request, monkeypatch, tmp_path, backend, tariff, timing, limit_kw, no_grid, expire_start, feedback):
     native_module = request.getfixturevalue('charger_module') if feedback else None
 
     async def scenario():
         retained_meter = bool(feedback and feedback.startswith('retained_meter'))
+        between_cycles_pending = bool(feedback and 'between_cycles' in feedback and not feedback.endswith('established'))
         hass, entry = _Hass(profile_a_soc='60'), _Entry()
         physical = 'generic_ev' if backend == 'generic' else 'sigenergy_charger'
         profile = 'shared_ev_profile_a'
@@ -139,7 +195,17 @@ def test_nonpositive_price_requires_usable_site_grant(request, monkeypatch, tmp_
         original_get = hass.states.get
         switch = original_get('switch.shared_ev')
         switch.state = 'off'
-        telemetry: dict[str, SimpleNamespace | None] = {'sensor.shared_ev_power': power}
+        power_entity = 'sensor.shared_ev_power'
+        telemetry: dict[str, SimpleNamespace | None] = {power_entity: power}
+        bus = _PowerReportBus(telemetry)
+        unload = []
+        if feedback and 'between_cycles' in feedback:
+            monkeypatch.setattr(hass, 'bus', bus, raising=False)
+            monkeypatch.setattr(entry, 'async_on_unload', unload.append, raising=False)
+            monkeypatch.setattr(import_module('homeassistant.core'), 'callback', lambda fn: fn, raising=False)
+            ha_const = ModuleType('homeassistant.const')
+            vars(ha_const).update(EVENT_STATE_CHANGED='state_changed', EVENT_STATE_REPORTED='state_reported')
+            monkeypatch.setitem(sys.modules, 'homeassistant.const', ha_const)
         status = SimpleNamespace(state='connected', attributes={}, last_reported=power.last_reported)
         if feedback and backend == 'generic':
             entry.options['generic_charger_status_entity'] = 'sensor.charger_status'
@@ -184,8 +250,9 @@ def test_nonpositive_price_requires_usable_site_grant(request, monkeypatch, tmp_
                 switch.state = 'on'
                 if feedback:
                     status.state, status.last_reported = 'charging', datetime.now(timezone.utc)
-                if feedback in (None, 'positive_meter', 'physical_meter_idle', 'conflict', 'poll_conflict') or (
-                        retained_meter and feedback != 'retained_meter_status_only'):
+                if feedback in (None, 'positive_meter', 'physical_meter_idle', 'conflict', 'poll_conflict',
+                                'between_cycles_established') or (
+                        retained_meter and not between_cycles_pending and feedback != 'retained_meter_status_only'):
                     power.state = '0' if feedback in ('conflict', 'poll_conflict') else str(amperage * 230)
                     power.last_reported = datetime.now(timezone.utc)
             elif (domain, service) == ('switch', 'turn_off'):
@@ -270,6 +337,67 @@ def test_nonpositive_price_requires_usable_site_grant(request, monkeypatch, tmp_
             reconcile = import_module('power_sync.automations.external_session_reconciler').reconcile_selected_shared_loadpoint_cycle
             calls = lambda: [item.args[:2] for item in hass.services.async_call.await_args_list]
             assert calls().count(('switch', 'turn_on')) == 1
+            if between_cycles_pending:
+                session = manager.active_sessions[physical]
+                receipt = data['_shared_start_receipts'][physical]
+                assert session.pending and 'contradicted_at' not in receipt
+                if feedback == 'between_cycles_replacement':
+                    ownership = import_module('power_sync.automations.ev_ownership')
+                    replacement = ownership.claim_ev_ownership(hass, entry, physical, owner_mode='scheduled',
+                        session_id='replacement', extra={'active_profile_id': profile})
+                    assert replacement is not receipt['lease']
+                    bus.report(power_entity, '0')
+                    assert len(bus.listeners) == 2
+                    assert 'contradicted_at' not in receipt
+                    assert ownership.get_ev_ownership(hass, entry, physical)[1] is replacement
+                    actions._send_expo_push.assert_not_awaited()
+                    assert ('switch', 'turn_off') not in calls()
+                    return
+                if feedback == 'between_cycles_with_read':
+                    power.state = '3500'  # Exercise state_changed rather than an unchanged 0 W report.
+                low = bus.report(power_entity, '0')
+                assert status.last_reported < low.last_reported
+                if feedback == 'between_cycles_with_read':
+                    assert not (await _price_status(hass, entry))['vehicle_states'][profile]['is_charging']
+                    await _shared_charging_display(hass, entry, profile, charging=False, power_kw=0)
+                bus.report(power_entity, 'unavailable')
+                if retained_meter:
+                    bus.report('sensor.retained_profile_meter', '0')  # Not the configured physical feedback.
+                price = await _price_status(hass, entry)
+                assert not price['vehicle_states'][profile]['is_charging'], price
+                await _shared_charging_display(hass, entry, profile, charging=False)
+                cycle = await reconcile(hass, entry)
+                assert cycle['physical_active'] is None and session.pending
+                assert manager.active_sessions[physical] is session
+                assert receipt['contradicted_at'] == low.last_reported
+                actions._send_expo_push.assert_not_awaited()
+                assert calls().count(('switch', 'turn_on')) == 1 and ('switch', 'turn_off') not in calls()
+                if feedback == 'between_cycles_expired':
+                    receipt['at'] -= timedelta(seconds=91)
+                    await reconcile(hass, entry)
+                    assert actions.is_shared_stop_fenced(hass, entry, physical)
+                    await actions.async_reconcile_pending_shared_stops(hass, entry)
+                    assert actions.is_shared_stop_fenced(hass, entry, physical)
+                    assert calls().count(('switch', 'turn_off')) == 1
+                    bus.report(power_entity, '0')
+                    await actions.async_reconcile_pending_shared_stops(hass, entry)
+                    assert not actions.is_shared_stop_fenced(hass, entry, physical)
+                    assert physical not in manager.active_sessions
+                    actions._send_expo_push.assert_not_awaited()
+                    return
+                if feedback.endswith('no_read'):
+                    bus.report('sensor.charger_status', 'charging')  # New status during the outage.
+                else:
+                    bus.report(power_entity, '3450')
+                assert (await reconcile(hass, entry))['physical_active'] is True
+                await reconcile(hass, entry)
+                assert manager.active_sessions[physical] is session and not session.pending
+                assert calls().count(('switch', 'turn_on')) == 1 and ('switch', 'turn_off') not in calls()
+                actions._send_expo_push.assert_awaited_once()
+                cleanup, = unload
+                cleanup()
+                assert not bus.listeners
+                return
             late_conflicts = ('late_conflict', 'lost_meter', 'lost_feedback', 'new_status',
                               'expired_conflict', 'expired_replacement')
             if feedback in late_conflicts:
@@ -377,6 +505,30 @@ def test_nonpositive_price_requires_usable_site_grant(request, monkeypatch, tmp_
             assert not manager.active_sessions[physical].pending
             assert calls().count(('switch', 'turn_on')) == 1 and ('switch', 'turn_off') not in calls()
             actions._send_expo_push.assert_awaited_once()
+            if feedback.endswith('between_cycles_established'):
+                session = manager.active_sessions[physical]
+                mode_coordinator = ev_planner.EVChargingModeCoordinator(hass, entry)
+                monkeypatch.setattr(ev_planner, 'get_scheduled_charging_executor', lambda: None)
+                await mode_coordinator.evaluate(live, tariff)
+                assert mode_coordinator.get_state()['is_charging'] and (await _solar_status(hass, entry))['charging_started']
+                # No new status report: the previous 'charging' persists in HA.
+                bus.report(power_entity, '0')
+                assert not (await _solar_status(hass, entry))['charging_started']
+                bus.report(power_entity, 'unavailable')
+                assert not (await _solar_status(hass, entry))['charging_started']
+                assert not (await _price_status(hass, entry))['vehicle_states'][profile]['is_charging']
+                assert not mode_coordinator.get_state()['is_charging']
+                _, row, _ = await _shared_charging_display(hass, entry, profile, charging=False)
+                assert row['confidence'] == 'unknown'
+                assert (await reconcile(hass, entry))['physical_active'] is None
+                assert manager.active_sessions[physical] is session and not session.pending
+                assert executor._vehicle_states[profile].is_charging
+                bus.report(power_entity, '3450')
+                assert (await reconcile(hass, entry))['physical_active'] is True
+                assert mode_coordinator.get_state()['is_charging'] and (await _solar_status(hass, entry))['charging_started']
+                assert calls().count(('switch', 'turn_on')) == 1 and ('switch', 'turn_off') not in calls()
+                actions._send_expo_push.assert_awaited_once()
+                return
             if retained_meter or feedback in ('positive_meter', 'physical_meter_idle', 'status_only', 'unavailable_meter'):
                 ownership = import_module('power_sync.automations.ev_ownership')
                 session = manager.active_sessions[physical]

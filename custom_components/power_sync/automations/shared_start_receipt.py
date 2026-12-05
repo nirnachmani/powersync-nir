@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 
 _RECEIPTS = "_shared_start_receipts"
+_METER_LISTENER = "_shared_start_meter_listener"
 _START_WINDOW = timedelta(seconds=90)
 
 
@@ -23,7 +24,8 @@ def record_dispatch(hass, entry, physical, params, runtime, *, physical_config=N
     _, lease = get_ev_ownership(hass, entry, physical)
     if not lease or lease.get("owner") != "powersync" or lease.get("active_profile_id") != profile:
         return
-    states = hass.data["power_sync"][entry.entry_id].setdefault(_RECEIPTS, {})
+    data = hass.data["power_sync"][entry.entry_id]
+    states = data.setdefault(_RECEIPTS, {})
     session_id = runtime.get("session_id") if runtime else None
     state = hass.states.get(binding.connected_vehicle_entity)
     receipt = states[physical] = {
@@ -38,6 +40,7 @@ def record_dispatch(hass, entry, physical, params, runtime, *, physical_config=N
         receipt["generic_config"] = {key: params.get(key) or "" for key in (
             "charger_switch_entity", "charger_amps_entity", "charger_status_entity", "charger_power_entity",
         )}
+        _watch_generic_meter(hass, entry, data, receipt["generic_config"]["charger_power_entity"])
     if (physical == "sigenergy_charger" and not params.get("_evac_smart_boost_start_ready")
             and not params.get("_shared_solar_load_trial") and owner_family(lease.get("owner_mode")) != "manual"):
         receipt["waiting_for_power"] = True
@@ -104,6 +107,70 @@ def generic_pending_receipt(entry_data, runtime):
     return receipt
 
 
+def _watch_generic_meter(hass, entry, data, entity_id):
+    """Retain transient contrary power before a later HA report can hide it."""
+    previous = data.get(_METER_LISTENER)
+    if previous and previous[0] == entity_id:
+        return
+    if previous:
+        for remove in previous[1]:
+            remove()
+        data.pop(_METER_LISTENER)
+    if not entity_id or not hasattr(hass, "bus") or not hasattr(entry, "async_on_unload"):
+        return
+
+    from homeassistant.const import EVENT_STATE_CHANGED, EVENT_STATE_REPORTED
+    from homeassistant.core import callback
+
+    from .actions import is_shared_stop_fenced
+    from .external_session_reconciler import _generic_post_dispatch_power_from_state
+    from .shared_loadpoint import shared_physical_charger_fields
+
+    @callback
+    def matches(event_data):
+        return event_data.get("entity_id") == entity_id
+
+    @callback
+    def observe_power_report(event):
+        if hass.data.get("power_sync", {}).get(entry.entry_id) is not data:
+            return
+        receipt = data.get(_RECEIPTS, {}).get("generic_ev")
+        config = receipt.get("generic_config") if receipt else None
+        if not config or config["charger_power_entity"] != entity_id:
+            return
+        sample = _generic_post_dispatch_power_from_state(
+            event.data.get("new_state"), "generic_ev", receipt["at"], datetime.now(timezone.utc), start_feedback=True,
+        )
+        if (sample.charging is False and not is_shared_stop_fenced(hass, entry, "generic_ev")
+                and config == shared_physical_charger_fields(entry)
+                and current_receipt(hass, entry, data, "generic_ev", receipt["profile"]) is receipt):
+            _remember_low_power(receipt, sample.observed_at)
+
+    # Use filtered @callback jobs to observe both events inline. The indexed
+    # state-change helper defers delivery; the selector or lease may already
+    # have changed by then. Do not pass the obsolete run_immediately argument.
+    listeners = tuple(
+        hass.bus.async_listen(topic, observe_power_report, event_filter=matches)
+        for topic in (EVENT_STATE_CHANGED, EVENT_STATE_REPORTED)
+    )
+    subscription = data[_METER_LISTENER] = (entity_id, listeners)
+
+    @callback
+    def detach():
+        if data.get(_METER_LISTENER) is subscription:
+            data.pop(_METER_LISTENER)
+            for remove in listeners:
+                remove()
+
+    entry.async_on_unload(detach)
+
+
+def _remember_low_power(receipt, observed_at):
+    previous = receipt.get("contradicted_at")
+    if previous is None or observed_at > previous:
+        receipt["contradicted_at"] = observed_at
+
+
 def generic_receipt_observation(hass, receipt, *, now=None):
     """Remember contrary power on this dispatch, even if the meter disappears."""
     from .external_session_reconciler import generic_start_observation_from_hass
@@ -113,9 +180,7 @@ def generic_receipt_observation(hass, receipt, *, now=None):
         contradicted_at=receipt.get("contradicted_at"),
     )
     if sample.charging is False:
-        previous = receipt.get("contradicted_at")
-        if previous is None or sample.observed_at > previous:
-            receipt["contradicted_at"] = sample.observed_at
+        _remember_low_power(receipt, sample.observed_at)
     return sample
 
 
@@ -311,7 +376,8 @@ def managed_display_evidence(hass, entry, physical, profile, *, native_read=None
             return "charging" if sample.charging else "idle"
         # Preserve the mode's established short outage behavior only while
         # its last exact observation was recent active draw, never after idle.
-        return "charging" if for_mode and recent and observed is True else "unknown"
+        low_at = receipt.get("contradicted_at")
+        return "charging" if (for_mode and recent and observed is True and (low_at is None or at > low_at)) else "unknown"
 
     if native_read is not None:
         (before, read_at), raw = native_read

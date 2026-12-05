@@ -272,10 +272,20 @@ def _generic_post_dispatch_power(
     start_feedback: bool = False,
 ) -> SharedLoadpointObservation:
     """Read numeric charger power reported after a command boundary."""
-    unknown = _stop_observation(binding_id, None, None, None, "unknown_stop_observation")
     current = now if now is not None else datetime.now(timezone.utc)
     entity_id = params.get("charger_power_entity")
     state = hass.states.get(entity_id) if isinstance(entity_id, str) and entity_id else None
+    return _generic_post_dispatch_power_from_state(
+        state, binding_id, dispatched_at, current, charging=charging, start_feedback=start_feedback,
+    )
+
+
+def _generic_post_dispatch_power_from_state(
+    state: Any, binding_id: str, dispatched_at: datetime, current: datetime,
+    *, charging: bool | None = None, start_feedback: bool = False,
+) -> SharedLoadpointObservation:
+    """Validate the exact HA State, including a transient report at ingress."""
+    unknown = _stop_observation(binding_id, None, None, None, "unknown_stop_observation")
     if state is None:
         return unknown
     # Attribute-only updates do not establish a fresh power report.
@@ -684,11 +694,12 @@ async def reconcile_selected_shared_loadpoint_cycle(
             expected = current_receipt(hass, config_entry, entry_data, loadpoint_id, active_profile_id)
             generic_pending_start = generic_pending_receipt(entry_data, runtime)
             generic_start_sample = managed_generic_observation(expected, current)
-        if generic_start_sample is not None and getattr(session, "pending", True) is False:
-            # The receipt's charger-scope meter stays authoritative after
-            # promotion, even at zero draw or when its reading is unknown.
+        if generic_start_sample is not None:
+            # Use the exact physical meter before and after promotion, even
+            # at zero draw or when unknown. A retained per-profile meter
+            # cannot establish either idle or active for this attempt.
             # Status-only feedback remains separate from the numeric read.
-            generic_continuation = True
+            generic_continuation = getattr(session, "pending", True) is False
             cycle_observation = generic_power_observation(
                 binding_id=loadpoint_id, power_kw=generic_start_sample.power_kw,
                 observed_at=generic_start_sample.observed_at if generic_start_sample.power_kw is not None else None,
@@ -835,8 +846,6 @@ async def reconcile_selected_shared_loadpoint_cycle(
                 trusted_active = False
                 start_observed_at = None
                 if generic_start_sample and generic_start_sample.charging is True and state.origin != "settling":
-                    # The retained per-profile sensor still feeds ordinary
-                    # reconciliation; it cannot veto this physical receipt.
                     observed_at = generic_start_sample.observed_at
                     if start_evidence_in_window(expected, observed_at):
                         receipt = expected

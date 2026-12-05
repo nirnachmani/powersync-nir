@@ -17302,6 +17302,7 @@ class SolarSurplusStatusView(HomeAssistantView):
             from .automations.actions import _dynamic_ev_state, _calculate_solar_surplus
             from .automations.live_status import site_surplus_inputs
             from .automations.shared_loadpoint import binding_for_entry, resolve_active_shared_profile
+            from .automations.shared_start_receipt import managed_display_evidence
             from .ev_load import is_current_ev_power_observation
             from .solar_surplus_config import get_stored_solar_surplus_config
 
@@ -17349,6 +17350,11 @@ class SolarSurplusStatusView(HomeAssistantView):
                             and selector_episode == getattr(selector, "last_changed", None)
                             and is_current_ev_power_observation(observed_at, at=dt_util.utcnow())
                         )
+                        if matching_profile:
+                            evidence = managed_display_evidence(self._hass, entry, vehicle_id, selected)
+                            if evidence is not None:
+                                charging_started = (evidence == "charging" and not state.get("paused")
+                                                    and not state.get("pending_stop"))
                         vehicle_name = binding.profile_name(selected) if binding and selected and matching_profile else None
                     vehicles_state.append({
                         "vehicle_id": vehicle_id,
