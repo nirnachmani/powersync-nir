@@ -7970,11 +7970,17 @@ class AutoScheduleExecutor:
         if should_charge and source == "home_battery":
             # This is a standalone forecast, never a substitute for an adopted
             # dispatch or permission to use grid when the battery runs out.
-            if (getattr(coordinator, "_enabled", False) or effective_preserve_home_battery
-                    or battery_soc is None or battery_soc <= effective_consume_level
-                    or self.planner._standalone_battery_budget(effective_consume_level)[0] <= 0):
+            standalone = not getattr(coordinator, "_enabled", False)
+            budget, _, at_floor = self.planner._standalone_battery_budget(effective_consume_level) if standalone else (0., 0., False)
+            if (not standalone or effective_preserve_home_battery
+                    or battery_soc is None or battery_soc <= effective_consume_level or budget <= 0):
                 should_charge = False
                 reason = "Waiting for permitted home battery supply"
+                if (at_floor and battery_soc is not None and not effective_stop_at_floor
+                        and not effective_preserve_home_battery):
+                    # Regenerate a separately priced grid window on the next
+                    # evaluation; the expired battery window cannot grant it.
+                    state.last_plan_update = None
             effective_limit_grid = True
         # A standalone forecast window does not need to throttle to live
         # solar when grid is free. Do not broaden the adopted site's source

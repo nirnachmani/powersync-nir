@@ -7217,7 +7217,7 @@ def test_auto_schedule_battery_floor_reconciles_external_charging(monkeypatch, m
 @pytest.mark.parametrize("backend,vehicle", [("generic", "generic_ev"), ("sigenergy", "sigenergy_charger")])
 @pytest.mark.parametrize("home_soc,price,blocked,expected", [
     (36, 20, False, True), (35, 20, False, False), (30, 20, False, False),
-    (35, 50, False, None), (35, 20, True, None),
+    (35, 50, False, None), (35, 20, True, None), (35, 20, False, "replan"),
 ])
 def test_smart_grid_after_floor_uses_normal_grid_permission(
     monkeypatch, fake_actions, backend, vehicle, home_soc, price, blocked, expected,
@@ -7234,6 +7234,8 @@ def test_smart_grid_after_floor_uses_normal_grid_permission(
     )
     planner = ev_planner.ChargingPlanner(hass, entry)
     monkeypatch.setattr(planner, "_is_grid_charging_blocked_at", lambda _: blocked)
+    if expected == "replan":
+        monkeypatch.setattr(planner, "_standalone_battery_budget", lambda _floor: (0., 5., True))
     executor = ev_planner.AutoScheduleExecutor(hass, entry, planner)
     monkeypatch.setattr(executor, "_get_vehicle_soc", AsyncMock(return_value=60))
     monkeypatch.setattr(executor, "_get_current_price", AsyncMock(return_value=price))
@@ -7252,7 +7254,8 @@ def test_smart_grid_after_floor_uses_normal_grid_permission(
         target_time=(now + timedelta(hours=2)).isoformat(),
         windows=[ev_planner.PlannedChargingWindow(
             start_time=(now - timedelta(minutes=5)).isoformat(),
-            end_time=(now + timedelta(minutes=10)).isoformat(), source="grid_cheap",
+            end_time=(now + timedelta(minutes=10)).isoformat(),
+            source="home_battery" if expected == "replan" else "grid_cheap",
             estimated_power_kw=4.8, estimated_energy_kwh=1.2,
             price_cents_kwh=20, reason="planned grid window",
         )],
@@ -7261,7 +7264,11 @@ def test_smart_grid_after_floor_uses_normal_grid_permission(
     asyncio.run(executor._evaluate_vehicle(vehicle, settings, {
         "battery_soc": home_soc, "solar_power": 0, "load_power": 500, "grid_power": 500,
     }, current_price_cents=price))
-    if expected is None:
+    if expected == "replan":
+        fake_actions._action_start_ev_charging_dynamic.assert_not_awaited()
+        assert state.last_plan_update is None
+        assert state.last_decision == "waiting"
+    elif expected is None:
         fake_actions._action_start_ev_charging_dynamic.assert_not_awaited()
     else:
         fake_actions._action_start_ev_charging_dynamic.assert_awaited_once()
