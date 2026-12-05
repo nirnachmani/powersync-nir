@@ -236,11 +236,13 @@ def test_confirmed_managed_start_notifies_exact_profile_once(monkeypatch, tmp_pa
 
 @pytest.mark.parametrize('feedback,outcome', [
     ('status_only', 'confirmed'), ('unavailable_meter', 'confirmed'), ('power_meter', 'confirmed'),
-    ('stale_meter', 'confirmed'), ('zero_meter', 'meter_conflict'), ('status_only', 'stale'),
+    ('stale_meter', 'confirmed'), ('zero_meter', 'meter_conflict'), ('zero_meter', 'smart_meter_conflict'),
+    ('status_only', 'stale'),
     ('status_only', 'before_dispatch'), ('status_only', 'attribute_only'), ('status_only', 'preparing'),
     ('status_only', 'selector_bounce'), ('status_only', 'lease_replaced'),
     ('status_only', 'status_reconfigured'), ('status_only', 'switch_reconfigured'),
     ('status_only', 'fenced_stop'), ('status_only', 'switch_changed_during_promotion'),
+    ('power_meter', 'power_changed_during_promotion'), ('zero_meter', 'below_active_threshold'),
     ('status_only', 'unmanaged'),
 ])
 def test_generic_managed_start_respects_physical_status_feedback(monkeypatch, tmp_path, feedback, outcome):
@@ -274,8 +276,8 @@ def test_generic_managed_start_respects_physical_status_feedback(monkeypatch, tm
             if (domain, service) == ('switch', 'turn_on'):
                 switch.state = 'on'
                 status.state, status.last_reported = ' CHARGING ', datetime.now(timezone.utc)
-                if feedback in ('power_meter', 'zero_meter'):
-                    power.state = '1380' if feedback == 'power_meter' else '0'
+                if feedback == 'power_meter':
+                    power.state = '1380'
                     power.last_reported = datetime.now(timezone.utc)
                 if feedback == 'stale_meter':
                     power.last_reported = now - timedelta(minutes=2)
@@ -295,7 +297,8 @@ def test_generic_managed_start_respects_physical_status_feedback(monkeypatch, tm
             'battery_soc': 80, 'solar_power': 0, 'grid_power': 500, 'battery_power': 0}))
         monkeypatch.setattr(actions, '_observe_shared_loadpoint_for_direct_lease',
                             AsyncMock(return_value=SimpleNamespace(fresh=True, charging=False)))
-        params = {'vehicle_id': profile, 'charger_type': 'generic', 'owner_mode': 'scheduled',
+        params = {'vehicle_id': profile, 'charger_type': 'generic',
+                  'owner_mode': 'smart_schedule' if outcome == 'smart_meter_conflict' else 'scheduled',
                   'dynamic_mode': 'battery_target', 'vehicle_name': 'wrong name',
                   'notify_on_start': True, 'max_charge_amps': 6, 'min_charge_amps': 6, 'voltage': 230, 'phases': 1}
         reconciler = import_module('power_sync.automations.external_session_reconciler')
@@ -332,7 +335,13 @@ def test_generic_managed_start_respects_physical_status_feedback(monkeypatch, tm
         push.assert_not_awaited()
         ownership.record_ev_command(hass, entry, physical, command='set_amps', success=False)
 
-        if outcome == 'stale':
+        if outcome in ('meter_conflict', 'smart_meter_conflict', 'below_active_threshold'):
+            # Status confirmed Start, but the configured meter reported low draw
+            # before this cycle could promote the pending session.
+            power.state = '25' if outcome == 'below_active_threshold' else '0'
+            power.last_reported = datetime.now(timezone.utc)
+            assert power.last_reported > datetime.fromisoformat(session.start_time)
+        elif outcome == 'stale':
             # The old report really was after dispatch, but is no longer current.
             status.last_reported = now - timedelta(seconds=91)
             receipt['at'] = now - timedelta(seconds=110)
@@ -368,7 +377,7 @@ def test_generic_managed_start_respects_physical_status_feedback(monkeypatch, tm
             writer.start()
             data['decision_diagnostics'] = writer
 
-        if outcome == 'switch_changed_during_promotion':
+        if outcome in ('switch_changed_during_promotion', 'power_changed_during_promotion'):
             lock = manager._session_lock
             async with lock:
                 queued = asyncio.create_task(reconcile())
@@ -376,8 +385,11 @@ def test_generic_managed_start_respects_physical_status_feedback(monkeypatch, tm
                     if lock._waiters:
                         break
                     await asyncio.sleep(0)
-                assert lock._waiters, 'valid status should reach exact-session promotion'
-                entry.options['generic_charger_switch_entity'] = 'switch.replacement'
+                assert lock._waiters, 'valid feedback should reach exact-session promotion'
+                if outcome == 'switch_changed_during_promotion':
+                    entry.options['generic_charger_switch_entity'] = 'switch.replacement'
+                else:
+                    power.state, power.last_reported = '0', datetime.now(timezone.utc)
             context = await asyncio.wait_for(queued, 2)
         else:
             context = await reconcile()
@@ -394,6 +406,25 @@ def test_generic_managed_start_respects_physical_status_feedback(monkeypatch, tm
             assert context['origin'] != 'powersync'
             assert session.pending and '_shared_charging_observation' not in runtime
             push.assert_not_awaited()
+            if outcome in ('meter_conflict', 'smart_meter_conflict'):
+                from test_ev_price_level_ownership import ev_planner
+                if outcome == 'meter_conflict':
+                    mode = ev_planner.ScheduledChargingExecutor(hass, entry)
+                    mode.update_charging_state(True)
+                    projected = mode.get_state()
+                else:
+                    smart = ev_planner.AutoScheduleExecutor(hass, entry, None)
+                    smart._settings[profile] = ev_planner.AutoScheduleSettings(vehicle_id=profile, enabled=True)
+                    state = smart.get_state(profile)
+                    state.is_charging, state.last_decision = True, 'started'
+                    projected = smart.get_all_states()[profile]
+                assert not projected['is_charging'] and projected['last_decision'] == 'waiting'
+            if outcome == 'power_changed_during_promotion':
+                power.state, power.last_reported = '1380', datetime.now(timezone.utc)
+                assert (await reconcile())['origin'] == 'powersync'
+                assert not session.pending
+                push.assert_awaited_once_with(hass, 'EV Charging', 'Road Trip EV started', notification_type='ev_charge_started')
+                assert hass.services.async_call.await_args_list == original_calls
             if outcome == 'fenced_stop':
                 status.state, status.last_reported = 'connected', datetime.now(timezone.utc)
                 await actions.async_reconcile_pending_shared_stops(hass, entry)

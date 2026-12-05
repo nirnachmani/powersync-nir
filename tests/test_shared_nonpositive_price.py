@@ -14,13 +14,15 @@ from test_shared_pause_evac_behavior import FakeEvac
 from test_shared_stop_storage import Store
 
 
-@pytest.mark.parametrize('backend,tariff,timing,limit_kw,no_grid,expire_start', [
-    *((backend, tariff, timing, limit_kw, no_grid, False)
+@pytest.mark.parametrize('backend,tariff,timing,limit_kw,no_grid,expire_start,feedback', [
+    *((backend, tariff, timing, limit_kw, no_grid, False, None)
       for backend in ('generic', 'sigenergy') for tariff, timing in ((0, 'charge_now'), (-5, 'optimize_timing'))
       for limit_kw, no_grid in ((1.0, False), (4.0, True), (4.0, False))),
-    pytest.param('sigenergy', -5, 'optimize_timing', 4.0, False, True, id='evac-expired-start'),
+    pytest.param('sigenergy', -5, 'optimize_timing', 4.0, False, True, None, id='evac-expired-start'),
+    *(pytest.param('generic', -5, 'charge_now', 4.0, False, False, feedback, id=f'generic-{feedback}')
+      for feedback in ('conflict', 'late_conflict', 'status_only', 'unavailable_meter', 'cached_zero', 'positive_meter')),
 ])
-def test_nonpositive_price_requires_usable_site_grant(monkeypatch, tmp_path, backend, tariff, timing, limit_kw, no_grid, expire_start):
+def test_nonpositive_price_requires_usable_site_grant(monkeypatch, tmp_path, backend, tariff, timing, limit_kw, no_grid, expire_start, feedback):
     async def scenario():
         hass, entry = _Hass(profile_a_soc='60'), _Entry()
         physical = 'generic_ev' if backend == 'generic' else 'sigenergy_charger'
@@ -40,7 +42,18 @@ def test_nonpositive_price_requires_usable_site_grant(monkeypatch, tmp_path, bac
         original_get = hass.states.get
         switch = original_get('switch.shared_ev')
         switch.state = 'off'
-        hass.states.get = lambda entity_id: power if entity_id == 'sensor.shared_ev_power' else original_get(entity_id)
+        telemetry: dict[str, SimpleNamespace | None] = {'sensor.shared_ev_power': power}
+        if feedback:
+            status = SimpleNamespace(state='connected', attributes={}, last_reported=power.last_reported)
+            entry.options['generic_charger_status_entity'] = 'sensor.charger_status'
+            telemetry['sensor.charger_status'] = status
+            if feedback == 'status_only':
+                entry.options.pop('generic_charger_power_entity')
+                telemetry['sensor.shared_ev_power'] = None
+            elif feedback == 'unavailable_meter':
+                power.state = 'unavailable'
+            monkeypatch.setattr(actions, '_GENERIC_START_CONFIRMATION_TIMEOUT_SECONDS', 0)
+        hass.states.get = lambda entity_id: telemetry[entity_id] if entity_id in telemetry else original_get(entity_id)
         live = {'battery_soc': 85, 'battery_power': 0, 'solar_power': 0, 'grid_power': 500,
                 'load_power': 500, 'ev_power': 0}
         monkeypatch.setattr(actions, '_get_tesla_live_status', AsyncMock(return_value=live))
@@ -60,8 +73,13 @@ def test_nonpositive_price_requires_usable_site_grant(monkeypatch, tmp_path, bac
                 amperage = data['value']
             elif (domain, service) == ('switch', 'turn_on'):
                 switch.state = 'on'
-                power.state = str(amperage * 230)
-                power.last_reported = datetime.now(timezone.utc)
+                if feedback:
+                    status.state, status.last_reported = 'charging', datetime.now(timezone.utc)
+                if feedback in (None, 'positive_meter', 'conflict'):
+                    power.state = '0' if feedback == 'conflict' else str(amperage * 230)
+                    power.last_reported = datetime.now(timezone.utc)
+            elif (domain, service) == ('switch', 'turn_off'):
+                switch.state = 'off'
         hass.services.async_call.side_effect = ha_call
 
         store = Store()
@@ -132,6 +150,46 @@ def test_nonpositive_price_requires_usable_site_grant(monkeypatch, tmp_path, bac
             hass.services.async_call.assert_not_awaited()
             controller.start_charging.assert_not_awaited()
             assert physical not in actions._dynamic_ev_state.get(entry.entry_id, {})
+            return
+        if feedback:
+            reconcile = import_module('power_sync.automations.external_session_reconciler').reconcile_selected_shared_loadpoint_cycle
+            calls = lambda: [item.args[:2] for item in hass.services.async_call.await_args_list]
+            assert calls().count(('switch', 'turn_on')) == 1
+            if feedback == 'late_conflict':
+                # Status was valid when observed; a meter reports low draw before
+                # the pending history session has been reconciled.
+                power.last_reported = datetime.now(timezone.utc)
+            context = await reconcile(hass, entry)
+            state = executor.get_state()['vehicle_states'][profile]
+            if feedback in ('conflict', 'late_conflict'):
+                assert state['is_charging'] is False and state['last_decision'] == 'waiting', state
+                assert context['physical_active'] is not True
+                actions._send_expo_push.assert_not_awaited()
+                runtime = actions._dynamic_ev_state.get(entry.entry_id, {}).get(physical, {})
+                assert '_shared_charging_observation' not in runtime
+                if feedback == 'conflict':
+                    assert calls().count(('switch', 'turn_off')) == 1
+                    assert actions.is_shared_stop_fenced(hass, entry, physical)
+                    await actions.async_reconcile_pending_shared_stops(hass, entry)
+                    assert actions.is_shared_stop_fenced(hass, entry, physical), 'pre-Stop 0 W cannot settle the fence'
+                    await executor.evaluate_all_vehicles(tariff)
+                    assert calls().count(('switch', 'turn_on')) == 1
+                    power.last_reported = datetime.now(timezone.utc)
+                    await actions.async_reconcile_pending_shared_stops(hass, entry)
+                    assert not actions.is_shared_stop_fenced(hass, entry, physical)
+                    actions._send_expo_push.assert_not_awaited()
+                    return
+                assert manager.active_sessions[physical].pending
+                assert ('switch', 'turn_off') not in calls()
+                # A later matching report can still confirm the original Start.
+                power.state, power.last_reported = '3450', datetime.now(timezone.utc)
+                context = await reconcile(hass, entry)
+                state = executor.get_state()['vehicle_states'][profile]
+            assert state['is_charging'] and state['last_decision'] == 'started', state
+            assert context['origin'] == 'powersync' and context['physical_active'] is True
+            assert not manager.active_sessions[physical].pending
+            assert calls().count(('switch', 'turn_on')) == 1 and ('switch', 'turn_off') not in calls()
+            actions._send_expo_push.assert_awaited_once()
             return
         runtime = actions._dynamic_ev_state[entry.entry_id][physical]
         assert runtime['current_amps'] == 15

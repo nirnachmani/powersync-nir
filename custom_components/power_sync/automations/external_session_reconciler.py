@@ -261,6 +261,17 @@ def generic_stop_observation_from_hass(
     The caller supplies the stop timestamp and optionally independent charging
     evidence. No update_entity service or device command is issued.
     """
+    return _generic_post_dispatch_power(
+        hass, binding_id, params, stop_at, now=now, charging=charging,
+    )
+
+
+def _generic_post_dispatch_power(
+    hass: Any, binding_id: str, params: Mapping[str, Any], dispatched_at: datetime,
+    *, now: datetime | None = None, charging: bool | None = None,
+    start_feedback: bool = False,
+) -> SharedLoadpointObservation:
+    """Read numeric charger power reported after a command boundary."""
     unknown = _stop_observation(binding_id, None, None, None, "unknown_stop_observation")
     current = now if now is not None else datetime.now(timezone.utc)
     entity_id = params.get("charger_power_entity")
@@ -269,13 +280,12 @@ def generic_stop_observation_from_hass(
         return unknown
     # Attribute-only updates do not establish a fresh power report.
     observed = getattr(state, "last_reported", None)
-    if not _valid_post_command_time(observed, stop_at, current):
+    if not _valid_post_command_time(observed, dispatched_at, current):
         return unknown
     attributes = getattr(state, "attributes", None)
-    if not isinstance(attributes, Mapping):
-        return unknown
-    unit = attributes.get("unit_of_measurement")
-    if not isinstance(unit, str) or unit.strip().lower() not in ("w", "kw"):
+    unit = attributes.get("unit_of_measurement") if isinstance(attributes, Mapping) else None
+    unit = unit.strip().lower() if isinstance(unit, str) else ""
+    if not start_feedback and unit not in ("w", "kw"):
         return unknown
     raw = getattr(state, "state", None)
     if isinstance(raw, bool):
@@ -286,13 +296,37 @@ def generic_stop_observation_from_hass(
         return unknown
     if not math.isfinite(power) or power < 0:
         return unknown
-    if unit.strip().lower() == "w":
+    if unit in ("w", "watt", "watts"):
         power /= 1000
+    elif start_feedback and not unit and power > 100:
+        # Preserve Generic's unitless power convention for Start only.
+        power /= 1000
+    elif unit not in ("kw", "kilowatt", "kilowatts", ""):
+        return unknown
     active = power > GENERIC_ACTIVE_POWER_EPSILON_KW
     if charging is not None and (not isinstance(charging, bool) or charging != active):
         return unknown
     return _stop_observation(binding_id, active, power, observed,
                              "observed_active_power" if active else "observed_low_power")
+
+
+def generic_start_observation_from_hass(
+    hass: Any, params: Mapping[str, Any], dispatched_at: datetime, *, now: datetime | None = None,
+) -> SharedLoadpointObservation:
+    """Use measured post-Start power first; use charging status only without it."""
+    current = now if now is not None else datetime.now(timezone.utc)
+    power = _generic_post_dispatch_power(
+        hass, "generic_ev", params, dispatched_at, now=current, start_feedback=True,
+    )
+    if power.power_kw is not None:
+        return power
+    entity_id = str(params.get("charger_status_entity") or "").strip()
+    status = hass.states.get(entity_id) if entity_id.startswith("sensor.") else None
+    reported_at = getattr(status, "last_reported", None)
+    if (str(getattr(status, "state", "") or "").strip().lower() == "charging"
+            and _valid_post_command_time(reported_at, dispatched_at, current)):
+        return SharedLoadpointObservation("generic_ev", None, True, None, reported_at, "managed_charging_status")
+    return SharedLoadpointObservation("generic_ev", None, None, None, None, "unknown")
 
 
 async def evac_stop_observation_from_reader(
@@ -683,8 +717,8 @@ async def reconcile_selected_shared_loadpoint_cycle(
 
     from .shared_start_receipt import current_receipt, expired_start_for_stop, observe as observe_start_dispatch
 
-    def managed_generic_status_at(expected_receipt: dict | None, sample_now: datetime) -> datetime | None:
-        """Read status for an exact managed Start only, never for idle or external policy."""
+    def managed_generic_start(expected_receipt: dict | None, sample_now: datetime) -> SharedLoadpointObservation | None:
+        """Read evidence for an exact managed Start, not for Stop or external policy."""
         if (not expected_receipt or manager is None or not session_id or not runtime or not runtime.get("charging_started")
                 or expected_receipt.get("session_id") != session_id):
             return None
@@ -699,52 +733,63 @@ async def reconcile_selected_shared_loadpoint_cycle(
         physical_config = shared_physical_charger_fields(config_entry)
         if expected_receipt.get("generic_config") != physical_config:
             return None
-        entity_id = str(physical_config.get("charger_status_entity") or "").strip()
-        if not entity_id.startswith("sensor."):
-            return None
-        status = hass.states.get(entity_id)
-        reported_at = getattr(status, "last_reported", None)
-        if (str(getattr(status, "state", "") or "").strip().lower() != "charging"
-                or not _valid_post_command_time(reported_at, expected_receipt["at"], sample_now)):
-            return None
-        # Do not override a fresh physical meter (including a contradictory zero).
-        power = generic_stop_observation_from_hass(
-            hass, binding_id=loadpoint_id, params=physical_config,
-            stop_at=sample_now - timedelta(seconds=DEFAULT_FRESHNESS_SECONDS + 1), now=sample_now,
+        return generic_start_observation_from_hass(
+            hass, physical_config, expected_receipt["at"], now=sample_now,
         )
-        return reported_at if power.power_kw is None else None
 
     receipt = None
     status_observed_at = None
+    generic_pending_start = False
+    generic_start_sample = None
     waiting = runtime.get("_shared_start_waiting") if runtime is not None else None
     if isinstance(entry_data, dict):
         if waiting:
             trusted_active = False  # Only the exact post-dispatch receipt can promote a pending native Start.
         sample_now = now if now is not None else datetime.now(timezone.utc)
-        if loadpoint_id == "generic_ev" and state.physical_active is None:
+        if loadpoint_id == "generic_ev":
             expected = current_receipt(hass, config_entry, entry_data, loadpoint_id, active_profile_id)
-            status_observed_at = managed_generic_status_at(expected, sample_now)
+            recorded = entry_data.get("_shared_start_receipts", {}).get(loadpoint_id)
+            generic_pending_start = bool(
+                recorded and recorded.get("generic_config") and session_id
+                and recorded.get("session_id") == session_id and recorded.get("runtime") is runtime
+                and getattr(session, "pending", False)
+            )
+            generic_start_sample = managed_generic_start(expected, sample_now)
+            if generic_pending_start:
+                # A new managed session needs the same post-dispatch proof at
+                # promotion as at Start, not generic site-activity inference.
+                trusted_active = False
+                fresh_start_power = bool(generic_start_sample and generic_start_sample.charging is True
+                                         and generic_start_sample.power_kw is not None)
+                start_observed_at = generic_start_sample.observed_at if fresh_start_power and generic_start_sample else None
+            if (generic_start_sample and generic_start_sample.evidence == "managed_charging_status"
+                    and state.physical_active is not True):
+                status_observed_at = generic_start_sample.observed_at
         receipt = observe_start_dispatch(
             hass, config_entry, entry_data, loadpoint_id, active_profile_id,
             at=status_observed_at or start_observed_at, now=datetime.now(timezone.utc),
             active=status_observed_at is not None or (fresh_start_power and state.physical_active is True),
-            idle=(state.physical_active is False and state.evidence in ("fresh_power", "fresh_evac_state")
+            idle=(not generic_pending_start and status_observed_at is None and state.physical_active is False
+                  and state.evidence in ("fresh_power", "fresh_evac_state")
                   and (loadpoint_id == "generic_ev" or evac_idle_power_confirmed)),
         )
-        if receipt and status_observed_at is None and state.origin != "settling" and not (runtime and runtime.get("pending_stop")):
+        if (receipt and not generic_pending_start and status_observed_at is None
+                and state.origin != "settling" and not (runtime and runtime.get("pending_stop"))):
             state.origin = "powersync"
 
     promote: Any = getattr(manager, "promote_pending_session", None)
     sessions = getattr(manager, "active_sessions", None)
     current_session = sessions.get(loadpoint_id) if isinstance(sessions, Mapping) else None
     managed_active = bool(receipt and receipt.get("session_id") == session_id
-                          and (state.origin == "powersync" or status_observed_at is not None)
+                          and (status_observed_at is not None or (state.origin != "settling"
+                               and (generic_pending_start or state.origin == "powersync")))
                           and not (runtime and runtime.get("pending_stop")))
 
-    def status_still_current() -> bool:
-        return status_observed_at is None or managed_generic_status_at(
-            receipt, datetime.now(timezone.utc),
-        ) == status_observed_at
+    def generic_start_still_current() -> bool:
+        if not (generic_pending_start or status_observed_at is not None):
+            return True
+        latest = managed_generic_start(receipt, datetime.now(timezone.utc))
+        return latest is not None and latest == generic_start_sample
 
     if ((trusted_active or managed_active) and session_id and callable(promote)
             and isinstance(entry_data, dict) and entry_data.get("session_manager") is manager
@@ -763,18 +808,23 @@ async def reconcile_selected_shared_loadpoint_cycle(
                 and (not managed_active or current_receipt(
                     hass, config_entry, entry_data, loadpoint_id, active_profile_id,
                 ) is receipt)
-                and status_still_current()
+                and generic_start_still_current()
             ),
         )
 
-    if status_observed_at is not None:
-        if managed_active and status_still_current() and getattr(session, "pending", True) is False:
-            start_observed_at = state.observed_at = status_observed_at
-            state.evidence = "managed_charging_status"
+    if status_observed_at is not None or (generic_pending_start and receipt is not None):
+        if managed_active and generic_start_still_current() and getattr(session, "pending", True) is False:
+            if status_observed_at is not None:
+                start_observed_at = state.observed_at = status_observed_at
+                state.evidence = "managed_charging_status"
             state.origin = "powersync"
             state.physical_active = True
             state.active_profile_id = active_profile_id
         else:
+            if generic_pending_start and receipt is not None and state.origin != "settling":
+                # A report that lost exact identity or was superseded while
+                # waiting for history cannot serve as fresh cycle authority.
+                state.origin, state.physical_active, state.observed_at, state.evidence = "unknown", None, None, None
             receipt = None
             managed_active = False
 

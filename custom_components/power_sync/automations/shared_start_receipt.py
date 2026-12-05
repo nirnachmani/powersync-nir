@@ -128,9 +128,34 @@ def waiting_profile_for_mode(hass, entry, mode):
     from .ev_ownership import owner_family
 
     data = hass.data.get("power_sync", {}).get(entry.entry_id, {})
-    runtime = data.get("dynamic_ev_state", {}).get("sigenergy_charger")
+    runtimes = data.get("dynamic_ev_state", {})
+    runtime = runtimes.get("sigenergy_charger")
     if runtime and runtime.get("_shared_start_waiting") and owner_family(runtime["params"].get("owner_mode")) == mode:
         return runtime.get("active_profile_id")
+
+    # A fresh low reading can arrive after Generic's synchronous status-based
+    # success but before history promotion. Report the unverified Start without
+    # tearing down the exact attempt or making it eligible for a second Start.
+    runtime = runtimes.get("generic_ev")
+    if not runtime or owner_family(runtime["params"].get("owner_mode")) != mode:
+        return None
+    profile = runtime.get("active_profile_id")
+    receipt = current_receipt(hass, entry, data, "generic_ev", profile)
+    if not receipt or not receipt.get("session_id"):
+        return None
+    manager = data.get("session_manager")
+    session = getattr(manager, "active_sessions", {}).get("generic_ev")
+    if (session is None or not getattr(session, "pending", False) or session.id != receipt["session_id"]
+            or session.logical_vehicle_id != profile or session.loadpoint_id != "generic_ev"):
+        return None
+    from .external_session_reconciler import generic_start_observation_from_hass
+    from .shared_loadpoint import shared_physical_charger_fields
+
+    config = receipt.get("generic_config")
+    if config and config == shared_physical_charger_fields(entry):
+        observation = generic_start_observation_from_hass(hass, config, receipt["at"])
+        if observation.charging is False:
+            return profile
     return None
 
 

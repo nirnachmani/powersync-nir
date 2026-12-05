@@ -6719,7 +6719,7 @@ class AutoScheduleExecutor:
                 })
             elif vehicle_id == waiting_profile:
                 state_data.update(is_charging=False, started_at=None, last_decision="waiting",
-                                  last_decision_reason="Awaiting physical EVAC Start confirmation")
+                                  last_decision_reason="Awaiting physical charger Start confirmation")
 
             states[vehicle_id] = state_data
 
@@ -14866,7 +14866,7 @@ class PriceLevelChargingExecutor:
                 "is_charging": state.is_charging and not waiting,
                 "charging_mode": "" if waiting else state.charging_mode,
                 "last_decision": "waiting" if waiting else state.last_decision,
-                "last_decision_reason": "Awaiting physical EVAC Start confirmation" if waiting else state.last_decision_reason,
+                "last_decision_reason": "Awaiting physical charger Start confirmation" if waiting else state.last_decision_reason,
             }
         only_pending = waiting_profile is not None and not any(row["is_charging"] for row in vehicle_states.values())
         return {
@@ -14874,7 +14874,7 @@ class PriceLevelChargingExecutor:
             "is_charging": self._state.is_charging and not only_pending,
             "charging_mode": "" if only_pending else self._state.charging_mode,
             "last_decision": "waiting" if only_pending else self._state.last_decision,
-            "last_decision_reason": "Awaiting physical EVAC Start confirmation" if only_pending else self._state.last_decision_reason,
+            "last_decision_reason": "Awaiting physical charger Start confirmation" if only_pending else self._state.last_decision_reason,
             "preserve_home_battery_active": self._preserve_home_battery_active,
             "settings": settings,
             "vehicle_states": vehicle_states,  # Per-vehicle state tracking
@@ -15521,7 +15521,7 @@ class ScheduledChargingExecutor:
             "enabled": settings.get("enabled", False),
             "is_charging": self._state.is_charging and not waiting,
             "last_decision": "waiting" if waiting else self._state.last_decision,
-            "last_decision_reason": "Awaiting physical EVAC Start confirmation" if waiting else self._state.last_decision_reason,
+            "last_decision_reason": "Awaiting physical charger Start confirmation" if waiting else self._state.last_decision_reason,
             "preserve_home_battery_active": self._preserve_home_battery_active,
             "settings": settings,
             "vehicle_results": dict(getattr(self, "_vehicle_results", {})),

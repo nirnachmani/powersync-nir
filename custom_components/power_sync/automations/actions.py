@@ -641,13 +641,20 @@ def _generic_start_confirmation_evidence(
     command_started_at: datetime,
 ) -> list[str]:
     """Return fresh Generic charger state/power evidence after a start."""
+    if _shared_generic_automatic_start(params):
+        from .external_session_reconciler import generic_start_observation_from_hass
+
+        observation = generic_start_observation_from_hass(hass, params, command_started_at)
+        if observation.charging is not True:
+            return []
+        if observation.power_kw is not None:
+            return [f"{params['charger_power_entity']}={observation.power_kw:.2f}kW"]
+        return [f"{params['charger_status_entity']}=charging"]
+
     evidence: list[str] = []
-    strict = _shared_generic_automatic_start(params)
 
     def report_at(state):
         reported = getattr(state, "last_reported", None)
-        if strict:
-            return reported
         return reported or getattr(state, "last_updated", None) or getattr(state, "last_changed", None)
 
     status_entity = str(params.get("charger_status_entity") or "").strip()
