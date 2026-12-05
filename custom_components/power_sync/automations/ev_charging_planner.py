@@ -3646,13 +3646,19 @@ class ChargingPlanner:
                 price_forecast, reserved_ev_power_schedule, now=last_end, departure=target_time,
                 extra_boundaries=tuple(edge for span in solar_spans for edge in span),
             )
-            for interval in sorted(intervals, key=lambda p: _forecast_instant(p.hour)):
+            latest_first = target_time is not None and stop_at_floor
+            next_start = None
+            for interval in sorted(intervals, key=lambda p: _forecast_instant(p.hour), reverse=latest_first):
                 if remaining <= 1e-9 or battery_left <= 1e-9 or discharge_kw <= 0:
                     break
-                start = max(last_end, _forecast_instant(interval.hour))
+                start = _forecast_instant(interval.hour)
+                if not latest_first:
+                    start = max(last_end, start)
                 if not interval.end_time:
                     continue
                 end = _forecast_instant(interval.end_time)
+                if latest_first and next_start is not None:
+                    end = min(next_start, end)
                 if end <= start or any(start < right and left < end for left, right in solar_spans):
                     continue
                 hour = _as_ha_local_naive(start).replace(minute=0, second=0, microsecond=0).isoformat()
@@ -3666,8 +3672,12 @@ class ChargingPlanner:
                 if available_kw <= 0 or battery_power_schedule.get(hour, 0) > 0:
                     continue
                 energy = min(remaining, battery_left, available_kw * (end - start).total_seconds() / 3600)
-                last_end = start + timedelta(hours=energy / available_kw)
-                display_start, display_end = _price_window_times(start, last_end, bool(interval.end_time))
+                duration = timedelta(hours=energy / available_kw)
+                if latest_first:
+                    next_start = start = end - duration
+                else:
+                    end = last_end = start + duration
+                display_start, display_end = _price_window_times(start, end, bool(interval.end_time))
                 plan.windows.append(PlannedChargingWindow(
                     display_start, display_end, "home_battery", available_kw, energy, 0., "home_battery",
                 ))

@@ -2546,15 +2546,16 @@ def test_time_critical_deadline_does_not_apply_charging_efficiency_twice(monkeyp
 
 
 @pytest.mark.parametrize("backend,vehicle", [("generic", "generic_ev"), ("sigenergy", "sigenergy_charger")])
-@pytest.mark.parametrize("enabled,preserve,stop_at_floor,soc,expected_battery,expected_grid", [
-    (False, False, True, 50, 6.0, 0.0),
-    (False, True, True, 50, 0.0, 0.0),
-    (False, False, False, 50, 6.0, 6.0),
-    (False, False, False, None, 0.0, 0.0),
-    (True, False, True, 50, 0.0, 12.0),
+@pytest.mark.parametrize("enabled,preserve,stop_at_floor,soc,departure,expected_battery,expected_grid", [
+    (False, False, True, 50, False, 6.0, 0.0),
+    (False, False, True, 50, True, 6.0, 0.0),
+    (False, True, True, 50, False, 0.0, 0.0),
+    (False, False, False, 50, True, 6.0, 6.0),
+    (False, False, False, None, False, 0.0, 0.0),
+    (True, False, True, 50, True, 0.0, 12.0),
 ])
 def test_standalone_smart_no_grid_plans_only_permitted_sources(
-    monkeypatch, backend, vehicle, enabled, preserve, stop_at_floor, soc, expected_battery, expected_grid,
+    monkeypatch, backend, vehicle, enabled, preserve, stop_at_floor, soc, departure, expected_battery, expected_grid,
 ):
     now = datetime(2026, 7, 24, 4, tzinfo=timezone.utc)
     monkeypatch.setattr(ev_planner.dt_util, "now", lambda: now)
@@ -2584,6 +2585,7 @@ def test_standalone_smart_no_grid_plans_only_permitted_sources(
         charger_fallback_battery_capacity_kwh=54,
         priority=ev_planner.ChargingPriority.COST_OPTIMIZED, limit_grid_import=True,
         consume_battery_level=30, stop_at_battery_floor=stop_at_floor, preserve_home_battery=preserve,
+        departure_times={now.weekday(): "08:00"} if departure else {},
     )
     executor._settings[vehicle] = settings
     state = executor.get_state(vehicle)
@@ -2598,6 +2600,12 @@ def test_standalone_smart_no_grid_plans_only_permitted_sources(
     assert plan.estimated_grid_kwh == pytest.approx(expected_grid)
     if battery and grid:
         assert ev_planner._forecast_instant(battery[-1].end_time) <= ev_planner._forecast_instant(grid[0].start_time)
+    if battery:
+        if departure and stop_at_floor:
+            assert ev_planner._forecast_instant(battery[-1].end_time) == now + timedelta(hours=4)
+            assert ev_planner._forecast_instant(battery[0].start_time) == now + timedelta(hours=2, minutes=45)
+        else:
+            assert ev_planner._forecast_instant(battery[0].start_time) == now
     if not enabled:
         data["optimization_coordinator"]._enabled = True
         assert executor.get_execution_plan(vehicle, state) is None
