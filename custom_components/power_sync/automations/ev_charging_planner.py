@@ -9986,7 +9986,6 @@ def _can_stop_loadpoint_for_mode(
                     'reason': 'owner_conflict' if active_mode else 'owner_missing'})
         except Exception:
             pass
-        from .shared_loadpoint import binding_for_entry
         record_ev_command(
             hass,
             config_entry,
@@ -9994,7 +9993,7 @@ def _can_stop_loadpoint_for_mode(
             command=command,
             success=False,
             reason=reason,
-            record_type="ownership_blocked" if binding_for_entry(config_entry) else "command",
+            record_type="ownership_blocked",
         )
         _LOGGER.info(
             "EV stop blocked for %s: expected %s, found %s",

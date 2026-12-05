@@ -4527,8 +4527,10 @@ def test_price_level_leaves_manual_session_alone(monkeypatch, fake_actions):
 def test_stop_guard_blocks_other_owner_family(tmp_path):
     ev_ownership = importlib.import_module("power_sync.automations.ev_ownership")
     hass = _FakeHass()
-    entry = _FakeConfigEntry()
-    ev_ownership.claim_ev_ownership(hass, entry, VIN, owner_mode="manual")
+    bus = Mock()
+    setattr(hass, "bus", bus)
+    entry = _PriceLevelGenericEntry()
+    ev_ownership.claim_ev_ownership(hass, entry, "generic_ev", owner_mode="manual")
 
     import json
     async def observe_guard():
@@ -4536,7 +4538,7 @@ def test_stop_guard_blocks_other_owner_family(tmp_path):
         writer.start()
         hass.data['power_sync']['entry-1']['decision_diagnostics'] = writer
         result = ev_planner._can_stop_owned_loadpoint(
-            hass, entry, VIN, expected_owner_mode='price_level_recovery')
+            hass, entry, 'generic_ev', expected_owner_mode='price_level_recovery')
         await writer.close()
         return result
     allowed = asyncio.run(observe_guard())
@@ -4546,10 +4548,14 @@ def test_stop_guard_blocks_other_owner_family(tmp_path):
     assert blocked['requested_mode'] == 'price_level_recovery'
 
     assert allowed is False
-    last_command = ev_ownership.get_ev_last_commands(hass, entry)[VIN]
-    assert last_command["command"] == "stop"
-    assert last_command["success"] is False
-    assert "manual" in last_command["reason"]
+    events = [call.args for call in bus.async_fire.call_args_list]
+    assert not any(name == 'power_sync_ev_stop_failed' for name, _ in events)
+    assert not hass.data['power_sync']['entry-1'].get('ev_stop_alerts')
+    assert 'generic_ev' not in ev_ownership.get_ev_last_commands(hass, entry)
+    refusal = [payload for name, payload in events if name == 'power_sync_ev_command'][-1]
+    assert refusal['record_type'] == 'ownership_blocked'
+    assert refusal['vehicle_id'] == 'generic_ev'
+    assert refusal['reason'] == 'manual owns this loadpoint'
 
 
 def test_stop_guard_allows_same_owner_family():
