@@ -44,6 +44,50 @@ def rig(monkeypatch):
     actions._dynamic_ev_state.clear()
 
 
+@pytest.mark.parametrize('amps,power_w', [(31, 6940), (6, 1210)])
+@pytest.mark.parametrize('cause', ['balanced', 'taper', 'import', 'battery_discharge', 'stale_import', 'lower_grant'])
+@pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
+def test_active_shared_zero_export_uses_net_error_not_nominal_ev_power(rig, monkeypatch, amps, power_w, cause, backend):
+    rig.runtime.update(current_amps=amps, target_amps=amps,
+                       low_surplus_start=datetime.now() - timedelta(minutes=10))
+    if cause == 'taper':
+        power_w //= 2
+    rig.power.state = str(power_w)
+    rig.runtime['params'].update(voltage=240, stop_delay_minutes=0)
+    physical = 'generic_ev'
+    if backend == 'sigenergy':
+        physical = 'sigenergy_charger'
+        rig.entry.options = {**rig.entry.options, 'generic_charger_enabled': False,
+            'sigenergy_charger_enabled': True, 'sigenergy_charger_type': 'evac',
+            'sigenergy_charger_host': 'charger.invalid'}
+        ownership.claim_ev_ownership(rig.hass, rig.entry, physical, owner_mode='solar_surplus',
+                                    extra={'active_profile_id': 'shared_ev_profile_a'})
+        actions._dynamic_ev_state[rig.entry.entry_id] = {physical: rig.runtime}
+        rig.runtime['params'].update(charger_type=backend, sigenergy_charger_type='evac', vehicle_id=physical)
+        monkeypatch.setattr(actions, '_read_sigenergy_charger_power_kw', AsyncMock(return_value=power_w / 1000))
+    rig.live.update(battery_soc=100, battery_power=0, grid_power=0, solar_power=power_w + 500,
+                    load_power=power_w + 500, native_zero_export=True, is_curtailed=True,
+                    site_observed_at=datetime.now(timezone.utc))
+    if cause == 'import':
+        rig.live['grid_power'] = 700
+    if cause == 'battery_discharge':
+        rig.live['battery_power'] = 700
+    if cause == 'stale_import':
+        rig.live['grid_power'] = 700
+        rig.runtime['_ev_rate_changed_at'] = rig.live['site_observed_at'] + timedelta(seconds=1)
+    if cause == 'lower_grant':
+        monkeypatch.setattr(actions, '_optimizer_planned_ev_charge_kw', lambda *_: 1.44 if amps == 31 else 0.)
+    rate = AsyncMock(return_value=False)
+    monkeypatch.setattr(actions, '_set_vehicle_amps', rate)
+    asyncio.run(actions._dynamic_ev_update_surplus(rig.hass, rig.entry, rig.entry.entry_id, physical))
+    if cause in ('balanced', 'taper', 'stale_import'):
+        rate.assert_not_awaited()
+        assert rig.runtime['current_amps'] == amps
+    else:
+        call = rate.await_args
+        assert call is not None and 0 <= call.args[3] < amps
+
+
 @pytest.mark.parametrize('next_target, reported', [(6, '6'), (6, '32'), (8, '6'), (32, '6'), (None, '6')])
 @pytest.mark.parametrize('service_timeout', [False, True])
 def test_sigenergy_ess_active_rate_only_advances_on_device_report(rig, monkeypatch, next_target, reported, service_timeout):

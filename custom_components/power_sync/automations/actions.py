@@ -14499,6 +14499,31 @@ async def _dynamic_ev_update_surplus_impl(
 
     # Convert to amps (P = V × I × phases for AC charging)
     available_amps = (my_surplus_kw * 1000) / (voltage * phases)
+    site_data = hass.data.get(DOMAIN, {}).get(entry_id, {})
+    discovery = site_data.get('solar_ev_headroom')
+    powers = tuple(live_status.get(key) for key in ('grid_power', 'battery_power', 'solar_power'))
+    if (params.get('shared_loadpoint_binding') and params.get('charger_type') in {'generic', 'sigenergy'}
+            and params.get('surplus_calculation', 'grid_based') == 'grid_based'
+            and live_status.get('native_zero_export') is True and gap_reason is None
+            and battery_soc is not None and battery_soc >= min_soc
+            and state.get('charging_started') and not state.get('paused') and not state.get('stop_outcome')
+            and current_vehicle_power_available and observed_current_power_kw > _ACTIVE_EV_POWER_EPSILON_KW
+            and current_amps > 0 and effective_current_amps == current_amps
+            and not getattr(discovery, 'lease', None) and not site_data.get('solar_ev_load_probe')
+            and all(isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+                    for value in powers)
+            and grid_power_kw >= -grid_import_tolerance_kw):
+        # PV output beneath a zero-export cap follows the EV's actual draw.
+        # Use the confirmed limit as the baseline, not draw divided by nominal
+        # voltage (which would ratchet the limit down on every tick).
+        reserve_kw = _parallel_battery_reserve_kw(
+            live_status, params, 'grid_based', battery_charge_kw, site_data=site_data,
+        )
+        deficit_kw = (grid_power_kw + battery_discharge_kw
+                      + max(0.0, reserve_kw - battery_charge_kw) - grid_import_tolerance_kw)
+        if _site_sample_predates_ev_rate_change(live_status, state):
+            deficit_kw = 0.0  # Do not spend the same transient error twice.
+        available_amps = max(0.0, current_amps - max(0.0, deficit_kw) * 1000 / (voltage * phases))
 
     # Apply constraints
     min_amps = _effective_min_charge_amps(params, hass)
