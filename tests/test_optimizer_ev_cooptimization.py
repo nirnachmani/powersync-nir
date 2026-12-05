@@ -2008,7 +2008,7 @@ def build_ev_charge_plan():
     )
     setattr(shared_loadpoint, "PROFILE_A_ID", "shared_ev_profile_a")
     setattr(shared_loadpoint, "PROFILE_B_ID", "shared_ev_profile_b")
-    setattr(shared_loadpoint, "binding_for_entry", lambda _entry: object())
+    setattr(shared_loadpoint, "binding_for_entry", lambda _entry: None if holder.get("unshared") else object())
     setattr(
         shared_loadpoint,
         "canonical_shared_loadpoint_id",
@@ -2092,6 +2092,51 @@ def _ev_executor(target_time):
 
 def _solve_timestamps(count=48):
     return [_NOW + timedelta(minutes=30 * index) for index in range(count)]
+
+
+@pytest.mark.parametrize("backend,physical", [("generic", "generic_ev"), ("sigenergy", "sigenergy_charger")])
+@pytest.mark.parametrize("preserve", [False, True])
+def test_unshared_grid_window_models_battery_supply_unless_preserved(
+    build_ev_charge_plan, optimizer_module, backend, physical, preserve,
+):
+    method, holder, warnings = build_ev_charge_plan
+    holder["unshared"] = True
+    times = _solve_timestamps(12)
+    executor = _ev_executor(times[8].isoformat())
+    holder["executor"] = executor
+    entry = executor.config_entry = types.SimpleNamespace(entry_id="entry-1", data={}, options={
+        f"{backend}_charger_enabled": True, "sigenergy_charger_type": "evac",
+    })
+    state = executor._state[physical] = executor._state.pop("veh-1")
+    settings = executor._settings[physical] = executor._settings.pop("veh-1")
+    settings.priority = "cost_optimized"
+    settings.preserve_home_battery = preserve
+    settings.max_charge_amps = 16
+    state.current_plan.energy_needed_kwh = 4.0
+    state.current_plan.windows = [types.SimpleNamespace(
+        start_time=times[4].isoformat(), end_time=times[8].isoformat(),
+        source="grid_cheap", estimated_power_kw=4.0, price_cents_kwh=31.0,
+    )]
+    coordinator = types.SimpleNamespace(config_entry=entry, _ev_integration_enabled=True,
+                                        _config=types.SimpleNamespace(interval_minutes=30))
+    plans = method(coordinator, times)
+    assert warnings == []
+    assert len(plans) == 1 and plans[0].allow_grid == (False,) * 4 + (True,) * 4 + (False,) * 4
+    optimum = optimizer_module.BatteryOptimizer(capacity_wh=15000, max_charge_w=5000,
+        max_discharge_w=5000, backup_reserve=0.05, interval_minutes=30, horizon_hours=6)
+    result = optimum.optimize(import_prices=[0.31]*8 + [0.0]*4, export_prices=[0.08]*4 + [0.0]*8,
+        solar_forecast=[0.0]*8 + [5.0]*4, load_forecast=[0.3]*12, current_soc=0.70,
+        allow_battery_export=[True]*4 + [False]*8, allow_grid_charge=False,
+        schedule_timestamps=times, ev_plan=plans)
+    assert result.feasible
+    assert sum(result.ev_charge_by_vehicle_w[physical]) * .5 / 1000 == pytest.approx(4, abs=.01)
+    import_kwh = sum(result.grid_import_w[4:8]) * .5 / 1000
+    # Preserve also imports the household load while the EV is on.
+    if preserve:
+        assert import_kwh >= 4.0
+    else:
+        assert import_kwh < 0.05, (import_kwh, result.battery_to_grid_w, result.grid_import_w)
+    assert plans[0].allow_battery == (False,) * 4 + (not preserve,) * 4 + (False,) * 4
 
 
 @pytest.mark.parametrize(

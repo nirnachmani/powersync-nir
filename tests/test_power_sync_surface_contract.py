@@ -355,6 +355,28 @@ _SIGENERGY_EXPORT_HANDOFF_BASE = 'd4d9d56314d4ab4ab37941c814cb522ac5418108'
 _SIGENERGY_EXPORT_HANDOFF_DELTA = '43483ebeee5f6b0264f3e62003d01d2a0a37301cbecc750a7a2c70641124de42'
 
 
+def _before_unshared_battery_grid_window(actual: str) -> str:
+    # Upstream 5b5e2384: extend the already-planned source only to standalone
+    # Generic/EVAC Smart grid windows, without changing recovery or dispatch.
+    previous = _git_show("a68f29f074f05b252b8be28f3ea64e10baab622f", COORDINATOR)
+    diff = "\n".join(difflib.unified_diff(
+        previous.splitlines(), actual.splitlines(), fromfile="before_unshared_battery_grid_window",
+        tofile="unshared_battery_grid_window", lineterm="",
+    ))
+    expected = "7fd34a21c0130619d3e67457c9128b3a34d30c0b2856a34004854f455528e77a"
+    return previous if hashlib.sha256(diff.encode()).hexdigest() == expected else actual
+
+
+def test_unshared_battery_grid_window_allowlist_rejects_ev_policy_bypasses():
+    actual = (ROOT / COORDINATOR).read_text(encoding="utf-8")
+    assert _before_unshared_battery_grid_window(actual) != actual
+    for old, new in (("and not retry_without_battery", "and True"),
+                     ("unshared_native_ev and source.startswith(\"grid\")", "unshared_native_ev")):
+        edited = actual.replace(old, new, 1)
+        assert edited != actual
+        assert _before_unshared_battery_grid_window(edited) == edited
+
+
 def _before_mains_charge_limit(actual: str) -> str:
     # Upstream 53ae7e89: the adopted schedule stays unchanged; only command
     # power and restore behavior under a configured live mains limit may differ.
@@ -368,7 +390,7 @@ def _before_mains_charge_limit(actual: str) -> str:
 
 
 def test_mains_charge_allowlist_rejects_grid_headroom_and_restore_bypasses():
-    actual = (ROOT / COORDINATOR).read_text(encoding="utf-8")
+    actual = _before_unshared_battery_grid_window((ROOT / COORDINATOR).read_text(encoding="utf-8"))
     assert _before_mains_charge_limit(actual) != actual
     for old, new in (("return min(command_w, limit_w)", "return command_w"),
                      ("if restored is False:\n                            _LOGGER.warning(\"Optimizer: Mains charge",
@@ -390,7 +412,7 @@ def _before_grid_charge_cap_units(actual: str) -> str:
 
 
 def test_grid_charge_cap_units_allowlist_rejects_scale_and_gate_mutations():
-    actual = _before_mains_charge_limit((ROOT / COORDINATOR).read_text(encoding="utf-8"))
+    actual = _before_mains_charge_limit(_before_unshared_battery_grid_window((ROOT / COORDINATOR).read_text(encoding="utf-8")))
     assert _before_grid_charge_cap_units(actual) != actual
     for old, new in (("return round(parsed / 100.0, 8)", "return parsed"),
                      ("def _grid_charge_allowed_slots(", "def _unreviewed_grid_charge_allowed_slots(")):
@@ -402,7 +424,7 @@ def test_grid_charge_cap_units_allowlist_rejects_scale_and_gate_mutations():
 def _before_sigenergy_export_handoffs(actual: str, path: Path) -> str:
     if path != COORDINATOR:
         return actual
-    actual = _before_grid_charge_cap_units(_before_mains_charge_limit(actual))
+    actual = _before_grid_charge_cap_units(_before_mains_charge_limit(_before_unshared_battery_grid_window(actual)))
     previous = _git_show(_SIGENERGY_EXPORT_HANDOFF_BASE, path)
     delta = '\n'.join(difflib.unified_diff(previous.splitlines(), actual.splitlines(),
                                           fromfile='nir17', tofile='sigenergy_export_handoffs', lineterm=''))

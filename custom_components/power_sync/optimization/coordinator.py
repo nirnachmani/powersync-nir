@@ -10368,6 +10368,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 settings = (getattr(executor, "_settings", {}) or {}).get(vehicle_id)
                 if settings is None or not getattr(settings, "enabled", True):
                     continue
+                unshared_native_ev = shared_binding is None and (
+                    (vehicle_id == "generic_ev" and ev_options.get("generic_charger_enabled"))
+                    or (vehicle_id == "sigenergy_charger" and ev_options.get("sigenergy_charger_enabled")
+                        and str(ev_options.get("sigenergy_charger_type") or "evac").lower() == "evac")
+                )
                 if not forecast_only:
                     pending_plan_refs[str(vehicle_id)] = charging_plan
 
@@ -10711,7 +10716,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         power_values.append(window_power_kw)
                         grid_values.append(can_use_window and not is_solar)
                         solar_values.append(can_use_window)
-                        # Native self-consumption can supply a shared Smart
+                        # Native self-consumption can supply a supported Smart
                         # grid-capable window even without a custom EV floor.
                         # Do not broaden the Solar Only free-grid exception.
                         retry_without_battery = (
@@ -10728,7 +10733,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             and not preserve
                             and not retry_without_battery
                             and (
-                                (vehicle_id == selected_shared_profile and strategy != "solar_only")
+                                (strategy != "solar_only" and (
+                                    vehicle_id == selected_shared_profile
+                                    or (unshared_native_ev and source.startswith("grid"))
+                                ))
                                 or consume_floor > 0.0
                                 or limit_grid
                             )
