@@ -31,6 +31,19 @@ COORDINATOR_PATH = (
 )
 
 
+def _export_buyback_observer(estimator):
+    module = ast.parse(COORDINATOR_PATH.read_text())
+    [recorder] = [node for node in ast.walk(module) if isinstance(node, ast.FunctionDef)
+                  and node.name == "_record_export_buyback"]
+    # Mirror the shipped clock imports; injecting a time module hid a live NameError.
+    clocks = [node for node in module.body if
+              (isinstance(node, ast.ImportFrom) and node.module == 'time') or
+              (isinstance(node, ast.Import) and any(alias.name == 'time' for alias in node.names))]
+    namespace = {"estimate_export_buyback": estimator, "_LOGGER": logging.getLogger(__name__)}
+    exec(compile(ast.Module(body=[*clocks, recorder], type_ignores=[]), str(COORDINATOR_PATH), "exec"), namespace)
+    return namespace["_record_export_buyback"]
+
+
 def test_export_buyback_estimate_counts_only_later_import_before_refill(caplog):
     estimator = runpy.run_path(str(COORDINATOR_PATH.with_name("export_buyback.py")))["estimate_export_buyback"]
     purchases = [1000, 1000, 3000, 1000, 4000, 0, 1200]
@@ -42,13 +55,7 @@ def test_export_buyback_estimate_counts_only_later_import_before_refill(caplog):
     assert estimator(sales, purchases, charge, buy_prices, sell_prices, .5, valid) == (2.0, .56)
     assert estimator(sales, purchases, charge, buy_prices, sell_prices[:-1], .5, valid) is None
 
-    module = ast.parse(COORDINATOR_PATH.read_text())
-    [recorder] = [node for node in ast.walk(module) if isinstance(node, ast.FunctionDef)
-                  and node.name == "_record_export_buyback"]
-    namespace = {"estimate_export_buyback": estimator, "_LOGGER": logging.getLogger(__name__),
-                 "time": SimpleNamespace(monotonic=lambda: 1.0)}
-    exec(compile(ast.Module(body=[recorder], type_ignores=[]), str(COORDINATOR_PATH), "exec"), namespace)
-    observe = namespace["_record_export_buyback"]
+    observe = _export_buyback_observer(estimator)
     timestamps = [datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(minutes=30*i)
                   for i in range(len(purchases))]
     actions = [SimpleNamespace(timestamp=ts, battery_charge_w=w) for ts, w in zip(timestamps, charge)]

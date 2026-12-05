@@ -1,3 +1,9 @@
+<!-- release: v2.12.1984-nir.3 -->
+
+## v2.12.1984-nir.3 — restore optimizer publication
+
+- Fix the export buyback diagnostic clock lookup that could abort publication after a feasible solve. The diagnostic and its warning throttle are unchanged. Retains the optimizer timing improvement from nir.2.
+
 <!-- release: v2.12.1984-nir.2 -->
 
 ## v2.12.1984-nir.2 — reduce repeated work in EV opportunity planning

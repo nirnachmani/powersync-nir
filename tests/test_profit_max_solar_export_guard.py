@@ -372,7 +372,8 @@ def test_high_feed_in_hold_survives_the_guard_and_still_pays(
 @pytest.mark.parametrize('parallel', (False, True))
 def test_discretionary_export_counterfactual_keeps_matching_ev_plan(optimizer_module, coordinator_methods, parallel):
     """An economically eligible later EV can consume the battery's future replenishment."""
-    from test_run_optimization_atomicity import _publication_pipeline
+    from test_run_optimization_atomicity import _publication_pipeline, _export_buyback_observer
+    from power_sync.optimization.export_buyback import estimate_export_buyback
 
     module = optimizer_module
     optimizer = module.BatteryOptimizer(capacity_wh=10000, max_charge_w=4500,
@@ -505,13 +506,15 @@ def test_discretionary_export_counterfactual_keeps_matching_ev_plan(optimizer_mo
     coordinator._commit_external_energy_plan = no_external_commit
     coordinator._commit_price_forecast_cache = lambda *args: None
     coordinator._record_solar_forecast_availability = lambda _: None
-    observed_results = []
-    coordinator._record_export_buyback = lambda result, *_: observed_results.append(result)
+    coordinator._last_optimizer_price_valid_slots = [True] * len(imports)
+    coordinator._record_export_buyback = types.MethodType(_export_buyback_observer(estimate_export_buyback), coordinator)
     coordinator._adopt_solved_ev_series = lambda result, **kwargs: coordinator_methods['_adopt_solved_ev_series'](
         coordinator, result, **kwargs,
     )
     publish = _publication_pipeline(rerun=False, solve_inputs={
         'import_prices': imports, 'export_prices': exports, 'soc': .45,
+        'cost_neutral_import_prices': imports, 'cost_neutral_export_prices': exports,
+        'schedule_timestamps': [a.timestamp for a in chosen.schedule.actions],
         'solar_forecast': solar, 'load_forecast': load,
         'raw_solar_forecast': solar, 'adjusted_solar_forecast': solar,
         'solver_solar_forecast': solar,
@@ -520,7 +523,7 @@ def test_discretionary_export_counterfactual_keeps_matching_ev_plan(optimizer_mo
     asyncio.run(publish(coordinator, chosen, unexpected_rerun, None))
 
     published = coordinator._last_optimizer_result
-    assert observed_results == [published]
+    assert 'export_bought_back_kwh' in published.lp_stats
     assert coordinator._current_schedule is published.schedule
     assert published.schedule is not held.schedule
     assert published.grid_import_w[2] == pytest.approx(0, abs=1)

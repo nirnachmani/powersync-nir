@@ -7209,7 +7209,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
         kwh, extra_cost = reported
         result.lp_stats.update(export_bought_back_kwh=kwh, export_bought_back_cost=extra_cost)
-        now = time.monotonic()
+        now = monotonic()
         last_warning = getattr(self, "_export_buyback_warned_at", float("-inf"))
         if kwh >= 0.5 and now - last_warning >= 6 * 3600:
             self._export_buyback_warned_at = now

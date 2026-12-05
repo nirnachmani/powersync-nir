@@ -526,6 +526,11 @@ _NARROW_ADMISSION_DELTAS = {
 
 
 def _before_narrow_admission(actual: str, path: Path) -> str:
+    if path == COORDINATOR:
+        # Peel only the reviewed one-line publication fix on the exact nir.2 source.
+        previous = _git_show('bf342c18b8a0e16c98ca4a9a29c740154b280040', path)
+        if actual == previous.replace('        now = time.monotonic()', '        now = monotonic()', 1):
+            actual = previous
     if path not in _NARROW_ADMISSION_DELTAS:
         return actual
     previous = _git_show(_NARROW_ADMISSION_BASE, path)
