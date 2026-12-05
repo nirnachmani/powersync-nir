@@ -2445,7 +2445,7 @@ def _solar_surplus_state(current_amps: int = 8) -> dict:
 @pytest.mark.parametrize("policy_kind, expected", [
     ("outside", 16), ("eligible", None), ("unavailable_now", None), ("missing", None),
     ("changed_at_write", None), ("battery_export", None), ("other_allocation", None),
-    ("smart_solar", 16), ("malformed_segment", None), ("active_segment", None),
+    ("smart_solar", 16), ("malformed_segment", None), ("active_segment", None), ("battery_taper", 16),
 ])
 def test_unshared_live_solar_uses_only_an_unmodelled_adopted_slot(monkeypatch, backend, physical, policy_kind, expected):
     now = datetime.now(timezone.utc)
@@ -2457,7 +2457,7 @@ def test_unshared_live_solar_uses_only_an_unmodelled_adopted_slot(monkeypatch, b
     schedule = SimpleNamespace(last_updated=now, actions=[current, future])
     reason = "outside_smart_schedule_window" if policy_kind in {
         "outside", "smart_solar", "changed_at_write", "battery_export", "other_allocation",
-        "malformed_segment", "active_segment",
+        "malformed_segment", "active_segment", "battery_taper",
     } else policy_kind
     data = hass.data["power_sync"][entry.entry_id]
     coordinator = SimpleNamespace(
@@ -2489,10 +2489,14 @@ def test_unshared_live_solar_uses_only_an_unmodelled_adopted_slot(monkeypatch, b
     if backend == "generic":
         state["params"]["charger_amps_entity"] = "number.ev_amps"
     monkeypatch.setattr(actions, "_dynamic_ev_state", {entry.entry_id: {physical: state}})
-    _install_solar_surplus_runtime_stubs(monkeypatch, {
-        "battery_soc": 100, "grid_power": -3840, "battery_power": 3840 if policy_kind == "battery_export" else 0,
+    live = {
+        "battery_soc": 100.0, "grid_power": -3840, "battery_power": 3840 if policy_kind == "battery_export" else 0,
         "solar_power": 4500, "load_power": 660,
-    })
+    }
+    if policy_kind == "battery_taper":
+        live.update(battery_soc=98.5, battery_power=-400, solar_power=4900)
+        state["params"].update(allow_parallel_charging=True, max_battery_charge_rate_kw=5)
+    _install_solar_surplus_runtime_stubs(monkeypatch, live)
     monkeypatch.setattr(actions, "_read_sigenergy_charger_power_kw", AsyncMock(return_value=0.0))
     start = AsyncMock(return_value=True)
     monkeypatch.setattr(actions, "_action_start_ev_charging", start)
@@ -2606,6 +2610,31 @@ def test_solar_surplus_parallel_reserve_allows_excess_above_battery_rate():
     )
 
     assert surplus_kw == 2.0
+
+
+@pytest.mark.parametrize("method", ["direct", "grid_based"])
+def test_solar_battery_acceptance_is_site_local_and_keeps_the_charge_floor(method):
+    site_data = {}
+    policy = {"surplus_calculation": method, "household_buffer_kw": 0,
+              "allow_parallel_charging": True, "max_battery_charge_rate_kw": 5.0,
+              "min_battery_soc": 30}
+    export = {"battery_soc": 98.5, "grid_power": -3840, "battery_power": -400,
+              "solar_power": 4900, "load_power": 660}
+    assert actions._calculate_solar_surplus(export, 0, policy, site_data=site_data) == pytest.approx(3.84)
+    assert not site_data  # Status and advice do not write runtime state.
+    assert actions._calculate_solar_surplus(
+        export, 0, policy, site_data=site_data, learn_battery_acceptance=True,
+    ) == pytest.approx(3.84)
+
+    ev_absorbs_export = {**export, "grid_power": 0, "load_power": 4500}
+    assert actions._calculate_solar_surplus(ev_absorbs_export, 3.84, policy, site_data=site_data) == pytest.approx(3.84)
+    assert actions._calculate_solar_surplus(ev_absorbs_export, 3.84, policy, site_data={}) == 0
+    assert actions._calculate_solar_surplus(
+        {**ev_absorbs_export, "battery_soc": 97}, 3.84, policy,
+        site_data=site_data, learn_battery_acceptance=True,
+    ) == 0
+    assert not site_data
+    assert actions._calculate_solar_surplus({**export, "battery_soc": 25}, 0, policy) == 0
 
 
 def test_active_solar_surplus_refreshes_threshold_with_hysteresis(monkeypatch):
@@ -14086,9 +14115,9 @@ def test_battery_floor_stop_retains_failed_command_and_retries_after_30s(
     demand_kw = []
     calculate_surplus = actions._calculate_solar_surplus
 
-    def capture_demand(live_status, total_ev_power_kw, params, hass):
+    def capture_demand(live_status, total_ev_power_kw, params, hass, **kwargs):
         demand_kw.append(total_ev_power_kw)
-        return calculate_surplus(live_status, total_ev_power_kw, params, hass)
+        return calculate_surplus(live_status, total_ev_power_kw, params, hass, **kwargs)
 
     monkeypatch.setattr(actions, "_calculate_solar_surplus", capture_demand)
 

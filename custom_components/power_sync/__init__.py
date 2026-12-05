@@ -17189,7 +17189,7 @@ class SolarSurplusStatusView(HomeAssistantView):
             grid_power_kw = (display_status.get("grid_power") or 0.0) / 1000
             solar_config = get_stored_solar_surplus_config(entry_data)
             surplus_kw = (
-                _calculate_solar_surplus(live_status, ev_draw_kw, solar_config)
+                _calculate_solar_surplus(live_status, ev_draw_kw, solar_config, site_data=entry_data)
                 if live_status is not None else 0.0
             )
 
@@ -19657,7 +19657,9 @@ def _ev_display_site_surplus_kw(entry_data, now):
     status, ev_draw_kw = site_surplus_inputs(entry_data, now)
     if status is None:
         return 0.0
-    return round(_calculate_solar_surplus(status, ev_draw_kw, get_stored_solar_surplus_config(entry_data)), 2)
+    return round(_calculate_solar_surplus(
+        status, ev_draw_kw, get_stored_solar_surplus_config(entry_data), site_data=entry_data,
+    ), 2)
 
 
 def _get_ev_display_coordinator(hass, entry):
@@ -20332,7 +20334,7 @@ class PriceRecommendationView(HomeAssistantView):
             home_battery_minimum = get_solar_surplus_min_battery_soc(solar_config)
 
             surplus_kw = (
-                _calculate_solar_surplus(live_status, ev_draw_kw, solar_config)
+                _calculate_solar_surplus(live_status, ev_draw_kw, solar_config, site_data=entry_data)
                 if live_status is not None else 0.0
             )
 

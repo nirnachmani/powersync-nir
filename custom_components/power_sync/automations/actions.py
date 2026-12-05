@@ -7143,7 +7143,11 @@ async def _evaluate_shared_solar_candidate(hass, config_entry, params):
         ev_kw = float(ev_kw)
         if not math.isfinite(ev_kw) or ev_kw < 0:
             return None
-        capacity = float(_calculate_solar_surplus(live, ev_kw, solar_params, hass))
+        capacity = float(_calculate_solar_surplus(
+            live, ev_kw, solar_params, hass,
+            site_data=hass.data.get(DOMAIN, {}).get(config_entry.entry_id),
+            learn_battery_acceptance=True,
+        ))
         floor = float(get_solar_surplus_min_battery_soc(solar_params))
         battery_charge = max(0.0, -battery / 1000)
         parallel = _solar_parallel_start_available(
@@ -8610,6 +8614,9 @@ def _parallel_battery_reserve_kw(
     config: dict,
     method: str,
     battery_charge_kw: float,
+    *,
+    site_data: dict | None = None,
+    learn_battery_acceptance: bool = False,
 ) -> float:
     """Return the extra battery charge reserve to withhold from EV surplus."""
     max_charge_kw = get_parallel_charge_rate_kw(config)
@@ -8622,6 +8629,14 @@ def _parallel_battery_reserve_kw(
     except (TypeError, ValueError):
         battery_soc = None
 
+    if battery_soc is not None and (not math.isfinite(battery_soc) or not 0 <= battery_soc <= 100):
+        battery_soc = None
+    key = "_solar_parallel_battery_acceptance"
+    learned = site_data.get(key) if site_data is not None else None
+    if learned is not None and (battery_soc is None or battery_soc < learned["soc"] - 1.0):
+        if learn_battery_acceptance and site_data is not None:
+            site_data.pop(key, None)
+        learned = None
     if battery_soc is not None and battery_soc >= _BATTERY_FULL_RESERVE_BYPASS_SOC:
         return 0.0
 
@@ -8630,6 +8645,23 @@ def _parallel_battery_reserve_kw(
     battery_currently_charging = battery_charge_kw > 0.05
     if not battery_below_min and not battery_currently_charging:
         return 0.0
+    if battery_soc is not None and not battery_below_min:
+        grid_w = live_status.get("grid_power")
+        if (isinstance(grid_w, (int, float)) and not isinstance(grid_w, bool)
+                and math.isfinite(grid_w) and grid_w <= -200):
+            # The battery is already charging while PV is being exported.
+            learned = {"kw": battery_charge_kw, "soc": battery_soc}
+        elif learned is not None:
+            # Carry the cap when the EV absorbs the export; let it rise
+            # immediately when the battery accepts more power.
+            learned = {
+                "kw": max(learned["kw"], battery_charge_kw),
+                "soc": max(learned["soc"], battery_soc),
+            }
+        if learned is not None:
+            if learn_battery_acceptance and site_data is not None:
+                site_data[key] = learned
+            max_charge_kw = min(max_charge_kw, learned["kw"])
 
     if method == "direct":
         return max(0.0, max_charge_kw - battery_charge_kw)
@@ -8737,6 +8769,9 @@ def _calculate_solar_surplus(
     current_ev_power_kw: float,
     config: dict,
     hass: Optional[HomeAssistant] = None,
+    *,
+    site_data: dict | None = None,
+    learn_battery_acceptance: bool = False,
 ) -> float:
     """
     Calculate available solar surplus for EV charging.
@@ -8744,8 +8779,9 @@ def _calculate_solar_surplus(
     Two methods are supported:
     - direct: surplus = solar - load - battery_charge - buffer
     - grid_based (AmpPilot style): surplus = -grid + current_ev + battery_charge
-    When parallel charging is enabled, the configured battery charge rate is
-    reserved before EV amps are calculated.
+    Reserve the configured battery rate, limited above the floor by proven
+    export during battery charging. Read-only callers can use, but not teach,
+    the site's learned acceptance.
 
     Args:
         live_status: Dict with solar_power, grid_power, battery_power, load_power (all in W)
@@ -8775,13 +8811,17 @@ def _calculate_solar_surplus(
         return 0.0
 
     load_kw = (live_status.get("load_power") or 0) / 1000
+    battery_charge_kw = max(0.0, -battery_kw)
+    battery_reserve_kw = _parallel_battery_reserve_kw(
+        live_status, config, method, battery_charge_kw,
+        site_data=site_data, learn_battery_acceptance=learn_battery_acceptance,
+    )
 
     if method == "grid_based":
         # AmpPilot style: what's being exported + EV power + battery charge
         # If grid_kw is negative (exporting), -grid_kw is positive (available surplus)
         # Add back current EV power (since we want to know what's available if EV wasn't charging)
         # Add battery charging power (we can redirect it to EV instead)
-        battery_charge_kw = max(0, -battery_kw)  # Only count when charging (negative = charging)
         battery_discharge_kw = max(0, battery_kw)  # Positive = discharging
         # The grid term and the EV term have to describe the same instant: the
         # formula adds the EV draw back precisely because the meter already
@@ -8797,9 +8837,6 @@ def _calculate_solar_surplus(
             ev_term_kw = max(0.0, current_ev_power_kw - ev_drift_kw)
         # Subtract battery discharge: grid export from battery isn't solar surplus
         surplus = -grid_kw + ev_term_kw + battery_charge_kw - battery_discharge_kw
-        battery_reserve_kw = _parallel_battery_reserve_kw(
-            live_status, config, method, battery_charge_kw
-        )
         available_kw = max(0, surplus - buffer_kw - battery_reserve_kw)
         _LOGGER.debug(
             f"Surplus calc (grid_based): grid={grid_kw:.2f}kW, ev={ev_term_kw:.2f}kW "
@@ -8812,16 +8849,12 @@ def _calculate_solar_surplus(
         # Direct calculation: what solar is producing minus what's being used
         # IMPORTANT: If load sensor includes EV power (e.g., mobile connector), we need to
         # subtract it to get the "real" household load, then calculate true surplus
-        battery_charge_kw = max(0, -battery_kw)
         real_household_load_kw = (
             load_kw
             if live_status.get("home_load_basis") == "excludes_ev"
             else load_kw - current_ev_power_kw
         )
         surplus = solar_kw - real_household_load_kw - battery_charge_kw
-        battery_reserve_kw = _parallel_battery_reserve_kw(
-            live_status, config, method, battery_charge_kw
-        )
         available_kw = max(0, surplus - buffer_kw - battery_reserve_kw)
         _LOGGER.debug(
             f"Surplus calc (direct): solar={solar_kw:.2f}kW, load={load_kw:.2f}kW (real={real_household_load_kw:.2f}kW), "
@@ -13733,6 +13766,8 @@ async def _dynamic_ev_update_surplus_impl(
         total_ev_power_kw,
         params,
         hass,
+        site_data=hass.data.get(DOMAIN, {}).get(entry_id),
+        learn_battery_acceptance=params.get("charger_type") in {"generic", "sigenergy"},
     )
 
     # Check if parallel charging is possible below the battery floor. At this

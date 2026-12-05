@@ -8179,9 +8179,8 @@ class AutoScheduleExecutor:
 
         opts = {**self.config_entry.data, **self.config_entry.options}
         effective_charger_type = _effective_auto_schedule_charger_type(settings, opts)
-        coordinator = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id, {}).get(
-            "optimization_coordinator"
-        )
+        entry_data = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id, {})
+        coordinator = entry_data.get("optimization_coordinator")
         if should_charge and source == "home_battery":
             # This is a standalone forecast, never a substitute for an adopted
             # dispatch or permission to use grid when the battery runs out.
@@ -8218,7 +8217,7 @@ class AutoScheduleExecutor:
 
             solar_policy = await self._get_solar_surplus_config()
             if solar_surplus_price_allows_charging(current_export_price_cents, solar_policy):
-                spare_kw = _calculate_solar_surplus(live_status, 0.0, solar_policy, self.hass)
+                spare_kw = _calculate_solar_surplus(live_status, 0.0, solar_policy, self.hass, site_data=entry_data)
                 if spare_kw >= max(1.5, settings.get_min_surplus_kw()) or running_mode == "smart_schedule_solar_surplus":
                     should_charge, source = True, "solar_surplus"
                     reason = f"Measured spare solar ({spare_kw:.1f} kW) outside the standalone schedule"
@@ -8244,7 +8243,7 @@ class AutoScheduleExecutor:
                 }
                 available_surplus_kw = _calculate_solar_surplus(
                     live_status, (live_status.get("ev_power") or 0) / 1000,
-                    solar_config, self.hass,
+                    solar_config, self.hass, site_data=entry_data,
                 )
                 if available_surplus_kw < settings.get_min_surplus_kw():
                     source = "grid_free"
