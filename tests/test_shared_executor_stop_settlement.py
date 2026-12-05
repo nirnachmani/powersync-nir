@@ -464,7 +464,7 @@ def test_active_full_rate_solar_is_not_evicted_during_boundary_initialization(mo
         'selection_changed': hass.states.get('sensor.connected_vehicle').last_changed}
     monkeypatch.setattr(actions, '_evaluate_shared_solar_candidate', AsyncMock(return_value=candidate))
     actions._dynamic_ev_state['entry-1'] = {'generic_ev': {'active': True, 'current_amps': 32,
-        'active_profile_id': 'shared_ev_profile_a', 'params': {'owner_mode': 'solar_surplus'}}}
+        'charging_started': True, 'active_profile_id': 'shared_ev_profile_a', 'params': {'owner_mode': 'solar_surplus'}}}
     try:
         choice, _ = asyncio.run(ev_planner._shared_live_opportunity_decision(
             executor, 'shared_ev_profile_a', (True, 'cheap', 'price_level_recovery'), 8))
@@ -958,6 +958,12 @@ def test_evac_positive_write_guard_rechecks_opportunity(monkeypatch):
     pytest.param('sigenergy', 12, True, 'price_continuation_fold', id='adelaide-fold-continuation-evac'),
     ('sigenergy', 12, True, 'both_economic_price'), ('generic', 12, True, 'both_economic_price'),
     ('generic', 12, True, 'both_economic_solar'), ('generic', 12, True, 'both_economic_zero'),
+    ('generic', 12, True, 'both_economic_roll_solar_only'),
+    ('sigenergy', 12, True, 'both_economic_roll_price_only'),
+    ('generic', 12, True, 'both_economic_roll_tariff_changes'),
+    ('generic', 12, True, 'both_economic_roll_solar_not_sustained'),
+    ('generic', 12, True, 'both_economic_roll_solar_continuous'),
+    ('generic', 12, True, 'both_economic_roll_solar_sampling_gap'),
 ])
 def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
     monkeypatch, tmp_path, backend, import_price, economic, rollover_winner,
@@ -1118,6 +1124,76 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
             timestamps[:] = [now + interval * i for i in range(slots)]
             next_pv_kw = 0.0
         begin(True)
+        if (rollover_winner or '').startswith('both_economic_roll_'):
+            # Roll the advisory plan, then supply fresh policy and telemetry at
+            # the same price. Neither contender depends on the other's inputs.
+            if rollover_winner.endswith(('solar_continuous', 'solar_sampling_gap')):
+                elapsed = 0
+                monkeypatch.setattr(ev_planner, 'time', SimpleNamespace(monotonic=lambda: elapsed))
+                store._data.update(solar_surplus_config={
+                    'enabled': True, 'min_battery_soc': 50, 'sustained_surplus_minutes': 3,
+                    'stop_delay_minutes': 0, 'household_buffer_kw': 0.0,
+                })
+                runtime.update(current_amps=0, charging_started=False)
+                executor._get_ev_soc.return_value = 50
+                boundary = timestamps[1]
+                samples = (0, 60, 120) if rollover_winner.endswith('solar_continuous') else (0,)
+                for elapsed in samples:
+                    now = boundary - timedelta(seconds=180 - elapsed)
+                    begin(False)
+                    await executor.evaluate_all_vehicles(import_price)
+                    assert not data.get('_shared_opportunity_request')
+                elapsed = 180
+                now = boundary
+                begin(False)
+                await executor.evaluate_all_vehicles(import_price)
+                request = data.get('_shared_opportunity_request')
+                if rollover_winner.endswith('solar_continuous'):
+                    assert request and request['mode'] == 'solar_surplus' and request['decided_at'] == now
+                else:
+                    assert not request  # No phantom sustained minutes across missing samples.
+                assert command_count('start') == command_count('stop') == 0
+                return
+            now = timestamps[1]
+            timestamps[:] = [now + interval * i for i in range(slots)]
+            begin(True)
+            if rollover_winner == 'both_economic_roll_tariff_changes':
+                async def read_after_tariff_change(*args):
+                    data['amber_prices']['import_cents'] = 31
+                    return live
+                actions._get_tesla_live_status.side_effect = read_after_tariff_change
+                expected_mode = None
+            elif rollover_winner == 'both_economic_roll_solar_not_sustained':
+                executor._get_ev_soc.return_value = 50
+                store._data.update(solar_surplus_config={
+                    'enabled': True, 'min_battery_soc': 50, 'sustained_surplus_minutes': 3,
+                })
+                runtime.update(current_amps=0, charging_started=False)
+                expected_mode = None
+            elif rollover_winner == 'both_economic_roll_solar_only':
+                executor._get_ev_soc.return_value = 50  # 12c no longer qualifies for Price.
+                expected_mode = 'solar_surplus'
+            else:
+                actions._get_tesla_live_status.return_value = None
+                expected_mode = 'price_level_recovery'
+            await executor.evaluate_all_vehicles(import_price)
+            assert command_count('stop') == command_count('start') == 0
+            request = data.get('_shared_opportunity_request')
+            if expected_mode is None:
+                assert not request
+                return
+            assert request and request['mode'] == expected_mode
+            assert request['decided_at'] == now and not request.get('economic_solar')
+            result = solve(projection, .05)
+            assert result.ev_charge_by_vehicle_w['shared_ev_profile_a'][0] >= 1380
+            adopted = coordinator._adopted_shared_opportunity
+            assert isinstance(adopted, dict) and adopted['request'] is request
+            assert adopted['winning_mode'] == expected_mode
+            if expected_mode == 'solar_surplus':
+                assert result.ev_source_by_vehicle_w['shared_ev_profile_a']['grid'][0] == 0
+            else:
+                assert result.ev_source_by_vehicle_w['shared_ev_profile_a']['grid'][0] > 0
+            return
         await executor.evaluate_all_vehicles(import_price)
         if both_economic:
             paired = data['_shared_opportunity_request']

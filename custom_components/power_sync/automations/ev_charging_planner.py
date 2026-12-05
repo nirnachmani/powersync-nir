@@ -11553,7 +11553,7 @@ def _build_dynamic_charging_params(
 async def _shared_live_opportunity_decision(executor, selected, price_decision, price):
     """Arbitrate current mode decisions using a passive, real Solar observation."""
     from .actions import _dynamic_ev_state, _evaluate_shared_solar_candidate
-    from .shared_opportunity import SolarBoundary, choose_positive_price_owner
+    from .shared_opportunity import LIVE_OPPORTUNITY_MAX_AGE_SECONDS, SolarBoundary, choose_positive_price_owner
     hass, entry = executor.hass, executor.config_entry
     data = hass.data.get(executor._domain, {}).get(entry.entry_id, {})
     opts = {**entry.data, **entry.options}
@@ -11570,20 +11570,29 @@ async def _shared_live_opportunity_decision(executor, selected, price_decision, 
     runtime = _dynamic_ev_state.get(entry.entry_id, {}).get(params.get('vehicle_id'), {})
     existing_solar = (runtime.get('active') and runtime.get('active_profile_id') == selected
                       and runtime.get('params', {}).get('owner_mode') == 'solar_surplus'
+                      and runtime.get('charging_started') and not runtime.get('paused')
+                      and not runtime.get('pending_stop')
                       and runtime.get('current_amps', 0) > 0)
     tracker = data.get('_shared_solar_boundary')
+    now = time.monotonic()
     policy = candidate.get('params') or {}
     boundary_config = (candidate.get('max_kw'), candidate.get('min_kw'),
                        policy.get('sustained_surplus_minutes', 2), policy.get('stop_delay_minutes', 5))
-    if (not isinstance(tracker, dict) or tracker.get('profile') != selected
-            or tracker.get('selection_changed') != changed or tracker.get('boundary_config') != boundary_config):
-        initial_full = bool(existing_solar and candidate.get('eligible')
+    matches_tracker = (isinstance(tracker, dict) and tracker.get('profile') == selected
+                       and tracker.get('selection_changed') == changed and tracker.get('boundary_config') == boundary_config)
+    # A tariff boundary does not interrupt measured surplus; a gap longer
+    # than the live opportunity freshness window cannot earn start time.
+    stale_sample = isinstance(tracker, dict) and not (
+        0 <= now - tracker.get('observed_at', float('-inf')) <= LIVE_OPPORTUNITY_MAX_AGE_SECONDS
+    )
+    if not matches_tracker or stale_sample:
+        initial_full = bool(not stale_sample and existing_solar and candidate.get('eligible')
             and candidate.get('capacity_kw', 0) >= candidate.get('max_kw', float('inf')))
         tracker = {'profile': selected, 'selection_changed': changed, 'boundary_config': boundary_config,
-                   'boundary': SolarBoundary(full=initial_full), 'eligible': bool(existing_solar),
+                   'boundary': SolarBoundary(full=initial_full), 'eligible': bool(existing_solar and not stale_sample),
                    'above': None, 'below': None}
         data['_shared_solar_boundary'] = tracker
-    now = time.monotonic()
+    tracker['observed_at'] = now
     solar_params = candidate.get('params', {})
     start_delay = float(solar_params.get('sustained_surplus_minutes', 2)) * 60
     stop_delay = float(solar_params.get('stop_delay_minutes', 5)) * 60
@@ -11952,8 +11961,15 @@ def _emit_shared_opportunity_decision(executor, selected, decision, price, choic
 async def _select_shared_price_opportunity(executor, selected, decision, price):
     """Keep ordinary free-price handling separate from positive-price arbitration."""
     from ..solar_surplus_config import get_stored_solar_surplus_config
+    from .ev_pricing import get_automation_import_price
+    from .shared_loadpoint import binding_for_entry, resolve_active_shared_profile
     data = executor.hass.data.get(executor._domain, {}).get(executor.config_entry.entry_id, {})
     solar_enabled = get_stored_solar_surplus_config(data).get('enabled', False)
+    entry = executor.config_entry
+    options = {**entry.data, **entry.options}
+    economic_pairing = (options.get('solar_opportunistic_policy') == 'economic'
+                        and options.get('price_level_timing') == 'optimize_timing'
+                        and getattr(data.get('optimization_coordinator'), '_enabled', False))
     try:
         positive = price is not None and math.isfinite(float(price)) and float(price) > 0
     except (TypeError, ValueError, OverflowError):
@@ -11963,8 +11979,7 @@ async def _select_shared_price_opportunity(executor, selected, decision, price):
         # path at free/negative prices. Replace (don't mutate) the runtime
         # parameters so an in-flight positive-price command retains its fence.
         from .actions import _dynamic_ev_state
-        from .ev_pricing import get_automation_import_price
-        from .shared_loadpoint import canonical_shared_loadpoint_id, resolve_active_shared_profile
+        from .shared_loadpoint import canonical_shared_loadpoint_id
         try:
             current_price = get_automation_import_price(data)
             if (math.isfinite(float(price)) and float(price) <= 0
@@ -11981,9 +11996,24 @@ async def _select_shared_price_opportunity(executor, selected, decision, price):
                     runtime['params'] = {k: v for k, v in old_params.items() if k != '_opportunity_generation'}
         except (TypeError, ValueError, OverflowError):
             pass
-    if solar_enabled and positive and decision[0]:
+    if solar_enabled and positive and (decision[0] or economic_pairing):
+        binding = binding_for_entry(entry)
+        selector = executor.hass.states.get(binding.connected_vehicle_entity) if binding else None
+        selection_changed = getattr(selector, 'last_changed', None)
         choice, candidate = await _shared_live_opportunity_decision(executor, selected, decision, price)
-        if choice == 'economic_pair':
+        if economic_pairing:
+            # Both policies must refer to the same current tariff and selector
+            # episode, including any await in Solar's read-only observation.
+            selector = executor.hass.states.get(binding.connected_vehicle_entity) if binding else None
+            if (not selected or selection_changed is None
+                    or getattr(selector, 'last_changed', None) != selection_changed
+                    or resolve_active_shared_profile(executor.hass, entry) != selected
+                    or get_automation_import_price(data) != price):
+                return False
+            if candidate is None and decision[0]:
+                # Unknown Solar evidence is not a denial of Price's own policy.
+                choice = 'price_level'
+        if choice == 'economic_pair' and candidate is not None:
             from .actions import _shared_economic_opportunity_mode
             from .shared_opportunity import update_opportunity_request
 

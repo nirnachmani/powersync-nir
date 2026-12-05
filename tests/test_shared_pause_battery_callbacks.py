@@ -579,7 +579,8 @@ def test_idle_solar_does_not_use_a_price_successor_directive(rig, monkeypatch):
     start.assert_not_awaited()
 
 
-def test_solar_successor_reuses_sustained_surplus_evidence(rig, monkeypatch):
+@pytest.mark.parametrize('fresh_sample', [True, False])
+def test_solar_successor_reuses_only_fresh_sustained_surplus_evidence(rig, monkeypatch, fresh_sample):
     _report_generic_on_positive_service(rig)
     from power_sync.automations.shared_opportunity import update_opportunity_request
     import time
@@ -600,9 +601,10 @@ def test_solar_successor_reuses_sustained_surplus_evidence(rig, monkeypatch):
     request, _ = update_opportunity_request(entry, {'mode': 'solar_surplus', 'profile': 'shared_ev_profile_a'}, datetime.now(timezone.utc))
     rig.runtime['params']['_opportunity_generation'] = request['generation']
     entry['_shared_solar_boundary'] = {'profile': 'shared_ev_profile_a', 'selection_changed': selector.last_changed,
-        'eligible': True, 'above': time.monotonic() - 181}
+        'eligible': True, 'above': time.monotonic() - 181,
+        'observed_at': time.monotonic() - (30 if fresh_sample else 120)}
     asyncio.run(rig.tick())
-    start.assert_awaited_once()
+    assert start.await_count == int(fresh_sample)
 
 
 def test_real_solar_policy_to_solver_and_guarded_rate(rig, monkeypatch):

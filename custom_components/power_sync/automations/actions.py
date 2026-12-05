@@ -14724,18 +14724,24 @@ async def _dynamic_ev_update_surplus_impl(
             high_surplus_start = state.get("high_surplus_start")
             if high_surplus_start is None and params.get('_opportunity_generation'):
                 from .shared_loadpoint import binding_for_entry, resolve_active_shared_profile
+                from .shared_opportunity import LIVE_OPPORTUNITY_MAX_AGE_SECONDS
                 entry_data = hass.data.get(DOMAIN, {}).get(entry_id, {})
                 tracker = entry_data.get('_shared_solar_boundary') or {}
                 binding = binding_for_entry(config_entry)
                 selector = hass.states.get(binding.connected_vehicle_entity) if binding else None
                 selected = resolve_active_shared_profile(hass, config_entry) if binding else None
                 since = tracker.get('above')
+                observed_at = tracker.get('observed_at')
+                now_monotonic = time.monotonic()
                 if (tracker.get('eligible') and selected == params.get('active_logical_vehicle_id')
                         and tracker.get('profile') == selected
                         and tracker.get('selection_changed') == getattr(selector, 'last_changed', None)
                         and isinstance(since, (int, float))
+                        and isinstance(observed_at, (int, float))
+                        and since <= observed_at
+                        and 0 <= now_monotonic - observed_at <= LIVE_OPPORTUNITY_MAX_AGE_SECONDS
                         and _shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, params)):
-                    elapsed = time.monotonic() - since
+                    elapsed = now_monotonic - since
                     if math.isfinite(elapsed) and elapsed >= 0:
                         high_surplus_start = datetime.now() - timedelta(seconds=elapsed)
                         state['high_surplus_start'] = high_surplus_start

@@ -9,6 +9,8 @@ from dataclasses import dataclass
 import math
 from uuid import uuid4
 
+LIVE_OPPORTUNITY_MAX_AGE_SECONDS = 90
+
 
 def opportunity_is_in_first_slot(timestamps, *, now, decided_at):
     """Require the observation and its use to fall in the same solved slot."""
@@ -28,7 +30,7 @@ def opportunity_is_recent(now, decided_at, *, skew_seconds: float = 0.0) -> bool
     try:
         if now.utcoffset() is None or decided_at.utcoffset() is None:
             return False
-        return -skew_seconds <= now.timestamp() - decided_at.timestamp() <= 90
+        return -skew_seconds <= now.timestamp() - decided_at.timestamp() <= LIVE_OPPORTUNITY_MAX_AGE_SECONDS
     except (AttributeError, TypeError, ValueError, OverflowError, OSError):
         return False
 
