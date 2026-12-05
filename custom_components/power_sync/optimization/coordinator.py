@@ -8455,7 +8455,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # retain their original sequencing.
             if (any(profit_max_solar_export_slots) and schedule_timestamps
                     and rollover_prepared is None and cost_neutral_plan is None
-                    and cost_neutral_cap is None and SolarComparison.cpu_available()):
+                    and cost_neutral_cap is None and SolarComparison.cpu_available()
+                    and SolarComparison.worth_precomputing(
+                        ev_charge_plan, getattr(self._optimizer, "_initial_solar_energy_kwh", None),
+                        self._battery_provenance_solar_kwh if self._battery_provenance_is_usable() else None,
+                        self._last_optimizer_result,
+                    )):
                 try:
                     parallel_solar = SolarComparison.start(
                         planning_run, self._optimizer,

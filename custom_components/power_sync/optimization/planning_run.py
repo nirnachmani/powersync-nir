@@ -185,6 +185,30 @@ class SolarComparison:
     decision_time: datetime | None
 
     @staticmethod
+    def worth_precomputing(plans, prior_inventory, current_inventory, previous_result=None) -> bool:
+        """Prefer the normal serial comparison on a moving opportunity-only input.
+
+        The unheld worker requires exact inputs at consumption. When inventory
+        is moving, a full speculative EV search often buys no usable proof and
+        a contended held timeout forces an additional serial held solve. This
+        is admission only: it never skips the ordinary unheld or reserve solve.
+        """
+        if not plans or prior_inventory is None or current_inventory is None:
+            return True
+        # Drift alone can precede a stationary interval with a reusable worker.
+        # Only change scheduling after a published, feasible native primary hit
+        # its limit. Never use the previous plan to authorize or seed this one.
+        if (previous_result is None or not previous_result.feasible
+                or previous_result.degraded or previous_result.solver_used != "highs"):
+            return True
+        solves = previous_result.lp_stats.get("cycle", {}).get("solves", ())
+        if not any(s.get("role") == "primary" and s.get("message") == "Time limit reached" for s in solves):
+            return True
+        return not (prior_inventory != current_inventory
+                    and all(plan.optional_only for plan in plans)
+                    and any(any(p > 0 for p in plan.max_power_kw[1:]) for plan in plans))
+
+    @staticmethod
     def cpu_available() -> bool:
         return (getattr(os, "process_cpu_count", os.cpu_count)() or 1) > 1
 

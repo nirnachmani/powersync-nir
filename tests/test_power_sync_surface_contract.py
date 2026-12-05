@@ -379,6 +379,7 @@ def test_efficiency_midpoint_allowlist_does_not_relax_sample_acceptance():
 
 
 def _before_settled_price_queue(actual: str) -> str:
+    actual = _before_narrow_admission(actual, COORDINATOR)
     # Upstream 5d60bb00: coalesce price requests; do not patch adopted plans.
     previous = _git_show("097ccb7e6e4b2b67f321f2c12222cceb4cf663b4", COORDINATOR)
     diff = "\n".join(difflib.unified_diff(
@@ -515,6 +516,36 @@ def test_grid_charge_cap_units_allowlist_rejects_scale_and_gate_mutations():
         assert _before_grid_charge_cap_units(edited) == edited
 
 
+# Both exact diffs from this base were checked against the reviewed admission
+# change; peel them before (not instead of) the Sigenergy handoff checks.
+_NARROW_ADMISSION_BASE = '4940e1af8c35a4cee89c488b406863d0a50e8a76'
+_NARROW_ADMISSION_DELTAS = {
+    COORDINATOR: '0e39b7e34c672484253c2076dd1fb9716b4bfaf3fbfac2bd197b1d11cf4e5d36',
+    _PLANNING_RUN_MODULE: '7de381c1250712eb20fae6e71be6e122c4f9082b9e376c404f009a4819116e6c',
+}
+
+
+def _before_narrow_admission(actual: str, path: Path) -> str:
+    if path not in _NARROW_ADMISSION_DELTAS:
+        return actual
+    previous = _git_show(_NARROW_ADMISSION_BASE, path)
+    delta = '\n'.join(difflib.unified_diff(previous.splitlines(), actual.splitlines(),
+                                          fromfile='pinned_stock', tofile='narrow_admission', lineterm=''))
+    return previous if hashlib.sha256(delta.encode()).hexdigest() == _NARROW_ADMISSION_DELTAS[path] else actual
+
+
+def test_narrow_admission_continuity_rejects_loosening_admission_or_export_guard():
+    for path, needle in ((COORDINATOR, 'and SolarComparison.worth_precomputing('),
+                         (COORDINATOR, 'earnings < exit_threshold_cents'),
+                         (_PLANNING_RUN_MODULE, 'and all(plan.optional_only for plan in plans)'),
+                         (_PLANNING_RUN_MODULE, 's.get("role") == "primary"')):
+        actual = (ROOT / path).read_text(encoding='utf-8')
+        assert _before_narrow_admission(actual, path) == _git_show(_NARROW_ADMISSION_BASE, path)
+        assert needle in actual
+        changed = actual.replace(needle, 'True', 1)
+        assert _before_independent_opportunity(changed, path) == changed
+
+
 def _before_sigenergy_export_handoffs(actual: str, path: Path) -> str:
     if path != COORDINATOR:
         return actual
@@ -526,6 +557,8 @@ def _before_sigenergy_export_handoffs(actual: str, path: Path) -> str:
 
 
 def _before_independent_opportunity(actual: str, path: Path) -> str:
+    if path == _PLANNING_RUN_MODULE:
+        return _before_narrow_admission(actual, path)
     if path not in _INDEPENDENT_OPPORTUNITY_DELTAS:
         return actual
     previous = _git_show('b4db825b74b6487296ddd9243e01f3399b38be5b', path)

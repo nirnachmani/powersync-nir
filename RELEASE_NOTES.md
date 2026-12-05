@@ -1,3 +1,10 @@
+<!-- release: v2.12.1984-nir.2 -->
+
+## v2.12.1984-nir.2 — reduce repeated work in EV opportunity planning
+
+- When the previous feasible primary solve hit its time limit and the stored solar energy estimate has changed, avoid starting a speculative parallel solar comparison for opportunistic-only EV plans with future charging capacity. Run the normal comparison instead. Departure requirements, charging policies and solver tolerances are unchanged.
+- This targets recurring slow requests; it is not a general fix for long Smart Schedule solves. No settings change is required.
+
 <!-- release: v2.12.1984-nir.1 -->
 
 ## v2.12.1984-nir.1 — reviewed upstream catch-up

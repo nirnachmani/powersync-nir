@@ -51,6 +51,40 @@ def test_counterfactual_overlaps_main_but_only_reuses_current_proven_work(optimi
         asyncio.run(scenario())
 
 
+@pytest.mark.parametrize('optional,future,prior,current,expected', [
+    (True, 7., 8., 7.9, False), (True, 7., 8., 8., True),
+    (False, 7., 8., 7.9, True), (True, 0., 8., 7.9, True),
+    (True, 7., None, 7.9, True), (True, 7., 8., None, True),
+])
+def test_speculation_admission_for_changing_provenance(optimizer_module, optional, future, prior, current, expected):
+    from power_sync.optimization.planning_run import SolarComparison
+    plan = SimpleNamespace(optional_only=optional, max_power_kw=(0., future))
+    result = SimpleNamespace(feasible=True, degraded=False, solver_used='highs',
+        lp_stats={'cycle': {'solves': [{'role': 'primary', 'message': 'Time limit reached'}]}})
+    assert SolarComparison.worth_precomputing([plan], prior, current, result) is expected
+
+
+def test_inventory_drift_without_a_previous_primary_limit_keeps_worker(optimizer_module):
+    from power_sync.optimization.planning_run import SolarComparison
+    plan = SimpleNamespace(optional_only=True, max_power_kw=(0., 7.))
+    assert SolarComparison.worth_precomputing([plan], 8., 7.9)
+
+
+@pytest.mark.parametrize('role,status,feasible,degraded,solver', [
+    ('primary', 'Optimal', True, False, 'highs'),
+    ('ev_solar_economic_tiebreak', 'Time limit reached', True, False, 'highs'),
+    ('primary', 'Time limit reached', False, False, 'highs'),
+    ('primary', 'Time limit reached', True, True, 'highs'),
+    ('primary', 'Time limit reached', True, False, 'greedy'),
+])
+def test_nonqualifying_previous_result_keeps_worker(optimizer_module, role, status, feasible, degraded, solver):
+    from power_sync.optimization.planning_run import SolarComparison
+    plan = SimpleNamespace(optional_only=True, max_power_kw=(0., 7.))
+    result = SimpleNamespace(feasible=feasible, degraded=degraded, solver_used=solver,
+        lp_stats={'cycle': {'solves': [{'role': role, 'message': status}]}})
+    assert SolarComparison.worth_precomputing([plan], 8., 7.9, result)
+
+
 def test_comparison_cancellation_drains_worker_without_publishing(optimizer_module):
     from power_sync.optimization.planning_run import OptimizationRun, SolarComparison
     loop_ready = Barrier(2, timeout=5)
