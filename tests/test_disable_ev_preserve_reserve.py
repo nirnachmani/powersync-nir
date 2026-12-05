@@ -264,6 +264,8 @@ def test_monitoring_handoff_drains_write_then_restores_control_and_reserve(opt_m
         assert service_calls[0][0][2] == {
             "source": "manual",
             "_force_restore": True,
+            "_monitoring_handoff_restore": True,
+            "_allow_monitoring_restore": True,
         }
         assert reserve_calls == [(battery, "monitoring enabled", True)]
         monitoring.finish_monitoring_handoff(hass, entry)
@@ -455,7 +457,7 @@ def test_s11_provider_config_post_restores_pre_idle_reserve_after_monitoring_ena
     assert "bypass_monitoring=True" in source
     assert "_pre_idle_backup_reserve" in source
     assert "if not restored:" in source
-    assert 'pending.append("pre-IDLE backup reserve restore failed")' in source
+    assert 'pending["reserve"] = "pre-IDLE backup reserve restore failed"' in source
 
 
 def test_bypass_monitoring_true_has_exactly_one_caller():

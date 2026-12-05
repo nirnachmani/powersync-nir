@@ -543,7 +543,12 @@ def test_monitoring_switch_restores_sigenergy_without_native_handoff_when_enable
         (
             "power_sync",
             "restore_normal",
-            {"source": "manual", "_force_restore": True},
+            {
+                "source": "manual",
+                "_force_restore": True,
+                "_monitoring_handoff_restore": True,
+                "_allow_monitoring_restore": True,
+            },
             True,
         ),
     ]

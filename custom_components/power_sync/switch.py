@@ -74,7 +74,11 @@ from .const import (
     TESLA_CAPABILITY_WAIT_SECONDS,
     POWERWALL_LOCAL_POLL_INTERVAL,
 )
-from .monitoring import async_prepare_monitoring_handoff, finish_monitoring_handoff
+from .monitoring import (
+    MONITORING_RESTORE_PENDING,
+    async_prepare_monitoring_handoff,
+    finish_monitoring_handoff,
+)
 from .tesla_grid_control import tesla_grid_charging_enabled_from_site_info
 from .solar_surplus_config import get_stored_solar_surplus_config
 from .solar_surplus_control import (
@@ -1294,6 +1298,12 @@ class MonitoringModeSwitch(SwitchEntity):
         """Return True if monitoring mode is active."""
         return self._current_value()
 
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Show when monitoring is active but the prior hardware mode is unconfirmed."""
+        pending = self.hass.data.get(DOMAIN, {}).get(self._entry.entry_id, {}).get(MONITORING_RESTORE_PENDING)
+        return {"restore_pending": True, "restore_pending_reasons": list(pending)} if self.is_on and pending else {}
+
     async def async_added_to_hass(self) -> None:
         """Refresh state when monitoring mode is changed through the API/app."""
         self.async_on_remove(
@@ -1328,11 +1338,20 @@ class MonitoringModeSwitch(SwitchEntity):
         self._attr_is_on = True
         new_options = {**self._entry.options}
         new_options[CONF_MONITORING_MODE] = True
+        runtime = self.hass.data.get(DOMAIN, {}).get(self._entry.entry_id, {})
+        if runtime.get(MONITORING_RESTORE_PENDING):
+            # An explicit switch toggle changes no routing settings. Keep the
+            # current restore owner alive until the pending cleanup is tried.
+            runtime["_skip_reload"] = True
         try:
             self.hass.config_entries.async_update_entry(
                 self._entry,
                 options=new_options,
             )
+        except Exception:
+            if not self._current_value():
+                runtime.pop("_skip_reload", None)
+            raise
         finally:
             finish_monitoring_handoff(self.hass, self._entry)
 

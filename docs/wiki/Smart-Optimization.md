@@ -122,6 +122,8 @@ Neutral progress. When monitoring is on, plan cards label upcoming actions as
 planned rather than executed; the Right now card still shows measured battery
 flow. Use HACS to install PowerSync Nir updates.
 
+If PowerSync cannot confirm release of its previous hardware controls, it still enables monitoring. The monitoring switch shows **Restore pending**; while the integration stays loaded, PowerSync retries only the unfinished cleanup. That status does not mean the battery or inverter has already returned to normal operation.
+
 Inactive car inputs in the Smart Optimization dialog are hidden only when both
 inventories confirm no vehicle and no charger. Saved active inputs remain
 editable.

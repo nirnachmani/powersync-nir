@@ -942,7 +942,12 @@ from .tesla_ble import (
     get_tesla_ble_plug_state,
     get_tesla_ble_status_state,
 )
-from .monitoring import async_prepare_monitoring_handoff, finish_monitoring_handoff
+from .monitoring import (
+    async_prepare_monitoring_handoff,
+    async_stop_monitoring_restore_retry,
+    finish_monitoring_handoff,
+    monitoring_owns_restore,
+)
 from .battery_backend.profiles import resolve_connection_profile
 from .battery_backend.discovery import (
     discover_battery_sensor_catalog,
@@ -37267,6 +37272,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         _LOGGER.info("🔄 RESTORE NORMAL: Restoring normal operation")
         force_restore = bool(call.data.get("_force_restore"))
         confirm_restore = bool(call.data.get("_confirm_restore"))
+        monitoring_handoff_restore = bool(
+            force_restore and source == "manual" and call.data.get("_monitoring_handoff_restore")
+            and monitoring_owns_restore(hass, entry)
+        )
         skip_backup_reserve_restore = bool(
             call.data.get("_skip_backup_reserve_restore")
             or force_charge_state.get("_skip_backup_reserve_restore")
@@ -37393,6 +37402,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             _LOGGER.warning("Tesla restore_normal did not fully complete: %s", reason)
 
         def _schedule_tesla_restore_retry(reason: str) -> bool:
+            if monitoring_handoff_restore:
+                return False  # The monitoring handoff owns the retry.
             if restore_retry_count >= 3:
                 _LOGGER.error(
                     "Tesla restore_normal still failing after %d retries; "
@@ -37520,6 +37531,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
         def _schedule_sigenergy_restore_retry(reason: str) -> bool:
             """Retry failed hardware cleanup without losing force state."""
+            if monitoring_handoff_restore:
+                return False  # The monitoring handoff owns the retry.
             if restore_retry_count >= 3:
                 _LOGGER.error(
                     "Sigenergy restore_normal still failing after %d retries; "
@@ -37665,7 +37678,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 if not modbus_host:
                     _LOGGER.warning("Restore normal: Sigenergy Modbus host not configured")
                     _schedule_sigenergy_restore_retry("Modbus host not configured")
-                    if source == "optimizer":
+                    if source == "optimizer" or monitoring_handoff_restore:
                         raise HomeAssistantError(
                             "Sigenergy restore failed: Modbus host not configured"
                         )
@@ -37739,7 +37752,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         # Keep force state active and retry hardware cleanup
                         # instead of reporting a false successful restore.
                         _schedule_sigenergy_restore_retry("hardware restore returned false")
-                        if source == "optimizer":
+                        if source == "optimizer" or monitoring_handoff_restore:
                             raise HomeAssistantError(
                                 "Sigenergy hardware restore returned false"
                             )
@@ -37800,7 +37813,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             except Exception as e:
                 _LOGGER.error(f"Error in Sigenergy restore normal: {e}", exc_info=True)
                 _schedule_sigenergy_restore_retry(str(e))
-                if source == "optimizer":
+                if source == "optimizer" or monitoring_handoff_restore:
                     raise HomeAssistantError(
                         "Sigenergy restore_normal failed"
                     ) from e
@@ -47685,9 +47698,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         entry_data["sigenergy_reassert_stopping"] = True
         if reassert_unsub := entry_data.pop("sigenergy_export_limit_unsub", None):
             reassert_unsub()
-        if reassert_task := entry_data.pop("sigenergy_reassert_task", None):
-            if not reassert_task.done():
-                reassert_task.cancel()
+        reassert_task = entry_data.pop("sigenergy_reassert_task", None)
+        if reassert_task is not None and not reassert_task.done():
+            reassert_task.cancel()
+        await async_stop_monitoring_restore_retry(hass, entry)
+        if reassert_task is not None:
             await asyncio.gather(reassert_task, return_exceptions=True)
     if headroom := entry_data.get("solar_ev_headroom"):
         await headroom.close()
