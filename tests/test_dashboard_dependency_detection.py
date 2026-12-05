@@ -405,6 +405,22 @@ def test_optimizer_logical_schedule_presentation_is_advisory_and_preserves_local
       if (!mismatch || mismatch.state !== 'next' || mismatch.source !== 'Smart Schedule (grid)') {
         throw new Error('an arbitrary diagnostics entry was selected instead of the exact logical identity');
       }
+      const now = Date.parse('2026-10-04T03:00:00+10:30');
+      const owned = {owner: 'powersync', owner_mode: 'smart_schedule', active_profile_id: identity.logical_profile_id};
+      const exact = {identity, schedule_presentation: mismatch, ownership: owned,
+        physical_active: true, evidence: 'fresh_power', observed_at: new Date(now - 1000).toISOString()};
+      const render = entry => _logicalSchedulePresentation({diagnostics: [entry]}, identity, now);
+      const charging = render(exact);
+      if (charging?.state !== 'charging' || _formatLogicalScheduleWindow(charging)) {
+        throw new Error('measured Smart charging must replace the misleading next-window display');
+      }
+      for (const entry of [{...exact, physical_active: false}, {...exact, evidence: 'unknown'},
+        {...exact, observed_at: new Date(now - 91000).toISOString()},
+        {...exact, ownership: {...owned, active_profile_id: sibling.logical_profile_id}},
+        {...exact, ownership: {...owned, owner_mode: 'boost'}},
+        {...exact, ownership: {...owned, stop_settling: true}}]) {
+        if (render(entry)?.state !== 'next') throw new Error('uncertain or mismatched session displaced the plan');
+      }
       if (_logicalSchedulePresentation({diagnostics: [{identity, schedule_presentation: {state: 'active', source: 'Smart Schedule (solar)'}}]})) {
         throw new Error('an advisory rendered without a complete target identity');
       }

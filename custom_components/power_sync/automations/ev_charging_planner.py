@@ -2240,8 +2240,8 @@ class SurplusForecaster:
             if not isinstance(stamp, datetime) or stamp.tzinfo is None:
                 continue
             stamp = stamp.astimezone(timezone.utc)
-            idle = (type(watts) in (int, float) and 0 <= watts <= 50
-                    and type(soc) in (int, float) and floor <= soc <= 1)
+            idle = (isinstance(watts, (int, float)) and not isinstance(watts, bool) and 0 <= watts <= 50
+                    and isinstance(soc, (int, float)) and not isinstance(soc, bool) and floor <= soc <= 1)
             readings[stamp] = idle and stamp not in readings
         times = sorted(readings)
 

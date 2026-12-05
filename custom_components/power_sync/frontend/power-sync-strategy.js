@@ -1919,7 +1919,7 @@ const OPTIMIZATION_PLAN_PENDING_RETRY_MS = 5000;
 const OPTIMIZATION_PLAN_CACHE = window.__powerSyncOptimizationPlanCache || new Map();
 window.__powerSyncOptimizationPlanCache = OPTIMIZATION_PLAN_CACHE;
 
-function _logicalSchedulePresentation(response, targetIdentity) {
+function _logicalSchedulePresentation(response, targetIdentity, now = Date.now()) {
   const keys = ['config_entry_id', 'physical_loadpoint_id', 'logical_profile_id'];
   if (!targetIdentity || !keys.every(key => typeof targetIdentity[key] === 'string' && targetIdentity[key])) {
     return null;
@@ -1929,6 +1929,16 @@ function _logicalSchedulePresentation(response, targetIdentity) {
     const identity = entry?.identity;
     if (!identity || !keys.every(key => identity[key] === targetIdentity[key])) continue;
     const snapshot = entry?.schedule_presentation;
+    const lease = entry?.ownership;
+    const age = now - Date.parse(entry?.observed_at);
+    // A cached executor flag or a different owner's session is not a physical
+    // charging observation. Only replace a future/absent window for this EV.
+    if (snapshot?.state !== 'active' && entry.physical_active === true && age >= 0 && age <= 90000
+      && ['fresh_power', 'fresh_evac_state'].includes(entry.evidence)
+      && lease?.owner === 'powersync' && lease.active_profile_id === identity.logical_profile_id
+      && lease.stop_settling !== true && ['smart_schedule', 'smart_schedule_solar_surplus'].includes(lease.owner_mode)) {
+      return {state: 'charging'};
+    }
     if (!snapshot || !['active', 'next', 'no_plan', 'stale', 'unavailable'].includes(snapshot.state)) continue;
     if (snapshot.source !== null && snapshot.source !== undefined
       && !['Smart Schedule (solar)', 'Smart Schedule (grid)'].includes(snapshot.source)) continue;
@@ -2920,6 +2930,7 @@ class PowerSyncOptimizationPlan extends HTMLElement {
     if (!snapshot) return '';
     const labels = {
       active: 'Active now',
+      charging: 'Charging now',
       next: 'Next window',
       no_plan: 'No plan',
       stale: 'Plan stale',
@@ -2929,7 +2940,8 @@ class PowerSyncOptimizationPlan extends HTMLElement {
     if (!title) return '';
     const window = _formatLogicalScheduleWindow(snapshot);
     const details = [snapshot.source, window].filter(Boolean).join(' · ');
-    const explanatory = details || 'No current logical Smart Schedule window.';
+    const explanatory = details || (snapshot.state === 'charging'
+      ? 'Charging was measured outside the planned window.' : 'No current logical Smart Schedule window.');
     return `<div class="logical-schedule" role="status">
       <div class="logical-schedule-title">Smart Schedule — ${this._escHtml(title)}</div>
       <div class="logical-schedule-detail">${this._escHtml(explanatory)}</div>
