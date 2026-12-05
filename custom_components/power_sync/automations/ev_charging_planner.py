@@ -5099,7 +5099,8 @@ class AutoScheduleSettings:
             "pre_charge_wake_off_service": self.pre_charge_wake_off_service,
             "pre_charge_wake_on_service_data": self.pre_charge_wake_on_service_data,
             "pre_charge_wake_off_service_data": self.pre_charge_wake_off_service_data,
-            **(self._canonical_source or {}),
+            **({**self._canonical_source, "charge_source": self._canonical_source["charge_from"]}
+               if self._canonical_source is not None else {}),
         }
 
     def apply_canonical_source(self, source: dict) -> None:

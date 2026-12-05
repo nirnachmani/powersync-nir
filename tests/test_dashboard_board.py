@@ -1009,6 +1009,64 @@ def test_ev_panel_smart_policy_edits_exact_logical_vehicle_and_weekday():
     assert result == {"ok": True}
 
 
+def test_ev_panel_vehicle_wide_source_saves_floor_and_departure_together():
+    result = _run(
+        "const fs = require('node:fs'); const vm = require('node:vm');"
+        + BROWSER_STUBS
+        + f"const strategy = {json.dumps(str(STRATEGY_PATH))};"
+        + r"""
+        const assert = require('node:assert/strict');
+        vm.createContext(context);
+        vm.runInContext(fs.readFileSync(strategy, 'utf8'), context);
+        const Panel = vm.runInContext('PowerSyncEVPanel', context), panel = new Panel();
+        const a = 'shared_ev_profile_a', b = 'shared_ev_profile_b';
+        const copy = x => JSON.parse(JSON.stringify(x));
+        let saved = {vehicle_id: a, display_name: 'A', charge_from: 'cheapest', charge_source: 'cheapest',
+          home_battery_floor: 0, grid_after_floor: false, max_grid_price_cents: 35, target_soc: 80,
+          must_reach_by_departure: false, auto_apply_suggestions: false, departure_times: {'3':'07:00'},
+          settings_precondition_supported: true};
+        const writes = [];
+        panel._data = {status: {shared_loadpoint_active: true, shared_loadpoint_id: 'generic_ev'},
+          autoSettings: {[a]: copy(saved), [b]: {...saved, vehicle_id:b}, generic_ev:{...saved, vehicle_id:'generic_ev'}}};
+        panel._hass = {callApi: async (method, path, payload) => {
+          assert.equal(path, 'power_sync/ev/auto_schedule/settings');
+          if (method === 'GET') return {success: true, settings: {[a]: copy(saved)}};
+          writes.push(copy(payload));
+          const {expected_settings, ...patch} = payload;
+          for (const [key, value] of Object.entries(expected_settings)) assert.deepEqual(value, saved[key]);
+          saved = {...saved, ...patch};
+          return {success:true, settings:copy(saved)};
+        }};
+        panel._loadData = async () => {};
+        panel._scheduleRender = () => {};
+        const field = (id, key, value, type, day) => ({dataset:{smartInput:id, smartField:key, departureDay:day},
+          type, value, validity:{}, checked:false, closest:()=>null, addEventListener(n, fn){this[n]=fn;},
+          edit(v){this.value=v; this.input();}});
+        const source=field(a,'charge_from','cheapest','select-one'), floor=field(a,'home_battery_floor','0','number');
+        const price=field(a,'max_grid_price_cents','35','number'), departure=field(a,'departure_times','07:00','time','3');
+        const sibling=field(b,'target_soc','80','number');
+        const inputs=[source,floor,price,departure,sibling];
+        panel.shadowRoot.querySelectorAll = selector => selector.includes('="'+a+'"') ? inputs.slice(0,4) : inputs;
+        (async () => {
+          const html=panel._smartScheduleCard();
+          assert.match(html, /data-smart-save="shared_ev_profile_a"/);
+          assert.doesNotMatch(html, /Weekday overrides|data-smart-save="generic_ev"/);
+          panel._bindSettingDrafts();
+          source.edit('solar_battery'); floor.edit('35'); departure.edit('08:30'); price.edit('9'); sibling.edit('70');
+          saved.departure_times['6']='10:00';
+          assert.equal(await panel._saveCanonicalSmartSchedule(a,'A'),true);
+          assert.deepEqual(writes,[{vehicle_id:a,charge_from:'solar_battery',home_battery_floor:35,
+            departure_times:{'3':'08:30','6':'10:00'},expected_settings:{charge_from:'cheapest',home_battery_floor:0,
+              departure_times:{'3':'07:00','6':'10:00'}}}]);
+          assert.equal(panel._settingDrafts.size,1);
+          assert.equal([...panel._settingDrafts.values()][0].scope,`canonical:${b}`);
+          console.log(JSON.stringify({ok:true}));
+        })().catch(err=>{console.error(err);process.exit(1);});
+        """
+    )
+    assert result == {"ok": True}
+
+
 def test_ev_panel_trip_advice_submits_only_the_displayed_profile_and_choice():
     result = _run(
         "const fs = require('node:fs'); const vm = require('node:vm');"
