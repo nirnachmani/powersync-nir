@@ -1949,6 +1949,73 @@ def test_negative_grid_smart_handover_preserves_fresh_free_grid_authorization(mo
         actions._smart_schedule_effective_authorizations.clear()
 
 
+@pytest.mark.parametrize('forecast_kw', [None, 0., 7.36])
+@pytest.mark.parametrize('physical_idle,grid_w,tariff_changes', [
+    (True, 1000, False), (True, 12500, False), (False, 1000, False), (True, 1000, True),
+])
+@pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
+def test_free_grid_can_take_confirmed_idle_owner_without_forecast_authority(
+    monkeypatch, forecast_kw, physical_idle, grid_w, tariff_changes, backend,
+):
+    from test_shared_pause_evac_behavior import setup, FakeEvac
+    hass, entry, _, physical, params, runtime, _ = setup(backend)
+    entry.options = {**entry.options, 'shared_loadpoint_profile_a_soc_entity': 'sensor.tank_soc'}
+    get_state = hass.states.get
+    hass.states.get = lambda key: SimpleNamespace(state='14') if key == 'sensor.tank_soc' else get_state(key)
+    hass.states.get('switch.shared_ev').state = 'off'
+    data = hass.data['power_sync'][entry.entry_id]
+    selector = hass.states.get('sensor.connected_vehicle')
+    selector.last_changed = datetime.now(timezone.utc) - timedelta(minutes=1)
+    data['amber_prices'] = {'import_cents': -5}
+    data['optimization_coordinator'] = SimpleNamespace(_enabled=True, _adopted_smart_handover={})
+    runtime.update(current_amps=0, charging_started=False)
+    incoming = {**params, 'owner_mode': 'smart_schedule', '_smart_handover_source': 'grid_free',
+                'dynamic_mode': 'battery_target', '_optimizer_smart_start': False,
+                'sigenergy_charger_type': 'evac' if backend == 'sigenergy' else None,
+                'charger_power_entity': 'sensor.shared_ev_power',
+                'allow_ownership_takeover': True, 'no_grid_import': False,
+                'reserve_battery_charge': False, 'notify_on_start': False}
+    actions.record_smart_schedule_effective_authorization(entry, 'shared_ev_profile_a',
+        allowed=True, source='grid_free', hass=hass)
+    monkeypatch.setattr(actions, '_optimizer_planned_ev_charge_kw', lambda *a, **k: forecast_kw)
+    monkeypatch.setattr(actions, '_resolve_max_grid_import_kw', AsyncMock(return_value=12.5))
+    monkeypatch.setattr(actions, '_get_initial_smart_schedule_live_status', AsyncMock(return_value={
+        'battery_soc': 90, 'grid_power': grid_w, 'battery_power': 0, 'solar_power': 0, 'load_power': grid_w,
+    }))
+    monkeypatch.setattr(actions, '_observe_shared_loadpoint_for_direct_lease', AsyncMock(
+        return_value=SimpleNamespace(binding_id=physical, fresh=True, charging=not physical_idle)))
+    monkeypatch.setattr(actions, '_wait_for_generic_physical_start', AsyncMock(return_value=(True, 'meter')))
+    controller = FakeEvac()
+    monkeypatch.setattr(actions, '_new_sigenergy_charger', lambda config: controller)
+    try:
+        executable = physical_idle and grid_w < 12500
+        assert asyncio.run(actions._evac_battery_only_handover_ready(hass, entry, physical, dict(incoming))) is executable
+        if tariff_changes:
+            async def site_read(*args):
+                if actions._get_initial_smart_schedule_live_status.await_count == 3:
+                    # Handover preflight has passed; the first-Start sample is
+                    # read after the idle owner has been retired.
+                    data['amber_prices']['import_cents'] = 5
+                return actions._get_initial_smart_schedule_live_status.return_value
+            actions._get_initial_smart_schedule_live_status.side_effect = site_read
+        should_start = executable and not tariff_changes
+        assert asyncio.run(actions._action_start_ev_charging_dynamic(hass, entry, incoming)) is should_start
+        if should_start:
+            successor = actions._dynamic_ev_state[entry.entry_id][physical]
+            assert successor is not runtime and successor['params']['owner_mode'] == 'smart_schedule'
+        elif not tariff_changes:
+            assert actions._dynamic_ev_state[entry.entry_id][physical] is runtime
+            assert actions._shared_smart_intent(hass, entry, physical, incoming) is False
+            assert actions._shared_smart_intent(hass, entry, physical, incoming, for_planning=True) is None
+        controller.stop_charging.assert_not_awaited()
+        calls = [call.args[:2] for call in hass.services.async_call.await_args_list]
+        assert ('switch', 'turn_off') not in calls
+        assert (('switch', 'turn_on') in calls if backend == 'generic' else bool(controller.start_charging.await_count)) is should_start
+    finally:
+        actions._dynamic_ev_state.clear()
+        actions._smart_schedule_effective_authorizations.clear()
+
+
 def test_new_smart_intent_blocks_price_after_outgoing_settlement(monkeypatch):
     from test_shared_loadpoint_action_guard import _generic_params
     async def scenario():

@@ -3702,6 +3702,8 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None):
                     and current is runtime and (current is None or current.get("session_id") == session)
                     and not is_shared_stop_fenced(hass, config_entry, physical)
                     and resolved and resolved.get("vehicle_id") == physical
+                    and (params.get('_shared_idle_free_grid') is not _SHARED_IDLE_FREE_GRID
+                         or _shared_free_grid_authorized(hass, config_entry, physical, params))
                     and (not params.get("_optimizer_smart_start") or
                          _shared_smart_handover_adopted(hass, config_entry, physical, params))
                     and ("_opportunity_generation" not in params or
@@ -8109,6 +8111,10 @@ def _shared_smart_intent(hass, config_entry, vehicle_id, params, *, for_planning
         return None
     if not -1 <= age <= _SMART_SCHEDULE_AUTHORIZATION_MAX_AGE_SECONDS:
         return None
+    if record.get('idle_free_grid_wait'):
+        # A live free-grid policy can be valid without an executable takeover.
+        # Keep deadline planning separate; only the live ownership veto yields.
+        return None if for_planning else False
     if for_planning and record.get('optimizer_wait') is True:
         return None
     return record.get('allowed') if type(record.get('allowed')) is bool else None
@@ -11720,8 +11726,90 @@ def _evac_smart_boost_start_ready(
             and discharge_kw + 1e-6 >= home_battery_kw + minimum_kw)
 
 
+_SHARED_IDLE_FREE_GRID = object()
+
+
+def _shared_free_grid_authorized(hass, config_entry, vehicle_id, params):
+    from .ev_ownership import manual_stop_hold_reason
+    from .ev_pricing import get_automation_import_price
+
+    data = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {})
+    price = get_automation_import_price(data)
+    return (params.get('_smart_handover_source') == 'grid_free'
+            and not params.get('no_grid_import') and price is not None and math.isfinite(price) and price <= 0
+            and not manual_stop_hold_reason(hass, config_entry, vehicle_id)
+            and _smart_schedule_has_fresh_free_grid_authorization(config_entry, vehicle_id, hass, params))
+
+
+async def _shared_idle_free_grid_ready(hass, config_entry, vehicle_id, params):
+    """Qualify a command-neutral idle takeover independently of forecast rows."""
+    from .ev_ownership import get_ev_ownership, owner_family
+    from .shared_loadpoint import resolve_shared_profile_soc
+
+    runtime = _dynamic_ev_state.get(config_entry.entry_id, {}).get(vehicle_id)
+    _, lease = get_ev_ownership(hass, config_entry, vehicle_id)
+    if (not runtime or not runtime.get('active') or runtime.get('current_amps') or runtime.get('charging_started')
+            or runtime.get('pending_stop') or not lease or lease.get('owner') != 'powersync'
+            or lease.get('stop_settling') or runtime.get('active_profile_id') != params.get('active_logical_vehicle_id')
+            or lease.get('active_profile_id') != runtime.get('active_profile_id')
+            or owner_family(lease.get('owner_mode')) not in {'solar_surplus', 'price_level'}
+            or resolve_shared_profile_soc(hass, config_entry, runtime['active_profile_id']) is None
+            or not _shared_free_grid_authorized(hass, config_entry, vehicle_id, params)):
+        return False
+    capped = _with_sigenergy_charger_capabilities(config_entry, params, hass)
+    minimum = _effective_min_charge_amps(capped, hass)
+    maximum, _ = _resolve_dynamic_max_charge_amps(hass, config_entry, capped)
+    if capped.get('charger_type') == 'generic':
+        entity = capped.get('charger_amps_entity')
+        number = hass.states.get(entity) if entity else None
+        switch_entity = capped.get('charger_switch_entity')
+        switch = hass.states.get(switch_entity) if switch_entity else None
+        if (not entity or getattr(number, 'state', None) in (None, 'unavailable', 'unknown')
+                or (switch_entity and getattr(switch, 'state', None) not in ('off', 'on'))
+                or not _generic_charger_ready_for_start(hass, capped)[0]
+                or not _generic_start_feedback_configured(capped)
+                or _normalize_generic_charger_amps(hass, entity, minimum) != minimum):
+            return False
+    elif (capped.get('charger_type') != 'sigenergy'
+          or not _sigenergy_charger_config(config_entry, capped).get('host')):
+        return False
+    if not capped.get('supports_rate_control', True) or minimum > maximum:
+        return False
+    grid_limit = await _resolve_max_grid_import_kw(hass, config_entry, capped)
+    live = await _get_initial_smart_schedule_live_status(hass, config_entry)
+    reserve = _resolve_battery_reservation_kw(
+        session_target_kw=capped.get('target_battery_charge_kw', capped.get('max_battery_discharge_kw', 5.0)),
+        reserve_battery_charge=capped.get('reserve_battery_charge', True),
+        planned_charge_kw=_optimizer_planned_battery_charge_kw(hass, config_entry),
+        max_battery_charge_rate_kw=capped.get('max_battery_charge_rate_kw'),
+    )
+    available = _initial_smart_schedule_battery_target_amps(
+        live or {}, max_grid_import_kw=grid_limit if grid_limit is not None else 12.5,
+        target_battery_charge_kw=reserve, min_amps=minimum, max_amps=maximum,
+        voltage=capped.get('voltage', 240), phases=_get_phases_from_config(hass, config_entry, capped),
+    )
+    if (available is None or available < minimum or (_phase_load_management_applies(hass, config_entry, capped)
+            and await _phase_load_managed_target_amps(hass, config_entry, vehicle_id, minimum, capped) < minimum)):
+        return False
+    observation = await _observe_shared_loadpoint_for_direct_lease(hass, config_entry, vehicle_id, runtime['params'])
+    if (observation is None or not observation.fresh or observation.charging is not False
+            or _dynamic_ev_state.get(config_entry.entry_id, {}).get(vehicle_id) is not runtime
+            or get_ev_ownership(hass, config_entry, vehicle_id)[1] is not lease
+            or runtime.get('pending_stop') or runtime.get('current_amps') or runtime.get('charging_started')
+            or is_shared_stop_fenced(hass, config_entry, vehicle_id)
+            or resolve_shared_profile_soc(hass, config_entry, runtime['active_profile_id']) is None
+            or not _shared_free_grid_authorized(hass, config_entry, vehicle_id, params)):
+        return False
+    params['_shared_idle_free_grid'] = _SHARED_IDLE_FREE_GRID
+    return True
+
+
 async def _evac_battery_only_handover_ready(hass, config_entry, vehicle_id, params):
     """A battery-only allocation cannot by itself justify evicting a running EVAC mode."""
+    if params.get('_smart_handover_source') == 'grid_free':
+        runtime = _dynamic_ev_state.get(config_entry.entry_id, {}).get(vehicle_id, {})
+        if not runtime.get('charging_started') and not runtime.get('current_amps'):
+            return await _shared_idle_free_grid_ready(hass, config_entry, vehicle_id, params)
     if not _shared_smart_handover_adopted(hass, config_entry, vehicle_id, params):
         return False
     share = _smart_paid_grid_share(hass, config_entry, vehicle_id, dict(params), starting=True)
@@ -12047,6 +12135,8 @@ def _shared_smart_handover_adopted(hass, config_entry, vehicle_id, params):
     if coordinator is None or not getattr(coordinator, "_enabled", True):
         return not params.get("_optimizer_smart_start")
     if params.get('_smart_handover_source') == 'grid_free':
+        if params.get('_shared_idle_free_grid') is _SHARED_IDLE_FREE_GRID:
+            return _shared_free_grid_authorized(hass, config_entry, vehicle_id, params)
         from .ev_pricing import get_automation_import_price
         try:
             price = get_automation_import_price(entry)
@@ -17947,13 +18037,24 @@ async def _action_start_ev_charging_dynamic_locked(
     if (shared_binding is not None and owner_mode == "smart_schedule"
             and dynamic_mode == "battery_target"
             and (params.get("sigenergy_charger_type") == "evac"
-                 or (params.get("charger_type") == "generic" and _generic_evac_boost_cutoff(config_entry) is not None))
+                 or (params.get("charger_type") == "generic" and (
+                     params.get('_smart_handover_source') == 'grid_free'
+                     or _generic_evac_boost_cutoff(config_entry) is not None)))
             and outgoing_evac and outgoing_evac.get("active")
             and outgoing_evac.get("active_profile_id") == params.get("active_logical_vehicle_id")
             and owner_family((outgoing_evac.get("params") or {}).get("owner_mode")) in {"price_level", "solar_surplus"}):
         from .ev_ownership import get_ev_ownership
         lease_before = get_ev_ownership(hass, config_entry, vehicle_id)[1]
+        profile_key = str(params.get('active_logical_vehicle_id') or '').upper()
+        records = _smart_schedule_effective_authorizations.get(entry_id, {})
+        evaluated = records.get(profile_key)
         if not await _evac_battery_only_handover_ready(hass, config_entry, vehicle_id, params):
+            if (evaluated is not None and records.get(profile_key) is evaluated
+                    and evaluated.get('source') == 'grid_free'
+                    and params.get('_smart_handover_source') == 'grid_free'
+                    and not outgoing_evac.get('charging_started') and not outgoing_evac.get('current_amps')
+                    and entry_vehicles.get(vehicle_id) is outgoing_evac):
+                evaluated['idle_free_grid_wait'] = True
             _explain_start_refusal("evac_handover_rate")
             record_ev_command(hass, config_entry, vehicle_id, command="start_smart_schedule",
                               success=False, reason="no executable EVAC Smart Schedule handover rate")
@@ -18014,6 +18115,8 @@ async def _action_start_ev_charging_dynamic_locked(
     # vehicle in single-vehicle setups. Treat them as duplicates to prevent two update
     # loops fighting over the same car's charge current.
     for vid, v_state in entry_vehicles.items():
+        if vid == vehicle_id and params.get('_shared_idle_free_grid') is _SHARED_IDLE_FREE_GRID:
+            continue  # Exact idle teardown below reconciles the old executor.
         if (
             v_state.get("active")
             and _same_loadpoint(vid)
@@ -18205,6 +18308,7 @@ async def _action_start_ev_charging_dynamic_locked(
     )
     initial_site_headroom_start = (
         adaptive_smart_schedule_start or scheduled_sigenergy_headroom_start
+        or params.get('_shared_idle_free_grid') is _SHARED_IDLE_FREE_GRID
     )
     defer_battery_target_start = (
         adaptive_smart_schedule_start
@@ -18307,7 +18411,7 @@ async def _action_start_ev_charging_dynamic_locked(
                 hass, config_entry, vehicle_id, params
             )
             if (
-                planned_start_kw == 0
+                (planned_start_kw == 0 or params.get('_shared_idle_free_grid') is _SHARED_IDLE_FREE_GRID)
                 and not _is_explicit_tesla_vin(str(vehicle_id or "").upper())
                 and _smart_schedule_has_fresh_free_grid_authorization(
                     config_entry, vehicle_id, hass, params
@@ -18377,13 +18481,14 @@ async def _action_start_ev_charging_dynamic_locked(
     # stop must never read back as evidence that the car is already charging.
     teardown_report: Dict[str, Any] = {}
     teardown_stop_charging = True
+    free_grid_idle = params.get('_shared_idle_free_grid') is _SHARED_IDLE_FREE_GRID
     outgoing = entry_vehicles.get(vehicle_id)
     if (shared_binding is not None and isinstance(outgoing, dict) and outgoing.get('active')
             and owner_family((outgoing.get('params') or {}).get('owner_mode')) == 'smart_schedule'
             and owner_family(owner_mode) in {'price_level', 'solar_surplus'}
             and not _shared_smart_has_inactive_intent(hass, config_entry, vehicle_id, params)):
         return False
-    if (shared_binding is not None and '_opportunity_generation' in params
+    if (shared_binding is not None and ('_opportunity_generation' in params or free_grid_idle)
             and isinstance(outgoing, dict) and outgoing.get('active')
             and outgoing.get('active_profile_id') == params.get('active_logical_vehicle_id')
             and not outgoing.get('pending_stop') and not outgoing.get('charging_started')
@@ -18392,7 +18497,10 @@ async def _action_start_ev_charging_dynamic_locked(
         lease_before = get_ev_ownership(hass, config_entry, vehicle_id)[1]
         observation = await _observe_shared_loadpoint_for_direct_lease(
             hass, config_entry, vehicle_id, outgoing.get('params') or {})
-        if not await _shared_opportunity_revalidate(hass, config_entry, vehicle_id, params):
+        if free_grid_idle:
+            if not _shared_free_grid_authorized(hass, config_entry, vehicle_id, params):
+                return False
+        elif not await _shared_opportunity_revalidate(hass, config_entry, vehicle_id, params):
             return False
         if (entry_vehicles.get(vehicle_id) is not outgoing or outgoing.get('pending_stop')
                 or lease_before is None or get_ev_ownership(hass, config_entry, vehicle_id)[1] is not lease_before):
@@ -18401,6 +18509,8 @@ async def _action_start_ev_charging_dynamic_locked(
             return False
         if observation.charging is False:
             teardown_stop_charging = False
+    if free_grid_idle and teardown_stop_charging:
+        return False
     if (shared_binding is not None and isinstance(outgoing, dict) and outgoing.get('active')
             and owner_family((outgoing.get('params') or {}).get('owner_mode')) == 'smart_schedule'
             and owner_family(owner_mode) in {'price_level', 'solar_surplus'}
@@ -18588,7 +18698,7 @@ async def _action_start_ev_charging_dynamic_locked(
                 reason=reason,
             )
             return False
-        start_amps = initial_amps
+        start_amps = min(start_amps, initial_amps) if free_grid_idle else initial_amps
         if charger_type == "tesla":
             initial_amps_pre_set = await _set_vehicle_amps(
                 hass,
@@ -18613,6 +18723,8 @@ async def _action_start_ev_charging_dynamic_locked(
 
     prepare_preserve = params.get("_price_preserve_prepare")
     if prepare_preserve is not None and not await prepare_preserve():
+        return False
+    if free_grid_idle and not _shared_free_grid_authorized(hass, config_entry, vehicle_id, params):
         return False
 
     # For battery_target mode, start EV charging immediately
