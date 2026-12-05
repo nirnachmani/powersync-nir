@@ -75,6 +75,18 @@ def test_solcast_quota_switches_cached_forecast_and_recovers(monkeypatch, builti
     assert forecaster.forecast_status["solcast_quota_exhausted"] is False
 
 
+def test_solcast_proxy_quota_overrides_only_the_local_counter(monkeypatch):
+    module, start, quota, hass = _quota_fallback_case(monkeypatch, builtin=True)
+    quota._proxy_mode = True
+    quota._rate_limited = False
+    forecaster = module.SolcastForecaster(hass, interval_minutes=30)
+    assert _run(forecaster.get_forecast(1, start)) == [2000.0, 0.0]
+    quota._rate_limited = True
+    assert _run(forecaster.get_forecast(1, start)) == [1000.0, 0.0]
+    quota._rate_limited = False
+    assert _run(forecaster.get_forecast(1, start)) == [2000.0, 0.0]
+
+
 def test_builtin_yesterdays_quota_does_not_block_solcast_after_utc_midnight(monkeypatch):
     module, start, quota, hass = _quota_fallback_case(monkeypatch, builtin=True)
     quota._api_calls_date = "2026-05-08"

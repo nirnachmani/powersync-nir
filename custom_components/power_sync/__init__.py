@@ -532,6 +532,9 @@ from .const import (
     CONF_SOLCAST_ESTIMATE_TYPE,
     DEFAULT_SOLCAST_ESTIMATE_TYPE,
     SOLCAST_ESTIMATE_TYPES,
+    CONF_SOLCAST_API_URL,
+    CONF_SOLCAST_VERIFY_SSL,
+    DEFAULT_SOLCAST_VERIFY_SSL,
     AMBER_API_BASE_URL,
     AMBER_WEBSOCKET_START_TIMEOUT_SECONDS,
     # Flow Power configuration
@@ -14353,6 +14356,8 @@ _SOLCAST_SETTINGS_KEYS = (
     CONF_SOLCAST_API_KEY,
     CONF_SOLCAST_RESOURCE_ID,
     CONF_SOLCAST_ESTIMATE_TYPE,
+    CONF_SOLCAST_API_URL,
+    CONF_SOLCAST_VERIFY_SSL,
     CONF_SOLAR_FORECAST_PROVIDER,
 )
 
@@ -14467,6 +14472,11 @@ def _solar_forecast_runtime_status(hass: HomeAssistant, entry_id: str) -> dict[s
     ) if key in status}
 
 
+def _may_configure_solcast_endpoint(request: web.Request) -> bool:
+    # A new proxy can receive the saved key and initiate outgoing requests.
+    return getattr(request.get("hass_user"), "is_admin", False) is True
+
+
 class WeatherSolcastSettingsView(HomeAssistantView):
     """HTTP view to get/set weather and Solcast settings from mobile app."""
 
@@ -14522,6 +14532,7 @@ class WeatherSolcastSettingsView(HomeAssistantView):
         domain_data = self._hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
         solcast_init_error = domain_data.get("solcast_init_error") if isinstance(domain_data, dict) else None
         solcast_coord = domain_data.get("solcast_coordinator") if isinstance(domain_data, dict) else None
+        can_edit_proxy = _may_configure_solcast_endpoint(request)
         solar_forecast_active = bool(
             solcast_source != "none"
             or solcast_coord is not None
@@ -14562,6 +14573,10 @@ class WeatherSolcastSettingsView(HomeAssistantView):
             ),
             "solcast_active": solar_forecast_active,
             "solcast_error": solcast_init_error,
+            "solcast_proxy_supported": can_edit_proxy,
+            "solcast_api_url": (opts.get(CONF_SOLCAST_API_URL) or "") if can_edit_proxy else "",
+            "solcast_verify_ssl": opts.get(CONF_SOLCAST_VERIFY_SSL, DEFAULT_SOLCAST_VERIFY_SSL) is not False,
+            "solcast_status": getattr(solcast_coord, "endpoint_status", None),
             "solcast_api_key_set": bool(str(opts.get(CONF_SOLCAST_API_KEY) or "").strip()),
             "openweathermap_api_key_set": bool(str(opts.get(CONF_OPENWEATHERMAP_API_KEY) or "").strip()),
             "solcast_estimate_types": [
@@ -14585,6 +14600,7 @@ class WeatherSolcastSettingsView(HomeAssistantView):
         from .const import (
             CONF_OPENWEATHERMAP_API_KEY, CONF_WEATHER_DISPLAY_LOCATION, CONF_WEATHER_ENTITY, CONF_WEATHER_LOCATION,
         )
+        from .solcast_proxy import SolcastUrlError, validate_solcast_endpoint
         entry = None
         for config_entry in self._hass.config_entries.async_entries(DOMAIN):
             entry = config_entry
@@ -14598,6 +14614,22 @@ class WeatherSolcastSettingsView(HomeAssistantView):
             new_options = dict(entry.options)
             new_data = dict(entry.data)
             old_effective = {**entry.data, **entry.options}
+
+            if CONF_SOLCAST_API_URL in data or CONF_SOLCAST_VERIFY_SSL in data:
+                if not _may_configure_solcast_endpoint(request):
+                    return web.json_response({"success": False, "error": "Administrator access required for Solcast proxy settings"}, status=403)
+                raw_url = data.get(CONF_SOLCAST_API_URL, old_effective.get(CONF_SOLCAST_API_URL))
+                verify_ssl = data.get(CONF_SOLCAST_VERIFY_SSL, old_effective.get(CONF_SOLCAST_VERIFY_SSL, DEFAULT_SOLCAST_VERIFY_SSL))
+                if (raw_url is not None and not isinstance(raw_url, str)) or type(verify_ssl) is not bool:
+                    return web.json_response({"success": False, "error": "Solcast endpoint requires a string URL and boolean SSL verification"}, status=400)
+                try:
+                    solcast_url = validate_solcast_endpoint(raw_url, verify_ssl)
+                except SolcastUrlError as err:
+                    return web.json_response({"success": False, "error": str(err)}, status=400)
+                new_options[CONF_SOLCAST_API_URL] = solcast_url
+                new_options[CONF_SOLCAST_VERIFY_SSL] = verify_ssl if solcast_url else True
+                new_data.pop(CONF_SOLCAST_API_URL, None)
+                new_data.pop(CONF_SOLCAST_VERIFY_SSL, None)
 
             if "weather_location" in data:
                 new_options[CONF_WEATHER_LOCATION] = data["weather_location"]
@@ -24326,13 +24358,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     elif solcast_enabled and solcast_api_key and solcast_resource_id:
         from .coordinator import SolcastForecastCoordinator
 
-        solcast_coordinator = SolcastForecastCoordinator(
-            hass,
-            api_key=solcast_api_key,
-            resource_id=solcast_resource_id,
-            estimate_type=solcast_estimate_type,
-        )
         try:
+            solcast_coordinator = SolcastForecastCoordinator(
+                hass,
+                api_key=solcast_api_key,
+                resource_id=solcast_resource_id,
+                estimate_type=solcast_estimate_type,
+                api_url=entry.options.get(CONF_SOLCAST_API_URL, entry.data.get(CONF_SOLCAST_API_URL, "")),
+                verify_ssl=entry.options.get(
+                    CONF_SOLCAST_VERIFY_SSL, entry.data.get(CONF_SOLCAST_VERIFY_SSL, DEFAULT_SOLCAST_VERIFY_SSL),
+                ) is not False,
+            )
             await solcast_coordinator.async_config_entry_first_refresh()
             _LOGGER.info(
                 "Solcast Forecast Coordinator initialized for site %s",

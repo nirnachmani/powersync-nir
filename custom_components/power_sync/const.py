@@ -1628,6 +1628,9 @@ SENSOR_TYPE_SOLCAST_CURRENT = "solcast_current_estimate"
 CONF_SOLCAST_API_KEY = "solcast_api_key"
 CONF_SOLCAST_RESOURCE_ID = "solcast_resource_id"
 CONF_SOLCAST_ENABLED = "solcast_enabled"
+CONF_SOLCAST_API_URL = "solcast_api_url"
+CONF_SOLCAST_VERIFY_SSL = "solcast_verify_ssl"
+DEFAULT_SOLCAST_VERIFY_SSL = True
 
 # Tariff schedule sensor
 SENSOR_TYPE_TARIFF_SCHEDULE = "tariff_schedule"

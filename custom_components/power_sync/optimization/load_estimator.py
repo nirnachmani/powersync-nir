@@ -1796,6 +1796,9 @@ class SolcastForecaster:
                 continue
             if getattr(coordinator, "_rate_limited", False) is True:
                 return True
+            if getattr(coordinator, "_proxy_mode", False) is True:
+                # Cache reads do not consume the built-in client's persisted quota.
+                continue
             if self._quota_exhausted(
                 getattr(coordinator, "_api_calls_today", None),
                 getattr(coordinator, "DAILY_API_LIMIT", None),

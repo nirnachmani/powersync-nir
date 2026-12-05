@@ -1338,7 +1338,18 @@ _SOLCAST_EXECUTOR_SOURCE = "0f3da17ce62776065d95b2db8fd4e910ba23bfd1"
 _SOLCAST_EXECUTOR_DIFF_SHA256 = "95b9ee9ae13e025912bc411cbf95080e93962811b71aa6b6f915455832a77bca"
 
 
+def _before_solcast_proxy_quota(actual: str) -> str:
+    previous = _git_show("6c3fa70c7a233ed78c10535a254cf491db4d7b72", LOAD_ESTIMATOR)
+    diff = "\n".join(difflib.unified_diff(
+        previous.splitlines(), actual.splitlines(), fromfile="before_solcast_proxy",
+        tofile="solcast_proxy_quota", lineterm="",
+    ))
+    expected = "6e9e83ed4d783c6e95c3101064cd8357c22fbd11dd1228926c64e1bc3fb095cd"
+    return previous if hashlib.sha256(diff.encode()).hexdigest() == expected else actual
+
+
 def _solcast_executor_diff_is_allowlisted(actual: str) -> bool:
+    actual = _before_solcast_proxy_quota(actual)
     expected = _git_show(_SOLCAST_EXECUTOR_SOURCE, LOAD_ESTIMATOR)
     diff = "\n".join(difflib.unified_diff(
         expected.splitlines(), actual.splitlines(),
@@ -2619,6 +2630,7 @@ def test_solcast_executor_allowlist_rejects_unreviewed_changes():
     for source, mutation in (
         ('snapshot = [dict(period) for period in cached]', 'snapshot = list(cached)'),
         ('return any(quotas)', 'return all(quotas)'),
+        ('getattr(coordinator, "_rate_limited", False) is True', 'False'),
     ):
         assert source in actual
         assert not _solcast_executor_diff_is_allowlisted(actual.replace(source, mutation, 1))

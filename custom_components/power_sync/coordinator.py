@@ -9,6 +9,7 @@ import math
 import re
 import time
 from typing import Any, Callable, Optional
+from urllib.parse import quote
 import asyncio
 
 import aiohttp
@@ -20,6 +21,8 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
+
+from . import solcast_proxy
 
 # Dispatcher signal fired by AEMOPriceCoordinator when a new dispatch file is
 # detected on NEMWEB (settled price for the period that just ended). TOU sync
@@ -12178,6 +12181,8 @@ class SolcastForecastCoordinator(DataUpdateCoordinator):
 
     # Solcast hobbyist tier: 10 API calls per day
     DAILY_API_LIMIT = 10
+    _custom_url = ""
+    _proxy_mode = False
 
     def __init__(
         self,
@@ -12186,6 +12191,8 @@ class SolcastForecastCoordinator(DataUpdateCoordinator):
         resource_id: str,
         capacity_kw: float | None = None,
         estimate_type: str = DEFAULT_SOLCAST_ESTIMATE_TYPE,
+        api_url: str = "",
+        verify_ssl: bool = True,
     ) -> None:
         """Initialize the coordinator.
 
@@ -12206,6 +12213,13 @@ class SolcastForecastCoordinator(DataUpdateCoordinator):
         self._resource_ids = [rid.strip() for rid in resource_id.split(",") if rid.strip()]
         self._capacity_kw = capacity_kw
         self._session = async_get_clientsession(hass)
+        self._custom_url = solcast_proxy.validate_solcast_endpoint(api_url, verify_ssl)
+        self._verify_proxy_ssl = verify_ssl
+        self._proxy_discovered = False
+        self._proxy_schedule: solcast_proxy.ProxySchedule | None = None
+        self._proxy_state: solcast_proxy.ProxyResourceState | None = None
+        self._endpoint_error: str | None = None
+        self._next_proxy_refresh_at: datetime | None = None
 
         # Cache for full-day forecast (stored on first fetch of the day)
         self._daily_forecast_date: str | None = None  # Date string (YYYY-MM-DD)
@@ -12224,7 +12238,7 @@ class SolcastForecastCoordinator(DataUpdateCoordinator):
         # Each resource requires 1 API call per update
         # With 10 calls/day limit: interval = 24 / (10 / n_resources) hours
         n_resources = len(self._resource_ids)
-        calls_per_update = n_resources  # We skip estimated_actuals to save calls
+        calls_per_update = max(1, n_resources)  # We skip estimated_actuals to save calls
         max_updates_per_day = self.DAILY_API_LIMIT // calls_per_update
         # Leave some buffer - aim for 80% of max to avoid hitting limit
         safe_updates = max(1, int(max_updates_per_day * 0.8))
@@ -12500,28 +12514,15 @@ class SolcastForecastCoordinator(DataUpdateCoordinator):
         Returns:
             List of forecast periods or None on error
         """
-        url = f"{self.SOLCAST_API_URL}/rooftop_sites/{resource_id}/forecasts"
-        headers = {
-            "Authorization": f"Bearer {self._api_key}",
-            "Accept": "application/json",
-        }
-        params = {"hours": 48, "format": "json"}
-
-        async with self._session.get(url, headers=headers, params=params) as response:
-            if response.status == 401:
+        path = f"/rooftop_sites/{quote(resource_id, safe='')}/forecasts"
+        async with self._solcast_get(path, hours=48) as response:
+            if response.status in (401, 403):
                 # Most common cause: user pasted a stale/rotated API key, or
-                # the resource_id belongs to a different Solcast account than
-                # the API key does. Surface key prefix + resource so the user
-                # can at least tell that the right values reached the API.
-                key_preview = (
-                    f"{self._api_key[:4]}…{self._api_key[-4:]}"
-                    if len(self._api_key) > 8 else "<short>"
-                )
+                # the resource ID belongs to a different Solcast account.
                 raise UpdateFailed(
-                    "Solcast API 401 Unauthorized — API key does not match an "
+                    f"Solcast API HTTP {response.status} — API key does not match an "
                     "active account, or resource_id belongs to a different "
-                    "account. Verify both at toolkit.solcast.com.au → API "
-                    f"Management. (key={key_preview}, resource={resource_id})"
+                    "account. Verify both in Solcast API Management."
                 )
             if response.status == 429:
                 self._rate_limited = True
@@ -12562,16 +12563,9 @@ class SolcastForecastCoordinator(DataUpdateCoordinator):
         Returns:
             List of estimated actual periods or None on error
         """
-        url = f"{self.SOLCAST_API_URL}/rooftop_sites/{resource_id}/estimated_actuals"
-        headers = {
-            "Authorization": f"Bearer {self._api_key}",
-            "Accept": "application/json",
-        }
-        # Get last 24 hours of estimated actuals (covers today's past production)
-        params = {"hours": 24, "format": "json"}
-
+        path = f"/rooftop_sites/{quote(resource_id, safe='')}/estimated_actuals"
         try:
-            async with self._session.get(url, headers=headers, params=params) as response:
+            async with self._solcast_get(path, hours=24) as response:
                 if response.status == 401:
                     _LOGGER.warning("Solcast estimated_actuals auth failed")
                     return None
@@ -12584,9 +12578,129 @@ class SolcastForecastCoordinator(DataUpdateCoordinator):
 
                 data = await response.json()
                 return data.get("estimated_actuals", [])
-        except Exception as e:
-            _LOGGER.debug(f"Error fetching estimated_actuals: {e}")
+        except Exception as exc:
+            _LOGGER.debug("Error fetching Solcast estimated actuals (%s)", type(exc).__name__)
             return None
+
+    def _solcast_get(self, path: str, *, hours: int | None = None):
+        """Send the key only to the selected endpoint, never a redirect target."""
+        headers = {"Accept": "application/json"}
+        params: dict[str, str | int] = {"format": "json"}
+        if hours is not None:
+            params["hours"] = hours
+        if self._custom_url:
+            params["api_key"] = self._api_key
+            return self._session.get(
+                self._custom_url + path, headers=headers, params=params,
+                ssl=self._verify_proxy_ssl, allow_redirects=False,
+            )
+        headers["Authorization"] = f"Bearer {self._api_key}"
+        return self._session.get(self.SOLCAST_API_URL + path, headers=headers, params=params)
+
+    def _schedule_proxy_read(self, delay: timedelta) -> None:
+        self.update_interval = delay
+        self._next_proxy_refresh_at = dt_util.utcnow() + delay
+
+    async def _solcast_cached_or_unavailable(self) -> dict[str, Any]:
+        if self._has_complete_forecast(self.data):
+            return self.data
+        return await self._restore_forecast_cache() or await self._restore_from_ha_state() or {"available": False}
+
+    async def _async_update_via_proxy(self) -> dict[str, Any] | tuple[list[dict], str | None] | None:
+        """Read a shared cached forecast; None leaves quota ownership local."""
+        try:
+            async with asyncio.timeout(60):
+                if not self._proxy_discovered:
+                    # One discovery registers the key's sites with a caching proxy.
+                    async with self._solcast_get("/rooftop_sites") as response:
+                        if response.status in (401, 403):
+                            raise UpdateFailed("Solcast endpoint rejected the API key")
+                        if response.status != 200:
+                            self._endpoint_error = f"Solcast endpoint discovery returned HTTP {response.status}"
+                            self._schedule_proxy_read(solcast_proxy.DISCOVERY_RETRY_INTERVAL)
+                            return await self._solcast_cached_or_unavailable()
+                        self._proxy_mode = solcast_proxy.is_proxy_response(response.headers)
+                        if self._proxy_mode:
+                            self._proxy_schedule = solcast_proxy.parse_schedule_headers(response.headers, self._proxy_schedule)
+                        elif self._api_calls_today >= self.DAILY_API_LIMIT:
+                            self._rate_limited = True
+                        self._proxy_discovered = True
+                        self._endpoint_error = None
+                if not self._proxy_mode:
+                    self.update_interval = self._update_interval
+                    self._next_proxy_refresh_at = None
+                    return None
+
+                states: list[solcast_proxy.ProxyResourceState] = []
+                site_forecasts: list[list[dict]] = []
+                for resource_id in self._resource_ids:
+                    path = f"/rooftop_sites/{quote(resource_id, safe='')}/forecasts"
+                    async with self._solcast_get(path, hours=48) as response:
+                        if response.status in (401, 403):
+                            raise UpdateFailed("Solcast proxy rejected the API key")
+                        if response.status == 404:
+                            self._proxy_discovered = False
+                        states.append(solcast_proxy.parse_resource_headers(response.headers, response.status))
+                        if solcast_proxy.is_proxy_response(response.headers):
+                            self._proxy_schedule = solcast_proxy.parse_schedule_headers(response.headers, self._proxy_schedule)
+                        if response.status != 200:
+                            continue
+                        payload = await response.json(content_type=None)
+                        rows = payload.get("forecasts") if isinstance(payload, dict) else None
+                        if isinstance(rows, list) and rows and all(isinstance(row, dict) for row in rows):
+                            site_forecasts.append(rows)
+        except UpdateFailed as err:
+            self._endpoint_error = str(err)
+            self._schedule_proxy_read(solcast_proxy.DISCOVERY_RETRY_INTERVAL)
+            cached = await self._solcast_cached_or_unavailable()
+            if cached.get("available"):
+                return cached
+            raise
+        except (asyncio.TimeoutError, aiohttp.ClientError, ValueError) as err:
+            # Client errors can contain the full query URL and its key.
+            self._endpoint_error = f"Solcast endpoint temporarily unavailable ({type(err).__name__})"
+            self._schedule_proxy_read(solcast_proxy.DISCOVERY_RETRY_INTERVAL)
+            return await self._solcast_cached_or_unavailable()
+
+        now_utc = dt_util.utcnow()
+        self._api_calls_date = now_utc.strftime("%Y-%m-%d")
+        self._rate_limited = any(state.budget_exhausted for state in states)
+        self._proxy_state = solcast_proxy.worst_state(states)
+        self._endpoint_error = solcast_proxy.describe_state(self._proxy_state)
+        self._schedule_proxy_read(solcast_proxy.next_poll_interval(self._proxy_schedule, states, now_utc))
+
+        combined = site_forecasts[0] if site_forecasts and len(site_forecasts) == len(self._resource_ids) else None
+        for additional in site_forecasts[1:]:
+            if combined is not None:
+                combined = self._combine_forecasts(combined, additional)
+        if combined:
+            future = [row for row in combined
+                      if (end := solcast_proxy.parse_iso_utc(row.get("period_end"))) is not None and end > now_utc]
+            if future:
+                successes = [state.last_success_at for state in states if state.last_success_at]
+                issued = min(successes).isoformat() if successes else None
+                return sorted(future, key=lambda row: solcast_proxy.parse_iso_utc(row.get("period_end")) or now_utc), issued
+        return await self._solcast_cached_or_unavailable()
+
+    @property
+    def endpoint_status(self) -> dict[str, Any]:
+        """Return bounded status without credentials, URLs or raw response text."""
+        state = self._proxy_state
+        schedule = self._proxy_schedule
+        return {
+            "endpoint": "proxy" if self._proxy_mode else "custom" if self._custom_url else "solcast",
+            "error": self._endpoint_error,
+            "forecast_source": (self.data or {}).get("source"),
+            "forecast_issued_at": (self.data or {}).get("forecast_issued_at"),
+            "next_refresh_at": self._next_proxy_refresh_at.isoformat() if self._next_proxy_refresh_at else None,
+            "rate_limited": self._rate_limited,
+            "api_calls_today": None if self._proxy_mode else self._api_calls_today,
+            "api_daily_limit": None if self._proxy_mode else self.DAILY_API_LIMIT,
+            "resource_count": len(self._resource_ids),
+            "last_success_at": state.last_success_at.isoformat() if state and state.last_success_at else None,
+            "next_attempt_at": state.next_attempt_at.isoformat() if state and state.next_attempt_at else None,
+            "forecast_mode": schedule.forecast_mode if schedule and schedule.forecast_mode in {"cron", "daylight", "all_day"} else None,
+        }
 
     def _combine_forecasts(self, base: list[dict], additional: list[dict]) -> list[dict] | None:
         """Combine forecasts from multiple resources by summing pv_estimate values.
@@ -12997,6 +13111,27 @@ class SolcastForecastCoordinator(DataUpdateCoordinator):
             self.hass.async_create_task(self._save_forecast_cache(solcast_data))
             return solcast_data
 
+        try:
+            proxy = await self._async_update_via_proxy() if self._custom_url else None
+            if isinstance(proxy, dict):
+                return proxy
+            if proxy is None:
+                direct = await self._async_fetch_direct_solcast()
+                if isinstance(direct, dict):
+                    return direct
+                forecasts, issued_at, source = direct, None, "api"
+            else:
+                forecasts, issued_at = proxy
+                source = "proxy"
+            return self._build_solcast_result(forecasts, source, issued_at)
+        except UpdateFailed:
+            raise
+        except asyncio.TimeoutError:
+            raise UpdateFailed("Timeout fetching Solcast forecast") from None
+        except Exception as err:
+            raise UpdateFailed(f"Error fetching Solcast forecast ({type(err).__name__})") from None
+
+    async def _async_fetch_direct_solcast(self) -> list[dict] | dict[str, Any]:
         # Check if we're rate limited — but verify with a real API call
         # on first update after restore (persisted counter may be stale)
         if self._rate_limited:
@@ -13059,108 +13194,34 @@ class SolcastForecastCoordinator(DataUpdateCoordinator):
                 return restored
             return self.data if self._has_complete_forecast(self.data) else {"available": False}
 
-        try:
-            async with asyncio.timeout(60):  # Longer timeout for multiple API calls
-                _LOGGER.info(
-                    f"Fetching Solcast forecast for {n_resources} resource(s). "
-                    f"API calls today: {self._api_calls_today}/{self.DAILY_API_LIMIT}"
-                )
-
-                # Fetch forecasts from first resource
+        # Intentionally skip estimated actuals to conserve the direct quota.
+        forecasts = None
+        async with asyncio.timeout(60):
+            for resource_id in self._resource_ids:
+                if not self._can_make_api_call():
+                    return await self._solcast_cached_or_unavailable()
                 self._track_api_call()
-                forecasts = await self._fetch_forecast_for_resource(self._resource_ids[0])
+                rows = await self._fetch_forecast_for_resource(resource_id)
+                if not rows:
+                    return await self._solcast_cached_or_unavailable()
+                forecasts = rows if forecasts is None else self._combine_forecasts(forecasts, rows)
                 if not forecasts:
-                    _LOGGER.warning("No forecasts from Solcast API")
-                    if self._has_complete_forecast(self.data):
-                        return self.data
-                    # Try persistent cache (survives restarts)
-                    restored = await self._restore_forecast_cache()
-                    if restored:
-                        _LOGGER.info("Restored solar forecast from persistent cache after API failure")
-                        return restored
-                    # Last resort: read last known sensor state from HA
-                    restored = await self._restore_from_ha_state()
-                    if restored:
-                        _LOGGER.info("Restored solar forecast from HA sensor state after API failure")
-                        return restored
-                    return {"available": False}
+                    return await self._solcast_cached_or_unavailable()
+        return forecasts or {"available": False}
 
-                # NOTE: We intentionally skip estimated_actuals to save API calls
-                # With 10 calls/day limit and split arrays, we need to conserve budget
-                # The full-day forecast will be estimated from cached values instead
-                estimated_actuals = None
-
-                # If multiple resources, fetch and combine
-                if len(self._resource_ids) > 1:
-                    complete_aggregate = True
-                    for resource_id in self._resource_ids[1:]:
-                        if not self._can_make_api_call():
-                            _LOGGER.warning(
-                                f"Solcast API daily limit reached — skipping resource {resource_id[:8]}..."
-                            )
-                            complete_aggregate = False
-                            break
-                        self._track_api_call()
-                        additional_forecasts = await self._fetch_forecast_for_resource(resource_id)
-                        if not additional_forecasts:
-                            _LOGGER.warning(f"Failed to fetch forecast from resource {resource_id[:8]}...")
-                            complete_aggregate = False
-                            break
-                        combined_forecasts = self._combine_forecasts(forecasts, additional_forecasts)
-                        if combined_forecasts is None:
-                            complete_aggregate = False
-                            break
-                        forecasts = combined_forecasts
-
-                    if not complete_aggregate:
-                        _LOGGER.warning(
-                            "Solcast multi-resource fetch was incomplete; "
-                            "not publishing a partial aggregate"
-                        )
-                        if self._has_complete_forecast(self.data):
-                            return self.data
-                        restored = await self._restore_forecast_cache()
-                        if restored:
-                            return restored
-                        restored = await self._restore_from_ha_state()
-                        if restored:
-                            return restored
-                        return {"available": False}
-                    _LOGGER.info(f"Combined data from {len(self._resource_ids)} Solcast sites")
-
-            if not forecasts:
-                return {"available": False}
-
-            # Calculate totals
+    def _build_solcast_result(self, forecasts: list[dict], source: str, issued_at: str | None) -> dict[str, Any]:
+        try:
+            # Both endpoints use the same full-day forecast cache and output.
             now = dt_util.now()
-            today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
             today_end = now.replace(hour=23, minute=59, second=59, microsecond=999999)
             tomorrow_end = today_end + timedelta(days=1)
 
-            today_past = 0.0  # Production that already happened today (from estimated_actuals)
             today_remaining = 0.0  # Future production today (from forecasts)
             tomorrow_total = 0.0
             today_peak = 0.0
             tomorrow_peak = 0.0
             current_estimate = None
             period_hours = 0.5  # 30-minute periods
-
-            # Sum up past production from estimated_actuals (today only)
-            if estimated_actuals:
-                for actual in estimated_actuals:
-                    period_end_str = actual.get("period_end", "")
-                    pv_estimate = self._get_pv_estimate(actual)
-
-                    try:
-                        period_end = datetime.fromisoformat(period_end_str.replace("Z", "+00:00"))
-                        period_end_local = dt_util.as_local(period_end)
-
-                        # Only count today's past production
-                        if today_start <= period_end_local <= now:
-                            today_past += pv_estimate * period_hours
-                            today_peak = max(today_peak, pv_estimate)
-                    except (ValueError, TypeError):
-                        pass
 
             # Sum up future production from forecasts
             for forecast in forecasts:
@@ -13188,55 +13249,16 @@ class SolcastForecastCoordinator(DataUpdateCoordinator):
             # Full day calculation
             today_str = now.strftime("%Y-%m-%d")
 
-            if today_past > 0:
-                # We have estimated actuals - use actual + remaining
-                today_forecast = today_past + today_remaining
-                # Update cache with this more accurate value
-                self._daily_forecast_date = today_str
-                self._daily_forecast_kwh = today_forecast
-                self._daily_forecast_peak_kw = today_peak
-                _LOGGER.info(
-                    f"Solcast forecast updated: Today total={today_forecast:.1f}kWh "
-                    f"(past={today_past:.1f}kWh + remaining={today_remaining:.1f}kWh), "
-                    f"peak={today_peak:.2f}kW, Tomorrow={tomorrow_total:.1f}kWh"
-                )
+            if self._daily_forecast_date == today_str:
+                today_forecast = self._daily_forecast_kwh or today_remaining
+                today_peak = self._daily_forecast_peak_kw or today_peak
             else:
-                # No estimated actuals - use cached full-day or remaining as fallback
-                if self._daily_forecast_date != today_str:
-                    # Cached date doesn't match today — either a genuine new day
-                    # (midnight rollover) or a restart where _restore_daily_forecast_cache
-                    # couldn't find a valid cache. In the genuine new-day case
-                    # `now` is early morning and `today_remaining` ≈ today_total,
-                    # so caching it is fine. In the restart-mid-day case the
-                    # value will be suspiciously low — log a hint so users can
-                    # tell the two apart.
-                    is_likely_partial_day = now.hour >= 10 and today_remaining < 5.0
-                    if is_likely_partial_day:
-                        _LOGGER.warning(
-                            "Solcast: caching partial-day remaining (%.1fkWh) as today's "
-                            "forecast because no full-day cache was restored. "
-                            "If this is a restart after %02d:00, the forecast will be "
-                            "under-reported until the next UTC day rollover.",
-                            today_remaining, now.hour,
-                        )
-                    self._daily_forecast_date = today_str
-                    self._daily_forecast_kwh = today_remaining
-                    self._daily_forecast_peak_kw = today_peak
-                    today_forecast = today_remaining
-                    _LOGGER.info(
-                        f"Solcast: New day, cached forecast for {today_str}: {today_remaining:.1f}kWh"
-                    )
-                else:
-                    # Use cached value (from earlier fetch today or restored
-                    # full-day cache from persistent storage). Never downgrade
-                    # the cached full-day total to the current remaining — it's
-                    # always an under-estimate after mid-morning.
-                    today_forecast = self._daily_forecast_kwh or today_remaining
-                    today_peak = self._daily_forecast_peak_kw or today_peak
-                    _LOGGER.info(
-                        f"Solcast forecast updated: Today={today_forecast:.1f}kWh (cached), "
-                        f"remaining={today_remaining:.1f}kWh, Tomorrow={tomorrow_total:.1f}kWh"
-                    )
+                if now.hour >= 10 and today_remaining < 5.0:
+                    _LOGGER.warning("Solcast: no full-day cache; today's total may contain only remaining production")
+                self._daily_forecast_date = today_str
+                self._daily_forecast_kwh = today_remaining
+                self._daily_forecast_peak_kw = today_peak
+                today_forecast = today_remaining
 
             result = {
                 "available": True,
@@ -13251,19 +13273,17 @@ class SolcastForecastCoordinator(DataUpdateCoordinator):
                 "forecasts": forecasts,  # Raw forecast periods for optimizer
                 "estimate_type": self._estimate_type,
                 "last_update": dt_util.utcnow(),
-                "source": "api",
+                "source": source,
                 "resource_ids": list(self._resource_ids),
             }
+            if issued_at:
+                result["forecast_issued_at"] = issued_at
             # Persist good forecast data so it survives restarts
             self.hass.async_create_task(self._save_forecast_cache(result))
             return result
 
-        except asyncio.TimeoutError as err:
-            raise UpdateFailed("Timeout fetching Solcast forecast") from err
-        except aiohttp.ClientError as err:
-            raise UpdateFailed(f"Error fetching Solcast forecast: {err}") from err
-        except Exception as err:
-            raise UpdateFailed(f"Unexpected error fetching Solcast forecast: {err}") from err
+        except (ValueError, TypeError, AttributeError):
+            raise UpdateFailed("Invalid Solcast forecast payload") from None
 
 
 class OctopusPriceCoordinator(DataUpdateCoordinator):

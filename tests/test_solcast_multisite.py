@@ -5,14 +5,28 @@ from __future__ import annotations
 import ast
 import asyncio
 from datetime import datetime, timedelta, timezone
+import importlib.util
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import quote
+
+import aiohttp
 
 
 ROOT = Path(__file__).resolve().parent.parent
 COORDINATOR_PATH = ROOT / "custom_components/power_sync/coordinator.py"
 NOW = datetime(2026, 10, 10, 0, 5, tzinfo=timezone(timedelta(hours=10)))
+
+
+def _load_proxy_helpers():
+    spec = importlib.util.spec_from_file_location("_solcast_proxy_test", COORDINATOR_PATH.with_name("solcast_proxy.py"))
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
 
 
 class _FrozenDtUtil:
@@ -22,7 +36,7 @@ class _FrozenDtUtil:
 
     @staticmethod
     def utcnow() -> datetime:
-        return NOW.astimezone(timezone.utc).replace(tzinfo=None)
+        return NOW.astimezone(timezone.utc)
 
     @staticmethod
     def as_local(value: datetime) -> datetime:
@@ -62,8 +76,10 @@ def _coordinator_class():
             "estimate10": ("pv_estimate10", "pv_estimate", "pv_estimate50"),
             "estimate90": ("pv_estimate90", "pv_estimate", "pv_estimate50"),
         },
-        "aiohttp": SimpleNamespace(ClientError=RuntimeError),
+        "aiohttp": aiohttp,
         "asyncio": asyncio,
+        "quote": quote,
+        "solcast_proxy": _load_proxy_helpers(),
         "datetime": datetime,
         "dt_util": _FrozenDtUtil,
         "timedelta": timedelta,
@@ -118,14 +134,102 @@ def _make_coordinator(responses: list[list[dict[str, Any]] | None], calls: int =
     return coordinator, saved, lambda: tracked
 
 
+class _ProxyResponse:
+    def __init__(self, status=200, headers=None, rows=None):
+        self.status = status
+        self.headers = headers or {}
+        self.rows = rows
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_):
+        pass
+
+    async def json(self, **_):
+        return {"forecasts": self.rows}
+
+
+def _proxy_coordinator(responses):
+    coordinator, saved, tracked = _make_coordinator([])
+    coordinator._api_key = "synthetic-example-key"
+    coordinator._custom_url = "https://proxy.example.test/cache"
+    coordinator._proxy_discovered = False
+    coordinator._proxy_schedule = None
+    coordinator._proxy_state = None
+    coordinator._next_proxy_refresh_at = None
+    coordinator._proxy_mode = False
+    coordinator._verify_proxy_ssl = True
+    coordinator._endpoint_error = None
+    coordinator._update_interval = timedelta(hours=6)
+    requests = []
+
+    def get(url, **kwargs):
+        requests.append((url, kwargs))
+        response = responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    coordinator._session = SimpleNamespace(get=get)
+    return coordinator, saved, tracked, requests
+
+
 def _run_update(coordinator):
     async def run():
         result = await coordinator._async_update_data()
         if coordinator._scheduled:
             await asyncio.gather(*coordinator._scheduled)
+            coordinator._scheduled.clear()
         return result
 
     return asyncio.run(run())
+
+
+def test_shared_proxy_registers_once_filters_elapsed_periods_and_keeps_complete_cache():
+    headers = {"x-solcast-proxy": "true", "x-proxy-forecast-mode": "cron",
+               "x-proxy-forecast-cron": "20 14 * * *", "x-proxy-last-success-at": "2026-10-09T14:00:00Z"}
+    expiry = "2026-10-10T00:00:00+10:00"
+    next_period = "2026-10-10T00:30:00+10:00"
+    responses = [_ProxyResponse(headers=headers),
+                 _ProxyResponse(headers=headers, rows=[_period(expiry, 9), _period(next_period, 2)]),
+                 _ProxyResponse(headers=headers, rows=[_period(expiry, 7), _period(next_period, 1)]),
+                 _ProxyResponse(status=429), _ProxyResponse(status=503)]
+    coordinator, saved, tracked, requests = _proxy_coordinator(responses)
+    result = _run_update(coordinator)
+    assert tracked() == 0
+    assert result["source"] == "proxy" and result["forecast_issued_at"] == "2026-10-09T14:00:00+00:00"
+    assert result["today_remaining_kwh"] == 1.5 and result["current_estimate_kw"] == 3.0
+    assert result["forecast_periods"] == 1 and saved == [result]
+    assert coordinator.update_interval == timedelta(minutes=15, seconds=30)
+    assert all(url.startswith("https://proxy.example.test/cache/rooftop_sites") for url, _ in requests)
+    assert all(kwargs["allow_redirects"] is False and kwargs["ssl"] is True and
+               kwargs["params"]["api_key"] == "synthetic-example-key" for _, kwargs in requests)
+    coordinator.data = result
+    assert _run_update(coordinator) is result
+    assert coordinator.endpoint_status["rate_limited"] is True
+    assert coordinator.endpoint_status["api_daily_limit"] is None
+    assert sum(url.endswith("/rooftop_sites") for url, _ in requests) == 1
+
+
+def test_proxy_discovery_outage_does_not_expose_request_url():
+    coordinator, _, tracked, _ = _proxy_coordinator([
+        aiohttp.ClientConnectionError("synthetic-example-key in the outgoing URL"),
+    ])
+    coordinator.data = {"available": True, "resource_ids": ["site-a", "site-b"]}
+    assert _run_update(coordinator) is coordinator.data
+    assert coordinator.update_interval == timedelta(minutes=5) and tracked() == 0
+    assert "synthetic-example-key" not in str(coordinator.endpoint_status)
+
+
+def test_direct_uses_bearer_and_no_proxy_query_key():
+    coordinator, _, _, requests = _proxy_coordinator([_ProxyResponse(rows=[])])
+    coordinator._custom_url = ""
+    asyncio.run(coordinator.__class__._fetch_forecast_for_resource(coordinator, "site-a"))
+    url, kwargs = requests[0]
+    assert url == "https://api.solcast.com.au/rooftop_sites/site-a/forecasts"
+    assert kwargs["headers"]["Authorization"] == "Bearer synthetic-example-key"
+    assert "api_key" not in kwargs["params"] and "ssl" not in kwargs
 
 
 def test_exhausted_quota_resets_before_cached_return_on_new_utc_day():

@@ -529,6 +529,9 @@ from .const import (
     CONF_SOLCAST_ESTIMATE_TYPE,
     DEFAULT_SOLCAST_ESTIMATE_TYPE,
     SOLCAST_ESTIMATE_TYPES,
+    CONF_SOLCAST_API_URL,
+    CONF_SOLCAST_VERIFY_SSL,
+    DEFAULT_SOLCAST_VERIFY_SSL,
     # Octopus Energy UK configuration
     CONF_OCTOPUS_PRODUCT,
     CONF_OCTOPUS_REGION,
@@ -686,6 +689,7 @@ from .const import (
     NZ_DISTRIBUTION_ZONES,
 )
 from .battery_goal import battery_goal_flags, battery_goal_from_flags
+from .solcast_proxy import SolcastUrlError, validate_solcast_endpoint
 from .battery_backend.profiles import (
     PROFILE_REGISTRY,
     profiles_for_system,
@@ -15696,7 +15700,19 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         """Weather and solar forecast configuration in options flow."""
+        errors: dict[str, str] = {}
+        solcast_url = ""
+        verify_ssl = self._get_option(CONF_SOLCAST_VERIFY_SSL, DEFAULT_SOLCAST_VERIFY_SSL) is not False
         if user_input is not None:
+            verify_ssl = user_input.get(CONF_SOLCAST_VERIFY_SSL, verify_ssl) is not False
+            try:
+                solcast_url = validate_solcast_endpoint(
+                    user_input.get(CONF_SOLCAST_API_URL, self._get_option(CONF_SOLCAST_API_URL, "")),
+                    verify_ssl,
+                )
+            except SolcastUrlError:
+                errors[CONF_SOLCAST_API_URL] = "invalid_solcast_api_url"
+        if user_input is not None and not errors:
             solar_forecast_provider = user_input.get(
                 CONF_SOLAR_FORECAST_PROVIDER,
                 DEFAULT_SOLAR_FORECAST_PROVIDER,
@@ -15733,6 +15749,8 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                 CONF_SOLCAST_ESTIMATE_TYPE: user_input.get(
                     CONF_SOLCAST_ESTIMATE_TYPE, DEFAULT_SOLCAST_ESTIMATE_TYPE
                 ),
+                CONF_SOLCAST_API_URL: solcast_url,
+                CONF_SOLCAST_VERIFY_SSL: verify_ssl if solcast_url else True,
             }
             self._remove_legacy_data_keys(
                 (
@@ -15741,6 +15759,8 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                     CONF_SOLCAST_API_KEY,
                     CONF_SOLCAST_RESOURCE_ID,
                     CONF_SOLCAST_ESTIMATE_TYPE,
+                    CONF_SOLCAST_API_URL,
+                    CONF_SOLCAST_VERIFY_SSL,
                     CONF_SOLAR_FORECAST_PROVIDER,
                 )
             )
@@ -15837,11 +15857,16 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                         mode=SelectSelectorMode.DROPDOWN,
                     )
                 ),
+                vol.Optional(CONF_SOLCAST_API_URL, description={"suggested_value": (
+                    user_input.get(CONF_SOLCAST_API_URL) if user_input is not None else self._get_option(CONF_SOLCAST_API_URL, "")
+                )}): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT)),
+                vol.Optional(CONF_SOLCAST_VERIFY_SSL, default=verify_ssl): BooleanSelector(),
             }
         )
 
         return self.async_show_form(
             step_id="weather_options",
+            errors=errors,
             data_schema=vol.Schema(schema_dict),
         )
 
