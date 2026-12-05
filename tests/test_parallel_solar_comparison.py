@@ -9,6 +9,72 @@ import pytest
 from test_optimizer_ev_cooptimization import optimizer_module  # noqa: F401
 
 
+@pytest.mark.parametrize('live_ev,expired_at_start', [(True, True), (True, False), (False, False)])
+def test_expired_shared_first_slot_does_not_launch_another_solve(optimizer_module, live_ev, expired_at_start):
+    import ast
+    import importlib
+    import logging
+    from datetime import datetime, timedelta, timezone
+    from pathlib import Path
+
+    planning_run = importlib.import_module('power_sync.optimization.planning_run')
+
+    source = Path(__file__).parents[1] / 'custom_components/power_sync/optimization/coordinator.py'
+    node = next(node for node in ast.walk(ast.parse(source.read_text()))
+                if isinstance(node, ast.AsyncFunctionDef) and node.name == '_run_optimizer_once')
+    namespace = {}
+    module = ast.parse('''
+from __future__ import annotations
+def bind(self, planning_run, solve_arguments, schedule_timestamps, dt_util, request_started):
+    parallel_solar = None
+    parallel_solar_used = False
+    rollover_prepared = None
+    ev_charge_plan = ()
+    return _run_optimizer_once
+''')
+    bind = module.body[1]
+    assert isinstance(bind, ast.FunctionDef)
+    bind.body.insert(-1, node)
+    exec(compile(module, str(source), 'exec'), namespace)
+    start = datetime(2026, 12, 5, tzinfo=timezone.utc)
+    end = start + timedelta(minutes=5)
+    now = end if expired_at_start else start
+    calls = []
+
+    def optimize():
+        nonlocal now
+        calls.append(now)
+        now = end
+        return object()
+
+    async def job(fn, *args):
+        return fn(*args)
+
+    replan = []
+    subject = SimpleNamespace(_pending_shared_opportunity={'mode': 'price_level_recovery'} if live_ev else None,
+                              _optimizer=SimpleNamespace(optimize=optimize),
+                              _schedule_settings_reoptimization=lambda: replan.append(now),
+                              hass=SimpleNamespace(async_add_executor_job=job))
+    namespace['OptimizerPlanSuperseded'] = planning_run.OptimizerPlanSuperseded
+    namespace['monotonic'] = lambda: 0.
+    namespace['_LOGGER'] = logging.getLogger(__name__)
+    solve = namespace['bind'](subject, planning_run.OptimizationRun(), lambda *a: (), [start, end],
+                              SimpleNamespace(now=lambda: now), 0.)
+
+    async def run():
+        if not live_ev:
+            await solve()
+            await solve()
+            return
+        with pytest.raises(planning_run.OptimizerPlanSuperseded, match='first slot expired'):
+            await solve()
+            await solve()  # Simulate a normally required second comparison.
+
+    asyncio.run(run())
+    assert calls == ([] if expired_at_start else [start] if live_ev else [start, end])
+    assert replan == ([end] if live_ev else [])
+
+
 @pytest.mark.parametrize('change', [None, 'inputs', 'configuration', 'recovery', 'unproven'])
 def test_counterfactual_overlaps_main_but_only_reuses_current_proven_work(optimizer_module, change):
     from power_sync.optimization.planning_run import OptimizationRun, SolarComparison

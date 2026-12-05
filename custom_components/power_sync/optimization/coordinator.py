@@ -8412,11 +8412,31 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             ) -> OptimizerResult:
                 nonlocal parallel_solar, parallel_solar_used
                 planning_run.check_current()
+
+                def require_live_ev_slot():
+                    # A solve with live EV inputs cannot publish once its
+                    # first slot expires. Abandon it at the worker boundary,
+                    # before launching an optional comparison or reserve pass.
+                    if (rollover_prepared is None and not getattr(self, '_pending_shared_opportunity', None)
+                            or len(schedule_timestamps) < 2):
+                        return
+                    end = schedule_timestamps[1]
+                    if dt_util.now().timestamp() >= end.timestamp():
+                        planning_run.superseded.set()
+                        self._schedule_settings_reoptimization()
+                        _LOGGER.debug(
+                            "Abandoning EV optimization trace=%s: first slot expired at %s (%.2fs since request)",
+                            getattr(self, '_decision_diagnostic_trace_id', None), end, monotonic() - request_started,
+                        )
+                        raise OptimizerPlanSuperseded('first slot expired')
+
+                require_live_ev_slot()
                 if reserve_floor is not None:
                     self._optimizer.update_config(backup_reserve=reserve_floor)
                 try:
                     async def solve_with_plan(plan):
                         nonlocal parallel_solar, parallel_solar_used
+                        require_live_ev_slot()
                         arguments = solve_arguments(plan, export_reserve_floor, charge_blocked_slots,
                                                     solar_export_slots, grid_charge_slots)
                         if parallel_solar is not None and solar_export_slots is not None:
@@ -8425,6 +8445,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                                           self.hass.async_add_executor_job)
                             await worker.drain(discard=cached is None)
                             parallel_solar = None
+                            require_live_ev_slot()
                             if cached is not None:
                                 parallel_solar_used = True
                                 return cached
@@ -8432,11 +8453,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             # on stale or unproven speculative work.
                             arguments = solve_arguments(plan, export_reserve_floor, charge_blocked_slots,
                                                         solar_export_slots, grid_charge_slots)
-                        return await planning_run.await_worker(self.hass.async_add_executor_job(
+                        result = await planning_run.await_worker(self.hass.async_add_executor_job(
                             planning_run.solve,
                             self._optimizer.optimize,
                             *arguments,
                         ))
+                        require_live_ev_slot()
+                        return result
                     if rollover_prepared is None:
                         return await solve_with_plan(ev_charge_plan if ev_plan_override is None else ev_plan_override)
                     result, winner = await self._solve_shared_solar_rollover(
