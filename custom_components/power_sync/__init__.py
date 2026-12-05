@@ -524,6 +524,7 @@ from .const import (
     CONF_SOLAR_NOWCAST_ENABLED,
     DEFAULT_SOLAR_NOWCAST_ENABLED,
     SOLAR_FORECAST_PROVIDER_VOLCAST,
+    SOLAR_FORECAST_PROVIDER_OPEN_METEO,
     SOLAR_FORECAST_PROVIDERS,
     CONF_SOLCAST_ENABLED,
     CONF_SOLCAST_API_KEY,
@@ -14447,6 +14448,25 @@ class WeatherTodayView(HomeAssistantView):
             return web.json_response({"success": False, "error": str(e)}, status=500)
 
 
+def _weather_entity_choices(hass: HomeAssistant) -> list[dict[str, str]]:
+    """List the weather entities available to the Home Assistant picker."""
+    return sorted(
+        ({"entity_id": state.entity_id, "name": state.name} for state in hass.states.async_all("weather")),
+        key=lambda row: row["name"].casefold(),
+    )
+
+
+def _solar_forecast_runtime_status(hass: HomeAssistant, entry_id: str) -> dict[str, Any]:
+    runtime = hass.data.get(DOMAIN, {}).get(entry_id, {})
+    optimizer = runtime.get("optimization_coordinator") if isinstance(runtime, dict) else None
+    status = getattr(getattr(optimizer, "_solar_forecaster", None), "forecast_status", None)
+    if not isinstance(status, dict):
+        return {}
+    return {key: status[key] for key in (
+        "preferred_provider", "active_provider", "fallback_reason", "solcast_quota_exhausted",
+    ) if key in status}
+
+
 class WeatherSolcastSettingsView(HomeAssistantView):
     """HTTP view to get/set weather and Solcast settings from mobile app."""
 
@@ -14459,7 +14479,9 @@ class WeatherSolcastSettingsView(HomeAssistantView):
 
     async def get(self, request: web.Request) -> web.Response:
         """Get current weather/solcast settings."""
-        from .const import CONF_WEATHER_LOCATION, CONF_OPENWEATHERMAP_API_KEY
+        from .const import (
+            CONF_OPENWEATHERMAP_API_KEY, CONF_WEATHER_DISPLAY_LOCATION, CONF_WEATHER_ENTITY, CONF_WEATHER_LOCATION,
+        )
         entry = None
         for config_entry in self._hass.config_entries.async_entries(DOMAIN):
             entry = config_entry
@@ -14477,16 +14499,21 @@ class WeatherSolcastSettingsView(HomeAssistantView):
         # Detect supported external Home Assistant forecast integrations.
         external_solcast = _has_external_solcast_integration(self._hass)
         external_volcast = _has_external_volcast_integration(self._hass)
+        open_meteo_installed = "open_meteo_solar_forecast" in getattr(self._hass.config, "components", ())
         solcast_source = "none"
         if (
             selected_provider == SOLAR_FORECAST_PROVIDER_VOLCAST
             and external_volcast
         ):
             solcast_source = "volcast"
+        elif selected_provider == SOLAR_FORECAST_PROVIDER_OPEN_METEO and open_meteo_installed:
+            solcast_source = "open_meteo"
         elif external_solcast:
             solcast_source = "integration"
         elif builtin_configured:
             solcast_source = "builtin"
+        elif open_meteo_installed:
+            solcast_source = "open_meteo"
 
         # Pick up any init error the coordinator cached at setup so the app
         # can display the real failure reason (e.g. "API key does not match
@@ -14535,11 +14562,29 @@ class WeatherSolcastSettingsView(HomeAssistantView):
             ),
             "solcast_active": solar_forecast_active,
             "solcast_error": solcast_init_error,
+            "solcast_api_key_set": bool(str(opts.get(CONF_SOLCAST_API_KEY) or "").strip()),
+            "openweathermap_api_key_set": bool(str(opts.get(CONF_OPENWEATHERMAP_API_KEY) or "").strip()),
+            "solcast_estimate_types": [
+                {"value": value, "label": label} for value, label in SOLCAST_ESTIMATE_TYPES.items()
+            ],
+            "solar_forecast_providers": [
+                {"value": value, "label": label} for value, label in SOLAR_FORECAST_PROVIDERS.items()
+            ],
+            "solar_forecast_integrations": {
+                "solcast": external_solcast, "open_meteo": open_meteo_installed, "volcast": external_volcast,
+            },
+            "solar_forecast_status": _solar_forecast_runtime_status(self._hass, entry.entry_id),
+            "weather_entity_supported": True,
+            "weather_entity": opts.get(CONF_WEATHER_ENTITY) or "",
+            "weather_entities": _weather_entity_choices(self._hass),
+            "weather_display_location": opts.get(CONF_WEATHER_DISPLAY_LOCATION) or "",
         })
 
     async def post(self, request: web.Request) -> web.Response:
         """Update weather/solcast settings."""
-        from .const import CONF_WEATHER_LOCATION, CONF_OPENWEATHERMAP_API_KEY
+        from .const import (
+            CONF_OPENWEATHERMAP_API_KEY, CONF_WEATHER_DISPLAY_LOCATION, CONF_WEATHER_ENTITY, CONF_WEATHER_LOCATION,
+        )
         entry = None
         for config_entry in self._hass.config_entries.async_entries(DOMAIN):
             entry = config_entry
@@ -14586,6 +14631,21 @@ class WeatherSolcastSettingsView(HomeAssistantView):
                     estimate_type = DEFAULT_SOLCAST_ESTIMATE_TYPE
                 new_options[CONF_SOLCAST_ESTIMATE_TYPE] = estimate_type
                 new_data.pop(CONF_SOLCAST_ESTIMATE_TYPE, None)
+
+            for key in (CONF_WEATHER_ENTITY, CONF_WEATHER_DISPLAY_LOCATION):
+                if key not in data:
+                    continue
+                value = data[key]
+                if value is not None and not isinstance(value, str):
+                    return web.json_response({"success": False, "error": f"{key} must be a string"}, status=400)
+                value = (value or "").strip()
+                if key == CONF_WEATHER_ENTITY and value and not re.fullmatch(r"weather\.[a-z0-9_]+", value):
+                    return web.json_response({"success": False, "error": f"{key} must be a weather.* entity"}, status=400)
+                if value or key == CONF_WEATHER_DISPLAY_LOCATION:
+                    new_options[key] = value
+                else:
+                    new_options.pop(key, None)
+                new_data.pop(key, None)
 
             # Determine whether any solcast-related setting changed OR whether the
             # coordinator is missing despite valid config. Either case requires a
