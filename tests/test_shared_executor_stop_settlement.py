@@ -955,6 +955,7 @@ def test_evac_positive_write_guard_rechecks_opportunity(monkeypatch):
     ('sigenergy', 8, False, None), ('sigenergy', 10, False, None), ('sigenergy', 12, False, None),
     ('generic', 12, False, 'priority_solar_drops'), ('sigenergy', 12, False, 'priority_solar_drops'),
     ('sigenergy', 12, True, 'price'), ('sigenergy', 12, True, 'solar'),
+    ('generic', 8, False, 'active_compatible'), ('sigenergy', 8, False, 'active_compatible'),
     ('sigenergy', 12, True, 'price_continuation'), ('generic', 12, True, 'price_continuation'),
     pytest.param('generic', 12, True, 'price_continuation_fold', id='adelaide-fold-continuation-generic'),
     pytest.param('sigenergy', 12, True, 'price_continuation_fold', id='adelaide-fold-continuation-evac'),
@@ -1044,6 +1045,28 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
             return (now.astimezone(timezone.utc) + delta).astimezone(now.tzinfo)
         live = {'battery_soc': 90, 'solar_power': 4000, 'grid_power': -1000,
                 'battery_power': 0, 'load_power': 2000}
+        session = None
+        if rollover_winner == 'active_compatible':
+            from test_pending_charging_sessions import _manager
+            _, manager = _manager(tmp_path)
+            session = await manager.start_session('shared_ev_profile_a', 'solar_surplus',
+                logical_vehicle_id='shared_ev_profile_a', loadpoint_id=physical)
+            data['session_manager'] = manager
+            runtime['session_id'] = _lease['session_id'] = session.id
+            runtime['ownership'] = _lease
+            params.update(voltage=230, phases=1)
+            live.update(solar_power=3380, grid_power=0, load_power=3380,
+                        site_observed_at=now, native_zero_export=True)
+            if backend == 'generic':
+                hass.states.get('switch.shared_ev').state = 'on'
+                observed_states['sensor.shared_ev_power'] = SimpleNamespace(
+                    state='1380', attributes={'unit_of_measurement': 'W'}, last_reported=now)
+                observed_states['number.shared_ev_amps'] = SimpleNamespace(
+                    state='6', attributes={'min': 6, 'max': 32}, last_reported=now)
+            else:
+                setattr(controller, 'read_state', AsyncMock(return_value=SimpleNamespace(raw_state=4,
+                    is_connected=True, is_charging=True, power_kw=1.38)))
+                setattr(controller, 'read_evac_charging_amps', AsyncMock(return_value=6))
         monkeypatch.setattr(actions, '_get_tesla_live_status', AsyncMock(return_value=live))
         refreshes = []
         interval_minutes = 5 if backend == 'generic' else 60
@@ -1375,6 +1398,14 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
         assert result.ev_charge_by_vehicle_w['shared_ev_profile_a'][0] == pytest.approx(6500 if both_economic else 7360)
         begin(True)
         await executor.evaluate_all_vehicles(import_price)
+        if rollover_winner == 'active_compatible':
+            assert command_count('stop') == command_count('start') == 0
+            assert actions._dynamic_ev_state[entry.entry_id][physical] is runtime
+            assert data['session_manager'].active_sessions[physical] is session
+            assert runtime['params']['owner_mode'] == 'price_level_recovery'
+            assert runtime['current_amps'] == 6
+            assert executor._vehicle_states['shared_ev_profile_a'].is_charging
+            return
         assert runtime.get('pending_stop')
         assert command_count('stop') == 1
         assert command_count('start') == 0
@@ -1717,17 +1748,23 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
         actions._dynamic_ev_state.clear()
 
 
-def test_evac_price_to_solar_uses_adopted_solve_and_confirmed_stop(monkeypatch):
+@pytest.mark.parametrize(('backend', 'scenario_kind'), [
+    ('sigenergy', 'incompatible'), ('sigenergy', 'compatible'),
+    ('sigenergy', 'tariff_changes_during_failed_read'), ('generic', 'compatible'),
+])
+def test_shared_price_to_solar_uses_adopted_solve_and_confirmed_stop(monkeypatch, tmp_path, backend, scenario_kind):
+    compatible = scenario_kind != 'incompatible'
     import importlib
+    from test_pending_charging_sessions import _manager
     from test_ev_load_profile_bucketing import _extract_coordinator_method
     from test_shared_pause_evac_behavior import setup, FakeEvac
     async def scenario():
-        hass, entry, store, physical, params, runtime, lease = setup('sigenergy')
+        hass, entry, store, physical, params, runtime, lease = setup(backend)
         hass.states.get('sensor.connected_vehicle').last_changed = datetime.now(timezone.utc) - timedelta(minutes=1)
         store._data.update({'solar_surplus_config': {'enabled': True, 'min_battery_soc': 50,
             'sustained_surplus_minutes': 0, 'stop_delay_minutes': 0, 'max_export_price_cents': 20},
             'price_level_charging': {'enabled': True, 'opportunity_price_cents': 10},
-            'vehicle_charging_configs': [{'vehicle_id': 'shared_ev_profile_a', 'charger_type': 'sigenergy',
+            'vehicle_charging_configs': [{'vehicle_id': 'shared_ev_profile_a', 'charger_type': backend,
                 'solar_charging_enabled': True, 'max_amps': 8, 'min_amps': 6, 'voltage': 230, 'phases': 1}]})
         params.update(owner_mode='price_level_recovery', dynamic_mode='battery_target')
         lease['owner_mode'] = 'price_level_recovery'
@@ -1735,6 +1772,30 @@ def test_evac_price_to_solar_uses_adopted_solve_and_confirmed_stop(monkeypatch):
         data = hass.data['power_sync'][entry.entry_id]
         data['amber_prices'] = {'import_cents': 8}
         controller = FakeEvac()
+        if compatible:
+            store._data['solar_surplus_config']['household_buffer_kw'] = 0
+            store._data['price_level_charging']['opportunity_price_cents'] = 5
+            _, manager = _manager(tmp_path)
+            session = await manager.start_session('shared_ev_profile_a', 'price_level_recovery',
+                logical_vehicle_id='shared_ev_profile_a', loadpoint_id=physical)
+            data['session_manager'] = manager
+            runtime['session_id'] = lease['session_id'] = session.id
+            runtime['ownership'] = lease
+            data['dynamic_ev_state'] = actions._dynamic_ev_state[entry.entry_id]
+            params.update(voltage=230, phases=1)
+            if backend == 'generic':
+                sampled_at = datetime.now(timezone.utc)
+                original_get = hass.states.get
+                hass.states.get('switch.shared_ev').state = 'on'
+                samples = {'sensor.shared_ev_power': SimpleNamespace(state='1380',
+                    attributes={'unit_of_measurement': 'W'}, last_reported=sampled_at),
+                    'number.shared_ev_amps': SimpleNamespace(state='6',
+                    attributes={'min': 6, 'max': 32}, last_reported=sampled_at)}
+                hass.states.get = lambda key: samples.get(key) or original_get(key)
+            else:
+                setattr(controller, 'read_state', AsyncMock(return_value=SimpleNamespace(charger_type='evac', raw_state=4,
+                    is_connected=True, is_charging=True, power_kw=1.38)))
+                setattr(controller, 'read_evac_charging_amps', AsyncMock(return_value=6))
         monkeypatch.setattr(actions, '_new_sigenergy_charger', lambda config: controller)
         executor = ev_planner.PriceLevelChargingExecutor(hass, entry)
         executor._get_home_battery_soc = AsyncMock(return_value=90)
@@ -1753,8 +1814,11 @@ def test_evac_price_to_solar_uses_adopted_solve_and_confirmed_stop(monkeypatch):
         monkeypatch.setattr(actions, '_get_observed_ev_power_reading_kw', AsyncMock(return_value=(2.0, True)))
         now = datetime.now(timezone.utc)
         monkeypatch.setattr(ev_planner.dt_util, 'now', lambda: now)
-        monkeypatch.setattr(actions, '_get_tesla_live_status', AsyncMock(return_value={
-            'battery_soc': 90, 'solar_power': 7000, 'grid_power': -5000, 'battery_power': 0, 'load_power': 2000}))
+        live = {'battery_soc': 90, 'solar_power': 7000, 'grid_power': -5000, 'battery_power': 0,
+                'load_power': 2000, 'site_observed_at': datetime.now(timezone.utc), 'native_zero_export': compatible}
+        if compatible:
+            live.update(grid_power=0, solar_power=3380, load_power=3380)
+        monkeypatch.setattr(actions, '_get_tesla_live_status', AsyncMock(return_value=live))
         coordinator = SimpleNamespace(hass=hass, config_entry=entry, _enabled=True,
             _schedule_settings_reoptimization=lambda: None, _config=SimpleNamespace(interval_minutes=60),
             _last_planned_ev_load_forecast_w=None, _last_effective_ev_load_forecast_w=None)
@@ -1779,8 +1843,29 @@ def test_evac_price_to_solar_uses_adopted_solve_and_confirmed_stop(monkeypatch):
         _extract_coordinator_method('_adopt_solved_ev_series')(coordinator, result)
         coordinator._current_schedule = result.schedule
         coordinator._get_current_action = lambda: result.schedule.actions[0]
+        if scenario_kind == 'tariff_changes_during_failed_read':
+            async def lose_authority():
+                data['amber_prices']['import_cents'] = 0
+                raise TimeoutError('injected EVAC read interruption')
+            setattr(controller, 'read_state', AsyncMock(side_effect=lose_authority))
         begin(True)
         await executor.evaluate_all_vehicles(8)
+        if scenario_kind == 'tariff_changes_during_failed_read':
+            assert data['amber_prices']['import_cents'] == 0
+            controller.stop_charging.assert_not_awaited()
+            assert not runtime.get('pending_stop')
+            assert price_state.is_charging
+            return
+        if compatible:
+            controller.stop_charging.assert_not_awaited()
+            controller.start_charging.assert_not_awaited()
+            controller.set_charging_amps.assert_not_awaited()
+            hass.services.async_call.assert_not_awaited()
+            assert actions._dynamic_ev_state[entry.entry_id][physical] is runtime
+            assert data['session_manager'].active_sessions[physical] is session
+            assert runtime['current_amps'] == 6 and runtime['params']['owner_mode'] == 'solar_surplus'
+            assert not price_state.is_charging
+            return
         assert runtime.get('pending_stop')
         controller.stop_charging.assert_awaited_once()
         controller._read_input_registers.return_value = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]

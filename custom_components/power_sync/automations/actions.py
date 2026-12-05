@@ -17523,6 +17523,175 @@ def _shared_session_end_soc_provenance(
     }
 
 
+async def _try_active_shared_opportunity_handover(
+    hass, entry, physical, runtime, incoming, *, live_import_limit_kw, start_amps,
+):
+    """Keep an exact active session only when its measured operating point fits.
+
+    True transfers without I/O writes. False retains the fenced Stop path.
+    None means authority changed while observing, so the caller must not Stop.
+    The caller holds the existing transition and physical I/O locks.
+    """
+    from .ev_charging_planner import (
+        _capture_shared_executor_stop, _complete_shared_executor_stop, get_ev_charging_coordinator,
+    )
+    from .ev_ownership import claim_ev_ownership, get_ev_ownership, manual_stop_hold_reason, owner_family
+    from .external_session_reconciler import generic_stop_observation_from_hass
+
+    data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+    vehicles = _dynamic_ev_state.get(entry.entry_id, {})
+    if not isinstance(runtime, dict) or not runtime.get("active") or not runtime.get("charging_started"):
+        return False
+    prior = runtime.get("params") or {}
+    outgoing_mode = prior.get("owner_mode")
+    incoming_mode = incoming.get("owner_mode")
+    if {owner_family(outgoing_mode), owner_family(incoming_mode)} != {"solar_surplus", "price_level"}:
+        return False
+    profile = incoming.get("active_logical_vehicle_id")
+    sid, amps = runtime.get("session_id"), runtime.get("current_amps", 0)
+    manager = data.get("session_manager")
+    managed_session = getattr(manager, "active_sessions", {}).get(physical)
+    _, lease = get_ev_ownership(hass, entry, physical)
+    if (not sid or not amps or not profile or not managed_session or getattr(managed_session, "pending", True)
+            or getattr(managed_session, "id", None) != sid or getattr(managed_session, "logical_vehicle_id", None) != profile
+            or runtime.get("active_profile_id") != profile or runtime.get("paused")
+            or runtime.get("external_manual_override") or not lease or lease.get("owner") != "powersync"
+            or lease.get("active_profile_id") != profile or lease.get("owner_mode") != outgoing_mode
+            or lease.get("session_id") != sid or lease.get("stop_settling") or "_opportunity_generation" not in incoming):
+        return False
+    if runtime.get("pending_stop") or is_shared_stop_fenced(hass, entry, physical):
+        return None
+    coordinator = data.get("optimization_coordinator")
+    grant = getattr(coordinator, "_adopted_shared_opportunity", None)
+    request = data.get("_shared_opportunity_request") or {}
+    # A new battery hold needs the existing dedicated pre-start proof.
+    if incoming_mode != "solar_surplus" and (request.get("preserve_home_battery") or incoming.get("_price_preserve_ready")):
+        return False
+    cap = _shared_opportunity_ceiling_amps(hass, entry, physical, incoming)
+    if cap is None or not incoming.get("min_charge_amps", 6) <= amps <= cap:
+        return False  # Never transfer a rate above the successor's executable cap.
+    if (incoming_mode != "solar_surplus" and (amps > start_amps
+            or (incoming.get("fixed_charge_amps") is not None and amps > incoming["fixed_charge_amps"]))):
+        return False
+    if _has_pending_sigen_limit(runtime) or _phase_load_management_applies(hass, entry, incoming):
+        return False  # The command-neutral path cannot verify a new phase limit.
+    if (prior.get("voltage", 240), prior.get("phases", 1)) != (incoming.get("voltage", 240), incoming.get("phases", 1)):
+        return False
+
+    observed_at = datetime.now(dt_timezone.utc)
+    charge_kw = None
+    if physical == "generic_ev":
+        observation = generic_stop_observation_from_hass(
+            hass, binding_id=physical, params=incoming, now=observed_at,
+            stop_at=observed_at - timedelta(seconds=30),
+        )
+        if observation.charging is True:
+            charge_kw, observed_at = observation.power_kw, observation.observed_at
+        entity = incoming.get("charger_amps_entity")
+        switch = incoming.get("charger_switch_entity")
+        if switch and getattr(hass.states.get(switch), "state", None) != "on":
+            return False
+        if entity:
+            limit = hass.states.get(entity)
+            try:
+                if (float(limit.state) != amps or not is_current_ev_power_observation(
+                        getattr(limit, "last_reported", None), max_age=timedelta(seconds=90))):
+                    return False
+            except (AttributeError, TypeError, ValueError):
+                return False
+        elif amps != incoming.get("max_charge_amps", 32):
+            return False
+    elif physical == "sigenergy_charger" and incoming.get("sigenergy_charger_type") == "evac":
+        config = _sigenergy_charger_config(entry, incoming)
+        if not config.get("host"):
+            return False
+        controller = _new_sigenergy_charger(config)
+        try:
+            raw = await controller.read_state()
+            limit = await controller.read_evac_charging_amps()
+            if (getattr(raw, "raw_state", None) in (4, 5) and getattr(raw, "is_charging", None) is True
+                    and limit == amps):
+                charge_kw = getattr(raw, "power_kw", None)
+        except Exception:
+            _LOGGER.debug("Could not verify the active EVAC handover rate", exc_info=True)
+        finally:
+            try:
+                await controller.disconnect()
+            except Exception:
+                charge_kw = None
+    live = await _get_tesla_live_status(hass, entry) if charge_kw is not None else None
+    if not await _shared_opportunity_revalidate(hass, entry, physical, incoming):
+        return None
+    if (vehicles.get(physical) is not runtime or runtime.get("params") is not prior
+            or runtime.get("session_id") != sid or runtime.get("current_amps") != amps
+            or get_ev_ownership(hass, entry, physical)[1] is not lease
+            or getattr(manager, "active_sessions", {}).get(physical) is not managed_session
+            or data.get("_shared_opportunity_request") is not request
+            or getattr(coordinator, "_adopted_shared_opportunity", None) is not grant
+            or is_shared_stop_fenced(hass, entry, physical) or manual_stop_hold_reason(hass, entry, physical)):
+        return None
+    if not isinstance(charge_kw, (int, float)) or isinstance(charge_kw, bool) or not math.isfinite(charge_kw) or charge_kw <= .05:
+        return False
+    if live is None:
+        return False
+    site_at = live.get("site_measured_at") or live.get("site_observed_at")
+    now = datetime.now(dt_timezone.utc)
+    if (not isinstance(site_at, datetime) or not isinstance(observed_at, datetime)
+            or not is_current_ev_power_observation(site_at, at=now, max_age=timedelta(seconds=30))
+            or not is_current_ev_power_observation(observed_at, at=now, max_age=timedelta(seconds=30))
+            or abs((site_at - observed_at).total_seconds()) > 15):
+        return False
+    grid, battery = (live.get(key) for key in ("grid_power", "battery_power"))
+    if (not isinstance(grid, (int, float)) or isinstance(grid, bool) or not math.isfinite(grid)
+            or not isinstance(battery, (int, float)) or isinstance(battery, bool) or not math.isfinite(battery)):
+        return False
+    tolerance_w = 1000 * incoming.get("grid_import_tolerance_kw", 0.1)
+    if incoming_mode == "solar_surplus":
+        sources = (getattr(coordinator, "_last_ev_source_by_vehicle_w", None) or {}).get(profile, {})
+        try:
+            solar, planned_grid, planned_battery = (sources[key][0] for key in ("solar", "grid", "battery"))
+        except (KeyError, IndexError, TypeError):
+            return False
+        if (not all(type(value) in (int, float) and math.isfinite(value) for value in (solar, planned_grid, planned_battery))
+                or solar < charge_kw * 1000 - tolerance_w or max(planned_grid, planned_battery) > 1
+                or grid > tolerance_w or battery > tolerance_w):
+            return False
+    else:
+        if live_import_limit_kw is None or grid > live_import_limit_kw * 1000:
+            return False
+        if (incoming.get("no_grid_import") or not request.get("allow_grid")) and grid > tolerance_w:
+            return False
+        if not request.get("allow_battery") and battery > tolerance_w:
+            return False
+
+    # Commit both owners synchronously. Old callbacks cannot write under the
+    # successor and history keeps the exact physical session and attribution.
+    snapshot = runtime.pop("executor_stop_snapshot", None) or _capture_shared_executor_stop(entry, lease)
+    next_params = _with_sigenergy_charger_capabilities(entry, incoming, hass)
+    runtime["params"] = next_params
+    runtime["_shared_pause_generation"] = runtime.get("_shared_pause_generation", 0) + 1
+    runtime["target_amps"] = amps
+    runtime["ownership"] = claim_ev_ownership(
+        hass, entry, physical, owner_mode=incoming_mode, session_id=sid, command=f"update_{incoming_mode}",
+        extra={"active_profile_id": profile, "charger_type": incoming.get("charger_type"), "last_commanded_amps": amps},
+    )
+    if incoming_mode == "solar_surplus":
+        runtime["high_surplus_start"] = None
+        runtime["low_surplus_start"] = None
+        runtime["parallel_charging_mode"] = False
+    if owner_family(outgoing_mode) == "price_level" and snapshot:
+        _complete_shared_executor_stop(entry, snapshot)
+        executor = snapshot["executor"]
+        if not any(state.is_charging for state in executor._vehicle_states.values()):
+            executor._clear_preserve_home_battery_intent("Shared EV handed off to Solar Surplus")
+            mode_coordinator = get_ev_charging_coordinator()
+            if mode_coordinator is not None and mode_coordinator.config_entry is entry:
+                mode_coordinator._active_modes = [mode for mode in mode_coordinator._active_modes if mode != "Price-Level"]
+                mode_coordinator._is_charging = bool(mode_coordinator._active_modes)
+    _LOGGER.info("Transferred active shared EV session from %s to %s without restarting", outgoing_mode, incoming_mode)
+    return True
+
+
 @_shared_physical_io
 async def _action_start_ev_charging_dynamic_locked(
     hass: HomeAssistant,
@@ -18433,6 +18602,7 @@ async def _action_start_ev_charging_dynamic_locked(
     resolved_phases = _get_phases_from_config(hass, config_entry, params)
 
     # Mode-specific parameters
+    max_grid_import_kw = 12.5  # Only the battery-target branch consumes this bound.
     if dynamic_mode == "solar_surplus":
         min_battery_soc = get_solar_surplus_min_battery_soc(params)
         mode_params = {
@@ -18615,6 +18785,15 @@ async def _action_start_ev_charging_dynamic_locked(
         return False
     if preserve_authorized is not None and not preserve_authorized():
         return False
+    if shared_binding is not None and teardown_stop_charging:
+        active_handover = await _try_active_shared_opportunity_handover(
+            hass, config_entry, vehicle_id, outgoing,
+            {**params, **mode_params, "voltage": voltage, "phases": resolved_phases,
+             "min_charge_amps": min_charge_amps, "max_charge_amps": max_charge_amps},
+            live_import_limit_kw=max_grid_import_kw, start_amps=start_amps,
+        )
+        if active_handover is not False:
+            return bool(active_handover)
     teardown_ok = await _stop_dynamic_under_transition_lock(
         hass,
         config_entry,
