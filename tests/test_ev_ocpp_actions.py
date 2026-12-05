@@ -4630,12 +4630,43 @@ def test_scheduled_battery_supply_holds_rate_inside_grid_tolerance(monkeypatch, 
         assert calls == []
 
 
-@pytest.mark.parametrize("amps_entity,shared,physical_entity,expected", [
+@pytest.mark.parametrize("backend,vehicle", [("generic", "generic_ev"), ("sigenergy", "sigenergy_charger")])
+@pytest.mark.parametrize("target_kw,battery_w", [(0, 0), (3, -3000)])
+def test_smart_no_grid_ceiling_sheds_ev_import_even_with_battery_target(
+    monkeypatch, backend, vehicle, target_kw, battery_w,
+):
+    """An idle or charging ESS is not proof that the EV may use grid."""
+    hass = _Hass([])
+    entry = _Entry()
+    telemetry = {"battery_power": battery_w, "grid_power": 4340 - battery_w,
+                 "solar_power": 0, "load_power": 500, "ev_power": 3840,
+                 "battery_soc": 60, "home_load_basis": "excludes_ev"}
+    monkeypatch.setattr(actions, "_get_tesla_live_status", AsyncMock(return_value=telemetry))
+    # Even a positive adopted EV ceiling cannot overrule the live no-grid cap.
+    monkeypatch.setattr(actions, "_optimizer_planned_ev_charge_kw", lambda *args: 4.8)
+    setter = AsyncMock(return_value=True)
+    monkeypatch.setattr(actions, "_set_vehicle_amps", setter)
+    state = {"active": True, "current_amps": 16, "target_amps": 16,
+             "params": {"dynamic_mode": "battery_target", "owner_mode": "smart_schedule",
+                        "charger_type": backend, "sigenergy_charger_type": "evac",
+                        "charger_amps_entity": "number.ev_current",
+                        "target_battery_charge_kw": target_kw, "max_grid_import_kw": 12.5,
+                        "max_inverter_kw": 10, "min_charge_amps": 6, "max_charge_amps": 32,
+                        "voltage": 240, "phases": 1, "no_grid_import": True,
+                        "pause_below_soc": 35, "stop_at_battery_floor": True}}
+    monkeypatch.setitem(actions._dynamic_ev_state, "entry-1", {vehicle: state})
+    asyncio.run(actions._dynamic_ev_update(hass, entry, "entry-1", vehicle))
+    assert state["current_amps"] == 0
+    assert [call.args[3] for call in setter.await_args_list] == [0]
+
+
+@pytest.mark.parametrize("no_grid", [False, True])
+@pytest.mark.parametrize("amps_entity,shared,physical_entity,grid_allowed_amps", [
     (None, False, None, 0), ("number.ev_current", False, None, 5),
     ("number.stale", True, None, 0), (None, True, "number.physical", 5),
 ])
 def test_dynamic_switch_only_charger_cannot_claim_reduced_current(
-    monkeypatch, amps_entity, shared, physical_entity, expected
+    monkeypatch, amps_entity, shared, physical_entity, grid_allowed_amps, no_grid
 ):
     from power_sync.automations import shared_loadpoint
     if shared:
@@ -4665,11 +4696,13 @@ def test_dynamic_switch_only_charger_cannot_claim_reduced_current(
                         "charger_switch_entity": "switch.ev",
                         "charger_amps_entity": amps_entity,
                         "target_battery_charge_kw": 14.7, "max_grid_import_kw": 16.0,
-                        "no_grid_import": True, "min_charge_amps": 5,
+                        "no_grid_import": no_grid, "min_charge_amps": 5,
                         "max_charge_amps": 32, "voltage": 240, "phases": 1}}
     actions._dynamic_ev_state.clear()
     actions._dynamic_ev_state["entry-1"] = {"generic_ev": state}
     asyncio.run(actions._dynamic_ev_update(_Hass([]), _Entry(), "entry-1", "generic_ev"))
+    # This meter sample still has EV grid import after accounting for the ESS.
+    expected = 0 if no_grid else grid_allowed_amps
     assert calls == [expected]
     assert state["current_amps"] == expected
 
@@ -4710,7 +4743,7 @@ def test_dynamic_battery_target_uses_solar_and_home_load_to_preserve_grid_charge
                 "charger_type": "tesla",
                 "target_battery_charge_kw": 14.7,
                 "max_grid_import_kw": 16.0,
-                "no_grid_import": True,
+                "no_grid_import": False,
                 "min_charge_amps": 5,
                 "max_charge_amps": 32,
                 "voltage": 240,

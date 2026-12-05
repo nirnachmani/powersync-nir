@@ -16027,7 +16027,7 @@ async def _dynamic_ev_update(
         return
 
     # Hard inverter cap: even if reactive logic miscalculates, amps never exceed inverter capacity
-    # Save original max_amps — restored later if battery depletes and grid takes over
+    # A switch-only EVSE still draws its physical full rate when enabled.
     uncapped_max_amps = max_amps
     if no_grid_import:
         inverter_max_amps = int((max_inverter_kw * 1000) / (voltage * phases))
@@ -16199,12 +16199,6 @@ async def _dynamic_ev_update(
         )
     )
 
-    # Available power for EV adjustment:
-    # - In no_grid_import mode: limit to inverter capacity and prevent grid imports
-    #   UNLESS battery has depleted (stopped discharging) — then allow grid import
-    # - If battery has surplus (deficit > 0.1), use that surplus
-    # - Otherwise, use grid headroom
-    battery_depleted = False  # Track whether we bypassed no_grid_import due to battery depletion
     battery_charging_kw = max(0.0, -battery_power_kw)  # positive when battery is charging
     ev_relevant_grid_kw = grid_power_kw - battery_charging_kw
     if prioritise_ev:
@@ -16218,54 +16212,7 @@ async def _dynamic_ev_update(
             acceptance_learned=acceptance_learned,
         )
     elif no_grid_import:
-        # Exclude intentional home battery grid-charging from the grid import figure.
-        # When the LP optimizer force-charges the home battery from grid, battery_power_kw
-        # is negative (charging) and grid_power_kw includes that draw.  The EV should not
-        # be throttled because of intentional battery charging — only because of the EV's
-        # own grid draw and household load.
-
-        # Check if battery has effectively depleted (stopped discharging).
-        # When battery is not providing power (hit backup_reserve or LP set IDLE),
-        # allow grid import — the battery can't supply EV power anymore.
-        if battery_power_kw <= 0.1 and current_amps > 0:
-            battery_depleted = True
-            if not state.get("_battery_depleted_logged"):
-                _LOGGER.info(
-                    f"⚡ No-grid-import: Battery not discharging ({battery_power_kw:.1f}kW), "
-                    f"allowing grid import for EV charging"
-                )
-                state["_battery_depleted_logged"] = True
-            # Battery depleted — use grid headroom directly (ignore inverter cap)
-            max_amps = uncapped_max_amps  # Remove inverter cap, charge at full charger rate
-            available_power_kw = grid_headroom_kw
-        else:
-            # Battery is discharging — clear depleted flag if it was set
-            if state.get("_battery_depleted_logged"):
-                _LOGGER.info(
-                    f"⚡ No-grid-import: Battery discharging again ({battery_power_kw:.1f}kW), "
-                    f"re-engaging inverter capacity limit"
-                )
-                state["_battery_depleted_logged"] = False
-
-            # Max power available from inverter for EV = inverter_capacity - home_load
-            # This is proactive: we know the limit before hitting it
-            inverter_headroom_kw = max_inverter_kw - max(0, home_load_kw)
-
-            # Reactive adjustment based on current grid state (excluding battery charging)
-            # ev_relevant_grid_kw: positive = importing for home+EV (bad), negative = exporting (good)
-            # A home battery regulates grid flow near zero. Treat meter noise
-            # within tolerance as balanced; subtracting the buffer on every
-            # tick otherwise ratchets battery-supplied charging down to zero.
-            grid_reactive_kw = (
-                0.0
-                if abs(ev_relevant_grid_kw) <= grid_import_tolerance_kw
-                else -(ev_relevant_grid_kw + grid_import_tolerance_kw)
-            )
-
-            # Use the more conservative of the two approaches
-            # - inverter_headroom: proactive limit based on known capacity
-            # - grid_reactive: reactive adjustment based on actual grid flow
-            available_power_kw = min(inverter_headroom_kw, grid_reactive_kw + current_ev_power_kw) - current_ev_power_kw
+        available_power_kw = grid_headroom_kw
     elif acceptance_learned:
         available_power_kw = grid_headroom_kw
         if scheduled_floor_active and current_amps > 0:
@@ -16294,6 +16241,20 @@ async def _dynamic_ev_update(
     # battery's own grid-charging draw, which is not spare capacity. The
     # scheduled minimum-rate floor below still overrides this at amp level.
     available_power_kw = min(available_power_kw, grid_headroom_kw)
+    if no_grid_import:
+        # An idle ESS does not authorize grid use. Apply the ceiling even when
+        # the battery target already computed a smaller site power budget.
+        # Within meter tolerance, keep the existing rate instead of ratcheting
+        # battery-backed charging down at every update.
+        grid_reactive_kw = (
+            0.0 if abs(ev_relevant_grid_kw) <= grid_import_tolerance_kw
+            else -(ev_relevant_grid_kw + grid_import_tolerance_kw)
+        )
+        available_power_kw = min(
+            available_power_kw,
+            max_inverter_kw - max(0, home_load_kw) - current_ev_power_kw,
+            grid_reactive_kw,
+        )
 
     # When the optimizer has co-planned the car against prices and the import
     # limit, its figure for this interval is a ceiling. Deliberately a ceiling
@@ -16431,15 +16392,13 @@ async def _dynamic_ev_update(
     # In no_grid_import mode, respond immediately to grid imports (don't wait for 1A threshold)
     # Use ev_relevant_grid_kw (excludes battery charging) to avoid throttling due to
     # intentional home battery grid-charging by the LP optimizer
-    # Skip this check if battery has depleted — grid import is expected in that case
-    ev_grid_check = ev_relevant_grid_kw if no_grid_import else grid_power_kw
-    if no_grid_import and not battery_depleted and ev_grid_check > grid_import_tolerance_kw:
+    if no_grid_import and ev_relevant_grid_kw > grid_import_tolerance_kw:
         # We're importing (beyond battery charging) - reduce aggressively
         if new_amps < current_amps:
             _LOGGER.info(
                 f"⚡ No-grid-import: Grid importing {grid_power_kw:.2f}kW "
                 f"(battery_charging={battery_charging_kw:.2f}kW, "
-                f"ev_relevant={ev_grid_check:.2f}kW, inverter_max={max_inverter_kw}kW), "
+                f"ev_relevant={ev_relevant_grid_kw:.2f}kW, inverter_max={max_inverter_kw:.1f}kW), "
                 f"reducing to {new_amps}A"
             )
             success = await _set_vehicle_amps(hass, config_entry, vehicle_id, new_amps, params)
@@ -16457,7 +16416,6 @@ async def _dynamic_ev_update(
         f"battery_reserve={effective_battery_target_kw:.1f}kW, "
         f"ev_plan={('%.1fkW' % planned_ev_charge_kw) if planned_ev_charge_kw is not None else 'none'}, "
         f"current={current_amps}A, target={new_amps}A, no_grid_import={no_grid_import}"
-        f"{', battery_depleted=True' if battery_depleted else ''}"
         f"{', battery_full=True' if battery_full else ''}"
         f"{', battery_acceptance_learned=True' if acceptance_learned else ''}"
         f"{', prioritise_switch_only_ev=True' if prioritise_ev else ''}"
