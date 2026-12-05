@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import ast
 import importlib
+import logging
 import sys
 import types
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -207,6 +209,50 @@ def test_vehicle_capacity_api_regenerates_without_charger_command_and_refreshes_
     assert "_schedule_settings_reoptimization" in view_source
     assert "_start_charging(" not in view_source
     assert "_stop_charging(" not in view_source
+
+
+@pytest.mark.parametrize("change_capacity", [False, True])
+def test_hands_off_save_rebuilds_only_for_a_plan_change(monkeypatch, change_capacity):
+    shared_loadpoint = importlib.import_module("power_sync.automations.shared_loadpoint")
+
+    profile = shared_loadpoint.PROFILE_A_ID
+    entry = SimpleNamespace(entry_id="test", data={}, options={})
+    monkeypatch.setattr(shared_loadpoint, "binding_for_entry", lambda _: object())
+    monkeypatch.setattr(shared_loadpoint, "is_retired_shared_vehicle_id", lambda *_: False)
+    monkeypatch.setattr(shared_loadpoint, "shared_physical_charger_fields", lambda _: {})
+    monkeypatch.setattr(shared_loadpoint, "shared_profile_configs", lambda _: [{"charger_type": "generic"}])
+    store = SimpleNamespace(_data={"vehicle_charging_configs": [
+        {"vehicle_id": profile, "charger_type": "generic", "battery_capacity_kwh": 60},
+    ]}, async_save=AsyncMock())
+    state = SimpleNamespace(current_plan=object(), last_plan_update=100)
+    original_plan = state.current_plan
+    executor = SimpleNamespace(_settings={profile: SimpleNamespace(apply_charger_config=lambda _: None)},
+                               get_state=lambda _: state, _regenerate_plan=AsyncMock())
+    monkeypatch.setattr(ev_planner, "get_auto_schedule_executor", lambda: executor)
+
+    tree = ast.parse(INIT_PATH.read_text())
+    view_class = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "VehicleChargingConfigView")
+    method = next(node for node in view_class.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "_post_locked")
+    ns = {"__package__": "power_sync", "DOMAIN": "power_sync",
+          "web": SimpleNamespace(Request=object, Response=object, json_response=lambda value, status=200: (status, value)),
+          "_LOGGER": logging.getLogger(__name__)}
+    exec(compile(ast.Module(body=[method], type_ignores=[]), str(INIT_PATH), "exec"), ns)
+    view = SimpleNamespace(
+        _hass=SimpleNamespace(data={"power_sync": {}}, config_entries=SimpleNamespace(async_entries=lambda _: [entry])),
+        _get_store=lambda: store, _canonical_vehicle_id=lambda value, _: value,
+        _canonicalize_vehicle_configs=lambda value: value, _external_policy_contract=lambda _: {},
+        _capacity_contract=lambda _: {},
+    )
+    payload: dict[str, str | int] = {"vehicle_id": profile, "external_control_policy": "yield"}
+    if change_capacity:
+        payload["battery_capacity_kwh"] = 75
+    request = SimpleNamespace(json=AsyncMock(return_value=payload))
+    status, reply = asyncio.run(ns["_post_locked"](view, request))
+    assert status == 200, reply
+    assert reply["config"]["external_control_policy"] == "yield"
+    store.async_save.assert_awaited_once()
+    assert executor._regenerate_plan.await_count == int(change_capacity)
+    assert state.current_plan is (None if change_capacity else original_plan)
 
 
 def test_byd_capacity_write_persists_a_provider_only_profile_without_command():

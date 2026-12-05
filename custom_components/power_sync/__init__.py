@@ -17681,6 +17681,12 @@ class VehicleChargingConfigView(HomeAssistantView):
                 ),
                 {},
             )
+            # Classify the request before the shared-charger normalization
+            # adds charger_type. Existing hands-off policy writes do not
+            # change plan inputs or need to wait for a forecast rebuild.
+            policy_only = bool(existing_config) and set(data) == {
+                "vehicle_id", "external_control_policy",
+            }
             charger_type = str(
                 data.get("charger_type")
                 or existing_config.get("charger_type")
@@ -17885,7 +17891,7 @@ class VehicleChargingConfigView(HomeAssistantView):
                     _vehicle_config_matches,
                     get_auto_schedule_executor,
                 )
-                executor = get_auto_schedule_executor()
+                executor = None if policy_only else get_auto_schedule_executor()
                 if executor:
                     saved_config = next(
                         (c for c in vehicle_configs if vehicle_ids_match(c.get("vehicle_id"), vehicle_id)),
