@@ -18885,6 +18885,7 @@ class ChargingScheduleView(HomeAssistantView):
                 charger_power_kw=charger_power_kw,
                 max_grid_price_cents=max_grid_price_cents,
                 resolved_capacity=resolved_capacity,
+                preview=True,
             )
 
             return web.json_response({
@@ -18989,7 +18990,7 @@ class SurplusForecastView(HomeAssistantView):
                 break
 
             forecaster = SurplusForecaster(self._hass, entry)
-            forecast = await forecaster.forecast_surplus(hours)
+            forecast = await forecaster.forecast_surplus(hours, use_battery_plan=True)
 
             return web.json_response({
                 "success": True,

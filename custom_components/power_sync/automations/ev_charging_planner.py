@@ -2218,18 +2218,63 @@ class SurplusForecaster:
         self.solar_forecaster = SolarForecaster(hass, config_entry)
         self.load_estimator = LoadProfileEstimator(hass, config_entry)
 
+    @staticmethod
+    def _idle_battery_preview(entry_data, config):
+        """Read the current battery schedule, never feed it back into a solve."""
+        coordinator = entry_data.get("optimization_coordinator")
+        schedule = getattr(coordinator, "current_schedule", None)
+        minutes = getattr(getattr(coordinator, "_config", None), "interval_minutes", None)
+        updated = getattr(schedule, "last_updated", None)
+        if (not getattr(coordinator, "_enabled", False) or type(minutes) is not int
+                or not 0 < minutes <= 60 or not isinstance(updated, datetime) or updated.tzinfo is None):
+            return None
+        slot = timedelta(minutes=minutes)
+        if not timedelta(0) <= dt_util.now() - updated <= 2 * slot:
+            return None
+        floor = get_solar_surplus_min_battery_soc(config) / 100
+        readings = {}
+        for action in getattr(schedule, "actions", None) or ():
+            stamp = getattr(action, "timestamp", None)
+            watts = getattr(action, "battery_charge_w", None)
+            soc = getattr(action, "soc", None)
+            if not isinstance(stamp, datetime) or stamp.tzinfo is None:
+                continue
+            stamp = stamp.astimezone(timezone.utc)
+            idle = (type(watts) in (int, float) and 0 <= watts <= 50
+                    and type(soc) in (int, float) and floor <= soc <= 1)
+            readings[stamp] = idle and stamp not in readings
+        times = sorted(readings)
+
+        def covered_and_idle(hour):
+            start = _forecast_instant(hour.isoformat())
+            index = bisect_right(times, start) - 1
+            if index < 0 or times[index] + slot <= start:
+                return False
+            cursor = times[index]
+            while cursor < start + timedelta(hours=1):
+                if not readings.get(cursor):
+                    return False
+                cursor += slot
+            return True
+
+        return covered_and_idle
+
     async def forecast_surplus(
         self,
         hours: int = 24,
+        *,
+        use_battery_plan: bool = False,
     ) -> List[SurplusForecast]:
         """Forecast available solar surplus after the configured reserves."""
         entry_id = getattr(self.config_entry, "entry_id", None)
-        config = get_stored_solar_surplus_config(self.hass.data.get(DOMAIN, {}).get(entry_id))
+        entry_data = self.hass.data.get(DOMAIN, {}).get(entry_id, {})
+        config = get_stored_solar_surplus_config(entry_data)
         # Update load profiles if needed
         await self.load_estimator.update_from_history()
 
         # Get solar forecast
         solar_forecast = await self.solar_forecaster.get_solar_forecast(hours)
+        idle = self._idle_battery_preview(entry_data, config) if use_battery_plan else None
 
         # Build surplus forecast
         forecasts = []
@@ -2245,7 +2290,7 @@ class SurplusForecaster:
             # Get load estimate
             load_kw, load_confidence = self.load_estimator.estimate_load_at_hour(hour_dt)
 
-            surplus_kw = forecast_ev_surplus_kw(pv_kw, load_kw, config)
+            surplus_kw = forecast_ev_surplus_kw(pv_kw, load_kw, config, battery_idle=bool(idle and idle(hour_dt)))
 
             # Combined confidence
             confidence = (solar_confidence + load_confidence) / 2
@@ -3513,6 +3558,7 @@ class ChargingPlanner:
         available_from: Optional[datetime] = None,
         reserved_ev_power_schedule: Optional[Dict[str, float]] = None,
         standalone_no_grid: tuple[float, bool, bool] | None = None,
+        preview: bool = False,
     ) -> ChargingPlan:
         """
         Create optimal charging plan.
@@ -3594,7 +3640,8 @@ class ChargingPlanner:
 
         # Get forecasts. Diagnostic failure must never change planning behavior.
         try:
-            surplus_forecast = await self.surplus_forecaster.forecast_surplus(hours_available)
+            forecast_options = {"use_battery_plan": True} if preview else {}
+            surplus_forecast = await self.surplus_forecaster.forecast_surplus(hours_available, **forecast_options)
             _smart_price_forecast_source.set("unknown")
             price_forecast = await self.price_forecaster.get_price_forecast(hours_available)
             price_forecast_source = _smart_price_forecast_source.get()
@@ -6621,7 +6668,7 @@ class AutoScheduleExecutor:
         detached = AutoScheduleState(vehicle_id=vehicle_id, settings_revision=revision)
         preview_settings = deepcopy(settings)
         self._sync_charger_params_from_vehicle_configs(vehicle_id, preview_settings)
-        await self._regenerate_plan(vehicle_id, preview_settings, detached, current_soc=current_soc)
+        await self._regenerate_plan(vehicle_id, preview_settings, detached, current_soc=current_soc, preview=True)
         if (self._settings.get(vehicle_id) is not settings or self._state.get(vehicle_id) is not state
                 or (state is not None and (state.settings_write_pending or state.settings_revision != revision))):
             return None
@@ -8738,6 +8785,8 @@ class AutoScheduleExecutor:
         current_soc: Optional[int] = None,
         charger_capability: Optional[dict] = None,
         available_from: Optional[datetime] = None,
+        *,
+        preview: bool = False,
     ) -> None:
         """Regenerate the charging plan based on current forecasts."""
         if getattr(state, "settings_write_pending", False):
@@ -8842,6 +8891,7 @@ class AutoScheduleExecutor:
             planning_min_amps = shared_generic_smart_min_amps(
                 self.hass, self.config_entry, vehicle_id, settings.min_charge_amps,
             )
+            preview_options = {"preview": True} if preview else {}
             plan = await self.planner.plan_charging(
                 vehicle_id=vehicle_id,
                 current_soc=current_soc,
@@ -8862,6 +8912,7 @@ class AutoScheduleExecutor:
                     self._other_planned_ev_power_schedule(vehicle_id)
                 ),
                 standalone_no_grid=self._standalone_no_grid_policy(settings, planning_weekday),
+                **preview_options,
             )
 
             if getattr(state, "settings_revision", 0) != settings_revision:

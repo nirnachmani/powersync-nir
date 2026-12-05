@@ -573,6 +573,7 @@ def test_android_schedule_preview_reuses_exact_adopted_plan_without_mutating_dra
     async def regenerate(vehicle, settings, detached, **kwargs):
         assert vehicle == b and detached is not sibling_state
         assert settings is not executor._settings[b]
+        assert kwargs["preview"] is True
         detached.current_plan = smart.ChargingPlan(b, kwargs["current_soc"], 80, target, 4.8)
 
     monkeypatch.setattr(executor, "_regenerate_plan", regenerate)
@@ -595,6 +596,7 @@ def test_android_schedule_preview_reuses_exact_adopted_plan_without_mutating_dra
     assert executor.get_state(b).current_plan is None
     assert query(a, 90)["schedule"]["target_soc"] == 90
     fallback.assert_awaited_once()
+    assert fallback.call_args.kwargs["preview"] is True
 
 
 @pytest.mark.parametrize("mode,view_name,executor_name,corrupt,price_field", [

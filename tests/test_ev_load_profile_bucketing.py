@@ -3499,3 +3499,32 @@ def test_adopted_ev_display_counts_fixed_and_solved_loadpoints_once():
     assert coordinator._last_ev_charge_by_vehicle_w == {'smart-car': [0, 7000]}
     assert coordinator._last_planned_ev_load_forecast_w == [1200., 8200.]
     assert coordinator._last_effective_ev_load_forecast_w == [1200., 8200.]
+
+
+@pytest.mark.parametrize("preview, age, expected", [
+    (False, 0, [0, 0, 0, 0, 0]), (True, 11, [0, 0, 0, 0, 0]),
+    (True, 0, [12, 0, 0, 0, 0]),
+])
+def test_smart_solar_preview_only_releases_fully_covered_idle_battery_reserve(monkeypatch, preview, age, expected):
+    from unittest.mock import AsyncMock
+
+    now = datetime(2026, 12, 2, 11, tzinfo=timezone.utc)
+    monkeypatch.setattr(ev_planner.dt_util, "now", lambda: now)
+    actions = [SimpleNamespace(timestamp=now + timedelta(minutes=5 * i),
+                               battery_charge_w=1000 if i == 14 else 0,
+                               soc=0.6 if i >= 36 else 0.95)
+               for i in range(48) if i != 30]
+    coordinator = SimpleNamespace(_enabled=True, _config=SimpleNamespace(interval_minutes=5),
+                                  current_schedule=SimpleNamespace(actions=actions,
+                                      last_updated=now - timedelta(minutes=age)))
+    data = {"solar_surplus_config": {"household_buffer_kw": 1, "allow_parallel_charging": True,
+                                    "max_battery_charge_rate_kw": 15},
+            "optimization_coordinator": coordinator}
+    forecaster = ev_planner.SurplusForecaster(SimpleNamespace(data={"power_sync": {"entry-1": data}}),
+                                             SimpleNamespace(entry_id="entry-1"))
+    forecaster.solar_forecaster.get_solar_forecast = AsyncMock(return_value=[{"pv_estimate_kw": 14}] * 5)
+    forecaster.load_estimator.update_from_history = AsyncMock()
+    forecaster.load_estimator.estimate_load_at_hour = lambda _hour: (1.0, 1.0)
+    # Include the existing non-preview call unchanged, with no alternative allocation.
+    kwargs = {"use_battery_plan": True} if preview else {}
+    assert [row.surplus_kw for row in asyncio.run(forecaster.forecast_surplus(5, **kwargs))] == expected

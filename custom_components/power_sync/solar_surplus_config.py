@@ -148,10 +148,12 @@ def get_parallel_charge_rate_kw(config: Mapping[str, Any]) -> float:
     return max(0.0, default if value is None else value)
 
 
-def forecast_ev_surplus_kw(pv_kw: float, load_kw: float, config: Mapping[str, Any]) -> float:
-    """Withhold the full configured reserve from a forecast-only opportunity."""
+def forecast_ev_surplus_kw(
+    pv_kw: float, load_kw: float, config: Mapping[str, Any], *, battery_idle: bool = False,
+) -> float:
+    """Withhold the configured reserve unless preview coverage shows the battery idle."""
     return max(
         0.0,
         pv_kw - max(0.0, load_kw) - get_household_buffer_kw(config)
-        - get_parallel_charge_rate_kw(config),
+        - (0.0 if battery_idle else get_parallel_charge_rate_kw(config)),
     )
