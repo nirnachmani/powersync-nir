@@ -701,6 +701,74 @@ def test_trip_advice_is_opt_in_to_read_and_guarded_to_exact_entry_and_profile(mo
 
 
 @pytest.mark.parametrize("backend", ["generic", "evac"])
+def test_approved_vehicle_wide_policy_migrates_on_load_and_round_trips(monkeypatch, backend):
+    from copy import deepcopy
+    from datetime import datetime, timezone
+    from unittest.mock import AsyncMock
+
+    power_sync = _power_sync_module()
+    smart = importlib.import_module("power_sync.automations.ev_charging_planner")
+    entry = _shared_entry(backend=backend)
+    a, b = "shared_ev_profile_a", "shared_ev_profile_b"
+    stored = {"auto_schedule_settings": {
+        a: {"enabled": True, "priority": "cost_optimized", "target_soc": 80,
+            "consume_battery_level": 35, "min_battery_to_start": 40,
+            "departure_priorities": {"3": "solar_only", "5": "solar_only"},
+            "departure_times": {"3": "07:30", "5": "08:00"}, "max_grid_price_cents": 35},
+        b: {"enabled": False, "target_soc": 67},
+    }, "cached_vehicle_soc": {
+        key: {"soc": soc, "updated": datetime.now(timezone.utc).isoformat()}
+        for key, soc in ((a, 43), (b, 58))
+    }}
+
+    async def save(data):
+        stored.update(deepcopy(data))
+
+    store = SimpleNamespace(async_load=AsyncMock(side_effect=lambda: deepcopy(stored)),
+                            async_save=AsyncMock(side_effect=save))
+    hass = _Hass([], entry_data={"store": store}, config_entries=[entry])
+    monkeypatch.setattr(smart, "discover_all_tesla_vehicles", AsyncMock(return_value=[]))
+    monkeypatch.setattr(power_sync.web, "json_response", lambda body, status=200: (status, body))
+
+    async def run():
+        executor = smart.AutoScheduleExecutor(hass, entry, smart.ChargingPlanner(hass, entry))
+        hass.data["power_sync"][entry.entry_id]["auto_schedule_executor"] = executor
+        executor._regenerate_plan = AsyncMock()
+        await executor.load_settings(store)
+        settings = executor.get_settings(a)
+        assert all(settings.get_effective_priority(day).value == "cost_optimized" for day in (3, 5, 6))
+        assert all(settings.get_effective_consume_battery_level(day) == 0 for day in (3, 5, 6))
+        assert settings.departure_times == {3: "07:30", 5: "08:00"}
+        assert executor.get_state(a).last_known_soc == 43 and executor.get_state(b).last_known_soc == 58
+        assert stored["auto_schedule_settings"][a]["charge_from"] == "cheapest"
+        assert "departure_priorities" not in stored["auto_schedule_settings"][a]
+        sibling = deepcopy(stored["auto_schedule_settings"][b])
+        assert sibling["target_soc"] == 67 and not sibling["enabled"]
+        assert store.async_save.await_count == 1
+
+        editor = power_sync.AutoScheduleSettingsView(hass, entry)
+        async def post(**updates):
+            return await editor.post(SimpleNamespace(json=AsyncMock(return_value={"vehicle_id": a, **updates})))
+
+        status, result = await post(charge_from="solar_battery", home_battery_floor=35,
+                                    expected_settings={"charge_from": "cheapest"})
+        assert status == 200 and result["settings"]["home_battery_floor"] == 35
+        assert all(settings.get_effective_limit_grid_import(day) for day in (3, 5, 6))
+        assert all(settings.get_effective_consume_battery_level(day) == 35 for day in (3, 5, 6))
+        assert (await post(charge_from="solar_only", expected_settings={"charge_from": "cheapest"}))[0] == 409
+        assert (await post(departure_priorities={"3": "solar_only"}))[0] == 400
+        assert stored["auto_schedule_settings"][b] == sibling
+
+        fresh = smart.AutoScheduleExecutor(hass, entry, smart.ChargingPlanner(hass, entry))
+        await fresh.load_settings(store)
+        assert fresh.get_settings(a).to_dict()["charge_from"] == "solar_battery"
+        assert fresh.get_settings(a).get_effective_consume_battery_level(6) == 35
+        assert store.async_save.await_count == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("backend", ["generic", "evac"])
 def test_canonical_smart_schedule_mobile_contract(monkeypatch, backend):
     from copy import deepcopy
     from unittest.mock import AsyncMock

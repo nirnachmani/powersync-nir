@@ -7276,6 +7276,56 @@ def test_smart_grid_after_floor_uses_normal_grid_permission(
         assert start is not None and start.args[2]["no_grid_import"] is expected
 
 
+@pytest.mark.parametrize("backend,vehicle", [("generic", "generic_ev"), ("sigenergy", "sigenergy_charger")])
+@pytest.mark.parametrize("day,deadline", [(3, True), (5, True), (6, False)])
+@pytest.mark.parametrize("source,starts", [("cheapest", True), ("solar_battery", False)])
+def test_canonical_smart_floor_and_grid_rule_reach_dispatch(
+    monkeypatch, fake_actions, backend, vehicle, day, deadline, source, starts,
+):
+    now = datetime(2026, 7, 20 + day, 10, tzinfo=timezone.utc)
+    monkeypatch.setattr(ev_planner.dt_util, "now", lambda: now)
+    monkeypatch.setattr(ev_planner, "get_ev_location", AsyncMock(return_value="home"))
+    monkeypatch.setattr(ev_planner, "is_ev_plugged_in", AsyncMock(return_value=True))
+    hass = _FakeHass()
+    entry = _FakeConfigEntry()
+    entry.options = {f"{backend}_charger_enabled": True, "sigenergy_charger_type": "evac"}
+    planner = ev_planner.ChargingPlanner(hass, entry)
+    monkeypatch.setattr(planner, "_is_grid_charging_blocked_at", lambda _: False)
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, planner)
+    monkeypatch.setattr(executor, "_get_vehicle_soc", AsyncMock(return_value=60))
+    monkeypatch.setattr(fake_actions, "_record_automated_shared_loadpoint_decision", Mock(), raising=False)
+    fake_actions._action_start_ev_charging_dynamic = AsyncMock(return_value=True)
+    settings = ev_planner.AutoScheduleSettings.from_dict({
+        "vehicle_id": vehicle, "enabled": True, "target_soc": 80, "charger_type": backend,
+        "priority": "cost_optimized", "departure_priorities": {"3": "solar_only", "5": "solar_only"},
+        "consume_battery_level": 35, "max_grid_price_cents": 35,
+        "charge_from": source, "home_battery_floor": 35 if source == "solar_battery" else 0,
+    })
+    state = executor.get_state(vehicle)
+    state.last_plan_update = now.replace(tzinfo=None)
+    state.current_plan = ev_planner.ChargingPlan(
+        vehicle_id=vehicle, current_soc=60, target_soc=80, energy_needed_kwh=12,
+        target_time=(now + timedelta(hours=2)).isoformat() if deadline else None,
+        windows=[ev_planner.PlannedChargingWindow(
+            start_time=(now - timedelta(minutes=5)).isoformat(),
+            end_time=(now + timedelta(minutes=10)).isoformat(), source="grid_cheap",
+            estimated_power_kw=4.8, estimated_energy_kwh=1.2,
+            price_cents_kwh=20, reason="planned grid window",
+        )],
+    )
+    state.current_plan.standalone_no_grid = source == "solar_battery"
+    asyncio.run(executor._evaluate_vehicle(vehicle, settings, {
+        "battery_soc": 30, "solar_power": 0, "load_power": 500, "grid_power": 500,
+    }, current_price_cents=20))
+    if starts:
+        fake_actions._action_start_ev_charging_dynamic.assert_awaited_once()
+        call = fake_actions._action_start_ev_charging_dynamic.await_args
+        assert call is not None and not call.args[2]["no_grid_import"]
+    else:
+        fake_actions._action_start_ev_charging_dynamic.assert_not_awaited()
+        assert "consume floor 35%" in state.last_decision_reason
+
+
 def test_auto_schedule_owned_stop_suppression_is_per_vehicle(
     monkeypatch,
     fake_actions,

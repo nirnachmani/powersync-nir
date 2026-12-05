@@ -403,6 +403,20 @@ canonical identity and ownership checks; they are not API payload bypasses.
 
 ## Unified EV and site energy planning
 
+- Upstream `87a8e006`: supported Generic and Sigenergy EVAC Smart Schedules
+  migrate to one vehicle-wide Charge from policy. Weekday departure times,
+  independent vehicle settings/SoC, and the selected physical loadpoint guard
+  remain. Profile A's accepted migration chooses Cheapest, removes Thursday
+  and Saturday Solar Only, and resets its 35% EV consume floor to 0%; its
+  35 c/kWh cap is unchanged. To use a 35% floor again, select Solar + home
+  battery and set Home battery floor to 35%. This applies every day; use
+  Grid after floor only if grid charging should be allowed after the floor.
+  In offline dispatch tests, a valid 20 c/kWh window at 30% home SoC can
+  request charging after migrating to Cheapest, while restoring Solar +
+  home battery with a 35% floor and no grid fallback refuses the same request,
+  including without a departure. Neither case bypasses the site's dispatch
+  or stop-settlement guards. No live installation was changed.
+
 Review the affected behavior against the fork's adopted plan, not against the
 upstream planner's decomposition. A change in a shared optimizer or EV file
 may still fix a real fork issue (for example, export shaping dropping EV power

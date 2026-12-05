@@ -114,9 +114,88 @@ _SMART_MOBILE_COMMON = frozenset({
     "enabled", "target_soc", "departure_times", "max_grid_price_cents", "auto_apply_suggestions",
 })
 
+SMART_POLICY_KEYS = frozenset({
+    "priority", "consume_battery_level", "stop_at_battery_floor", "limit_grid_import",
+    "preserve_home_battery", "min_battery_to_start", "home_battery_minimum", "no_grid_import",
+})
+SMART_LEGACY_DAY_KEYS = frozenset(_SMART_DAY_FIELDS) - {"departure_times"} | {
+    "departure_no_grid_import", "departure_home_battery_min",
+}
+
+
+def canonical_smart_source(legacy: dict) -> dict:
+    """Convert a saved legacy policy once, using upstream's source precedence."""
+    no_grid = legacy.get("limit_grid_import", legacy.get("no_grid_import", False))
+    if no_grid and not legacy.get("preserve_home_battery"):
+        source = "solar_battery"
+    elif no_grid or legacy.get("priority") == "solar_only":
+        source = "solar_only"
+    else:
+        source = "cheapest"
+    return {
+        "charge_from": source,
+        "home_battery_floor": legacy.get("consume_battery_level", 0) if source == "solar_battery" else 0,
+        "grid_after_floor": source == "solar_battery" and not legacy.get("stop_at_battery_floor", True),
+        "must_reach_by_departure": legacy.get("priority") == "time_critical",
+    }
+
+
+def canonical_smart_policy(source: dict) -> dict:
+    """Derive the one policy consumed by Smart planning and execution."""
+    charge_from = source["charge_from"]
+    battery = charge_from == "solar_battery"
+    grid_after = battery and source["grid_after_floor"]
+    priority = "cost_optimized"
+    if charge_from == "solar_only":
+        priority = "solar_only"
+    elif source["must_reach_by_departure"] and (not battery or grid_after):
+        priority = "time_critical"
+    return {"priority": priority, "limit_grid_import": charge_from != "cheapest",
+            "consume_battery_level": source["home_battery_floor"] if battery else 0,
+            "stop_at_battery_floor": not grid_after, "preserve_home_battery": charge_from == "solar_only",
+            "min_battery_to_start": 0}
+
+
+def canonical_smart_settings_patch(current: dict, updates: dict) -> tuple[dict, dict]:
+    """Validate canonical values and translate changed compatibility fields."""
+    updates = {k: v for k, v in updates.items() if k not in {"entry_id", "vehicle_id", "expected_settings"}}
+    for key in SMART_LEGACY_DAY_KEYS | {"home_battery_minimum", "min_battery_to_start"}:
+        if key in updates and updates.pop(key) != ({} if key in SMART_LEGACY_DAY_KEYS else 0):
+            raise ValueError("Per-day charging policies and minimum start SoC are not supported; update the app")
+    source = smart_mobile_source_view(current)
+    legacy = {k: updates.pop(k) for k in SMART_POLICY_KEYS if k in updates}
+    legacy = {k: v for k, v in legacy.items() if current.get(k) != v}
+    if "no_grid_import" in legacy:
+        legacy.setdefault("limit_grid_import", legacy.pop("no_grid_import"))
+    if any(not _valid_guarded_field(k, v) for k, v in legacy.items()):
+        raise ValueError("Invalid legacy Smart Schedule policy")
+    preset = updates.pop("charge_source", None)
+    if preset is not None and preset not in ("cheapest", "solar_battery", "solar_only", "custom"):
+        raise ValueError("Invalid Smart Schedule charge source")
+    if legacy:
+        mapped = canonical_smart_source({**current, "consume_battery_level": source["home_battery_floor"],
+                                        "stop_at_battery_floor": not source["grid_after_floor"], **legacy})
+        if mapped["charge_from"] == "solar_battery" or "consume_battery_level" in legacy:
+            source["home_battery_floor"] = mapped["home_battery_floor"]
+        if mapped["charge_from"] == "solar_battery":
+            source["grid_after_floor"] = mapped["grid_after_floor"]
+        source["charge_from"] = mapped["charge_from"]
+        if "priority" in legacy:
+            source["must_reach_by_departure"] = mapped["must_reach_by_departure"]
+    if preset and preset != "custom":
+        source["charge_from"] = preset
+    for key in SMART_MOBILE_SOURCE_FIELDS | _SMART_MOBILE_COMMON:
+        if key in updates and not _valid_guarded_field(key, updates[key]):
+            raise ValueError(f"Invalid Smart Schedule setting: {key}")
+        if key in SMART_MOBILE_SOURCE_FIELDS and key in updates:
+            source[key] = updates.pop(key)
+    return updates, {k: source[k] for k in SMART_MOBILE_SOURCE_FIELDS}
+
 
 def smart_mobile_source_view(current: dict) -> dict:
     """Project vehicle-wide defaults, not a replacement for weekday policies."""
+    if current.get("charge_from") in ("cheapest", "solar_battery", "solar_only"):
+        return {k: current[k] for k in SMART_MOBILE_SOURCE_FIELDS | {"auto_apply_suggestions"}}
     priority = current["priority"]
     no_grid = current["limit_grid_import"]
     if priority == "solar_only" or (no_grid and current["preserve_home_battery"]):

@@ -4914,6 +4914,9 @@ class AutoScheduleSettings:
     departure_stop_at_battery_floor: Dict[int, bool] = field(default_factory=dict)  # {day_index: True/False}
     departure_limit_grid_import: Dict[int, bool] = field(default_factory=dict)  # {day_index: True/False}
     departure_preserve_home_battery: Dict[int, bool] = field(default_factory=dict)  # {day_index: True/False}
+    # For supported loadpoints this is the persisted source policy. Legacy
+    # attributes remain the projection used by existing planner/dispatch code.
+    _canonical_source: dict | None = field(default=None, init=False, repr=False)
 
     # Charger settings
     charger_type: str = "tesla"  # tesla, ocpp, generic
@@ -5096,11 +5099,36 @@ class AutoScheduleSettings:
             "pre_charge_wake_off_service": self.pre_charge_wake_off_service,
             "pre_charge_wake_on_service_data": self.pre_charge_wake_on_service_data,
             "pre_charge_wake_off_service_data": self.pre_charge_wake_off_service_data,
+            **(self._canonical_source or {}),
         }
+
+    def apply_canonical_source(self, source: dict) -> None:
+        from ..ev_mode_settings import canonical_smart_policy, SMART_LEGACY_DAY_KEYS
+
+        self._canonical_source = dict(source)
+        policy = canonical_smart_policy(source)
+        policy["priority"] = ChargingPriority(policy["priority"])
+        for key, value in policy.items():
+            setattr(self, key, value)
+        for key in SMART_LEGACY_DAY_KEYS & self.__dataclass_fields__.keys():
+            setattr(self, key, {})
+
+    def to_storage_dict(self, existing: Mapping | None = None) -> dict:
+        data = {**(existing or {}), **self.to_dict()}
+        if self._canonical_source is not None:
+            from ..ev_mode_settings import SMART_LEGACY_DAY_KEYS, SMART_POLICY_KEYS
+
+            for key in SMART_LEGACY_DAY_KEYS | SMART_POLICY_KEYS | {"departure_time", "departure_days", "charge_source"}:
+                data.pop(key, None)
+        return data
 
     @classmethod
     def from_dict(cls, data: dict) -> "AutoScheduleSettings":
         """Create from dictionary."""
+        if data.get("charge_from") in ("cheapest", "solar_battery", "solar_only"):
+            from ..ev_mode_settings import SMART_LEGACY_DAY_KEYS, SMART_POLICY_KEYS
+
+            data = {k: v for k, v in data.items() if k not in SMART_LEGACY_DAY_KEYS | SMART_POLICY_KEYS}
         priority_str = data.get("priority", "cost_optimized")
         try:
             priority = ChargingPriority(priority_str)
@@ -5194,7 +5222,7 @@ class AutoScheduleSettings:
             if legacy_time:
                 departure_times = {day: legacy_time for day in legacy_days}
 
-        return cls(
+        settings = cls(
             enabled=data.get("enabled", False),
             vehicle_id=data.get("vehicle_id", "_default"),
             display_name=data.get("display_name", "EV"),
@@ -5248,6 +5276,14 @@ class AutoScheduleSettings:
             pre_charge_wake_on_service_data=data.get("pre_charge_wake_on_service_data"),
             pre_charge_wake_off_service_data=data.get("pre_charge_wake_off_service_data"),
         )
+        if data.get("charge_from") in ("cheapest", "solar_battery", "solar_only"):
+            settings.apply_canonical_source({
+                "charge_from": data["charge_from"],
+                "home_battery_floor": min(100, max(0, _safe_int(data.get("home_battery_floor"), 0))),
+                "grid_after_floor": data.get("grid_after_floor") is True,
+                "must_reach_by_departure": data.get("must_reach_by_departure") is True,
+            })
+        return settings
 
 
 async def save_shared_auto_schedule_price_caps(store, updates: dict[str, float]) -> None:
@@ -5943,9 +5979,25 @@ class AutoScheduleExecutor:
             _LOGGER.error(f"Error setting charge rate for {vehicle_id}: {e}")
             return False
 
+    def _supports_canonical_source(self, vehicle_id: str) -> bool:
+        from .shared_loadpoint import binding_for_entry, PROFILE_A_ID, PROFILE_B_ID
+
+        entry = self.config_entry
+        if entry is None:
+            return False
+        opts = {**entry.data, **entry.options}
+        backend = _configured_charger_type(opts)
+        physical = {"generic": "generic_ev", "sigenergy": "sigenergy_charger"}.get(backend)
+        if physical is None or (backend == "sigenergy" and str(opts.get("sigenergy_charger_type") or "evac").lower() != "evac"):
+            return False
+        if binding_for_entry(entry) is not None:
+            return vehicle_id in (PROFILE_A_ID, PROFILE_B_ID)
+        return vehicle_id == physical
+
     async def load_settings(self, store) -> None:
         """Load settings from storage."""
         self._store = store  # Store reference for saving cached SoC later
+        migrated: dict[str, dict] = {}
 
         try:
             stored_data = await store.async_load() if hasattr(store, 'async_load') else {}
@@ -5985,15 +6037,18 @@ class AutoScheduleExecutor:
                 resolved_prefixes=resolved_prefixes,
             )
             auto_schedule_data = stored_data.get("auto_schedule_settings", {})
+            from ..ev_mode_settings import canonical_smart_source, SMART_LEGACY_DAY_KEYS
 
             for vehicle_id, settings_dict in auto_schedule_data.items():
                 normalized_settings = {
                     **settings_dict,
                     "vehicle_id": vehicle_id,
                 }
-                self._settings[vehicle_id] = AutoScheduleSettings.from_dict(
-                    normalized_settings
-                )
+                model = AutoScheduleSettings.from_dict(normalized_settings)
+                if model._canonical_source is None and self._supports_canonical_source(vehicle_id):
+                    model.apply_canonical_source(canonical_smart_source(model.to_dict()))
+                    migrated[vehicle_id] = settings_dict
+                self._settings[vehicle_id] = model
                 self._state[vehicle_id] = AutoScheduleState(vehicle_id=vehicle_id)
 
             # A configured Generic Charger is a supported Smart Schedule
@@ -6008,11 +6063,8 @@ class AutoScheduleExecutor:
                 _configured_charger_type(opts) == "generic"
                 and "generic_ev" not in self._settings
             ):
-                self._settings["generic_ev"] = AutoScheduleSettings(
-                    vehicle_id="generic_ev",
-                    charger_type="generic",
-                    enabled=False,
-                )
+                self._settings["generic_ev"] = self._default_settings("generic_ev")
+                self._settings["generic_ev"].charger_type = "generic"
                 self._state["generic_ev"] = AutoScheduleState(
                     vehicle_id="generic_ev"
                 )
@@ -6046,11 +6098,44 @@ class AutoScheduleExecutor:
 
             needs_save = storage_changed
             if needs_save:
-                await self.save_settings(store)
+                await self.save_settings(store, raise_errors=bool(migrated))
+            elif migrated:
+                from .ev_store_lock import run_ev_store_transaction
+
+                async def persist_migration():
+                    latest = await store.async_load() or {}
+                    profiles = dict(latest.get("auto_schedule_settings") or {})
+                    for vehicle_id, original in migrated.items():
+                        if profiles.get(vehicle_id) != original:
+                            raise OSError("Smart Schedule settings changed during policy migration")
+                        profiles[vehicle_id] = self._settings[vehicle_id].to_storage_dict(original)
+                    await store.async_save({**latest, "auto_schedule_settings": profiles})
+                    from homeassistant.helpers.storage import Store
+
+                    if isinstance(store, Store):
+                        reader = Store(store.hass, store.version, store.key, minor_version=store.minor_version)
+                        persisted = (await reader.async_load() or {}).get("auto_schedule_settings", {})
+                        if any(persisted.get(key) != profiles[key] for key in migrated):
+                            raise OSError("Smart Schedule policy migration was not persisted")
+
+                await run_ev_store_transaction(store, persist_migration)
+            for vehicle_id, old in migrated.items():
+                dropped = sorted(key for key in SMART_LEGACY_DAY_KEYS if old.get(key))
+                current = self._settings[vehicle_id]
+                if dropped or old.get("consume_battery_level") or old.get("min_battery_to_start"):
+                    _LOGGER.warning(
+                        "Smart Schedule %s migrated to %s; removed weekday fields %s; EV consume floor %s%% → %s%%",
+                        vehicle_id, (current._canonical_source or {}).get("charge_from"), ", ".join(dropped) or "none",
+                        old.get("consume_battery_level", 0), current.consume_battery_level,
+                    )
 
             _LOGGER.debug(f"Loaded auto-schedule settings for {len(self._settings)} vehicles")
         except Exception as e:
             _LOGGER.error(f"Failed to load auto-schedule settings: {e}")
+            # Do not execute newly migrated policy when its save was not
+            # confirmed. Startup/reload can retry the same legacy rows.
+            for vehicle_id in migrated:
+                self._settings[vehicle_id].enabled = False
 
     async def save_settings(self, store, *, raise_errors: bool = False) -> None:
         """Save settings to storage under the EV transaction lock."""
@@ -6068,7 +6153,9 @@ class AutoScheduleExecutor:
 
             auto_schedule_data = {}
             for vehicle_id, settings in self._settings.items():
-                auto_schedule_data[vehicle_id] = settings.to_dict()
+                auto_schedule_data[vehicle_id] = settings.to_storage_dict(
+                    (stored_data.get("auto_schedule_settings") or {}).get(vehicle_id)
+                )
 
             stored_data["auto_schedule_settings"] = auto_schedule_data
 
@@ -6078,6 +6165,13 @@ class AutoScheduleExecutor:
             if hasattr(store, 'async_save'):
                 store._data = stored_data
                 await store.async_save(stored_data)
+                if raise_errors:
+                    from homeassistant.helpers.storage import Store
+
+                    if isinstance(store, Store):
+                        reader = Store(store.hass, store.version, store.key, minor_version=store.minor_version)
+                        if (await reader.async_load() or {}).get("auto_schedule_settings") != auto_schedule_data:
+                            raise OSError("Smart Schedule settings were not persisted")
 
             _LOGGER.debug(f"Saved auto-schedule settings for {len(self._settings)} vehicles")
         except Exception as e:
@@ -6125,10 +6219,18 @@ class AutoScheduleExecutor:
         """Get settings for a vehicle, creating defaults if needed."""
         vehicle_id = self._settings_vehicle_id(vehicle_id)
         if vehicle_id not in self._settings:
-            self._settings[vehicle_id] = AutoScheduleSettings(vehicle_id=vehicle_id)
+            self._settings[vehicle_id] = self._default_settings(vehicle_id)
             self._state[vehicle_id] = AutoScheduleState(vehicle_id=vehicle_id)
         settings = self._settings[vehicle_id]
         self.resolve_vehicle_capacity(vehicle_id, settings)
+        return settings
+
+    def _default_settings(self, vehicle_id: str) -> AutoScheduleSettings:
+        settings = AutoScheduleSettings(vehicle_id=vehicle_id)
+        if getattr(self, "_store", None) is not None and self._supports_canonical_source(vehicle_id):
+            from ..ev_mode_settings import canonical_smart_source
+
+            settings.apply_canonical_source(canonical_smart_source(settings.to_dict()))
         return settings
 
     async def async_save_settings_update(
@@ -6146,12 +6248,17 @@ class AutoScheduleExecutor:
         async def commit():
             identifier = self._settings_vehicle_id(vehicle_id)
             previous = self._settings.get(identifier)
-            original = previous if previous is not None else AutoScheduleSettings(vehicle_id=identifier)
+            original = previous if previous is not None else self._default_settings(identifier)
             candidate = deepcopy(original)
             patch = {"enabled": not original.enabled} if toggle else updates
             guarded = "expected_settings" in updates
             mobile = bool(SMART_MOBILE_SOURCE_FIELDS & updates.keys()) and not toggle
-            if mobile:
+            if original._canonical_source is not None:
+                if guarded:
+                    if toggle:
+                        raise ValueError("A guarded toggle requires an explicit enabled value")
+                    check_smart_settings_precondition(candidate.to_dict(), updates)
+            elif mobile:
                 patch = smart_mobile_settings_patch(original.to_dict(), updates)
             elif guarded:
                 if toggle:
@@ -6172,8 +6279,10 @@ class AutoScheduleExecutor:
                 profiles = dict(stored.get("auto_schedule_settings") or {})
                 for other_id, settings in self._settings.items():
                     if other_id not in profiles and other_id != identifier:
-                        profiles[other_id] = settings.to_dict()
-                if mobile and isinstance(profiles.get(identifier), dict):
+                        profiles[other_id] = settings.to_storage_dict()
+                if candidate._canonical_source is not None:
+                    profiles[identifier] = candidate.to_storage_dict(profiles.get(identifier))
+                elif mobile and isinstance(profiles.get(identifier), dict):
                     profiles[identifier] = {**profiles[identifier], **candidate.to_dict()}
                 else:
                     profiles[identifier] = candidate.to_dict()
@@ -6218,7 +6327,13 @@ class AutoScheduleExecutor:
         """Normalize known fields without allowing a patch to change identity."""
 
         updates = dict(updates)
+        if settings._canonical_source is not None:
+            from ..ev_mode_settings import canonical_smart_settings_patch
+
+            updates, source = canonical_smart_settings_patch(settings.to_dict(), updates)
+            settings.apply_canonical_source(source)
         updates.pop("vehicle_id", None)
+        updates.pop("_canonical_source", None)
         if "auto_apply_suggestions" in updates and type(updates["auto_apply_suggestions"]) is not bool:
             raise ValueError("auto_apply_suggestions must be true or false")
         if "max_grid_price_cents" in updates:
@@ -7127,6 +7242,7 @@ class AutoScheduleExecutor:
             if expected is not None and expected != advice:
                 raise SmartScheduleSettingsConflict("trip_suggestions")
             settings = cfg.to_dict()
+            patch: dict[str, Any]
             if resolution is not None:
                 if expected is None or type(resolution.get("weekday")) is not int:
                     raise ValueError("A policy choice requires the current weekday's offered advice")
@@ -7138,9 +7254,12 @@ class AutoScheduleExecutor:
                 if action == "set_target_soc" and conflict["battery_only_target_soc"] > 0:
                     patch = {"target_soc": conflict["battery_only_target_soc"]}
                 elif action == "allow_grid_after_floor":
-                    patch = {"departure_stop_at_battery_floor": {
-                        **settings["departure_stop_at_battery_floor"], str(weekday): False,
-                    }}
+                    if cfg._canonical_source is not None:
+                        patch = {"grid_after_floor": True}
+                    else:
+                        patch = {"departure_stop_at_battery_floor": {
+                            **settings["departure_stop_at_battery_floor"], str(weekday): False,
+                        }}
                 else:
                     raise ValueError("Unknown battery policy choice")
             else:
