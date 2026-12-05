@@ -30074,6 +30074,36 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             export_earnings=export_earnings,
         )
 
+    async def handle_sigenergy_and_ac_inverter_curtailment(
+        feedin_price=None,
+        import_price=None,
+        price_source: str | None = None,
+        refresh_prices: bool = False,
+    ) -> None:
+        """Run native Sigenergy and independent AC export control separately."""
+        await handle_sigenergy_curtailment(feedin_price=feedin_price, import_price=import_price)
+
+        ac_enabled = entry.options.get(
+            CONF_AC_INVERTER_CURTAILMENT_ENABLED,
+            entry.data.get(CONF_AC_INVERTER_CURTAILMENT_ENABLED, False),
+        )
+        if not ac_enabled or ac_inverter_is_same_hybrid() or not _monitoring_mode_allows_curtailment(True):
+            return
+        inverter_brand = entry.options.get(CONF_INVERTER_BRAND, entry.data.get(CONF_INVERTER_BRAND))
+        _, dc_enabled = get_effective_solar_curtailment_configuration(entry)
+        if inverter_brand == "sigenergy" and dc_enabled:
+            # Keep the native route the only Sigenergy export-limit writer.
+            return
+        entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+        if entry_data.get("ev_curtailment_override"):
+            return
+        await handle_ac_inverter_curtailment_only(
+            feedin_price=feedin_price,
+            import_price=import_price,
+            price_source=price_source,
+            refresh_prices=refresh_prices,
+        )
+
     async def handle_goodwe_and_ac_inverter_curtailment(
         feedin_price=None,
         import_price=None,
@@ -30153,7 +30183,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
         # Sigenergy uses Modbus-based curtailment, not Tesla API
         if is_sigenergy:
-            await handle_sigenergy_curtailment()
+            await handle_sigenergy_and_ac_inverter_curtailment(refresh_prices=True)
             return
 
         # AlphaESS uses Modbus-based curtailment, not Tesla API
@@ -30547,7 +30577,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if is_sigenergy:
             feedin_price = websocket_data.get('feedIn', {}).get('perKwh') if websocket_data else None
             import_price = websocket_data.get('general', {}).get('perKwh') if websocket_data else None
-            await handle_sigenergy_curtailment(feedin_price=feedin_price, import_price=import_price)
+            await handle_sigenergy_and_ac_inverter_curtailment(
+                feedin_price=feedin_price,
+                import_price=import_price,
+                price_source="websocket",
+            )
             return
 
         # AlphaESS uses Modbus-based curtailment, not Tesla API

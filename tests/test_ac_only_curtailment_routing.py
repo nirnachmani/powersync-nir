@@ -14,6 +14,7 @@ import textwrap
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 
 INIT_PATH = (
     Path(__file__).resolve().parent.parent
@@ -125,7 +126,7 @@ def _build_ac_handler(entry, hass, calls, prices):
     return namespace["handle_ac_inverter_curtailment_only"]
 
 
-def _build_public_handler(name, entry, hass, ac_handler):
+def _build_public_handler(name, entry, hass, ac_handler, **overrides):
     namespace = {
         "ServiceCall": object,
         "entry": entry,
@@ -140,6 +141,9 @@ def _build_public_handler(name, entry, hass, ac_handler):
             info=lambda *args, **kwargs: None,
         ),
     }
+    namespace.update(overrides)
+    if overrides.get("is_sigenergy"):
+        exec(_nested_function_source("handle_sigenergy_and_ac_inverter_curtailment"), namespace)
     exec(_nested_function_source(name), namespace)
     return namespace[name]
 
@@ -178,3 +182,50 @@ def test_rest_and_websocket_handlers_reach_ac_curtail_and_restore():
         (True, 25.0, -5.0),
         (False, 25.0, 5.0),
     ]
+
+
+@pytest.mark.parametrize("brand,same_plant,enabled,allowed,expected", [
+    ("fronius", False, True, True, True),
+    ("sigenergy", True, True, True, False),
+    ("sigenergy", False, True, True, False),
+    ("fronius", False, False, True, False),
+    ("fronius", False, True, False, False),
+])
+def test_mixed_sigenergy_prices_route_only_to_independent_enabled_ac(
+    brand, same_plant, enabled, allowed, expected,
+):
+    entry = SimpleNamespace(entry_id="entry1", options={
+        "ac_inverter_curtailment_enabled": enabled, "inverter_brand": brand,
+    }, data={})
+    hass = SimpleNamespace(data={"power_sync": {"entry1": {}}})
+    ac, native = [], []
+    prices = {"current": (5.0, 25.0, "synthetic")}
+    gate = {"allowed": True}
+
+    async def sigenergy(*, feedin_price=None, import_price=None):
+        native.append((feedin_price, import_price))
+        gate["allowed"] = allowed  # reload/Monitoring Mode changed during native await
+        # No direct controller available: native decision must not own AC.
+
+    override = {
+        "_ac_only_solar_curtailment_enabled": lambda: False,
+        "_monitoring_mode_allows_curtailment": lambda _enabled: gate["allowed"],
+        "is_foxess": False, "is_sigenergy": True,
+        "ac_inverter_is_same_hybrid": lambda: same_plant,
+        "handle_sigenergy_curtailment": sigenergy,
+        "CONF_INVERTER_BRAND": "inverter_brand",
+        "CONF_AC_INVERTER_CURTAILMENT_ENABLED": "ac_inverter_curtailment_enabled",
+        "get_effective_solar_curtailment_configuration": lambda _entry: (True, True),
+    }
+    handler = _build_ac_handler(entry, hass, ac, prices)
+    rest = _build_public_handler("handle_solar_curtailment_check", entry, hass, handler, **override)
+    websocket = _build_public_handler("handle_solar_curtailment_with_websocket_data", entry, hass, handler, **override)
+
+    async def run():
+        await rest()
+        gate["allowed"] = True
+        await websocket({"feedIn": {"perKwh": -5.0}, "general": {"perKwh": 40.0}})
+
+    asyncio.run(run())
+    assert native == [(None, None), (-5.0, 40.0)]
+    assert ac == ([(True, 25.0, -5.0), (False, 40.0, 5.0)] if expected else [])
