@@ -272,6 +272,37 @@ def test_ev_surplus_views_credit_only_nearby_measured_draw(monkeypatch, measurem
             assert payload["ev_power_kw"] == 7.0  # Preserve the legacy display field.
 
 
+@pytest.mark.parametrize("condition,expected", [("waiting", False), ("confirmed", True), ("stale", False),
+                                                  ("replaced", False), ("different_profile", False)])
+def test_solar_status_separates_shared_controller_readiness_from_physical_charging(monkeypatch, condition, expected):
+    ps = _power_sync_module()
+    actions = importlib.import_module("power_sync.automations.actions")
+    entry = _Entry()
+    entry.options = {'generic_charger_enabled': True,
+                     'shared_loadpoint_connected_vehicle_entity': 'sensor.selector',
+                     'shared_loadpoint_profile_a_name': 'Car A', 'shared_loadpoint_profile_a_state': 'a',
+                     'shared_loadpoint_profile_b_name': 'Car B', 'shared_loadpoint_profile_b_state': 'b'}
+    now = datetime.now(timezone.utc)
+    runtime = {"active": True, "charging_started": True, "session_id": "session-old",
+               "params": {"shared_loadpoint_binding": True}, "active_profile_id": "shared_ev_profile_a"}
+    if condition != "waiting":
+        runtime["_shared_charging_observation"] = (
+            "session-old", now - timedelta(minutes=3) if condition == "stale" else now, None,
+        )
+    if condition == "replaced":
+        runtime["session_id"] = "session-new"
+    monkeypatch.setitem(actions._dynamic_ev_state, entry.entry_id, {"generic_ev": runtime})
+    selector = _State("sensor.selector", "b" if condition == "different_profile" else "a")
+    hass = _Hass([selector], config_entries=[entry])
+    monkeypatch.setattr(ps.dt_util, "utcnow", lambda: now)
+    monkeypatch.setattr(ps.web, "json_response", lambda body, **kwargs: body)
+    monkeypatch.setattr(ps, "_get_ev_vehicle_status", lambda *args: {"ev_power_kw": 1.38 if expected else 0, "ev_soc": 70})
+    payload = asyncio.run(ps.SolarSurplusStatusView(hass).get(None))
+    assert payload["success"] is True, payload
+    assert payload["vehicles"][0]["charging_started"] is expected
+    assert payload["vehicles"][0]["vehicle_id"] == "generic_ev"  # Existing wire ID.
+
+
 @pytest.mark.parametrize("quality", ["fresh", "stale", "refresh_failed", "not_ready", "invalid"])
 def test_surplus_views_do_not_recommend_from_retained_sigenergy_readings(monkeypatch, quality):
     ps = _power_sync_module()

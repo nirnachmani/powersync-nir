@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import logging
 import math
 from typing import Any, Awaitable, Callable, Mapping
 
@@ -13,6 +14,7 @@ except ImportError:  # Lightweight behavior tests load this module by path.
     DOMAIN = "power_sync"
 
 
+_LOGGER = logging.getLogger(__name__)
 GENERIC_ACTIVE_POWER_EPSILON_KW = 0.05
 DEFAULT_FRESHNESS_SECONDS = 90
 DEFAULT_COMMAND_FRESHNESS_SECONDS = 90
@@ -581,6 +583,12 @@ async def reconcile_selected_shared_loadpoint_cycle(
             "generic_charger_power_entity"
         )
     manager = entry_data.get("session_manager") if isinstance(entry_data, dict) else None
+    runtime = entry_data.get("dynamic_ev_state", {}).get(loadpoint_id) if isinstance(entry_data, dict) else None
+    runtime_session = runtime.get("session_id") if runtime else None
+    binding = binding_for_entry(config_entry)
+    selector_entity = getattr(binding, "connected_vehicle_entity", None)
+    selector = hass.states.get(selector_entity) if selector_entity else None
+    selection_changed = getattr(selector, "last_changed", None)
     sessions = getattr(manager, "active_sessions", None)
     session = sessions.get(loadpoint_id) if isinstance(sessions, Mapping) else None
     session_id = getattr(session, "id", None)
@@ -589,6 +597,8 @@ async def reconcile_selected_shared_loadpoint_cycle(
             and getattr(session, "loadpoint_id", None) == loadpoint_id):
         session_id = None
     trusted_active = False
+    fresh_start_power = False
+    start_observed_at = None
     evac_idle_power_confirmed = False
     if loadpoint_id == "generic_ev":
         current = now if now is not None else datetime.now(timezone.utc)
@@ -597,6 +607,10 @@ async def reconcile_selected_shared_loadpoint_cycle(
                 hass, binding_id=loadpoint_id, params=selected_params,
                 stop_at=current - timedelta(seconds=DEFAULT_FRESHNESS_SECONDS + 1), now=current,
             )
+            # This strict reader only returns a numeric value for a valid
+            # last_reported sample. Its evidence labels are stop-specific.
+            start_observed_at = observation.observed_at if observation.power_kw is not None else None
+            fresh_start_power = start_observed_at is not None and observation.charging is True
             try:
                 session_start_text = getattr(session, "start_time", None)
                 session_started = datetime.fromisoformat(session_start_text) if isinstance(session_start_text, str) else None
@@ -624,7 +638,7 @@ async def reconcile_selected_shared_loadpoint_cycle(
             state = ReconciliationState()
         else:
             async def read_evac_for_stop_observation() -> Any | None:
-                nonlocal evac_idle_power_confirmed, trusted_active
+                nonlocal evac_idle_power_confirmed, trusted_active, fresh_start_power, start_observed_at
                 started = datetime.now(timezone.utc)
                 raw = await read_evac_state()
                 elapsed = (datetime.now(timezone.utc) - started).total_seconds()
@@ -638,8 +652,10 @@ async def reconcile_selected_shared_loadpoint_cycle(
                         and 0 <= elapsed <= DEFAULT_FRESHNESS_SECONDS):
                     try:
                         numeric_power = float(power)
-                        trusted_active = (math.isfinite(numeric_power) and numeric_power >= 0
-                                          and (numeric_power > 0 or (raw_state in (4, 5) and charging)))
+                        if math.isfinite(numeric_power) and numeric_power >= 0:
+                            start_observed_at = started
+                            fresh_start_power = charging and numeric_power > GENERIC_ACTIVE_POWER_EPSILON_KW
+                            trusted_active = numeric_power > 0 or (raw_state in (4, 5) and charging)
                     except (TypeError, ValueError, OverflowError):
                         pass
                 if (
@@ -665,10 +681,25 @@ async def reconcile_selected_shared_loadpoint_cycle(
     else:
         return None
 
+    from .shared_start_receipt import current_receipt, observe as observe_start_dispatch
+
+    receipt = None
+    if isinstance(entry_data, dict):
+        receipt = observe_start_dispatch(
+            hass, config_entry, entry_data, loadpoint_id, active_profile_id,
+            at=start_observed_at, now=datetime.now(timezone.utc),
+            active=fresh_start_power and state.physical_active is True,
+            idle=(state.physical_active is False and state.evidence in ("fresh_power", "fresh_evac_state")
+                  and (loadpoint_id == "generic_ev" or evac_idle_power_confirmed)),
+        )
+        if receipt and state.origin != "settling":
+            state.origin = "powersync"
+
     promote: Any = getattr(manager, "promote_pending_session", None)
     sessions = getattr(manager, "active_sessions", None)
     current_session = sessions.get(loadpoint_id) if isinstance(sessions, Mapping) else None
-    if (trusted_active and session_id and callable(promote)
+    managed_active = bool(receipt and receipt.get("session_id") == session_id and state.origin == "powersync")
+    if ((trusted_active or managed_active) and session_id and callable(promote)
             and isinstance(entry_data, dict) and entry_data.get("session_manager") is manager
             and resolve_active_shared_profile(hass, config_entry) == active_profile_id
             and canonical_shared_loadpoint_id(config_entry, active_profile_id) == loadpoint_id
@@ -682,8 +713,41 @@ async def reconcile_selected_shared_loadpoint_cycle(
                 entry_data.get("session_manager") is manager
                 and resolve_active_shared_profile(hass, config_entry) == active_profile_id
                 and canonical_shared_loadpoint_id(config_entry, active_profile_id) == loadpoint_id
+                and (not managed_active or current_receipt(
+                    hass, config_entry, entry_data, loadpoint_id, active_profile_id,
+                ) is receipt)
             ),
         )
+
+    if (runtime is not None and isinstance(entry_data, dict)
+            and entry_data.get("dynamic_ev_state", {}).get(loadpoint_id) is runtime
+            and runtime.get("session_id") == runtime_session == session_id):
+        selector_now = hass.states.get(selector_entity) if selector_entity else None
+        if (session_id and (trusted_active or managed_active) and start_observed_at is not None
+                and state.physical_active is True and not getattr(session, "pending", True)
+                and binding_for_entry(config_entry) == binding
+                and resolve_active_shared_profile(hass, config_entry) == active_profile_id
+                and getattr(selector_now, "last_changed", None) == selection_changed):
+            runtime["_shared_charging_observation"] = (session_id, start_observed_at, selection_changed)
+        else:
+            runtime.pop("_shared_charging_observation", None)
+
+    if (receipt and receipt.get("notify") and not receipt.get("announced") and session_id
+            and receipt.get("session_id") == session_id and getattr(session, "pending", True) is False
+            and state.origin == "powersync" and isinstance(entry_data, dict)
+            and not entry_data.get("_shared_stop_fences", {}).get(loadpoint_id)
+            and entry_data.get("session_manager") is manager and manager.active_sessions.get(loadpoint_id) is session
+            and current_receipt(hass, config_entry, entry_data, loadpoint_id, active_profile_id) is receipt):
+        name = receipt["binding"].profile_name(active_profile_id)
+        if name:
+            from .actions import _send_expo_push
+
+            receipt["announced"] = True  # Deduplicate before any await.
+            receipt["runtime"]["_start_announced_session"] = session_id
+            try:
+                await _send_expo_push(hass, "EV Charging", f"{name} started", notification_type="ev_charge_started")
+            except Exception:
+                _LOGGER.debug("Could not send confirmed shared EV start notification", exc_info=True)
 
     await persist_reconciliation_state(hass, config_entry, loadpoint_id, state)
     # A fresh physical idle read may settle the latest recorded PowerSync stop

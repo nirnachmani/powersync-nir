@@ -3766,16 +3766,22 @@ async def _start_sigenergy_charger(
     controller = _new_sigenergy_charger(config)
     dispatched = False
     if (hass is not None and params.get("shared_loadpoint_binding")
-            and config["charger_type"] == "evac" and start_amps is None
-            and _opportunity_diagnostic_link(hass, config_entry)):
-        # This adapter call has exactly one write: START. The guard is
-        # invoked at the Modbus write boundary, after connection.
+            and config["charger_type"] == "evac" and start_amps is None):
+        from .shared_start_receipt import record_dispatch
+
+        physical = "sigenergy_charger"
+        runtime = _dynamic_ev_state.get(config_entry.entry_id, {}).get(physical)
+        diagnostic_link = _opportunity_diagnostic_link(hass, config_entry)
+        # With the limit already applied, this adapter call has exactly one
+        # write: START. The guard runs after connection at the write seam.
         def authorize_observed_start():
             nonlocal dispatched
             if not shared_guard():
                 return False
             dispatched = True
-            _record_shared_start_evidence(hass, config_entry, params, 'sigenergy', 'shared_start_dispatched')
+            record_dispatch(hass, config_entry, physical, params, runtime)
+            if diagnostic_link:
+                _record_shared_start_evidence(hass, config_entry, params, 'sigenergy', 'shared_start_dispatched')
             return True
 
         start_guard = authorize_observed_start
@@ -6058,6 +6064,8 @@ async def _action_start_ev_charging(
                     nonlocal command_started_at, dispatched
                     command_started_at = datetime.now(dt_timezone.utc)
                     dispatched = True
+                    from .shared_start_receipt import record_dispatch
+                    record_dispatch(hass, config_entry, physical_id, params, runtime)
 
                 confirmed = False
                 try:
@@ -10401,6 +10409,8 @@ async def _set_vehicle_amps_unchecked(
                         start_dispatched = True
                         if not switch_entity:  # Here the current write itself is Start.
                             confirmation_started_at = datetime.now(dt_timezone.utc)
+                            from .shared_start_receipt import record_dispatch
+                            record_dispatch(hass, config_entry, vehicle_id, params, start_runtime)
 
                     try:
                         dispatch_kw = {"on_dispatch": mark_initial_current_dispatch} if automatic_start else {}
@@ -10478,6 +10488,8 @@ async def _set_vehicle_amps_unchecked(
                                     "started_at", "resolver_stop_lease_token")}
                                 confirmation_started_at = datetime.now(dt_timezone.utc)
                             start_dispatched = True
+                            from .shared_start_receipt import record_dispatch
+                            record_dispatch(hass, config_entry, vehicle_id, params, start_runtime)
                             if diagnostic_link:
                                 _record_shared_start_evidence(hass, config_entry, params, 'generic', 'shared_start_dispatched')
 
@@ -14439,7 +14451,7 @@ async def _dynamic_ev_update_surplus_impl(
             state["paused_reason"] = None
 
             # Send resume notification
-            if was_paused:
+            if was_paused and not params.get("shared_loadpoint_binding"):
                 notify_on_start = params.get("notify_on_start", True)
                 if notify_on_start:
                     try:
@@ -14981,9 +14993,9 @@ async def _dynamic_ev_update_surplus_impl(
                 # replaying the start command on every update.
                 state["high_surplus_start"] = None
 
-                # Send notification when solar charging actually begins
+                # Shared starts are announced by physical reconciliation.
                 notify_on_start = params.get("notify_on_start", True)
-                if notify_on_start:
+                if notify_on_start and not params.get("shared_loadpoint_binding"):
                     try:
                         vehicle_name = params.get("vehicle_name")
                         if not vehicle_name and vehicle_id:
@@ -19102,6 +19114,7 @@ async def _action_start_ev_charging_dynamic_locked(
         "owner_mode": owner_mode,
         "vehicle_vin": params.get("vehicle_vin"),
         "vehicle_name": params.get("vehicle_name"),
+        "notify_on_start": params.get("notify_on_start", True),
         # Preserve the selected shared-profile identity for periodic rate and
         # teardown commands, which are keyed by the physical loadpoint.
         "logical_vehicle_id": params.get("logical_vehicle_id"),
@@ -19304,8 +19317,14 @@ async def _action_start_ev_charging_dynamic_locked(
     except Exception as e:
         _LOGGER.debug(f"Could not start session tracking: {e}")
 
-    session_id = _dynamic_ev_state[entry_id][vehicle_id].get("session_id")
-    _dynamic_ev_state[entry_id][vehicle_id]["ownership"] = claim_ev_ownership(
+    session_runtime = _dynamic_ev_state[entry_id][vehicle_id]
+    session_id = session_runtime.get("session_id")
+    dispatch_lease = None
+    if shared_binding is not None:
+        from .ev_ownership import get_ev_ownership
+
+        dispatch_lease = get_ev_ownership(hass, config_entry, vehicle_id)[1]
+    session_runtime["ownership"] = claim_ev_ownership(
         hass,
         config_entry,
         vehicle_id,
@@ -19332,6 +19351,12 @@ async def _action_start_ev_charging_dynamic_locked(
         },
     )
 
+    if shared_binding is not None:
+        from .shared_start_receipt import bind_session
+
+        bind_session(hass.data.get(DOMAIN, {}).get(entry_id, {}), vehicle_id,
+                     session_runtime, dispatch_lease, session_runtime["ownership"])
+
     # Bind continuation at the actual session boundary, even if no periodic
     # charger tick runs between this Start and the next tariff slot.
     if owner_mode == 'price_level_recovery' and '_opportunity_generation' in full_params:
@@ -19348,7 +19373,7 @@ async def _action_start_ev_charging_dynamic_locked(
     # For solar_surplus mode, skip the immediate notification — a notification will be
     # sent when charging actually starts (after conditions are met) in _dynamic_ev_update
     notify_on_start = params.get("notify_on_start", True)
-    if notify_on_start and dynamic_mode != "solar_surplus":
+    if notify_on_start and dynamic_mode != "solar_surplus" and shared_binding is None:
         try:
             # Look up vehicle name from VIN, fallback to param or truncated VIN
             vehicle_name = params.get("vehicle_name")

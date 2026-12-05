@@ -17293,6 +17293,8 @@ class SolarSurplusStatusView(HomeAssistantView):
         try:
             from .automations.actions import _dynamic_ev_state, _calculate_solar_surplus
             from .automations.live_status import site_surplus_inputs
+            from .automations.shared_loadpoint import binding_for_entry, resolve_active_shared_profile
+            from .ev_load import is_current_ev_power_observation
             from .solar_surplus_config import get_stored_solar_surplus_config
 
             # Get config entry
@@ -17322,12 +17324,27 @@ class SolarSurplusStatusView(HomeAssistantView):
             vehicles_state = []
             entry_vehicles = _dynamic_ev_state.get(entry_id, {})
 
+            binding = binding_for_entry(entry)
+            selected = resolve_active_shared_profile(self._hass, entry) if binding else None
+            selector = self._hass.states.get(binding.connected_vehicle_entity) if binding else None
             for vehicle_id, state in entry_vehicles.items():
                 if state.get("active"):
                     params = state.get("params", {})
+                    charging_started = state.get("charging_started", False)
+                    vehicle_name = state.get("vehicle_name")
+                    if params.get("shared_loadpoint_binding"):
+                        session_id, observed_at, selector_episode = state.get("_shared_charging_observation", (None, None, None))
+                        matching_profile = selected is not None and selected == state.get("active_profile_id")
+                        charging_started = bool(
+                            matching_profile and not state.get("paused") and not state.get("pending_stop")
+                            and session_id and session_id == state.get("session_id")
+                            and selector_episode == getattr(selector, "last_changed", None)
+                            and is_current_ev_power_observation(observed_at, at=dt_util.utcnow())
+                        )
+                        vehicle_name = binding.profile_name(selected) if binding and selected and matching_profile else None
                     vehicles_state.append({
                         "vehicle_id": vehicle_id,
-                        "vehicle_name": state.get("vehicle_name"),
+                        "vehicle_name": vehicle_name,
                         "active": state.get("active", False),
                         "mode": params.get("dynamic_mode", "battery_target"),
                         "current_amps": state.get("current_amps", 0),
@@ -17337,7 +17354,7 @@ class SolarSurplusStatusView(HomeAssistantView):
                         "paused": state.get("paused", False),
                         "paused_reason": state.get("paused_reason"),
                         "priority": state.get("priority", 1),
-                        "charging_started": state.get("charging_started", False),
+                        "charging_started": charging_started,
                     })
 
             # Get EV power and SoC — prefer vehicle sensor (e.g. sensor.primary_ev_charger_power),
