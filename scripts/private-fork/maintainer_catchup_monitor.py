@@ -40,8 +40,13 @@ def decide(data, version):
     n = ledger['remaining']
     current = (r.get('target') == ledger['target'] and r.get('checkpoint') == ledger['checkpoint']
                and r.get('candidate_head') == data['head'] and r.get('remaining') == n)
-    if current and r.get('status') == 'blocked' and r.get('blocker_kind') in {'user_decision', 'external_failure'} and r.get('interruption_reason'):
+    supervision = data.get('supervision')
+    if current_supervised_blocker(supervision, ledger, data['head']):
         return 'blocked'
+    if supervision and supervision.get('fenced'):
+        return 'supervisor_unavailable'
+    if supervision is None and current and r.get('status') == 'blocked' and r.get('blocker_kind') in {'user_decision', 'external_failure'} and r.get('interruption_reason'):
+        return 'blocked'  # reports from historical single-session executions
     if current and not data.get('dirty') and n == 0 and r.get('status') == 'complete':
         if r.get('completion') == 'no_release_required' and r.get('published') is False and not data['substantive']:
             return 'complete'
@@ -49,6 +54,21 @@ def decide(data, version):
                 and re.fullmatch(re.escape(version) + r'-nir\.[0-9]+', r.get('release_tag') or '')):
             return 'verify_release'
     return 'stalled' if data['attempts'] >= RETRY_LIMIT else 'retry'
+
+
+def current_supervised_blocker(supervision, ledger, head):
+    if not supervision or not supervision.get('active_cycle_id'):
+        return False
+    status = supervision.get('status')
+    if status == 'needs_decision':
+        request = supervision.get('request') or {}
+        return (request.get('cycle_id'), request.get('checkpoint'), request.get('head')) == (
+            supervision['active_cycle_id'], ledger['checkpoint'], head)
+    if status == 'operational_blocker':
+        evidence = supervision.get('evidence') or {}
+        return (evidence.get('target'), evidence.get('checkpoint'), evidence.get('candidate_head')) == (
+            ledger['target'], ledger['checkpoint'], head)
+    return False
 
 
 def admission_name(data, stem, mode):
@@ -111,6 +131,20 @@ def snapshot(cfg, repo, profile):
     fields = ('status', 'target', 'checkpoint', 'candidate_head', 'remaining', 'completion', 'published', 'final_gates', 'release_tag', 'blocker_kind')
     brief = {k: report[k] for k in fields if k in report}
     brief['interruption_reason'] = bool(str(report.get('interruption_reason') or '').strip())
+    supervision = None
+    supervisor_path = report_path.with_name('maintainer-supervision.json')
+    if supervisor_path.is_file():
+        record = json.loads(supervisor_path.read_text())
+        cycle = record.get('cycle', {})
+        if (cycle.get('repo'), cycle.get('target'), cycle.get('start')) == (str(repo), cfg['target'], cfg['start_checkpoint']):
+            pin_path = state.with_suffix('.active-cycle.json')
+            pin = json.loads(pin_path.read_text()) if pin_path.is_file() else {}
+            cycle_id = cycle.get('id') if cycle.get('id') == pin.get('supervision_id') else None
+            evidence = record.get('evidence') or {}
+            supervision = {'status': record.get('status'), 'active_cycle_id': cycle_id,
+                           'evidence': {k: evidence.get(k) for k in ('target', 'checkpoint', 'candidate_head')},
+                           'fenced': bool(cycle_id and record.get('unconfirmed_supervisor_turn')),
+                           'request': record.get('request'), 'operational': record.get('operational')}
     substantive = True
     if ledger['remaining'] == 0:
         entries = json.loads(state.read_text())['entries']
@@ -122,7 +156,7 @@ def snapshot(cfg, repo, profile):
     diff = digest(subprocess.check_output(['git', '--no-optional-locks', 'diff', '--binary', 'HEAD'], cwd=repo, timeout=10)) if dirty and not busy else ''
     return dict(run=run, busy=busy, ledger=ledger, head=head, branch=branch, dirty=dirty, diff=diff, attempts=attempts,
                 progress_bucket=bucket, restart_used=restart_used, progress=progress, substantive=substantive, report=brief,
-                unverified_detach=(profile / 'state/maintainer-completion.in-flight.json').exists()), js, stem
+                supervision=supervision, unverified_detach=(profile / 'state/maintainer-completion.in-flight.json').exists()), js, stem
 
 
 def signature(data):
@@ -133,6 +167,7 @@ def remote_main(cfg, mode, expected):
     profile, repo = PROFILE_HOME, HOME / 'PowerSync'
     for key, path in [('progress_sha256', profile / 'scripts/maintainer_progress.py'),
                       ('completion_sha256', profile / 'scripts/maintainer_completion.py'),
+                      ('supervisor_sha256', profile / 'scripts/maintainer_supervisor.py'),
                       ('skill_sha256', profile / 'skills/powersync-private-updates/SKILL.md'),
                       ('monitor_sha256', Path(__file__))]:
         if digest(path.read_bytes()) != cfg[key]:
@@ -173,6 +208,7 @@ def remote_main(cfg, mode, expected):
             'report': str(profile / 'reports/latest.json'), 'prompt': prompt, 'target': cfg['target'],
             'version': cfg['version'], 'start_checkpoint': cfg['start_checkpoint'],
             'model_provider': template.get('provider'),
+
             **{field: template.get(field) for field in ('model', 'reasoning_effort', 'enabled_toolsets')},
         })
         cmd = [str(HOME / '.local/bin/hermes'), '--profile', PROFILE, 'cron', 'create', 'every 1m', prompt,
@@ -290,8 +326,15 @@ def main():
     if action == 'complete':
         finish(cfg, f'PowerSync finished reviewing {version}. No release was required.')
     elif action == 'blocked' and previous_action != action:
-        kind = data['report']['blocker_kind'].replace('_', ' ')
-        print(f'PowerSync reported a {kind} with **{n} commits pending**. Automatic continuation paused; see the maintainer report.')
+        review = data.get('supervision') or {}
+        if review.get('request') and review.get('status') == 'needs_decision':
+            print('PowerSync supervisor needs a decision: ' + json.dumps(review['request'], ensure_ascii=False))
+        elif review.get('operational') and review.get('status') == 'operational_blocker':
+            print('PowerSync supervisor identified an operational blocker: ' + json.dumps(review['operational'], ensure_ascii=False))
+        else:
+            print(f'PowerSync paused with **{n} commits pending**; see the maintainer report.')
+    elif action == 'supervisor_unavailable' and previous_action != action:
+        print('PowerSync supervision needs attention before another writer can start; see the supervision record.')
     elif action == 'stalled' and previous_action != action:
         # Keep observing until the operator pauses supervision; notify only on transition.
         print(f'PowerSync stalled after two retries with no new verified progress (**{n} commits pending**). The saved next action is available for review.')

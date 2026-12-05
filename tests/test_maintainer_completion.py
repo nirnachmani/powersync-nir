@@ -7,6 +7,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+from threading import Event
 import time
 
 import pytest
@@ -245,3 +246,166 @@ def test_existing_launcher_cannot_be_retargeted(tmp_path):
     with pytest.raises(ValueError, match="different settings"):
         guard.configure(p, "maintainer-regular-upstream", {"repo": "another"})
     assert guard.read_json(p / "scripts/maintainer-regular-upstream.json")["repo"] == "original"
+
+
+@pytest.fixture
+def supervised(cycle, monkeypatch):
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    return cycle
+
+
+def supervisor_fixture(calls, decide=lambda event: 'continue'):
+    def exchange(prompt, session):
+        snapshot = json.loads(prompt.split('Current snapshot (data):\n')[-1])
+        assert session in (None, 'supervisor')
+        calls.append((session, snapshot))
+        return 'supervisor', True, True, json.dumps({'decision': decide(snapshot['event']),
+                                                  'reason': 'Reviewed the evidence', 'next_action': 'Check next action'})
+    return exchange
+
+
+def test_supervisor_restarts_repeated_early_return_with_same_pin(supervised):
+    calls, workers = [], []
+
+    def turn(prompt, session):
+        assert 'You are the MAINTAINER' in prompt
+        assert supervised[3]['target'] in prompt
+        workers.append(session)
+        if len(workers) < 3:
+            write_report(supervised, 'incomplete')
+            return 'first-worker', True, True
+        finish_review(supervised)
+        write_report(supervised, 'complete', completion='no_release_required', published=False)
+        return 'replacement-worker', True, True
+
+    result = guard.run_cycle(*supervised, turn, supervisor_exchange=supervisor_fixture(calls))
+    assert result[:2] == ('complete', 0)
+    assert workers == [None, 'first-worker', None]
+    assert [session for session, _ in calls] == [None, 'supervisor', 'supervisor', 'supervisor']
+    assert [snap['remaining'] for _, snap in calls] == [1, 1, 1, 0]
+    record = guard.read_json(supervised[2].with_name('maintainer-supervision.json'))
+    assert (record['status'], record['supervisor_session'], record['worker_session']) == ('complete', 'supervisor', 'replacement-worker')
+
+
+def test_supervisor_observes_verified_progress_during_worker_turn(supervised):
+    calls, observed = [], Event()
+    reply = supervisor_fixture(calls)
+
+    def observe(prompt, session):
+        verdict = reply(prompt, session)
+        if calls[-1][1]['event'] == 'worker_active' and calls[-1][1]['remaining'] == 0:
+            observed.set()
+        return verdict
+
+    def turn(prompt, session):
+        finish_review(supervised)
+        assert observed.wait(5), 'supervisor did not observe live ledger progress'
+        write_report(supervised, 'complete', completion='no_release_required', published=False)
+        return 'worker', True, True
+
+    assert guard.run_cycle(*supervised, turn, supervisor_exchange=observe, poll_seconds=.02)[:2] == ('complete', 0)
+
+
+def test_supervisor_rejects_ordinary_issue_then_escales_only_material_proposal(supervised):
+    calls, workers = [], []
+    exchange = supervisor_fixture(calls, lambda event: 'escalate' if event == 'worker_settled' else 'continue')
+
+    def turn(prompt, session):
+        workers.append(session)
+        options = ([{'option': 'Keep one allocator', 'consequence': 'One port is deferred'},
+                    {'option': 'Choose a user-selectable mode', 'consequence': 'Different dispatch trade-off'}]
+                   if len(workers) == 2 else [])
+        write_report(supervised, 'blocked', blocker_kind='user_decision', interruption_reason='Representative outcome',
+                     next_action='Review compatibility', question='Which behavior is required?', decision_scope='architecture', alternatives=options)
+        return 'worker', True, True
+
+    assert guard.run_cycle(*supervised, turn, supervisor_exchange=exchange)[:2] == ('needs_decision', 1)
+    assert workers == [None, 'worker']
+    path = supervised[2].with_name('maintainer-supervision.json')
+    request = guard.read_json(path)['request']
+    assert len(request['id']) == 16 and len(request['alternatives']) == 2
+    assert guard.run_cycle(*supervised, turn, supervisor_exchange=exchange)[:2] == ('needs_decision', 1)
+    assert len(workers) == 2  # repeated cron admission cannot skip the owner's answer
+
+
+def test_supervisor_never_admits_replacement_when_worker_stop_is_unconfirmed(supervised):
+    calls, workers = [], []
+
+    def turn(prompt, session):
+        workers.append(session)
+        return 'worker', False, False
+
+    assert guard.run_cycle(*supervised, turn, supervisor_exchange=supervisor_fixture(calls))[:2] == ('unverified_detach', 1)
+    assert workers == [None] and len(calls) == 1
+
+
+def test_operator_recheck_is_bound_to_exact_request_id(tmp_path):
+    p = tmp_path / 'powersync-maintainer'
+    (p / 'reports').mkdir(parents=True)
+    (p / 'state').mkdir()
+    (p / 'scripts').mkdir()
+    launcher = 'maintainer-regular-upstream'
+    key = '1' * 16
+    record = p / 'reports/maintainer-supervision.json'
+    record.write_text(json.dumps({'status': 'needs_decision', 'request': {'id': key}}))
+    (p / 'scripts' / f'{launcher}.json').write_text(json.dumps({
+        'report': str(record.with_name('latest.json')),
+    }))
+    with pytest.raises(ValueError, match='No matching'):
+        guard.recheck(p, launcher, '2' * 16)
+    guard.recheck(p, launcher, key)
+    assert guard.read_json(record) == {'status': 'recheck', 'request': None}
+    with pytest.raises(ValueError, match='No matching'):
+        guard.recheck(p, launcher, key)
+
+
+def test_background_writer_blocks_restart_even_after_settlement(supervised):
+    workers, calls = [], []
+
+    def turn(prompt, session):
+        workers.append(session)
+        return 'worker', True, True
+
+    outcome = guard.run_cycle(*supervised, turn, supervisor_exchange=supervisor_fixture(calls),
+                              writer_idle=lambda: not workers)
+    assert outcome[:2] == ('writer_busy', 1) and workers == [None]
+
+
+def test_unconfirmed_hermes_background_processes_are_not_idle(tmp_path):
+    path = tmp_path / 'processes.json'
+    assert guard.no_background_writer(tmp_path)
+    path.write_text(json.dumps([{'pid': os.getpid(), 'pid_scope': 'host'}]))
+    assert not guard.no_background_writer(tmp_path)
+    path.write_text(json.dumps([{'pid': os.getpid(), 'pid_scope': 'sandbox'}]))
+    assert not guard.no_background_writer(tmp_path)
+
+
+def test_invalid_supervisor_json_does_not_leave_a_false_fence(supervised):
+    def bad_reply(*_):
+        return 'supervisor', True, True, '{"decision": ["continue"], "reason": "wrong type"}'
+
+    result = guard.run_cycle(*supervised, lambda *_: pytest.fail('unexpected writer'), supervisor_exchange=bad_reply)
+    assert result[:2] == ('supervisor_unavailable', 1)
+    state = guard.read_json(supervised[2].with_name('maintainer-supervision.json'))
+    assert state['unconfirmed_supervisor_turn'] is False
+
+
+def test_stale_decision_does_not_block_after_candidate_changes(supervised):
+    repo, ledger, report, config = supervised
+    act = ledger.with_suffix('.active-cycle.json')
+    active = guard.cycle_state(repo, ledger, act, config)
+    active['supervision_id'] = 'fixture-instance'
+    guard.atomic_write(act, json.dumps(active))
+    record = report.with_name('maintainer-supervision.json')
+    record.write_text(json.dumps({
+        'cycle': {'repo': str(repo), 'target': active['target'], 'start': active['start'], 'id': active['supervision_id']},
+        'status': 'needs_decision', 'request': {'id': 'stale', 'checkpoint': 'stale', 'head': 'stale'},
+        'owner_reply': {'instruction': 'old authorization'},
+    }))
+
+    def turn(prompt, _):
+        assert 'old authorization' not in prompt
+        return 'worker', False, False
+
+    guard.run_cycle(*supervised, turn, supervisor_exchange=supervisor_fixture([]))
+    assert guard.read_json(record)['request'] is None

@@ -11,7 +11,9 @@ import re
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
+import uuid
 
 SHA = re.compile(r"[0-9a-f]{40}")
 TAG = re.compile(r"v[0-9]+(?:\.[0-9]+){2}-nir\.[0-9]+")
@@ -157,18 +159,27 @@ def expand_toolsets(names):
 
 
 def chat_turn(repo, hermes, prompt, session, config):
+    return chat_exchange(repo, hermes, prompt, session, config)[:3]
+
+
+def chat_exchange(repo, hermes, prompt, session, config, *, supervisor=False):
     with tempfile.TemporaryDirectory(prefix="powersync-turn-") as directory:
         usage = Path(directory) / "usage.json"
-        return reported_turn(repo, hermes, prompt, session, config, usage)
+        return reported_turn(repo, hermes, prompt, session, config, usage, supervisor=supervisor)
 
 
-def reported_turn(repo, hermes, prompt, session, config, usage):
-    cmd = [str(hermes), "--profile", PROFILE, "--in", str(repo), "--usage-file", str(usage), "chat", "--oneshot",
+def reported_turn(repo, hermes, prompt, session, config, usage, *, supervisor=False):
+    cmd = [str(hermes), "--profile", PROFILE, "--in", str(Path.home() if supervisor else repo),
+           "--usage-file", str(usage), "chat", "--oneshot",
            "--format", "stream-json"]
     if session:
         cmd += ["--resume", session]
     else:
-        cmd += ["--skills", SKILL, "--toolsets", selected_toolsets(config)]
+        if supervisor:
+            # Session-local todo only. The supervisor receives read-only evidence in the prompt.
+            cmd += ["--toolsets", "todo", "--ignore-rules"]
+        else:
+            cmd += ["--skills", SKILL, "--toolsets", selected_toolsets(config)]
         for field, flag in (("model", "--model"), ("model_provider", "--provider"),
                             ("reasoning_effort", "--reasoning")):
             if config.get(field):
@@ -177,28 +188,36 @@ def reported_turn(repo, hermes, prompt, session, config, usage):
     with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as query:
         query.write(prompt)
         query.seek(0)
-        with subprocess.Popen(cmd + ["--query-file", "-"], cwd=repo, stdin=query,
+        with subprocess.Popen(cmd + ["--query-file", "-"], cwd=Path.home() if supervisor else repo, stdin=query,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                               text=True, errors="replace") as child:
             result = None
             assert child.stdout is not None
-            for line in child.stdout:
-                try:
-                    event = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(event, dict) and event.get("type") == "result":
-                    result = event
-            code = child.wait()
+            timer = threading.Timer(120, child.kill) if supervisor else None
+            if timer:
+                timer.start()
+            try:
+                for line in child.stdout:
+                    try:
+                        event = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(event, dict) and event.get("type") == "result":
+                        result = event
+                code = child.wait()
+            finally:
+                if timer:
+                    timer.cancel()
+                    timer.join()
     if not result or not isinstance(result.get("session_id"), str) or not result["session_id"]:
-        return None, False, False
+        return None, False, False, ""
     sid = result["session_id"]
     try:
         receipt = read_json(usage)
     except (FileNotFoundError, ValueError):
         receipt = {}
     canonical = settled_session(Path.home() / ".hermes/profiles" / PROFILE / "state.db", sid, receipt)
-    return canonical or sid, code == 0 and result.get("exit_code") == 0, canonical is not None
+    return canonical or sid, code == 0 and result.get("exit_code") == 0, canonical is not None, result.get("text", "")
 
 
 def settled_session(db_path, attached, receipt):
@@ -281,7 +300,8 @@ def cycle_state(repo, ledger, active, config):
     return state
 
 
-def run_cycle(repo, ledger, report, config, turn, *, release_check=verify_release, matches=lambda a, b: a == b):
+def run_cycle(repo, ledger, report, config, turn, *, release_check=verify_release, matches=lambda a, b: a == b,
+              supervisor_exchange=None, poll_seconds=None, writer_idle=lambda: True):
     for option in (("origin",), ("--push", "origin")):
         if git(repo, "remote", "get-url", *option) not in ORIGIN_URLS:
             raise ValueError("Unapproved fork origin")
@@ -293,6 +313,12 @@ def run_cycle(repo, ledger, report, config, turn, *, release_check=verify_releas
              "Continue from the saved candidate and receipts. Reconcile any existing release or email "
              "acceptance before sending or publishing again. A saved handoff is not a final result.")
     started_ns = time.time_ns()
+    if supervisor_exchange is not None:
+        if 'supervision_id' not in state:
+            state['supervision_id'] = uuid.uuid4().hex
+            atomic_write(active, json.dumps(state))
+        return run_supervised(repo, ledger, report, config, turn, supervisor_exchange, active, state, guard,
+                              release_check, matches, poll_seconds, writer_idle)
     prompt, session = config["prompt"] + guard, None
     snapshot = None
     for _ in range(MAX_TURNS):
@@ -324,6 +350,133 @@ def run_cycle(repo, ledger, report, config, turn, *, release_check=verify_releas
     return "stalled", 1, snapshot
 
 
+def run_supervised(repo, ledger, report, config, turn, exchange, active, state, instructions,
+                   release_check, matches, poll_seconds, writer_idle):
+    from maintainer_progress import snapshot as progress_snapshot
+    from maintainer_supervisor import (POLL_SECONDS, WORK_STEPS, Supervisor, choice, evidence, progress_credit, request_id,
+                                       supervised_turn, valid_choice)
+
+    target, start = state['target'], state['start']
+    supervision = report.with_name('maintainer-supervision.json')
+    cycle = {"repo": str(repo), "target": target, "start": start, "id": state['supervision_id']}
+    supervisor = Supervisor(supervision, cycle, exchange, read_json, atomic_write, matches)
+
+    def collect(session, current_report=None):
+        now = ledger_next(repo, ledger, target)
+        head = git(repo, 'rev-parse', 'HEAD')
+        progress = progress_snapshot(ledger.parent / 'maintainer-progress', now, repo)
+        bound = (current_report or {})
+        if type(bound.get('remaining')) is not int or (bound.get('target'), bound.get('checkpoint'), bound.get('candidate_head'), bound.get('remaining')) != (
+            target, now['checkpoint'], head, now['remaining'],
+        ):
+            bound = {}
+        return now, head, bound, evidence(now, head, progress, choice(bound), session)
+
+    pending = supervisor.record.get('request')
+    session = supervisor.record.get('worker_session')
+    now, _, _, previous = collect(session)
+    if pending and (pending.get('cycle_id'), pending.get('checkpoint'), pending.get('head')) != (
+            cycle['id'], now['checkpoint'], previous['candidate_head']):
+        pending = None
+        supervisor.store(request=None)
+    if pending:
+        supervisor.store(status='needs_decision')
+        return 'needs_decision', 1, now
+    if supervisor.record.get('status') == 'operational_blocker':
+        prior = supervisor.record.get('evidence') or {}
+        if (prior.get('checkpoint'), prior.get('candidate_head')) == (now['checkpoint'], previous['candidate_head']):
+            return 'operational_blocker', 1, now
+    initial = supervisor.evaluate(previous, 'resume' if session else 'start')
+    if not initial or initial['decision'] not in {'continue', 'observe'}:
+        supervisor.store(status='supervisor_unavailable')
+        return 'supervisor_unavailable', 1, now
+    worker_contract = ("\nYou are the MAINTAINER, the sole candidate writer. Report verified commits through the ledger "
+                       "and mixed-commit receipts as they land so the supervisor can see them. A potential blocker is a "
+                       "proposal for the supervisor, not an owner decision: include decision_scope, question, and at "
+                       "least two alternatives with option and consequence in the current blocked report. "
+                       "Do not contact the owner about proposed blockers. Do not start another session or cron job. "
+                       "Run candidate-writing commands and gates in the foreground; do not leave detached processes.")
+
+    base = config['prompt'] + instructions + worker_contract
+    prompt = base + '\nSupervisor direction: ' + WORK_STEPS[initial['work_step']]
+    flat = 0
+    while True:
+        if not writer_idle():
+            supervisor.store(status='writer_busy')
+            return 'writer_busy', 1, now
+        started_ns = time.time_ns()
+        last_live = previous
+        supervisor.store(status='working', worker_session=session)
+
+        def observe():
+            nonlocal last_live
+            try:
+                _, _, _, live = collect(session)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                return  # atomic ledger/receipt snapshot may race an in-flight write; try next observation
+            if live != last_live:
+                supervisor.evaluate(live, 'worker_active')  # advice never changes a running worker
+                last_live = live
+            supervisor.store(last_observed_ns=time.time_ns())
+
+        received, ok, settled = supervised_turn(turn, prompt, session, observe,
+                                                poll_seconds=POLL_SECONDS if poll_seconds is None else poll_seconds)
+        now, head, current, actual = collect(received, current_report(report, started_ns))
+        if (not settled or not received or (session and not matches(session, received))
+                or (supervisor.session and (matches(supervisor.session, received) or matches(received, supervisor.session)))):
+            supervisor.store(status='unverified_detach', evidence=actual)
+            return 'unverified_detach', 1, now
+        session = received
+        supervisor.store(worker_session=session)
+        if not writer_idle():
+            supervisor.store(status='writer_busy', evidence=actual)
+            return 'writer_busy', 1, now
+        dirty = bool(git(repo, 'status', '--porcelain'))
+        substantive = now['remaining'] > 0 or substantive_since(read_json(ledger), start)
+        result = verdict(now, head, dirty, current, substantive=substantive, release_check=release_check,
+                         version=config.get('version'))
+        judge = supervisor.evaluate(actual, 'verified_complete' if result == 'complete' else 'worker_settled')
+        if result == 'complete':
+            supervisor.store(status='complete', evidence=actual, request=None)
+            active.unlink()
+            return 'complete', 0, now
+        if not judge:
+            supervisor.store(status='supervisor_unavailable', evidence=actual)
+            return 'supervisor_unavailable', 1, now
+        proposed = actual['proposal']
+        if result == 'blocked' and judge['decision'] == 'escalate' and valid_choice(proposed):
+            identifier = request_id(actual)
+            supervisor.store(status='needs_decision', evidence=actual,
+                             request={"id": identifier, "checkpoint": now['checkpoint'], "head": head,
+                                      "cycle_id": cycle['id'],
+                                      "reason": judge['reason'], "question": proposed['question'],
+                                      "alternatives": proposed['alternatives']})
+            return 'needs_decision', 1, now
+        if result == 'blocked' and judge['decision'] == 'operational' and proposed.get('blocker_kind') == 'external_failure':
+            supervisor.store(status='operational_blocker', evidence=actual, operational={
+                'reason': judge['reason'], 'next_action': judge['next_action'],
+            })
+            return 'operational_blocker', 1, now
+
+        flat = 0 if progress_credit(previous, actual) else flat + 1
+        if flat >= MAX_TURNS:
+            supervisor.store(status='stalled', evidence=actual)
+            return 'stalled', 1, now
+        previous = actual
+        # A settled failed turn or repeated early normal finals get a fresh worker.
+        # The supervisor and ledger survive the worker restart.
+        if not ok or flat == 2:
+            session = None
+            supervisor.store(worker_session=None, worker_restart_from=received)
+        next_work = ('Finish or reconcile release gates and final report.' if now['next'] is None else
+                     'Continue the oldest pending upstream commit ' + now['next']['sha'] + '.')
+        step = judge['work_step'] if judge['decision'] == 'continue' else 'ledger_next'
+        direction = WORK_STEPS[step if step != 'finalize' or now['remaining'] == 0 else 'ledger_next']
+        prompt = (base if session is None else instructions + worker_contract) + (
+            '\nSupervisor checked the live ledger: ' + next_work + ' ' + direction +
+            ' Use the saved candidate and verified receipts; do the work now. The previous handoff is not completion.')
+
+
 def profile_setting(repo, hermes, key, *, optional=False):
     result = subprocess.run([str(hermes), "--profile", PROFILE, "config", "get", key], cwd=repo,
                             timeout=15, text=True, capture_output=True)
@@ -342,6 +495,39 @@ def configured_list(value):
     if value and all(re.fullmatch(r"\s*-\s+[a-zA-Z0-9_-]+\s*", line) for line in value.splitlines()):
         return [line.strip()[2:].strip() for line in value.splitlines()]
     raise ValueError("Expected a simple profile toolset list")
+
+
+def no_background_writer(profile):
+    """Fail closed on unsettled Hermes background processes in this dedicated profile."""
+    try:
+        entries = read_json(profile / 'processes.json')
+    except FileNotFoundError:
+        return True
+    if not isinstance(entries, list):
+        return False
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get('pid_scope', 'host') != 'host':
+            return False
+        pid = entry.get('pid')
+        if type(pid) is not int or pid <= 0:
+            return False
+        try:
+            os.kill(pid, 0)  # existence only; never signal or kill a process here
+        except ProcessLookupError:
+            if entry.get('systemd_unit'):
+                unit = entry['systemd_unit']
+                if not re.fullmatch(r'[a-zA-Z0-9_.-]+\.scope', unit):
+                    return False
+                result = subprocess.run(['systemctl', '--user', 'is-active', unit], capture_output=True,
+                                        text=True, timeout=5)
+                if result.stdout.strip() not in {'inactive', 'failed', 'unknown'}:
+                    return False
+            continue
+        except PermissionError:
+            return False
+        return False
+    return True
+
 
 
 def main(launcher):
@@ -378,9 +564,18 @@ def main(launcher):
                 return guarded_turn(marker, lambda text, sid: chat_turn(repo, hermes, text, sid, config),
                                     prompt, session, matches)
 
-            status, code, snapshot = run_cycle(repo, ledger, report, config, turn, matches=matches)
-        print(json.dumps({"status": status, **{k: snapshot[k] for k in ("target", "checkpoint", "remaining")}}
-                         if snapshot else {"status": status}))
+            def exchange(prompt, session):
+                return chat_exchange(repo, hermes, prompt, session, config, supervisor=True)
+
+            status, code, snapshot = run_cycle(repo, ledger, report, config, turn, matches=matches,
+                                               supervisor_exchange=exchange,
+                                               writer_idle=lambda: no_background_writer(profile))
+            summary = {"status": status, **({k: snapshot[k] for k in ("target", "checkpoint", "remaining")} if snapshot else {})}
+            if status in {'needs_decision', 'operational_blocker'}:
+                record = read_json(report.with_name('maintainer-supervision.json'))
+                summary['request' if status == 'needs_decision' else 'operational'] = record.get(
+                    'request' if status == 'needs_decision' else 'operational')
+        print(json.dumps(summary))
         return code
     except BlockingIOError:
         print('{"status":"busy"}')
@@ -389,10 +584,48 @@ def main(launcher):
     return 1
 
 
+def operator_config(profile, launcher):
+    if profile.name != PROFILE or not re.fullmatch(r'maintainer-(?:regular|catchup)-[a-z0-9-]+', launcher):
+        raise ValueError('Use the named profile and exact launcher name without .py')
+    config = read_json(profile / 'scripts' / f'{launcher}.json')
+    report = Path(config['report']).resolve().with_name('maintainer-supervision.json')
+    if not report.is_relative_to(profile.resolve()):
+        raise ValueError('Supervision record must be inside the named profile')
+    return config, report
+
+
+def recheck(profile, launcher, request_id=None):
+    """Reassess after operator action; this command never passes a decision to the worker."""
+    _, path = operator_config(profile, launcher)
+    with (profile / 'state/maintainer-completion.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        record = read_json(path)
+        if request_id is not None:
+            if (record.get('status') != 'needs_decision' or not re.fullmatch(r'[0-9a-f]{16}', request_id)
+                    or (record.get('request') or {}).get('id') != request_id):
+                raise ValueError('No matching operator decision request')
+        elif record.get('status') != 'operational_blocker':
+            raise ValueError('No operational blocker recorded')
+        if record.get('unconfirmed_supervisor_turn'):
+            raise ValueError('Confirm the prior supervisor turn ended before reopening')
+        atomic_write(path, json.dumps({**record, 'status': 'recheck', 'request': None}))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--configure", nargs=2, required=True, metavar=("PROFILE_HOME", "NAME"))
+    modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--configure", nargs=2, metavar=("PROFILE_HOME", "NAME"))
+    modes.add_argument("--recheck-operational", metavar="PROFILE_HOME", help="allow another run after verified access restoration")
+    modes.add_argument("--recheck-decision", nargs=2, metavar=("PROFILE_HOME", "REQUEST_ID"),
+                       help="reassess only after the operator resolves the decision outside the worker")
+    parser.add_argument('--launcher', default='maintainer-regular-upstream', help='launcher basename for operator commands')
     args = parser.parse_args()
     import sys
-    home, name = args.configure
-    print(configure(Path(home), name, json.load(sys.stdin)))
+    if args.recheck_operational:
+        recheck(Path(args.recheck_operational), args.launcher)
+    elif args.recheck_decision:
+        home, request = args.recheck_decision
+        recheck(Path(home), args.launcher, request)
+    else:
+        home, name = args.configure
+        print(configure(Path(home), name, json.load(sys.stdin)))
