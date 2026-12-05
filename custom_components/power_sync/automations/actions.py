@@ -7185,7 +7185,9 @@ async def _preflight_shared_solar_surplus_decision(
         or context.get("binding_id") != loadpoint_id
     ):
         return denied("shared loadpoint cycle context does not match the selected profile")
-    if context.get("physical_active") is None:
+    if context.get("physical_active") is None or context.get("evidence") == "managed_charging_status":
+        # Status alone can confirm a managed Start for reporting; it is not
+        # a site/load observation for standalone Solar admission.
         return denied("shared loadpoint cycle context is unknown or stale")
 
     store = entry_data.get("automation_store")

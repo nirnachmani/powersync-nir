@@ -311,7 +311,7 @@ class AsyncDecisionWriter:
                                     'grid_peak', 'grid_negative', 'grid_opportunistic', 'grid_deadline_fallback', 'waiting',
                                     'sigenergy_curtailment_release'}:
             snapshot['source'] = event['source']
-        if event.get('evidence') in {'fresh_power', 'stale_or_missing_power', 'fresh_evac_state',
+        if event.get('evidence') in {'fresh_power', 'stale_or_missing_power', 'fresh_evac_state', 'managed_charging_status',
                                      'stale_or_missing_evac', 'selector_unresolved', 'unknown'}:
             snapshot['evidence'] = event['evidence']
         if event.get('origin') in {'powersync', 'external', 'unknown', 'settling'}:

@@ -1,5 +1,6 @@
 """A managed shared Start may be announced only after physical evidence."""
 import asyncio
+import json
 from datetime import datetime, timedelta, timezone
 from importlib import import_module
 from types import SimpleNamespace
@@ -225,6 +226,200 @@ def test_confirmed_managed_start_notifies_exact_profile_once(monkeypatch, tmp_pa
         meter.last_reported = datetime.now(timezone.utc)
         assert (await reconciler.reconcile_selected_shared_loadpoint_cycle(hass, entry, read_evac_state=read_native))['origin'] == 'powersync'
         push.assert_awaited_once()
+
+    actions._dynamic_ev_state.clear()
+    try:
+        asyncio.run(scenario())
+    finally:
+        actions._dynamic_ev_state.clear()
+
+
+@pytest.mark.parametrize('feedback,outcome', [
+    ('status_only', 'confirmed'), ('unavailable_meter', 'confirmed'), ('power_meter', 'confirmed'),
+    ('stale_meter', 'confirmed'), ('zero_meter', 'meter_conflict'), ('status_only', 'stale'),
+    ('status_only', 'before_dispatch'), ('status_only', 'attribute_only'), ('status_only', 'preparing'),
+    ('status_only', 'selector_bounce'), ('status_only', 'lease_replaced'),
+    ('status_only', 'status_reconfigured'), ('status_only', 'switch_reconfigured'),
+    ('status_only', 'fenced_stop'), ('status_only', 'switch_changed_during_promotion'),
+    ('status_only', 'unmanaged'),
+])
+def test_generic_managed_start_respects_physical_status_feedback(monkeypatch, tmp_path, feedback, outcome):
+    async def scenario():
+        hass, entry = _Hass(profile_a_soc='45'), _Entry()
+        hass.states.async_all = lambda: []
+        profile, physical = 'shared_ev_profile_a', 'generic_ev'
+        power_id, status_id = 'sensor.shared_ev_power', 'sensor.charger_status'
+        entry.options = {**entry.options, 'shared_loadpoint_profile_a_name': 'Road Trip EV',
+                         'shared_loadpoint_profile_a_soc_entity': 'sensor.tank_soc'}
+        if feedback != 'power_meter':
+            entry.options['generic_charger_status_entity'] = status_id
+        if feedback == 'status_only':
+            entry.options.pop('generic_charger_power_entity')
+
+        now = datetime.now(timezone.utc)
+        selector = hass.states.get('sensor.connected_vehicle')
+        selector.last_changed = now - timedelta(minutes=1)
+        switch = hass.states.get('switch.shared_ev')
+        switch.state = 'off'
+        status = SimpleNamespace(state='connected', last_reported=now, attributes={})
+        power = SimpleNamespace(state='unavailable' if feedback == 'unavailable_meter' else '0',
+                                last_reported=now, attributes={'unit_of_measurement': 'W'})
+        get_state = hass.states.get
+        telemetry = {status_id: status, 'sensor.replacement_status': status}
+        if feedback != 'status_only':
+            telemetry[power_id] = power
+        hass.states.get = lambda entity: telemetry[entity] if entity in telemetry else get_state(entity)
+
+        async def ha_command(domain, service, *_args, **_kwargs):
+            if (domain, service) == ('switch', 'turn_on'):
+                switch.state = 'on'
+                status.state, status.last_reported = ' CHARGING ', datetime.now(timezone.utc)
+                if feedback in ('power_meter', 'zero_meter'):
+                    power.state = '1380' if feedback == 'power_meter' else '0'
+                    power.last_reported = datetime.now(timezone.utc)
+                if feedback == 'stale_meter':
+                    power.last_reported = now - timedelta(minutes=2)
+            if (domain, service) == ('switch', 'turn_off'):
+                switch.state = 'off'
+                status.state, status.last_reported = 'connected', datetime.now(timezone.utc)
+
+        hass.services.async_call.side_effect = ha_command
+        data = hass.data['power_sync'][entry.entry_id]
+        _, manager = _manager(tmp_path)
+        data.update(session_manager=manager, automation_store=Store())
+        sessions = import_module('power_sync.automations.ev_charging_session')
+        monkeypatch.setattr(sessions, 'get_session_manager', lambda: manager)
+        push = AsyncMock()
+        monkeypatch.setattr(actions, '_send_expo_push', push)
+        monkeypatch.setattr(actions, '_get_tesla_live_status', AsyncMock(return_value={
+            'battery_soc': 80, 'solar_power': 0, 'grid_power': 500, 'battery_power': 0}))
+        monkeypatch.setattr(actions, '_observe_shared_loadpoint_for_direct_lease',
+                            AsyncMock(return_value=SimpleNamespace(fresh=True, charging=False)))
+        params = {'vehicle_id': profile, 'charger_type': 'generic', 'owner_mode': 'scheduled',
+                  'dynamic_mode': 'battery_target', 'vehicle_name': 'wrong name',
+                  'notify_on_start': True, 'max_charge_amps': 6, 'min_charge_amps': 6, 'voltage': 230, 'phases': 1}
+        reconciler = import_module('power_sync.automations.external_session_reconciler')
+
+        async def reconcile():
+            return await reconciler.reconcile_selected_shared_loadpoint_cycle(hass, entry)
+
+        async def verify_no_external_policy_write(context):
+            on_external = AsyncMock()
+            await reconciler.resolve_end_of_cycle_external_shared_session(
+                binding_id=physical, active_profile_id=profile, selected_params=params,
+                state=reconciler.load_reconciliation_state(hass, entry, physical),
+                cycle_context=context, now=None, external_control_policy='override', cycle_ledger={},
+                get_lease=lambda: ownership.get_ev_ownership(hass, entry, physical)[1],
+                ensure_external_ownership=on_external, stop_and_confirm=on_external,
+            )
+            on_external.assert_not_awaited()
+
+        if outcome == 'unmanaged':
+            status.state, status.last_reported = 'charging', datetime.now(timezone.utc)
+            context = await reconcile()
+            assert context['origin'] == 'unknown' and context['physical_active'] is None
+            await verify_no_external_policy_write(context)
+            push.assert_not_awaited()
+            hass.services.async_call.assert_not_awaited()
+            return
+
+        assert await actions._action_start_ev_charging_dynamic(hass, entry, params)
+        session = manager.active_sessions[physical]
+        runtime = actions._dynamic_ev_state[entry.entry_id][physical]
+        receipt = data['_shared_start_receipts'][physical]
+        assert runtime['charging_started'] and session.pending and status.last_reported > receipt['at']
+        original_calls = hass.services.async_call.await_args_list.copy()
+        push.assert_not_awaited()
+        ownership.record_ev_command(hass, entry, physical, command='set_amps', success=False)
+
+        if outcome == 'stale':
+            # The old report really was after dispatch, but is no longer current.
+            status.last_reported = now - timedelta(seconds=91)
+            receipt['at'] = now - timedelta(seconds=110)
+        elif outcome == 'before_dispatch':
+            status.last_reported = receipt['at']
+        elif outcome == 'attribute_only':
+            status.last_updated, status.last_reported = status.last_reported, None
+        elif outcome == 'preparing':
+            status.state = 'preparing'
+        elif outcome == 'selector_bounce':
+            selector.state, selector.last_changed = 'unknown', datetime.now(timezone.utc)
+            assert await reconcile() is None
+            selector.state, selector.last_changed = 'tank', datetime.now(timezone.utc)
+        elif outcome == 'lease_replaced':
+            ownership.claim_ev_ownership(hass, entry, physical, owner_mode='scheduled',
+                                         session_id='replacement', extra={'active_profile_id': profile})
+        elif outcome == 'status_reconfigured':
+            entry.options['generic_charger_status_entity'] = 'sensor.replacement_status'
+        elif outcome == 'switch_reconfigured':
+            entry.options['generic_charger_switch_entity'] = 'switch.replacement'
+        elif outcome == 'fenced_stop':
+            assert not await actions._action_stop_ev_charging_dynamic(hass, entry, {'vehicle_id': physical})
+            assert actions.is_shared_stop_fenced(hass, entry, physical)
+            # Even a newly reported 'charging' cannot promote a pending Stop.
+            status.state, status.last_reported = 'charging', datetime.now(timezone.utc)
+            original_calls = hass.services.async_call.await_args_list.copy()
+            assert [call.args[:2] for call in original_calls].count(('switch', 'turn_off')) == 1
+
+        writer = None
+        if (feedback, outcome) == ('status_only', 'confirmed'):
+            diagnostics = import_module('power_sync.decision_diagnostics')
+            writer = diagnostics.AsyncDecisionWriter(tmp_path)
+            writer.start()
+            data['decision_diagnostics'] = writer
+
+        if outcome == 'switch_changed_during_promotion':
+            lock = manager._session_lock
+            async with lock:
+                queued = asyncio.create_task(reconcile())
+                for _ in range(20):
+                    if lock._waiters:
+                        break
+                    await asyncio.sleep(0)
+                assert lock._waiters, 'valid status should reach exact-session promotion'
+                entry.options['generic_charger_switch_entity'] = 'switch.replacement'
+            context = await asyncio.wait_for(queued, 2)
+        else:
+            context = await reconcile()
+        if writer is not None:
+            await writer.close()
+            data.pop('decision_diagnostics')
+            rows = [json.loads(line) for path in tmp_path.glob('ev-*.jsonl') for line in path.read_text().splitlines()]
+            assert len(rows) == 1 and rows[0]['event'] == 'shared_observation'
+            assert rows[0]['evidence'] == 'managed_charging_status' and rows[0]['charging'] is True
+            assert 'power_kw' not in rows[0]
+
+        assert hass.services.async_call.await_args_list == original_calls  # No Start, rate or Stop from reporting.
+        if outcome != 'confirmed':
+            assert context['origin'] != 'powersync'
+            assert session.pending and '_shared_charging_observation' not in runtime
+            push.assert_not_awaited()
+            if outcome == 'fenced_stop':
+                status.state, status.last_reported = 'connected', datetime.now(timezone.utc)
+                await actions.async_reconcile_pending_shared_stops(hass, entry)
+                assert actions.is_shared_stop_fenced(hass, entry, physical)
+            return
+
+        assert context['origin'] == 'powersync' and context['physical_active'] is True
+        assert context['evidence'] == ('fresh_power' if feedback == 'power_meter' else 'managed_charging_status')
+        expected_report = power.last_reported if feedback == 'power_meter' else status.last_reported
+        assert context['observed_at'] == expected_report
+        assert not session.pending
+        assert runtime['_shared_charging_observation'] == (session.id, expected_report, selector.last_changed)
+        push.assert_awaited_once_with(hass, 'EV Charging', 'Road Trip EV started', notification_type='ev_charge_started')
+        # The same physical session may renew its lease without a new Start.
+        ownership.claim_ev_ownership(hass, entry, physical, owner_mode='scheduled', session_id=session.id)
+        assert (await reconcile())['origin'] == 'powersync'
+        push.assert_awaited_once()
+        if feedback != 'power_meter':
+            await verify_no_external_policy_write(context)
+            actions._begin_automated_shared_loadpoint_cycle(hass, entry)
+            result = await actions._preflight_shared_solar_surplus_decision(hass, entry)
+            assert not result['allowed'] and 'unknown or stale' in result['reason']
+            status.state, status.last_reported = 'connected', datetime.now(timezone.utc)
+            assert (await reconcile())['physical_active'] is None  # Not proof of idle.
+            assert '_shared_charging_observation' not in runtime
+            push.assert_awaited_once()
 
     actions._dynamic_ev_state.clear()
     try:

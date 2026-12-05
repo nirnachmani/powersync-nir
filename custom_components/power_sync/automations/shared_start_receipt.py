@@ -30,6 +30,12 @@ def record_dispatch(hass, entry, physical, params, runtime, *, physical_config=N
         "notify": params.get("notify_on_start", True),
         "announced": bool(runtime and session_id and runtime.get("_start_announced_session") == session_id),
     }
+    if physical == "generic_ev" and owner_family(lease.get("owner_mode")) != "manual":
+        # Bind the accepted HA feedback to the actuator configuration in use
+        # at the write boundary, not a mutable per-vehicle settings copy.
+        receipt["generic_config"] = {key: params.get(key) or "" for key in (
+            "charger_switch_entity", "charger_amps_entity", "charger_status_entity", "charger_power_entity",
+        )}
     if (physical == "sigenergy_charger" and not params.get("_evac_smart_boost_start_ready")
             and not params.get("_shared_solar_load_trial") and owner_family(lease.get("owner_mode")) != "manual"):
         receipt["waiting_for_power"] = True
