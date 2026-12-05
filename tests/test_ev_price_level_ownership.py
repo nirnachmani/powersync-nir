@@ -2545,6 +2545,71 @@ def test_time_critical_deadline_does_not_apply_charging_efficiency_twice(monkeyp
     assert plan.warning is None
 
 
+@pytest.mark.parametrize("backend,vehicle", [("generic", "generic_ev"), ("sigenergy", "sigenergy_charger")])
+@pytest.mark.parametrize("enabled,preserve,stop_at_floor,soc,expected_battery,expected_grid", [
+    (False, False, True, 50, 6.0, 0.0),
+    (False, True, True, 50, 0.0, 0.0),
+    (False, False, False, 50, 6.0, 6.0),
+    (False, False, False, None, 0.0, 0.0),
+    (True, False, True, 50, 0.0, 12.0),
+])
+def test_standalone_smart_no_grid_plans_only_permitted_sources(
+    monkeypatch, backend, vehicle, enabled, preserve, stop_at_floor, soc, expected_battery, expected_grid,
+):
+    now = datetime(2026, 7, 24, 4, tzinfo=timezone.utc)
+    monkeypatch.setattr(ev_planner.dt_util, "now", lambda: now)
+    monkeypatch.setattr(ev_planner.dt_util, "utcnow", lambda: now, raising=False)
+    hass = _FakeHass()
+    entry = _FakeConfigEntry()
+    entry.options = {f"{backend}_charger_enabled": True, "sigenergy_charger_type": "evac"}
+    data = hass.data["power_sync"][entry.entry_id]
+    data["optimization_coordinator"] = SimpleNamespace(
+        _enabled=enabled, _hardware_reserve_ratio=lambda: 0.35,
+        _config=SimpleNamespace(battery_capacity_wh=40000, max_discharge_w=5000),
+    )
+    data["sigenergy_coordinator"] = SimpleNamespace(last_update_success=True, data={
+        "last_update": now, "battery_level": soc, "solar_power": 0, "load_power": 0,
+        "grid_power": 0, "battery_power": 0,
+    })
+    planner = ev_planner.ChargingPlanner(hass, entry)
+    prices = [ev_planner.PriceForecast((now + timedelta(hours=i)).isoformat(), 20, 0, "offpeak")
+              for i in range(4)]
+    monkeypatch.setattr(planner.price_forecaster, "get_price_forecast", AsyncMock(return_value=prices))
+    monkeypatch.setattr(planner.surplus_forecaster, "forecast_surplus", AsyncMock(return_value=[]))
+    monkeypatch.setattr(planner, "_get_battery_power_schedule", AsyncMock(return_value={}))
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, planner)
+    settings = ev_planner.AutoScheduleSettings(
+        enabled=True, vehicle_id=vehicle, charger_type=backend, target_soc=70, max_charge_amps=20,
+        voltage=240, phases=1, min_charge_amps=6, battery_capacity_kwh=54,
+        charger_fallback_battery_capacity_kwh=54,
+        priority=ev_planner.ChargingPriority.COST_OPTIMIZED, limit_grid_import=True,
+        consume_battery_level=30, stop_at_battery_floor=stop_at_floor, preserve_home_battery=preserve,
+    )
+    executor._settings[vehicle] = settings
+    state = executor.get_state(vehicle)
+    asyncio.run(executor._regenerate_plan(vehicle, settings, state, current_soc=50))
+    plan = state.current_plan
+    assert plan is not None
+    battery = [w for w in plan.windows if w.source == "home_battery"]
+    grid = [w for w in plan.windows if w.source.startswith("grid_")]
+    assert sum(w.estimated_energy_kwh for w in battery) == pytest.approx(expected_battery)
+    assert sum(w.estimated_energy_kwh for w in grid) == pytest.approx(expected_grid)
+    assert len(plan.windows) == len(battery) + len(grid)
+    assert plan.estimated_grid_kwh == pytest.approx(expected_grid)
+    if battery and grid:
+        assert ev_planner._forecast_instant(battery[-1].end_time) <= ev_planner._forecast_instant(grid[0].start_time)
+    if not enabled:
+        data["optimization_coordinator"]._enabled = True
+        assert executor.get_execution_plan(vehicle, state) is None
+        monkeypatch.setattr(executor, "_get_vehicle_soc", AsyncMock(return_value=50))
+        monkeypatch.setattr(ev_planner, "get_ev_location", AsyncMock(return_value="home"))
+        monkeypatch.setattr(ev_planner, "is_ev_plugged_in", AsyncMock(return_value=True))
+        asyncio.run(executor.refresh_optimizer_forecast_plans())
+        refreshed = executor.get_execution_plan(vehicle, state)
+        assert refreshed is not None and refreshed is not plan
+        assert {w.source for w in refreshed.windows} == {"grid_offpeak"}
+
+
 def test_time_critical_keeps_final_minutes_before_deadline(monkeypatch):
     brisbane_tz = timezone(timedelta(hours=10))
     now = datetime(2026, 8, 18, 5, 55, tzinfo=brisbane_tz)
@@ -7192,6 +7257,7 @@ def test_smart_grid_after_floor_uses_normal_grid_permission(
             price_cents_kwh=20, reason="planned grid window",
         )],
     )
+    state.current_plan.standalone_no_grid = True
     asyncio.run(executor._evaluate_vehicle(vehicle, settings, {
         "battery_soc": home_soc, "solar_power": 0, "load_power": 500, "grid_power": 500,
     }, current_price_cents=price))

@@ -7328,6 +7328,30 @@ def test_grid_after_floor_start_rechecks_live_soc_before_charger_write(monkeypat
     physical_rate.assert_not_awaited()
 
 
+@pytest.mark.parametrize("backend,vehicle", [("generic", "generic_ev"), ("sigenergy", "sigenergy_charger")])
+def test_standalone_battery_window_does_not_send_a_trial_to_an_idle_ess(monkeypatch, backend, vehicle):
+    live = AsyncMock(return_value={"battery_soc": 80, "grid_power": 0, "battery_power": 0,
+                                  "solar_power": 0, "load_power": 0, "ev_power": 0})
+    monkeypatch.setattr(actions, "_get_initial_smart_schedule_live_status", live)
+    physical_start = AsyncMock(return_value=True)
+    physical_rate = AsyncMock(return_value=True)
+    monkeypatch.setattr(actions, "_action_start_ev_charging", physical_start)
+    monkeypatch.setattr(actions, "_set_vehicle_amps", physical_rate)
+    monkeypatch.setitem(actions._dynamic_ev_state, "entry-1", {})
+    result = asyncio.run(actions._action_start_ev_charging_dynamic(_Hass([]), _Entry(), {
+        "vehicle_id": vehicle, "vehicle_vin": vehicle, "dynamic_mode": "battery_target",
+        "owner_mode": "smart_schedule", "charger_type": backend, "sigenergy_charger_type": "evac",
+        "charger_switch_entity": "switch.ev", "charger_amps_entity": "number.ev_current",
+        "target_battery_charge_kw": 0, "max_grid_import_kw": 12.5, "pause_below_soc": 35,
+        "min_charge_amps": 6, "max_charge_amps": 20, "voltage": 240, "phases": 1,
+        "no_grid_import": True, "_smart_handover_source": "home_battery",
+    }, context=None))
+    assert result is False
+    live.assert_awaited_once()
+    physical_start.assert_not_awaited()
+    physical_rate.assert_not_awaited()
+
+
 def test_dynamic_single_smart_schedule_start_uses_safe_site_headroom(monkeypatch):
     """The first Tesla command must use the live site budget, not charger max."""
     command_order: list[tuple[str, int | None]] = []

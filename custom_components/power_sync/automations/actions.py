@@ -17889,7 +17889,9 @@ async def _action_start_ev_charging_dynamic_locked(
         paid_share = None
     boost_start: dict[str, Any] | None = None
     grid_after_floor = params.get("_smart_grid_after_floor_pct") is not None
-    if (dynamic_mode == "battery_target" and (initial_site_headroom_start or paid_share is not None or grid_after_floor)
+    standalone_battery = owner_mode == "smart_schedule" and params.get("_smart_handover_source") == "home_battery"
+    if (dynamic_mode == "battery_target"
+            and (initial_site_headroom_start or paid_share is not None or grid_after_floor or standalone_battery)
             and not defer_battery_target_start):
         live_status = await _get_initial_smart_schedule_live_status(
             hass,
@@ -17916,6 +17918,23 @@ async def _action_start_ev_charging_dynamic_locked(
         )
         if initial_amps is not None and optimizer_start_ceiling_amps is not None:
             initial_amps = min(initial_amps, optimizer_start_ceiling_amps)
+        if standalone_battery:
+            # A forecast of ESS energy is not proof it can supply a start.
+            # Require measured non-grid power; do not probe an idle battery.
+            from .live_status import known_home_battery_soc
+
+            soc = known_home_battery_soc(live_status or {})
+            measured_kw = sum(_smart_grid_share_live_sources_kw(live_status, initial_reserve_kw, starting=True))
+            battery_start_amps = _optimizer_ev_ceiling_amps(
+                measured_kw, voltage=voltage, phases=resolved_phases,
+                min_amps=min_charge_amps, max_amps=max_charge_amps,
+            )
+            initial_amps = min(initial_amps or 0, battery_start_amps or 0, start_amps)
+            switch_only = charger_type == "generic" and not params.get("charger_amps_entity")
+            if (soc is None or soc <= params.get("pause_below_soc", 0) or initial_amps < min_charge_amps
+                    or (switch_only and initial_amps < max_charge_amps)):
+                _explain_start_refusal("home_battery_supply")
+                return False
         paid_share_limited_start = False
         if initial_amps is not None and owner_mode == "smart_schedule":
             paid_share = _smart_paid_grid_share(hass, config_entry, vehicle_id, params, starting=True)

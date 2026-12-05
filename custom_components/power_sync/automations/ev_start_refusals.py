@@ -29,6 +29,7 @@ _REASONS = {
     "invalid_current": "No valid charge current within the configured and entity bounds.",
     "phase_headroom": "Per-phase mains headroom could not support the start rate.",
     "grid_after_floor": "The current home battery reading or grid-after-floor decision no longer permits this start.",
+    "home_battery_supply": "The measured non-grid supply cannot support this Smart Schedule battery start.",
     "evac_handover_rate": "Smart Schedule could not verify an executable EVAC handover rate; no Start was sent.",
     "optimizer_start_rate": "The adopted Smart Schedule allocation is below the shared charger's minimum current.",
 }
