@@ -21,12 +21,15 @@ from test_shared_stop_storage import Store
     pytest.param('sigenergy', -5, 'optimize_timing', 4.0, False, True, None, id='evac-expired-start'),
     *(pytest.param('generic', -5, 'charge_now', 4.0, False, False, feedback, id=f'generic-{feedback}')
       for feedback in ('conflict', 'poll_conflict', 'late_conflict', 'status_only', 'unavailable_meter', 'cached_zero', 'positive_meter',
-                       'retained_meter', 'retained_meter_status_only', 'lost_meter', 'lost_feedback',
+                       'retained_meter', 'retained_meter_own_idle', 'retained_meter_status_only',
+                       'retained_meter_outage', 'retained_meter_reconfigured', 'retained_meter_replaced_lease',
+                       'retained_meter_selector_bounce', 'lost_meter', 'lost_feedback',
                        'new_status', 'expired_conflict', 'expired_replacement', 'established_outage',
                        'lost_without_conflict')),
 ])
 def test_nonpositive_price_requires_usable_site_grant(monkeypatch, tmp_path, backend, tariff, timing, limit_kw, no_grid, expire_start, feedback):
     async def scenario():
+        retained_meter = bool(feedback and feedback.startswith('retained_meter'))
         hass, entry = _Hass(profile_a_soc='60'), _Entry()
         physical = 'generic_ev' if backend == 'generic' else 'sigenergy_charger'
         profile = 'shared_ev_profile_a'
@@ -90,7 +93,8 @@ def test_nonpositive_price_requires_usable_site_grant(monkeypatch, tmp_path, bac
                 switch.state = 'on'
                 if feedback:
                     status.state, status.last_reported = 'charging', datetime.now(timezone.utc)
-                if feedback in (None, 'positive_meter', 'conflict', 'poll_conflict', 'retained_meter'):
+                if feedback in (None, 'positive_meter', 'conflict', 'poll_conflict') or (
+                        retained_meter and feedback != 'retained_meter_status_only'):
                     power.state = '0' if feedback in ('conflict', 'poll_conflict') else str(amperage * 230)
                     power.last_reported = datetime.now(timezone.utc)
             elif (domain, service) == ('switch', 'turn_off'):
@@ -103,7 +107,7 @@ def test_nonpositive_price_requires_usable_site_grant(monkeypatch, tmp_path, bac
             'no_grid_import': no_grid,
         }, vehicle_charging_configs=[{'vehicle_id': profile, 'charger_type': backend,
                                         'max_amps': 32, 'min_amps': 6, 'voltage': 230, 'phases': 1}])
-        if feedback in ('retained_meter', 'retained_meter_status_only'):
+        if retained_meter:
             telemetry['sensor.retained_profile_meter'] = SimpleNamespace(
                 state='0', attributes={'unit_of_measurement': 'W'}, last_reported=datetime.now(timezone.utc),
             )
@@ -279,6 +283,80 @@ def test_nonpositive_price_requires_usable_site_grant(monkeypatch, tmp_path, bac
             assert not manager.active_sessions[physical].pending
             assert calls().count(('switch', 'turn_on')) == 1 and ('switch', 'turn_off') not in calls()
             actions._send_expo_push.assert_awaited_once()
+            if retained_meter or feedback in ('positive_meter', 'status_only', 'unavailable_meter'):
+                ownership = import_module('power_sync.automations.ev_ownership')
+                session = manager.active_sessions[physical]
+                receipt = data['_shared_start_receipts'][physical]
+                runtime = actions._dynamic_ev_state[entry.entry_id][physical]
+                lease = ownership.get_ev_ownership(hass, entry, physical)[1]
+                # A running session must not depend on recent command-ledger
+                # success or the initial Start confirmation deadline.
+                receipt['at'] -= timedelta(seconds=91)
+                command = ownership.get_ev_last_commands(hass, entry).get(physical)
+                if command:
+                    command['at'] = receipt['at'].isoformat()
+                saved_meter = telemetry.get('sensor.retained_profile_meter')
+                has_power = feedback not in ('status_only', 'unavailable_meter', 'retained_meter_status_only')
+                if has_power:
+                    assert float(power.state) > 50
+                if saved_meter is not None and feedback != 'retained_meter':
+                    saved_meter.state = '3450'
+                if feedback == 'retained_meter_own_idle':
+                    power.state, status.state = '0', 'connected'
+                elif feedback == 'retained_meter_outage':
+                    power.state = status.state = 'unavailable'
+                elif feedback == 'retained_meter_reconfigured':
+                    entry.options['generic_charger_switch_entity'] = 'switch.other_charger'
+                elif feedback == 'retained_meter_replaced_lease':
+                    lease = ownership.claim_ev_ownership(hass, entry, physical, owner_mode='scheduled',
+                        session_id='replacement-session', extra={'active_profile_id': profile})
+                elif feedback == 'retained_meter_selector_bounce':
+                    selector = hass.states.get('sensor.connected_vehicle')
+                    assert selector is not None
+                    selector.state, selector.last_changed = 'unknown', datetime.now(timezone.utc)
+                    assert await reconcile(hass, entry) is None
+                    selector.state, selector.last_changed = 'tank', datetime.now(timezone.utc)
+                # Repeat after idle to make sure a retained profile meter cannot
+                # regain authority while the original runtime/lease survives.
+                for _ in range(2):
+                    reported = datetime.now(timezone.utc)
+                    power.last_reported = status.last_reported = reported
+                    if saved_meter is not None:
+                        saved_meter.last_reported = reported
+                    context = await reconcile(hass, entry)
+                    assert manager.active_sessions[physical] is session and not session.pending
+                    assert data['_shared_start_receipts'][physical] is receipt
+                    assert ownership.get_ev_ownership(hass, entry, physical)[1] is lease
+                    assert not actions.is_shared_stop_fenced(hass, entry, physical)
+                    assert calls().count(('switch', 'turn_on')) == 1 and ('switch', 'turn_off') not in calls()
+                    actions._send_expo_push.assert_awaited_once()
+                    if feedback == 'retained_meter_own_idle':
+                        assert context['physical_active'] is False, context
+                        assert context['observed_at'] == reported
+                        assert '_shared_charging_observation' not in runtime
+                    elif feedback == 'retained_meter_outage':
+                        assert context['physical_active'] is None, context
+                        assert '_shared_charging_observation' not in runtime
+                    elif feedback in ('retained_meter_reconfigured', 'retained_meter_replaced_lease',
+                                      'retained_meter_selector_bounce'):
+                        # Old evidence cannot re-attribute the ended identity to
+                        # the original managed runtime or emit a second Start.
+                        assert '_shared_charging_observation' not in runtime
+                    else:
+                        assert (context['origin'], context['physical_active']) == ('powersync', True), context
+                        assert context['evidence'] == ('fresh_power' if has_power else 'managed_charging_status')
+                        assert context['observed_at'] == reported
+                        assert runtime['_shared_charging_observation'][:2] == (session.id, reported)
+                if feedback == 'retained_meter_own_idle':
+                    # The same session can regain an observation, not a second
+                    # Start notification, from new matching physical power.
+                    assert saved_meter is not None
+                    saved_meter.state, power.state = '0', '3450'
+                    saved_meter.last_reported = power.last_reported = datetime.now(timezone.utc)
+                    assert (await reconcile(hass, entry))['origin'] == 'powersync'
+                    assert runtime['_shared_charging_observation'][:2] == (session.id, power.last_reported)
+                    actions._send_expo_push.assert_awaited_once()
+                    assert calls().count(('switch', 'turn_on')) == 1 and ('switch', 'turn_off') not in calls()
             if feedback == 'established_outage':
                 session = manager.active_sessions[physical]
                 data['_shared_start_receipts'][physical]['at'] -= timedelta(seconds=91)
