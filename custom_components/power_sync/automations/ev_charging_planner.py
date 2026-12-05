@@ -3646,65 +3646,93 @@ class ChargingPlanner:
             plan = await by_priority(priority, energy_needed_kwh, available_from)
         else:
             floor, stop_at_floor, preserve = standalone_no_grid
-            plan = await by_priority(ChargingPriority.SOLAR_ONLY, energy_needed_kwh, available_from)
-            battery_left, discharge_kw, at_floor = self._standalone_battery_budget(floor) if not preserve else (0., 0., False)
-            remaining = max(0., energy_needed_kwh - plan.estimated_solar_kwh)
-            solar_spans = [(_forecast_instant(w.start_time), _forecast_instant(w.end_time)) for w in plan.windows]
-            last_end = _planning_now_utc(available_from)
-            floor_at = last_end if at_floor else None
+            solar_plan = await by_priority(ChargingPriority.SOLAR_ONLY, energy_needed_kwh, available_from)
+            budget, discharge_kw, at_floor = self._standalone_battery_budget(floor) if not preserve else (0., 0., False)
+            after_solar = max(0., energy_needed_kwh - solar_plan.estimated_solar_kwh)
+            solar_spans = [(_forecast_instant(w.start_time), _forecast_instant(w.end_time)) for w in solar_plan.windows]
+            earliest = _planning_now_utc(available_from)
+            deadline = _forecast_instant(target_time.isoformat()) if target_time else None
+            grid_after_floor = not stop_at_floor and not preserve
             intervals = self._planning_price_intervals(
-                price_forecast, reserved_ev_power_schedule, now=last_end, departure=target_time,
+                price_forecast, reserved_ev_power_schedule, now=earliest, departure=target_time,
                 extra_boundaries=tuple(edge for span in solar_spans for edge in span),
             )
-            latest_first = target_time is not None and stop_at_floor
-            next_start = None
-            for interval in sorted(intervals, key=lambda p: _forecast_instant(p.hour), reverse=latest_first):
-                if remaining <= 1e-9 or battery_left <= 1e-9 or discharge_kw <= 0:
-                    break
-                start = _forecast_instant(interval.hour)
-                if not latest_first:
-                    start = max(last_end, start)
-                if not interval.end_time:
-                    continue
-                end = _forecast_instant(interval.end_time)
-                if latest_first and next_start is not None:
-                    end = min(next_start, end)
-                if end <= start or any(start < right and left < end for left, right in solar_spans):
-                    continue
-                hour = _as_ha_local_naive(start).replace(minute=0, second=0, microsecond=0).isoformat()
-                available_kw = self._get_available_ev_power(
-                    hour, charger_power_kw, battery_power_schedule, solar_surplus_kw=discharge_kw,
-                    allow_grid_import=False, interval_start=start,
-                    reserved_ev_power_schedule=reserved_ev_power_schedule,
-                    minimum_charging_power_kw=minimum_charging_power_kw,
-                    charging_power_step_kw=charging_power_step_kw,
-                )
-                if available_kw <= 0 or battery_power_schedule.get(hour, 0) > 0:
-                    continue
-                energy = min(remaining, battery_left, available_kw * (end - start).total_seconds() / 3600)
-                duration = timedelta(hours=energy / available_kw)
-                if latest_first:
-                    next_start = start = end - duration
-                else:
-                    end = last_end = start + duration
-                display_start, display_end = _price_window_times(start, end, bool(interval.end_time))
-                plan.windows.append(PlannedChargingWindow(
-                    display_start, display_end, "home_battery", available_kw, energy, 0., "home_battery",
-                ))
-                battery_left -= energy
-                remaining -= energy
-                if battery_left <= 1e-9:
-                    floor_at = last_end
+            chronological = sorted(intervals, key=lambda p: _forecast_instant(p.hour))
 
-            if floor_at is not None and not stop_at_floor and not preserve:
-                # Use existing tariff and demand policy for any remaining energy.
-                plan.windows = [w for w in plan.windows if _forecast_instant(w.end_time) <= floor_at]
-                remaining = energy_needed_kwh - sum(w.estimated_energy_kwh for w in plan.windows)
-                if remaining > 1e-9:
-                    after_floor = await by_priority(priority, remaining, floor_at)
-                    plan.windows.extend(after_floor.windows)
-                    plan.estimated_grid_kwh = after_floor.estimated_grid_kwh
-                    plan.estimated_cost_cents = after_floor.estimated_cost_cents
+            async def battery_then_grid(latest_first, battery_deadline):
+                trial = replace(solar_plan, windows=list(solar_plan.windows))
+                remaining, battery_left = after_solar, budget
+                last_end = earliest
+                next_start = battery_deadline
+                last_battery_end = None
+                order = reversed(chronological) if latest_first else chronological
+                for interval in order:
+                    if remaining <= 1e-9 or battery_left <= 1e-9 or discharge_kw <= 0:
+                        break
+                    start = _forecast_instant(interval.hour)
+                    if not latest_first:
+                        start = max(last_end, start)
+                    if not interval.end_time:
+                        continue
+                    end = _forecast_instant(interval.end_time)
+                    if latest_first:
+                        end = min(next_start, end)
+                    if end <= start or any(start < right and left < end for left, right in solar_spans):
+                        continue
+                    hour = _as_ha_local_naive(start).replace(minute=0, second=0, microsecond=0).isoformat()
+                    available_kw = self._get_available_ev_power(
+                        hour, charger_power_kw, battery_power_schedule, solar_surplus_kw=discharge_kw,
+                        allow_grid_import=False, interval_start=start,
+                        reserved_ev_power_schedule=reserved_ev_power_schedule,
+                        minimum_charging_power_kw=minimum_charging_power_kw,
+                        charging_power_step_kw=charging_power_step_kw,
+                    )
+                    if available_kw <= 0 or battery_power_schedule.get(hour, 0) > 0:
+                        continue
+                    energy = min(remaining, battery_left, available_kw * (end - start).total_seconds() / 3600)
+                    duration = timedelta(hours=energy / available_kw)
+                    if latest_first:
+                        next_start = start = end - duration
+                    else:
+                        end = last_end = start + duration
+                    display_start, display_end = _price_window_times(start, end, bool(interval.end_time))
+                    trial.windows.append(PlannedChargingWindow(
+                        display_start, display_end, "home_battery", available_kw, energy, 0., "home_battery",
+                    ))
+                    last_battery_end = max(last_battery_end or end, end)
+                    battery_left -= energy
+                    remaining -= energy
+
+                floor_at = earliest if at_floor else last_battery_end if battery_left <= 1e-9 else None
+                if floor_at is not None and grid_after_floor:
+                    # Keep the normal tariff, reservation and site power rules
+                    # for all energy after the physical battery budget is used.
+                    trial.windows = [w for w in trial.windows if _forecast_instant(w.end_time) <= floor_at]
+                    remaining = energy_needed_kwh - sum(w.estimated_energy_kwh for w in trial.windows)
+                    if remaining > 1e-9:
+                        after_floor = await by_priority(priority, remaining, floor_at)
+                        trial.windows.extend(after_floor.windows)
+                        trial.estimated_grid_kwh = after_floor.estimated_grid_kwh
+                        trial.estimated_cost_cents = after_floor.estimated_cost_cents
+                return trial
+
+            needs_grid = grid_after_floor and after_solar > budget + 1e-9 and budget > 0
+            battery_deadline = deadline
+            if deadline is not None and needs_grid:
+                grid_hours = (after_solar - budget) / max(charger_power_kw, 0.1) + 1.0
+                battery_deadline = deadline - timedelta(hours=grid_hours)
+            if battery_deadline is not None and battery_deadline > earliest:
+                plan = await battery_then_grid(True, battery_deadline)
+                if needs_grid and sum(w.estimated_energy_kwh for w in plan.windows) < energy_needed_kwh - 1e-6:
+                    late_diagnostics = _smart_candidate_diagnostics.get()
+                    early = await battery_then_grid(False, None)
+                    if (sum(w.estimated_energy_kwh for w in early.windows)
+                            > sum(w.estimated_energy_kwh for w in plan.windows) + 1e-6):
+                        plan = early
+                    else:
+                        _smart_candidate_diagnostics.set(late_diagnostics)
+            else:
+                plan = await battery_then_grid(False, None)
             plan.windows.sort(key=lambda w: _forecast_instant(w.start_time))
             planned_kwh = sum(w.estimated_energy_kwh for w in plan.windows)
             plan.estimated_solar_kwh = sum(w.estimated_energy_kwh for w in plan.windows if w.source == "solar_surplus")

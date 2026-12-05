@@ -2574,16 +2574,19 @@ def test_time_critical_deadline_does_not_apply_charging_efficiency_twice(monkeyp
 
 
 @pytest.mark.parametrize("backend,vehicle", [("generic", "generic_ev"), ("sigenergy", "sigenergy_charger")])
-@pytest.mark.parametrize("enabled,preserve,stop_at_floor,soc,departure,expected_battery,expected_grid", [
-    (False, False, True, 50, False, 6.0, 0.0),
-    (False, False, True, 50, True, 6.0, 0.0),
-    (False, True, True, 50, False, 0.0, 0.0),
-    (False, False, False, 50, True, 6.0, 6.0),
-    (False, False, False, None, False, 0.0, 0.0),
-    (True, False, True, 50, True, 0.0, 12.0),
+@pytest.mark.parametrize("enabled,preserve,stop_at_floor,soc,departure,cheap_hours,expected_battery,expected_grid,battery_start", [
+    (False, False, True, 50, False, 5, 6.0, 0.0, 0),
+    (False, False, True, 50, True, 5, 6.0, 0.0, 225),
+    (False, True, True, 50, False, 5, 0.0, 0.0, None),
+    (False, False, False, 50, True, 5, 6.0, 6.0, 90),
+    (False, False, False, 75, True, 5, 12.0, 0.0, 150),
+    (False, False, False, 50, True, 3, 6.0, 6.0, 0),
+    (False, False, False, None, False, 5, 0.0, 0.0, None),
+    (True, False, True, 50, True, 5, 0.0, 12.0, None),
 ])
 def test_standalone_smart_no_grid_plans_only_permitted_sources(
-    monkeypatch, backend, vehicle, enabled, preserve, stop_at_floor, soc, departure, expected_battery, expected_grid,
+    monkeypatch, backend, vehicle, enabled, preserve, stop_at_floor, soc, departure,
+    cheap_hours, expected_battery, expected_grid, battery_start,
 ):
     now = datetime(2026, 7, 24, 4, tzinfo=timezone.utc)
     monkeypatch.setattr(ev_planner.dt_util, "now", lambda: now)
@@ -2601,8 +2604,9 @@ def test_standalone_smart_no_grid_plans_only_permitted_sources(
         "grid_power": 0, "battery_power": 0,
     })
     planner = ev_planner.ChargingPlanner(hass, entry)
-    prices = [ev_planner.PriceForecast((now + timedelta(hours=i)).isoformat(), 20, 0, "offpeak")
-              for i in range(4)]
+    prices = [ev_planner.PriceForecast((now + timedelta(hours=i)).isoformat(),
+                                     20 if i < cheap_hours else 35, 0, "offpeak")
+              for i in range(5)]
     monkeypatch.setattr(planner.price_forecaster, "get_price_forecast", AsyncMock(return_value=prices))
     monkeypatch.setattr(planner.surplus_forecaster, "forecast_surplus", AsyncMock(return_value=[]))
     monkeypatch.setattr(planner, "_get_battery_power_schedule", AsyncMock(return_value={}))
@@ -2613,7 +2617,7 @@ def test_standalone_smart_no_grid_plans_only_permitted_sources(
         charger_fallback_battery_capacity_kwh=54,
         priority=ev_planner.ChargingPriority.COST_OPTIMIZED, limit_grid_import=True,
         consume_battery_level=30, stop_at_battery_floor=stop_at_floor, preserve_home_battery=preserve,
-        departure_times={now.weekday(): "08:00"} if departure else {},
+        departure_times={now.weekday(): "09:00"} if departure else {},
     )
     executor._settings[vehicle] = settings
     state = executor.get_state(vehicle)
@@ -2629,11 +2633,9 @@ def test_standalone_smart_no_grid_plans_only_permitted_sources(
     if battery and grid:
         assert ev_planner._forecast_instant(battery[-1].end_time) <= ev_planner._forecast_instant(grid[0].start_time)
     if battery:
-        if departure and stop_at_floor:
-            assert ev_planner._forecast_instant(battery[-1].end_time) == now + timedelta(hours=4)
-            assert ev_planner._forecast_instant(battery[0].start_time) == now + timedelta(hours=2, minutes=45)
-        else:
-            assert ev_planner._forecast_instant(battery[0].start_time) == now
+        assert ev_planner._forecast_instant(battery[0].start_time) == now + timedelta(minutes=battery_start)
+        if departure and not grid:
+            assert ev_planner._forecast_instant(battery[-1].end_time) == now + timedelta(hours=5)
     if not enabled:
         data["optimization_coordinator"]._enabled = True
         assert executor.get_execution_plan(vehicle, state) is None
