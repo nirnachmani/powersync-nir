@@ -1489,6 +1489,37 @@ def test_cost_optimized_matches_solar_to_price_by_local_hour(monkeypatch):
     assert plan.estimated_solar_kwh == pytest.approx(3.0)
 
 
+@pytest.mark.parametrize("tariff,expected", [(0.066, True), (0.0661, False)])
+def test_ev_charging_price_cap_includes_equal_retail_tariff(monkeypatch, tariff, expected):
+    now = datetime(2026, 7, 16, 18, tzinfo=timezone.utc)
+    monkeypatch.setattr(ev_planner.dt_util, "now", lambda: now)
+    monkeypatch.setattr(ev_planner.dt_util, "as_local", lambda value: value.astimezone(timezone.utc), raising=False)
+    monkeypatch.setattr(ev_planner, "get_ev_location", AsyncMock(return_value="home"))
+    monkeypatch.setattr(ev_planner, "is_ev_plugged_in", AsyncMock(return_value=True))
+    planner = ev_planner.ChargingPlanner(_FakeHass(), _FakeConfigEntry())
+    scheduled = ev_planner.ScheduledChargingExecutor(_FakeHass(), _FakeConfigEntry())
+    monkeypatch.setattr(scheduled, "_get_settings", lambda: {
+        "enabled": True, "start_time": "17:00", "end_time": "20:00", "max_price_cents": 6.6,
+    })
+    cents = tariff * 100.0
+
+    async def exercise():
+        plan = await planner._plan_cost_optimized(
+            vehicle_id=VIN, current_soc=60, target_soc=70,
+            target_time=now + timedelta(hours=1), energy_needed_kwh=3, charger_power_kw=7.36,
+            surplus_forecast=[], max_grid_price_cents=6.6,
+            price_forecast=[ev_planner.PriceForecast(
+                hour="2026-07-16T18:00:00", import_cents=cents, export_cents=0, period="offpeak",
+            )],
+        )
+        assert bool(plan.windows) is expected
+        if expected:
+            assert plan.estimated_grid_kwh == pytest.approx(3.0)
+        assert (await scheduled.get_charging_decision(cents))[0] is expected
+
+    asyncio.run(exercise())
+
+
 def test_cost_optimized_solar_respects_battery_and_ev_reservations(monkeypatch):
     local_tz = timezone(timedelta(hours=10))
     monkeypatch.setattr(ev_planner.dt_util, 'now', lambda: datetime(2026, 7, 16, 18, tzinfo=local_tz))

@@ -152,6 +152,8 @@ SHARED_PROFILE_SOC_CACHE_MAX_AGE = timedelta(hours=24)
 PRICE_LEVEL_START_RETRY_BASE_SECONDS = 30
 PRICE_LEVEL_START_RETRY_MAX_SECONDS = 15 * 60
 FREE_GRID_PRICE_EPSILON_CENTS = 0.001
+# Ignore only rounding noise from scaling retail dollars into cents.
+PRICE_LIMIT_TOLERANCE_CENTS = 1e-6
 DEFAULT_MAX_GRID_PRICE_CENTS = 25.0
 # The optimizer's fixed schedule interval is five minutes.  EPEX schedules
 # normally carry the next timestamp explicitly, but the final returned slot
@@ -205,11 +207,16 @@ def is_smart_schedule_grid_price_allowed(
         return True
 
     try:
-        return finite_price_cents(price_cents, "price_cents", legacy=True) <= finite_price_cents(
-            max_grid_price_cents, "max_grid_price_cents", legacy=True,
+        return _price_within_limit_cents(
+            finite_price_cents(price_cents, "price_cents", legacy=True),
+            finite_price_cents(max_grid_price_cents, "max_grid_price_cents", legacy=True),
         )
     except ValueError:
         return False
+
+
+def _price_within_limit_cents(price: float, limit: float) -> bool:
+    return math.isfinite(price) and math.isfinite(limit) and price <= limit + PRICE_LIMIT_TOLERANCE_CENTS
 
 
 def _format_price_log_value(price_cents: Optional[float]) -> str:
@@ -15385,7 +15392,7 @@ class ScheduledChargingExecutor:
                     'max_price_cents': max_price, 'price_fallback': price_was_missing})
         except Exception:
             pass
-        if current_price_cents <= max_price:
+        if _price_within_limit_cents(current_price_cents, max_price):
             reason = f"Scheduled: {start_time}-{end_time}, price {current_price_cents:.1f}c <= {max_price}c"
             self._state.last_decision = "wants_charge"
             self._state.last_decision_reason = reason
