@@ -97,6 +97,48 @@ def test_sigenergy_ess_active_rate_only_advances_on_device_report(rig, monkeypat
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize('confirmed_amps', [None, 6])
+@pytest.mark.parametrize('mode', ['solar_surplus', 'smart_schedule'])
+def test_native_evac_active_reduction_uses_readback_without_start_or_stop(rig, monkeypatch, confirmed_amps, mode):
+    physical = 'sigenergy_charger'
+    rig.entry.options = {**rig.entry.options, 'generic_charger_enabled': False,
+        'sigenergy_charger_enabled': True, 'sigenergy_charger_type': 'evac',
+        'sigenergy_charger_host': 'charger.invalid', 'shared_loadpoint_profile_a_soc_entity': 'sensor.tank_soc'}
+    ownership.claim_ev_ownership(rig.hass, rig.entry, physical, owner_mode=mode,
+                                 extra={'active_profile_id': 'shared_ev_profile_a'})
+    actions._dynamic_ev_state[rig.entry.entry_id] = {physical: rig.runtime}
+    rig.runtime['params'].update(charger_type='sigenergy', sigenergy_charger_type='evac', vehicle_id=physical,
+                                 owner_mode=mode)
+    rig.runtime.update(current_amps=32, target_amps=32)
+    rig.live.update(battery_soc=85, battery_power=0, grid_power=-2000, solar_power=8800, load_power=6800)
+    monkeypatch.setattr(actions, '_read_sigenergy_charger_power_kw', AsyncMock(return_value=6.8))
+    monkeypatch.setattr(actions, '_optimizer_planned_ev_charge_kw', lambda *_: 1.44)
+    controller = SimpleNamespace(set_verified_evac_charging_amps=AsyncMock(return_value=confirmed_amps),
+                                 read_evac_charging_amps=AsyncMock(return_value=6),
+                                 set_charging_amps=AsyncMock(return_value=True),
+                                 start_charging=AsyncMock(return_value=True),
+                                 stop_charging=AsyncMock(return_value=True), disconnect=AsyncMock())
+    monkeypatch.setattr(actions, '_new_sigenergy_charger', lambda config: controller)
+    tick = actions._dynamic_ev_update_surplus
+    if mode == 'smart_schedule':
+        get = rig.hass.states.get
+        rig.hass.states.get = lambda key: SimpleNamespace(state='50') if key == 'sensor.tank_soc' else get(key)
+        rig.runtime['params'].update(dynamic_mode='battery_target', target_battery_charge_kw=0)
+        monkeypatch.setattr(actions, '_smart_paid_grid_share', lambda *_: (1.44, 0, 0))
+        tick = actions._dynamic_ev_update
+    asyncio.run(tick(rig.hass, rig.entry, rig.entry.entry_id, physical))
+    controller.set_verified_evac_charging_amps.assert_awaited_once_with(6)
+    controller.set_charging_amps.assert_not_awaited()
+    controller.start_charging.assert_not_awaited()
+    controller.stop_charging.assert_not_awaited()
+    assert rig.runtime['current_amps'] == (confirmed_amps or 32)
+    if confirmed_amps is None:
+        asyncio.run(tick(rig.hass, rig.entry, rig.entry.entry_id, physical))
+        controller.read_evac_charging_amps.assert_awaited_once()
+        controller.set_verified_evac_charging_amps.assert_awaited_once()
+        assert rig.runtime['current_amps'] == 6
+
+
 @pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
 @pytest.mark.parametrize('running, soc, export_price', [
     (True, None, 0), (False, None, 0), (True, 0, 0), (True, None, 50),

@@ -396,9 +396,42 @@ class SigenergyEVChargerController:
 
     async def set_charging_amps(self, amps: int) -> bool:
         """Set the EVAC charger output current."""
+        return await self._write_evac_charging_amps(amps) is not None
+
+    async def set_verified_evac_charging_amps(self, amps: int) -> int | None:
+        """Set and read back the EVAC limit without issuing Start or Stop."""
+        target = await self._write_evac_charging_amps(amps)
+        if target is None:
+            return None
+        return target if await self.read_evac_charging_amps() == target else None
+
+    async def read_evac_charging_amps(self) -> float | None:
+        """Read the configured EVAC current limit, not measured current draw."""
+        if self.charger_type != SIGENERGY_CHARGER_EVAC:
+            return None
+        if not self._client or not self._client.connected:
+            if not await self.connect():
+                return None
+        client = self._client
+        if client is None:
+            return None
+        try:
+            result = await client.read_holding_registers(
+                address=self.REG_EVAC_OUTPUT_CURRENT, count=2,
+                **{_SLAVE_PARAM: self.slave_id},
+            )
+            if not result.isError() and len(result.registers) == 2:
+                amps = self._to_unsigned32(*result.registers) / 100
+                if amps >= self.EVAC_MIN_CURRENT_A:
+                    return amps
+        except Exception as err:
+            _LOGGER.debug("Sigenergy EVAC current-limit readback failed: %s", err)
+        return None
+
+    async def _write_evac_charging_amps(self, amps: int) -> int | None:
         if self.charger_type != SIGENERGY_CHARGER_EVAC:
             _LOGGER.error("Sigenergy %s charger does not expose writable amps", self.charger_type.upper())
-            return False
+            return None
 
         target_amps = int(amps)
         if target_amps < self.EVAC_MIN_CURRENT_A:
@@ -407,7 +440,7 @@ class SigenergyEVChargerController:
                 target_amps,
                 self.EVAC_MIN_CURRENT_A,
             )
-            return False
+            return None
 
         max_current = await self._read_evac_current_limit()
         if max_current is not None and target_amps > max_current:
@@ -419,10 +452,12 @@ class SigenergyEVChargerController:
             target_amps = int(max_current)
 
         scaled = target_amps * 100
-        return await self._write_holding_registers(
+        if await self._write_holding_registers(
             self.REG_EVAC_OUTPUT_CURRENT,
             self._from_unsigned32(scaled),
-        )
+        ):
+            return target_amps
+        return None
 
     async def read_state(self) -> SigenergyChargerState | None:
         """Read normalized charger state."""

@@ -1050,7 +1050,7 @@ def test_child_task_cannot_inherit_lock_authority():
 
 
 def test_evac_stop_waits_for_inflight_rate(monkeypatch):
-    from unittest.mock import AsyncMock
+    from types import SimpleNamespace
     async def scenario():
         hass, entry = _Hass(), _Entry()
         entry.options = {**entry.options, "generic_charger_enabled": False, "sigenergy_charger_enabled": True, "sigenergy_charger_type": "evac", "sigenergy_charger_host": "charger.invalid"}
@@ -1067,12 +1067,14 @@ def test_evac_stop_waits_for_inflight_rate(monkeypatch):
             calls.append("rate")
             entered.set()
             await release.wait()
-            return True
+            return 8
         async def stop_command(*args):
             calls.append("stop")
             actions._mark_shared_stop_dispatch()
             return True
-        monkeypatch.setattr(actions, "_set_sigenergy_charger_amps", rate)
+        monkeypatch.setattr(actions, "_new_sigenergy_charger", lambda config: SimpleNamespace(
+            set_verified_evac_charging_amps=rate, disconnect=AsyncMock(),
+        ))
         monkeypatch.setattr(actions, "_stop_sigenergy_charger", stop_command)
         monkeypatch.setattr(actions, "_start_sigenergy_charger", AsyncMock(side_effect=lambda *a: calls.append("start") or True))
         task = asyncio.create_task(actions._set_vehicle_amps(hass, entry, "sigenergy_charger", 8, runtime["params"]))
@@ -1083,7 +1085,7 @@ def test_evac_stop_waits_for_inflight_rate(monkeypatch):
         release.set()
         await task
         assert not await stop
-        assert calls == ["rate", "start", "stop"]
+        assert calls == ["rate", "stop"]
     asyncio.run(scenario())
 
 

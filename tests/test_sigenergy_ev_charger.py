@@ -93,6 +93,40 @@ def test_evac_start_sets_output_current_before_start(charger_module):
     ]
 
 
+@pytest.mark.parametrize('reply, expected', [([0, 2000], 20), ([0, 3200], None), ([], None), (None, None)])
+def test_active_evac_rate_confirms_clamped_limit_from_holding_register(charger_module, reply, expected):
+    controller = charger_module.SigenergyEVChargerController(host='192.0.2.10', charger_type='evac')
+    calls = []
+
+    class Reply:
+        def __init__(self, registers=None):
+            self.registers = registers
+
+        def isError(self):
+            return False
+
+    class Client:
+        connected = True
+
+        async def read_input_registers(self, **request):
+            assert request['address'] == controller.REG_EVAC_RATED_CURRENT and request['count'] == 5
+            return Reply([0, 3200, 0, 0, 2000])
+
+        async def write_registers(self, **request):
+            calls.append(('write', request['address'], request['values']))
+            return Reply()
+
+        async def read_holding_registers(self, **request):
+            calls.append(('read', request['address'], request['count']))
+            if reply is None:
+                raise TimeoutError('no EVAC readback')
+            return Reply(reply)
+
+    controller._client = Client()
+    assert asyncio.run(controller.set_verified_evac_charging_amps(32)) == expected
+    assert calls == [('write', 42001, [0, 2000]), ('read', 42001, 2)]
+
+
 def test_evac_state_decodes_status_power_energy_and_current_limit(charger_module):
     controller = charger_module.SigenergyEVChargerController(
         host="192.0.2.10",
