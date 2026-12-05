@@ -78,6 +78,28 @@ def test_monitoring_handoff_allows_failed_entry_configuration_recovery():
         restore_module()
 
 
+def test_monitoring_handoff_reports_pending_without_refusing_monitoring():
+    monitoring, restore_module = _load_monitoring_module()
+    try:
+        data = {"force_charge_state": {"active": True}}
+        calls = []
+
+        async def restore(*args, **kwargs):
+            calls.append(args)
+            raise RuntimeError("simulated unavailable gateway")
+
+        entry = SimpleNamespace(entry_id="entry-1", data={}, options={})
+        hass = SimpleNamespace(data={"power_sync": {"entry-1": data}},
+                               services=SimpleNamespace(async_call=restore))
+        asyncio.run(monitoring.async_prepare_monitoring_handoff(hass, entry))
+        assert data["_monitoring_handoff_active"] is True
+        assert data["force_charge_state"]["active"] is True
+        assert data["monitoring_restore_pending"]
+        assert len(calls) == 1
+    finally:
+        restore_module()
+
+
 def test_monitoring_handoff_blocks_when_control_state_still_needs_cleanup():
     """Never bypass cleanup when the failed entry still tracks live control."""
     monitoring, restore_module = _load_monitoring_module()
@@ -102,6 +124,7 @@ def test_monitoring_handoff_blocks_when_control_state_still_needs_cleanup():
                 monitoring.async_prepare_monitoring_handoff(
                     hass,
                     SimpleNamespace(entry_id="entry-1"),
+                    strict=True,
                 )
             )
     finally:

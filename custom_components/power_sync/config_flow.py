@@ -8675,6 +8675,7 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                 await async_prepare_monitoring_handoff(
                     self.hass,
                     self.config_entry,
+                    strict=True,
                 )
                 handoff_started = True
             except Exception as err:
@@ -11036,6 +11037,7 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                         await async_prepare_monitoring_handoff(
                             self.hass,
                             self.config_entry,
+                            strict=True,
                         )
                     except Exception as err:
                         finish_monitoring_handoff(self.hass, self.config_entry)
@@ -14167,6 +14169,7 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                             await async_prepare_monitoring_handoff(
                                 self.hass,
                                 self.config_entry,
+                                strict=True,
                             )
                         except Exception as err:
                             finish_monitoring_handoff(

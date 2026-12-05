@@ -455,7 +455,7 @@ def test_s11_provider_config_post_restores_pre_idle_reserve_after_monitoring_ena
     assert "bypass_monitoring=True" in source
     assert "_pre_idle_backup_reserve" in source
     assert "if not restored:" in source
-    assert 'raise RuntimeError("pre-IDLE backup reserve restore failed")' in source
+    assert 'pending.append("pre-IDLE backup reserve restore failed")' in source
 
 
 def test_bypass_monitoring_true_has_exactly_one_caller():

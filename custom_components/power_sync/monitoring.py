@@ -8,99 +8,96 @@ from typing import Any
 from .const import DOMAIN, SERVICE_RESTORE_NORMAL
 
 _HANDOFF_ACTIVE = "_monitoring_handoff_active"
+MONITORING_RESTORE_PENDING = "monitoring_restore_pending"
+_FORCE_STATES = ("force_charge_state", "force_discharge_state")
 _LOGGER = logging.getLogger(__name__)
 
 
-async def async_prepare_monitoring_handoff(hass: Any, entry: Any) -> None:
-    """Release PowerSync control before persisting monitoring mode.
+def _active_force_states(entry_data: dict) -> list[str]:
+    return [key for key in _FORCE_STATES if isinstance(state := entry_data.get(key), dict) and state.get("active")]
 
-    Call this only for a verified disabled-to-enabled transition. Ordinary
-    saves and lifecycle reloads while monitoring is already active must remain
-    write-free.
-    """
-    entry_data = hass.data.setdefault(DOMAIN, {}).setdefault(entry.entry_id, {})
+
+async def _async_release_production(entry_data: dict) -> list[str]:
     production = entry_data.get("solar_production_runtime")
-    if production and not await production.temporary_handoff():
-        raise RuntimeError(
-            "PV production restore is pending during monitoring handoff"
-        )
-    entry_data[_HANDOFF_ACTIVE] = True
+    if production:
+        try:
+            if not await production.temporary_handoff():
+                return ["PV production restore is pending"]
+        except Exception:
+            return ["PV production restore failed"]
+    return []
+
+
+async def _async_release_battery(hass: Any, entry_data: dict, *, retry: bool = False) -> list[str]:
     coordinator = entry_data.get("optimization_coordinator")
-    execute_lock = getattr(coordinator, "_execute_lock", None)
-    lock_acquired = False
+    lock = getattr(coordinator, "_execute_lock", None)
 
-    if execute_lock is not None:
-        await execute_lock.acquire()
-        lock_acquired = True
+    def reserve_pending() -> bool:
+        return (
+            getattr(coordinator, "_pre_idle_backup_reserve", None) is not None
+            and getattr(coordinator, "battery_controller", None) is not None
+        )
 
-    active_state_keys = ("force_charge_state", "force_discharge_state")
-    active_before = {
-        key
-        for key in active_state_keys
-        if isinstance(entry_data.get(key), dict)
-        and entry_data[key].get("active", False)
-    }
-
+    if lock is not None:
+        await lock.acquire()
     try:
         solaredge = entry_data.get("solaredge_coordinator")
+        active_before = _active_force_states(entry_data)
         if solaredge is not None and solaredge.control_health != "ready":
-            # Monitoring must remain available when device writes are unsafe.
-            # Keep the existing state for supervised recovery.
-            return
+            # Do not attempt device writes while the controller is unsafe.
+            return ["Battery controller is not ready for restore"] if active_before or reserve_pending() else []
 
+        pending: list[str] = []
         has_service = getattr(hass.services, "has_service", None)
         if callable(has_service) and not has_service(DOMAIN, SERVICE_RESTORE_NORMAL):
-            reserve_restore_pending = bool(
-                coordinator
-                and getattr(coordinator, "_pre_idle_backup_reserve", None) is not None
-                and getattr(coordinator, "battery_controller", None)
-            )
-            if active_before or reserve_restore_pending:
-                raise RuntimeError(
-                    "restore normal service unavailable while PowerSync control "
-                    "state still requires cleanup"
+            if active_before or reserve_pending() or retry:
+                pending.append("Restore normal service unavailable while PowerSync control state still requires cleanup")
+        else:
+            payload = {"source": "manual", "_force_restore": True}
+            if retry:
+                payload["_allow_monitoring_restore"] = True
+            try:
+                await hass.services.async_call(DOMAIN, SERVICE_RESTORE_NORMAL, payload, blocking=True)
+            except Exception:
+                pending.append("Restore normal was not confirmed")
+
+        if remaining := _active_force_states(entry_data):
+            pending.append("Restore normal left active control state: " + ", ".join(remaining))
+        if coordinator is not None and reserve_pending():
+            try:
+                restored = await coordinator._restore_pre_idle_backup_reserve(
+                    coordinator.battery_controller, "monitoring enabled", bypass_monitoring=True,
                 )
-            _LOGGER.warning(
-                "Restore normal service is unavailable; continuing the connection "
-                "handoff because the failed/unloaded entry has no active PowerSync "
-                "control state"
-            )
-            return
-
-        await hass.services.async_call(
-            DOMAIN,
-            SERVICE_RESTORE_NORMAL,
-            {"source": "manual", "_force_restore": True},
-            blocking=True,
-        )
-
-        still_active = {
-            key
-            for key in active_before
-            if isinstance(entry_data.get(key), dict)
-            and entry_data[key].get("active", False)
-        }
-        if still_active:
-            raise RuntimeError(
-                "restore normal left active control state: "
-                + ", ".join(sorted(still_active))
-            )
-
-        if (
-            coordinator
-            and getattr(coordinator, "_pre_idle_backup_reserve", None) is not None
-            and getattr(coordinator, "battery_controller", None)
-        ):
-            restored = await coordinator._restore_pre_idle_backup_reserve(
-                coordinator.battery_controller,
-                "monitoring enabled",
-                bypass_monitoring=True,
-            )
+            except Exception:
+                restored = False
             if not restored:
-                raise RuntimeError("pre-IDLE backup reserve restore failed")
+                pending.append("pre-IDLE backup reserve restore failed")
+        return pending
     finally:
-        if lock_acquired:
-            execute_lock.release()
+        if lock is not None:
+            lock.release()
+
+
+async def async_prepare_monitoring_handoff(hass: Any, entry: Any, *, strict: bool = False) -> None:
+    """Fence normal dispatch and attempt cleanup before persisting monitoring.
+
+    Explicit monitoring enable may proceed with a visibly unconfirmed restore.
+    A connection replacement must not abandon the old hardware's restore path.
+    Already-enabled monitoring saves and ordinary reloads must remain write-free.
+    """
+    entry_data = hass.data.setdefault(DOMAIN, {}).setdefault(entry.entry_id, {})
+    entry_data[_HANDOFF_ACTIVE] = True
+    pending = await _async_release_production(entry_data)
+    if strict and pending:
+        raise RuntimeError("; ".join(pending))
+    pending.extend(await _async_release_battery(hass, entry_data))
+    if strict and pending:
+        raise RuntimeError("; ".join(pending))
+    if pending:
+        entry_data[MONITORING_RESTORE_PENDING] = pending
+        _LOGGER.warning("Monitoring restore pending: %s", "; ".join(pending))
+    else:
+        entry_data.pop(MONITORING_RESTORE_PENDING, None)
 
 
 def finish_monitoring_handoff(hass: Any, entry: Any) -> None:
