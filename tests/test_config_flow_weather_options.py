@@ -6,6 +6,7 @@ import ast
 import asyncio
 from datetime import datetime
 import json
+import math
 import textwrap
 from pathlib import Path
 from types import SimpleNamespace
@@ -100,10 +101,20 @@ def _top_level_function(name: str) -> ast.FunctionDef | ast.AsyncFunctionDef:
 
 def _run_top_level_function(name: str):
     """Load one pure config-flow helper without importing Home Assistant."""
-    namespace = {"Any": object}
+    namespace = {"Any": object, "math": math}
     module = ast.Module(body=[_top_level_function(name)], type_ignores=[])
     exec(compile(module, str(CONFIG_FLOW_PATH), "exec"), namespace)
     return namespace[name]
+
+
+@pytest.mark.parametrize("cents, major", [(0.5, 0.005), (1, 0.01), (30, 0.30), (150, 1.5)])
+def test_max_grid_charge_price_form_round_trips_minor_units(cents, major):
+    parse = _run_top_level_function("_form_optional_cents_to_price")
+    display = _run_top_level_function("_stored_optional_price_to_cents")
+    assert parse(cents) == pytest.approx(major)
+    assert display(major) == pytest.approx(cents)
+    assert parse(float("nan")) is None
+    assert display(float("inf")) == 0
 
 
 def test_new_optimizer_units_are_unambiguous_at_boundary_values():

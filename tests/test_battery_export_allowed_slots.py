@@ -1399,6 +1399,28 @@ def test_set_settings_persists_grid_export_cap_zero_and_clear(opt_module):
     assert "optimization_max_grid_export_w" not in coordinator._entry.data
 
 
+def test_set_settings_grid_charge_cap_uses_minor_units_and_prunes_slots(opt_module):
+    coordinator = _coordinator(opt_module, "amber")
+    coordinator.entry_id = "entry-1"
+
+    def update(entry, **values):
+        for field, value in values.items():
+            setattr(entry, field, value)
+
+    coordinator.hass = SimpleNamespace(data={"power_sync": {"entry-1": {}}},
+                                       config_entries=SimpleNamespace(async_update_entry=update))
+    key = "optimization_max_grid_charge_price"
+    for cents, major in ((0.5, 0.005), (1, 0.01), (150, 1.5)):
+        assert asyncio.run(coordinator.set_settings({"max_grid_charge_price": cents}))["success"]
+        assert coordinator._config.max_grid_charge_price == pytest.approx(major)
+        assert coordinator._entry.options[key] == pytest.approx(major)
+        assert coordinator._entry.data[key] == pytest.approx(major)
+        assert coordinator._grid_charge_allowed_slots([major / 2, major * 2], [0, 0], [0, 0], 0.50) == [True, False]
+    assert asyncio.run(coordinator.set_settings({"max_grid_charge_price": 0}))["success"]
+    assert coordinator._config.max_grid_charge_price is None
+    assert key not in coordinator._entry.options and key not in coordinator._entry.data
+
+
 def test_auto_apply_reserve_enable_snapshots_current_optimizer_reserve(opt_module):
     coordinator = _coordinator(
         opt_module,

@@ -46196,9 +46196,9 @@ class OptimizationSettingsView(HomeAssistantView):
                     parsed = float(value)
                 except (TypeError, ValueError):
                     return 0.0
-                if parsed <= 0:
+                if not math.isfinite(parsed) or parsed <= 0:
                     return 0.0
-                return round(parsed * 100.0, 3) if parsed <= 1 else round(parsed, 3)
+                return round(parsed * 100.0, 3)
 
             charge_by_time_enabled = bool(
                 config_entry
@@ -47112,12 +47112,12 @@ class OptimizationSettingsView(HomeAssistantView):
                     price_cap = float(raw_price_cap)
                 except (TypeError, ValueError):
                     price_cap = 0.0
-                if price_cap <= 0:
+                if not math.isfinite(price_cap) or price_cap <= 0:
                     new_data.pop(CONF_OPTIMIZATION_MAX_GRID_CHARGE_PRICE, None)
                     new_options.pop(CONF_OPTIMIZATION_MAX_GRID_CHARGE_PRICE, None)
                     changes.append("Cleared max_grid_charge_price")
                 else:
-                    price_cap = price_cap / 100.0 if price_cap > 1 else price_cap
+                    price_cap = round(price_cap / 100.0, 8)
                     new_data[CONF_OPTIMIZATION_MAX_GRID_CHARGE_PRICE] = price_cap
                     new_options[CONF_OPTIMIZATION_MAX_GRID_CHARGE_PRICE] = price_cap
                     changes.append(

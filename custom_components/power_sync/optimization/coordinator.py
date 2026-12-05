@@ -22638,19 +22638,17 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             parsed = float(value)
         except (TypeError, ValueError):
             return None
-        if parsed <= 0:
+        if not math.isfinite(parsed) or parsed <= 0:
             return None
-        # Mobile/config flows expose cents/kWh. Internal prices are dollars/kWh.
-        if parsed > 1:
-            parsed = parsed / 100.0
-        return parsed
+        # Settings always use minor units/kWh, even at or below 1.
+        return round(parsed / 100.0, 8)
 
     @staticmethod
     def _coerce_optional_price(value: Any) -> float | None:
         """Validate an already-normalized $/kWh price without unit conversion.
 
-        Unlike _normalize_optional_price this applies NO cents->dollars
-        heuristic, so it is safe to call on values that are already in dollars
+        Unlike _normalize_optional_price this applies no cents->dollars
+        conversion, so it is safe to call on values that are already in dollars
         (idempotent) — used for stored config values that must not be scaled
         down a second time.
         """
