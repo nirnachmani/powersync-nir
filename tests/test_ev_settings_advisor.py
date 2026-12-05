@@ -61,6 +61,41 @@ def test_sparse_history_does_not_remove_departures(advice_modules):
     assert advisor.settings_patch(settings, advice, ["remove_departure"]) == {"departure_times": {"1": "09:00"}}
 
 
+@pytest.mark.parametrize("outage_minutes, before_soc", [(15, 80), (15, None), (480, 80)])
+def test_departure_advice_can_bridge_a_short_tracker_outage(advice_modules, outage_minutes, before_soc):
+    advisor, history = advice_modules
+    start = datetime(2026, 11, 2, 5, 40, tzinfo=ZoneInfo("Australia/Adelaide"))
+    points = []
+    for offset in (0, 1, 7, 8, 14, 15):
+        day = start + timedelta(days=offset)
+        for minute, soc, home in ((-outage_minutes, 60, True), (-5, before_soc, None),
+                                  (0, 80, False), (50, 72, False), (110, 63, True)):
+            points.append(history.EVHistoryPoint((day + timedelta(minutes=minute)).astimezone(timezone.utc), soc, home))
+    advice = advisor.suggest_settings(points, {"target_soc": 90}, now=start + timedelta(days=18))
+    if outage_minutes < 75:
+        expected: list[tuple[str, str | int]] = [("departure_time", "05:30"), ("departure_time", "05:30")]
+        if before_soc is not None:
+            expected.append(("target_soc", 35))
+            assert advice["suggestions"][-1]["typical_daily_use_soc"] == 17
+        assert [(row["kind"], row["suggested"]) for row in advice["suggestions"]] == expected
+    else:
+        assert advice["suggestions"] == []
+
+
+def test_target_advice_measures_complete_days_not_trips(advice_modules):
+    advisor, history = advice_modules
+    start = datetime(2026, 11, 2, 7, tzinfo=ZoneInfo("Australia/Adelaide"))
+    points = []
+    for offset in range(6):
+        day = start + timedelta(days=offset)
+        for minute, soc, home in ((0, 80, True), (15, 79, False), (60, 70, True),
+                                  (120, 70, True), (135, 68, False), (180, 55 if offset < 5 else None, True)):
+            points.append(history.EVHistoryPoint(day + timedelta(minutes=minute), soc, home))
+    advice = advisor.suggest_settings(points, {"target_soc": 90}, now=start + timedelta(days=7))
+    row = next(row for row in advice["suggestions"] if row["kind"] == "target_soc")
+    assert (row["sample_days"], row["typical_daily_use_soc"], row["suggested"]) == (5, 25, 40)
+
+
 @pytest.mark.parametrize("away_soc,home", [(86, False), (None, False), (64, None)])
 def test_offsite_charging_and_missing_trip_evidence_cannot_teach_target(advice_modules, away_soc, home):
     advisor, history = advice_modules

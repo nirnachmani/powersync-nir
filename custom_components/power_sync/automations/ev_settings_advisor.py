@@ -63,7 +63,9 @@ def suggest_settings(
     home_spans = []
     span_start = None
     trip = []
+    trip_start_soc = None
     previous = None
+    last_present = None
     for point in history:
         stamp = point.timestamp.timestamp()
         local = point.timestamp.astimezone(now.tzinfo)
@@ -76,9 +78,18 @@ def suggest_settings(
         if point.home is True and span_start is None:
             span_start = point.timestamp
 
-        if previous is not None and previous.home is True and point.home is False and not gap:
+        if (last_present is not None and last_present.home is True and point.home is False
+                and stamp - last_present.timestamp.timestamp() <= MAX_PRESENCE_GAP.total_seconds()):
             departures[local.weekday()].setdefault(day, local.hour * 60 + local.minute)
-            trip = [previous, point]
+            trip = [last_present, point]
+            trip_start_soc = valid_soc(last_present.soc)
+            if previous is not last_present and previous is not None:
+                # A short tracker outage can hide home charging, but an
+                # increased first-away SoC alone could be an off-site top-up.
+                # Only a matching pre-departure SoC corroborates the increase.
+                before, away = valid_soc(previous.soc), valid_soc(point.soc)
+                if before is not None and away is not None and abs(before - away) <= 1:
+                    trip_start_soc = max(before, trip_start_soc if trip_start_soc is not None else before)
         elif trip:
             if (gap or point.home is None
                     or stamp - trip[1].timestamp.timestamp() > MAX_TRIP.total_seconds()):
@@ -88,7 +99,7 @@ def suggest_settings(
                 trip.append(point)
             elif point.home is True:
                 trip_day = trip[1].timestamp.astimezone(now.tzinfo).date()
-                socs = [valid_soc(sample.soc) for sample in (*trip, point)]
+                socs = [trip_start_soc, *(valid_soc(sample.soc) for sample in (*trip[1:], point))]
                 known = [soc for soc in socs if soc is not None]
                 if socs[-1] is not None:
                     arrivals.append(socs[-1])
@@ -100,6 +111,8 @@ def suggest_settings(
                 trip = []
         elif point.home is False and (gap or previous is None or previous.home is None):
             incomplete_days.add(day)
+        if point.home is not None:
+            last_present = point
         previous = point
     if trip:
         incomplete_days.add(trip[1].timestamp.astimezone(now.tzinfo).date())
