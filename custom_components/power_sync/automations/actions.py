@@ -50,10 +50,29 @@ class _EVACConnectRejectedBeforeDispatch:
 _EVAC_CONNECT_REJECTED = _EVACConnectRejectedBeforeDispatch()
 
 
+def _log_ev_stop_request(backend, params, *, rate_reason=None):
+    """Write the reason on the local EV decision logger, not a success claim."""
+    from .ev_start_refusals import EV_DECISION_LOGGER
+
+    mode = params.get("owner_mode") or params.get("dynamic_mode")
+    reason = params.get("stop_reason") or rate_reason or params.get("reason")
+    try:
+        EV_DECISION_LOGGER.info(
+            "EV decision: %s -> stop requested: %s", backend,
+            reason or ("Manual stop" if params.get("manual_stop") else mode or "Charging stop"),
+        )
+    except Exception:
+        # A log handler failure must never prevent a required stop.
+        pass
+
+
 def _mark_shared_stop_dispatch():
     """Mark the command boundary separately from the first attempt time."""
     pending = _shared_stop_dispatch.get()
     if pending is not None:
+        if not pending.get("dispatch_at"):
+            backend = (pending.get("physical_params") or {}).get("charger_type") or "shared charger"
+            _log_ev_stop_request(backend, pending.get("params") or {})
         pending["dispatch_at"] = datetime.now(dt_timezone.utc)
 
 from homeassistant.core import HomeAssistant
@@ -6275,6 +6294,9 @@ async def _action_stop_ev_charging_locked_impl(
                     return await _action_stop_ev_charging_dynamic_locked(
                         hass, config_entry, {"vehicle_id": _physical_vehicle_id,
                                              "stop_charging": True, "_expected_state": runtime,
+                                             "stop_reason": (params.get("stop_reason") or params.get("reason")
+                                                             or ("Manual stop" if params.get("manual_stop")
+                                                                 else params.get("owner_mode") or "Charging stop")),
                                              "_stop_episode_report": params.get("_stop_episode_report")})
                 finally:
                     _direct_shared_stop_owner.reset(token)
@@ -6329,6 +6351,8 @@ async def _action_stop_ev_charging_locked_impl(
 
     # Sigenergy EVAC/EVDC direct Modbus charger
     if charger_type == "sigenergy":
+        if not _shared_stop_dispatch.get() and _sigenergy_charger_config(config_entry, params)["charger_type"] == "evac":
+            _log_ev_stop_request("sigenergy", params)
         return await _stop_sigenergy_charger(hass, config_entry, params)
 
     # Generic charger
@@ -6345,6 +6369,7 @@ async def _action_stop_ev_charging_locked_impl(
             _LOGGER.error("Generic charger stop: switch entity %s is not available", switch_entity)
             return False
         try:
+            _log_ev_stop_request("generic", params)
             await hass.services.async_call(domain, "turn_off", {"entity_id": switch_entity}, blocking=True)
             _LOGGER.info("Generic charger stopped via %s", switch_entity)
             return True
@@ -9533,6 +9558,9 @@ async def _set_vehicle_amps(
                 **params, "vehicle_id": physical, "_expected_state": state,
                 "_shared_runtime_pause": True,
                 "_headroom_abort_id": headroom_abort_id,
+                "stop_reason": (params.get("stop_reason")
+                                or (state.get("stop_outcome") or {}).get("cause")
+                                or "Charging rate set to 0 A"),
             })
             return None
     result = await _set_vehicle_amps_io(hass, config_entry, vehicle_id, amps, params)
@@ -9756,6 +9784,7 @@ async def _set_vehicle_amps_unchecked(
     if not _reserve_automated_shared_loadpoint_sequence(hass, config_entry, params):
         return False
     charger_type = params.get("charger_type", "tesla")
+    rate_stop_reason = ((state or {}).get("stop_outcome") or {}).get("cause") or "Charging rate set to 0 A"
 
     if charger_type == "tesla":
         owner_mode = params.get("owner_mode") or params.get("dynamic_mode")
@@ -9854,6 +9883,8 @@ async def _set_vehicle_amps_unchecked(
             return False
         params = _with_sigenergy_charger_capabilities(config_entry, params, hass)
         if amps == 0:
+            if not _shared_stop_dispatch.get() and params.get("sigenergy_charger_type") == "evac":
+                _log_ev_stop_request("sigenergy", params, rate_reason=rate_stop_reason)
             return await _stop_sigenergy_charger(hass, config_entry, params)
         config = _sigenergy_charger_config(config_entry, params)
         if config["charger_type"] == "evdc":
@@ -9956,6 +9987,8 @@ async def _set_vehicle_amps_unchecked(
                     hass, config_entry, vehicle_id, params
                 ):
                     return False
+                if not _shared_stop_dispatch.get():
+                    _log_ev_stop_request("generic", params, rate_reason=rate_stop_reason)
                 if switch_domain:
                     _mark_shared_stop_dispatch()
                     await hass.services.async_call(
@@ -14032,9 +14065,7 @@ async def _dynamic_ev_update_surplus_impl(
     # or supersede an opportunity allocation or a pending stop.
     if (planned_ev_charge_kw == 0 and params.get("owner_mode") == "smart_schedule_solar_surplus"
             and params.get("charger_type") in {"generic", "sigenergy"}
-            and (params["charger_type"] == "generic"
-                 or str(config_entry.options.get("sigenergy_charger_type",
-                     config_entry.data.get("sigenergy_charger_type", "evac"))).lower() == "evac")
+            and (params["charger_type"] == "generic" or params.get("sigenergy_charger_type") == "evac")
             and state.get("charging_started") and not state.get("stop_outcome")
             and gap_reason is None and battery_soc is not None and not competing_fresh
             and not getattr(headroom, "lease", None) and not entry_data.get("solar_ev_load_probe")
@@ -14480,6 +14511,8 @@ async def _dynamic_ev_update_surplus_impl(
                 "status": "pending",
                 "requested_at": datetime.now(dt_timezone.utc),
                 "reason": "Stop requested; awaiting result",
+                "cause": ("Solar Surplus: optimizer planned 0 kW for this slot" if optimizer_ceiling_amps == 0
+                          else f"Solar Surplus: {state['reason']}"),
             }
         if new_amps > 0 and unmodeled_schedule is not None and not solar_write_ready():
             return

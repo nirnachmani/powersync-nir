@@ -8687,6 +8687,19 @@ class AutoScheduleExecutor:
         else:
             state.last_decision = "charging"
             state.last_decision_reason = reason
+            if active_owner_mode == "smart_schedule_solar_surplus":
+                from .actions import _dynamic_ev_state
+
+                runtime = _dynamic_ev_state.get(self.config_entry.entry_id, {}).get(owner_lookup_id, {})
+                if (runtime.get("active") and not runtime.get("pending_stop")
+                        and not runtime.get("stop_outcome")
+                        and (runtime.get("params") or {}).get("owner_mode") == active_owner_mode
+                        and (not shared_owner_id or runtime.get("active_profile_id") == vehicle_id)
+                        and runtime.get("current_amps") == 0
+                        and not runtime.get("transport_recovery_pending")):
+                    pause_reason = runtime.get("paused_reason") or runtime.get("reason") or "waiting for surplus"
+                    state.last_decision = "waiting"
+                    state.last_decision_reason = f"Solar controller paused: {pause_reason}"
         self._sync_active_charging_preserve_intent(
             vehicle_id,
             effective_preserve_home_battery,

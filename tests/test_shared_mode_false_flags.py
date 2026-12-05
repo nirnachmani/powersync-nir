@@ -73,6 +73,10 @@ def test_smart_solar_live_policy_honours_real_controller_stop_grace(monkeypatch,
     asyncio.run(executor._evaluate_vehicle('shared_ev_profile_a', settings,
         {'battery_soc': 80, 'solar_power': 0, 'load_power': 1000, 'grid_power': 1000}, 10))
     assert executor._stop_charging.await_count == int(should_stop), state.last_decision_reason
+    if optimizer_pause:
+        assert state.last_decision == 'waiting'
+        assert 'Solar controller paused' in state.last_decision_reason
+        assert state.is_charging is flag  # Keep ownership bookkeeping unchanged.
 
 
 @pytest.mark.parametrize('backend,physical', [('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger')])
@@ -312,7 +316,7 @@ def test_disabled_smart_false_flag_does_not_stop_away_or_unplugged(monkeypatch, 
 
 @pytest.mark.parametrize('backend,physical', [('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger')])
 @pytest.mark.parametrize('mode', ['scheduled', 'price_level', 'smart_schedule'])
-def test_lease_only_mode_stop_fences_until_observed(monkeypatch, backend, physical, mode):
+def test_lease_only_mode_stop_fences_until_observed(monkeypatch, caplog, backend, physical, mode):
     from datetime import datetime, timezone
     from types import SimpleNamespace
     from test_shared_loadpoint_action_guard import _Hass, _Entry
@@ -369,6 +373,11 @@ def test_lease_only_mode_stop_fences_until_observed(monkeypatch, backend, physic
                 'switch', 'turn_off', {'entity_id': 'switch.shared_ev'}, blocking=True)
         assert actions.is_shared_stop_fenced(hass, entry, physical)
         assert ownership.get_ev_ownership(hass, entry, physical)[1] is lease
+        stop_logs = [r.getMessage() for r in caplog.records if r.name.endswith('ev_decisions')
+                     and 'stop requested:' in r.getMessage()]
+        assert len(stop_logs) == 1
+        assert any(reason in stop_logs[0].lower()
+                   for reason in ('outside schedule', 'price too high', 'target'))
         await actions.async_reconcile_pending_shared_stops(hass, entry)
         assert actions.is_shared_stop_fenced(hass, entry, physical)
         if backend == 'generic':

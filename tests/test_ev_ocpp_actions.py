@@ -5842,7 +5842,7 @@ def test_generic_direct_set_amps_uses_configured_entity_domain():
     ]
 
 
-def test_generic_switch_stop_does_not_require_zero_amp_write():
+def test_generic_switch_stop_does_not_require_zero_amp_write(caplog):
     hass = _Hass([
         _State("input_number.smart_charge_set_amps", "6", {"min": 6, "max": 32}),
         _State("switch.charger_charge_control", "on"),
@@ -5858,6 +5858,7 @@ def test_generic_switch_stop_does_not_require_zero_amp_write():
                 "charger_type": "generic",
                 "charger_amps_entity": "input_number.smart_charge_set_amps",
                 "charger_switch_entity": "switch.charger_charge_control",
+                "stop_reason": "Outside charging window",
             },
         )
     )
@@ -5865,6 +5866,9 @@ def test_generic_switch_stop_does_not_require_zero_amp_write():
     assert result is True
     assert hass.services.calls == [
         ("switch", "turn_off", {"entity_id": "switch.charger_charge_control"})
+    ]
+    assert [record.getMessage() for record in caplog.records if record.name.endswith("ev_decisions")] == [
+        "EV decision: generic -> stop requested: Outside charging window",
     ]
 
 
