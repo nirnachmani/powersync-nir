@@ -464,6 +464,7 @@ from .const import (
     CONF_OPENWEATHERMAP_API_KEY,
     CONF_WEATHER_LOCATION,
     CONF_WEATHER_ENTITY,
+    CONF_WEATHER_DISPLAY_LOCATION,
     # EV Charging and OCPP configuration
     CONF_EV_CHARGING_ENABLED,
     CONF_EV_PROVIDER,
@@ -15717,6 +15718,7 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                 CONF_WEATHER_ENTITY: _normalize_optional_entity(
                     user_input.get(CONF_WEATHER_ENTITY)
                 ),
+                CONF_WEATHER_DISPLAY_LOCATION: (user_input.get(CONF_WEATHER_DISPLAY_LOCATION) or "").strip(),
                 CONF_SOLAR_FORECAST_PROVIDER: solar_forecast_provider,
                 CONF_SOLCAST_ENABLED: user_input.get(CONF_SOLCAST_ENABLED, False),
                 CONF_SOLCAST_API_KEY: (
@@ -15777,6 +15779,10 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
         self._add_weather_entity_selector(schema_dict)
         schema_dict.update(
             {
+                vol.Optional(
+                    CONF_WEATHER_DISPLAY_LOCATION,
+                    description={"suggested_value": self._get_option(CONF_WEATHER_DISPLAY_LOCATION, "")},
+                ): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT)),
                 vol.Optional(
                     CONF_SOLAR_SITE_MODEL_ENABLED,
                     default=self._get_option(CONF_SOLAR_SITE_MODEL_ENABLED, False),

@@ -407,6 +407,8 @@ def test_weather_entity_label_is_translated():
 
         assert step["data"]["weather_entity"] == "Home Assistant weather entity"
         assert "Optional" in step["data_description"]["weather_entity"]
+        assert step["data"]["weather_display_location"] == "Weather display location"
+        assert "does not change the forecast location" in step["data_description"]["weather_display_location"]
         assert step["data"]["solar_forecast_provider"] == "Solar forecast provider"
         assert "falls back" in step["data_description"]["solar_forecast_provider"]
 
