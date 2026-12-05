@@ -8349,6 +8349,26 @@ class AutoScheduleExecutor:
             state.last_decision_reason = "; ".join(note for note in (soc_hold, price_hold, availability.reason) if note)
             return  # No new authorization, plan, start, or source change from grace.
 
+        if (
+            should_charge and state.is_charging and battery_soc is not None and not active_owner_mode
+            and (effective_charger_type == "generic" or (
+                effective_charger_type == "sigenergy"
+                and str(opts.get("sigenergy_charger_type") or "evac").lower() == "evac"
+            ))
+        ):
+            from .actions import is_shared_stop_fenced
+            from .ev_ownership import ev_boost_dispatch_in_flight
+
+            if (vehicle_id not in self._start_in_flight
+                    and not _get_active_dynamic_ev_mode(self.hass, self.config_entry, owner_lookup_id)
+                    and not ev_boost_dispatch_in_flight(self.hass, self.config_entry, owner_lookup_id)
+                    and not is_shared_stop_fenced(self.hass, self.config_entry, owner_lookup_id)):
+                # A replacement controller may have ended without updating
+                # this executor's flag. Rearm through the same adopted-plan
+                # and live dispatch checks; this is not evidence of a stop.
+                state.is_charging = False
+                state.started_at = None
+
         # Record the post-policy decision and the operands actually consumed.
         try:
             observer = self.hass.data.get('power_sync', {}).get(self.config_entry.entry_id, {}).get('decision_diagnostics')

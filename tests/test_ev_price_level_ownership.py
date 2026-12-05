@@ -10177,6 +10177,76 @@ def test_smart_grid_ignores_battery_source_start_floor(
 
 
 @pytest.mark.parametrize('backend, physical', [('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger')])
+@pytest.mark.parametrize('shared,phase,expect_start', [
+    (False, 'ended', True), (True, 'ended', True), (True, 'boost', False),
+    (True, 'pending_stop', False), (True, 'missing_home_soc', False),
+])
+def test_smart_grid_rearms_only_after_boost_and_stop_settlement(monkeypatch, backend, physical, shared, phase, expect_start):
+    ownership = importlib.import_module('power_sync.automations.ev_ownership')
+    actions = importlib.import_module('power_sync.automations.actions')
+    profile = 'shared_ev_profile_a' if shared else physical
+    now = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+    hass = _FakeHass(states={'sensor.selected': 'a'})
+    entry = _FakeConfigEntry()
+    entry.options = {f'{backend}_charger_enabled': True, 'sigenergy_charger_type': 'evac'}
+    selector_changed = now - timedelta(days=1)
+    if shared:
+        entry.options.update(
+            shared_loadpoint_connected_vehicle_entity='sensor.selected',
+            shared_loadpoint_profile_a_name='A', shared_loadpoint_profile_a_state='a',
+            shared_loadpoint_profile_b_name='B', shared_loadpoint_profile_b_state='b',
+        )
+        selector = hass.states.get('sensor.selected')
+        assert selector is not None
+        selector.last_changed = selector_changed
+    monkeypatch.setattr(ev_planner.dt_util, 'now', lambda: now)
+    monkeypatch.setattr(ev_planner, 'get_ev_location', AsyncMock(return_value='home'))
+    monkeypatch.setattr(ev_planner, 'is_ev_plugged_in', AsyncMock(return_value=True))
+    monkeypatch.setitem(actions._dynamic_ev_state, entry.entry_id, {})
+    data: dict = hass.data['power_sync'][entry.entry_id]
+    if phase in ('ended', 'boost'):
+        ownership.claim_ev_ownership(hass, entry, physical, owner_mode='boost', extra={'active_profile_id': profile})
+        if phase == 'ended':
+            ownership.release_ev_ownership(hass, entry, physical)
+    if phase == 'pending_stop':
+        data['_shared_stop_fences'] = {physical: {'status': 'unconfirmed'}}
+    planner = SimpleNamespace(
+        should_charge_now=AsyncMock(return_value=(True, 'eligible grid window', 'grid_offpeak')),
+        _is_grid_charging_blocked_at=lambda *_: False,
+    )
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, planner=planner)
+    executor._get_vehicle_soc = AsyncMock(return_value=40)
+    executor._resolve_effective_charger_capability = AsyncMock(return_value=None)
+    executor._start_charging = AsyncMock(return_value=False)
+    settings = ev_planner.AutoScheduleSettings(enabled=True, vehicle_id=profile, target_soc=80)
+    state = executor.get_state(profile)
+    state.current_plan = draft = SimpleNamespace(windows=[], target_time=None)
+    state.is_charging = True
+    state.started_at = now - timedelta(hours=1)
+    state.last_plan_update = ev_planner._ha_local_now_naive()
+    if shared:
+        accepted = SimpleNamespace(windows=[SimpleNamespace(
+            start_time=now.isoformat(), end_time=(now + timedelta(minutes=30)).isoformat(),
+            source='grid_offpeak', estimated_power_kw=2.0, price_cents_kwh=8,
+        )], target_time=None)
+        data['optimization_coordinator'] = SimpleNamespace(
+            _enabled=True, _current_schedule=SimpleNamespace(last_updated=now),
+            _adopted_smart_handover={profile: dict(schedule_updated=now, input_plan=draft,
+                plan=accepted, selector_changed=selector_changed)},
+        )
+    else:
+        accepted = draft
+    live = {'battery_soc': None if phase == 'missing_home_soc' else 53,
+            'solar_power': 0, 'load_power': 2000, 'grid_power': 2000}
+    asyncio.run(executor._evaluate_vehicle(profile, settings, live, 8.0))
+    assert planner.should_charge_now.await_args.kwargs['plan'] is accepted
+    assert executor._start_charging.await_count == int(expect_start)
+    assert state.current_plan is draft
+    if expect_start:
+        assert not state.is_charging and state.started_at is None
+
+
+@pytest.mark.parametrize('backend, physical', [('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger')])
 @pytest.mark.parametrize('evidence', ['fresh', 'stale', 'disconnected', 'new-selector'])
 def test_dynamic_unreadable_plug_keeps_only_current_power_proven_owner(monkeypatch, backend, physical, evidence):
     actions = importlib.import_module('power_sync.automations.actions')
