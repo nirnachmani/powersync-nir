@@ -3272,7 +3272,7 @@ class ChargingPlanner:
                 )
                 if current_schedule is None:
                     return {}
-                schedule_getter = current_schedule.to_executor_schedule
+                schedule_getter = lambda: getattr(current_schedule, "actions", None) or current_schedule.to_executor_schedule()
 
             schedule = schedule_getter()
             if hasattr(schedule, '__await__'):
@@ -3289,10 +3289,12 @@ class ChargingPlanner:
                     ts_str = action.get("timestamp")
                     action_type = action.get("action")
                     power_w = action.get("power_w", 0)
+                    planned_w = action.get("battery_charge_w")
                 else:
                     ts_str = getattr(action, "timestamp", None)
                     action_type = getattr(action, "action", None)
                     power_w = getattr(action, "power_w", 0)
+                    planned_w = getattr(action, "battery_charge_w", None)
 
                 if not ts_str or action_type != "charge":
                     continue
@@ -3308,7 +3310,15 @@ class ChargingPlanner:
                     second=0,
                     microsecond=0,
                 ).isoformat()
-                power_kw = power_w / 1000 if power_w > 100 else power_w  # Handle W vs kW
+                if (isinstance(planned_w, (int, float)) and not isinstance(planned_w, bool)
+                        and math.isfinite(planned_w) and planned_w >= 0):
+                    # Command power persists for the block even when the ESS
+                    # has reached full. Reserve the actual planned allocation.
+                    power_kw = planned_w / 1000
+                else:
+                    power_kw = power_w / 1000 if power_w > 100 else power_w  # Legacy W or kW
+                if power_kw <= 0:
+                    continue
 
                 # Take max power for each hour (conservative estimate)
                 if hour_key in battery_power:

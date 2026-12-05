@@ -2529,6 +2529,34 @@ def test_time_critical_impossible_plan_only_charges_in_permitted_current_window(
     assert source == ("grid_offpeak" if expected_should_charge else "waiting")
 
 
+@pytest.mark.parametrize("as_dict", [False, True])
+def test_full_home_battery_frees_grid_hours_for_generic_preview(monkeypatch, as_dict):
+    now = datetime(2026, 7, 24, 10, tzinfo=timezone.utc)
+    monkeypatch.setattr(ev_planner.dt_util, "now", lambda: now)
+    monkeypatch.setattr(ev_planner.dt_util, "as_local", lambda value: value.astimezone(timezone.utc), raising=False)
+    hass = _FakeHass()
+    entry = _PriceLevelGenericEntry()
+    rows = [{"timestamp": now + timedelta(hours=i), "action": "charge", "power_w": 12000,
+             "battery_charge_w": 12000 if i == 0 else 0} for i in range(3)]
+    if as_dict:
+        planner = ev_planner.ChargingPlanner(hass, entry, battery_schedule_getter=lambda: rows)
+    else:
+        planner = ev_planner.ChargingPlanner(hass, entry)
+        schedule = SimpleNamespace(actions=[SimpleNamespace(**row) for row in rows], to_executor_schedule=lambda: [
+            {k: v for k, v in row.items() if k != "battery_charge_w"} for row in rows
+        ])
+        hass.data["power_sync"][entry.entry_id]["optimization_coordinator"] = SimpleNamespace(current_schedule=schedule)
+    monkeypatch.setattr(planner, "_get_grid_capacity_kw", lambda: 12)
+    battery = asyncio.run(planner._get_battery_power_schedule())
+    plan = asyncio.run(planner._plan_cost_optimized(
+        "generic_ev", 40, 70, now + timedelta(hours=3), 9.6, 4.8, [],
+        [ev_planner.PriceForecast(row["timestamp"].isoformat(), 0, 0, "offpeak") for row in rows],
+        battery_power_schedule=battery, max_grid_price_cents=0,
+    ))
+    assert plan.estimated_grid_kwh == pytest.approx(9.6)
+    assert battery == {now.replace(tzinfo=None).isoformat(): 12}
+
+
 def test_time_critical_deadline_does_not_apply_charging_efficiency_twice(monkeypatch):
     now = datetime(2026, 7, 24, 4, 0, tzinfo=timezone.utc)
     monkeypatch.setattr(ev_planner.dt_util, "now", lambda: now)
