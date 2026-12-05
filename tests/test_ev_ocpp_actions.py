@@ -5872,6 +5872,37 @@ def test_generic_switch_stop_does_not_require_zero_amp_write(caplog):
     ]
 
 
+@pytest.mark.parametrize("backend", ["generic", "sigenergy"])
+def test_supported_stop_retries_still_dispatch_but_log_only_changes(monkeypatch, caplog, backend):
+    hass = _Hass([_State("switch.charger", "on")])
+    entry = _Entry()
+    entry.options = {"sigenergy_charger_type": "evac"}
+    stop_evac = AsyncMock(return_value=True)
+    monkeypatch.setattr(actions, "_stop_sigenergy_charger", stop_evac)
+    clock = [5.0]
+    monkeypatch.setattr(actions.time, "monotonic", lambda: clock[0])
+    for stamp, reason in (
+        (5, "Solar Surplus: 0.3 kW remaining"),
+        (35, "Solar Surplus: 0.2 kW remaining"),
+        (65, "Target reached"),
+        (1900, "Target reached"),
+    ):
+        clock[0] = stamp
+        assert asyncio.run(actions._action_stop_ev_charging(
+            hass, entry, {"charger_type": backend, "charger_switch_entity": "switch.charger", "stop_reason": reason},
+        ))
+    if backend == "generic":
+        assert hass.services.calls == [("switch", "turn_off", {"entity_id": "switch.charger"})] * 4
+        stop_evac.assert_not_awaited()
+    else:
+        assert stop_evac.await_count == 4
+        assert hass.services.calls == []
+    assert [r.getMessage().split("stop requested: ", 1)[1] for r in caplog.records
+            if r.name.endswith("ev_decisions")] == [
+        "Solar Surplus: 0.3 kW remaining", "Target reached", "Target reached",
+    ]
+
+
 def test_generic_stop_fails_closed_when_the_configured_switch_is_missing():
     hass = _Hass([])
 

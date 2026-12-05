@@ -50,17 +50,26 @@ class _EVACConnectRejectedBeforeDispatch:
 _EVAC_CONNECT_REJECTED = _EVACConnectRejectedBeforeDispatch()
 
 
-def _log_ev_stop_request(backend, params, *, rate_reason=None):
+def _log_ev_stop_request(backend, params, *, hass=None, entry=None, rate_reason=None):
     """Write the reason on the local EV decision logger, not a success claim."""
     from .ev_start_refusals import EV_DECISION_LOGGER
 
     mode = params.get("owner_mode") or params.get("dynamic_mode")
     reason = params.get("stop_reason") or rate_reason or params.get("reason")
     try:
-        EV_DECISION_LOGGER.info(
-            "EV decision: %s -> stop requested: %s", backend,
-            reason or ("Manual stop" if params.get("manual_stop") else mode or "Charging stop"),
-        )
+        reason = str(reason or ("Manual stop" if params.get("manual_stop") else mode or "Charging stop"))
+        if hass is not None and entry is not None:
+            # Unshared stops may be retried every tick; ignore changing meter
+            # figures, but log a changed reason immediately.
+            site = hass.data.setdefault(DOMAIN, {}).setdefault(entry.entry_id, {})
+            logged = site.setdefault("_ev_stop_reasons_logged", {})
+            key = re.sub(r"-?\d+(?:\.\d+)?", "#", reason)
+            now = time.monotonic()
+            previous = logged.get(backend)
+            if previous and previous[0] == key and now - previous[1] < 30 * 60:
+                return
+            logged[backend] = (key, now)
+        EV_DECISION_LOGGER.info("EV decision: %s -> stop requested: %s", backend, reason)
     except Exception:
         # A log handler failure must never prevent a required stop.
         pass
@@ -6352,7 +6361,7 @@ async def _action_stop_ev_charging_locked_impl(
     # Sigenergy EVAC/EVDC direct Modbus charger
     if charger_type == "sigenergy":
         if not _shared_stop_dispatch.get() and _sigenergy_charger_config(config_entry, params)["charger_type"] == "evac":
-            _log_ev_stop_request("sigenergy", params)
+            _log_ev_stop_request("sigenergy", params, hass=hass, entry=config_entry)
         return await _stop_sigenergy_charger(hass, config_entry, params)
 
     # Generic charger
@@ -6369,7 +6378,7 @@ async def _action_stop_ev_charging_locked_impl(
             _LOGGER.error("Generic charger stop: switch entity %s is not available", switch_entity)
             return False
         try:
-            _log_ev_stop_request("generic", params)
+            _log_ev_stop_request("generic", params, hass=hass, entry=config_entry)
             await hass.services.async_call(domain, "turn_off", {"entity_id": switch_entity}, blocking=True)
             _LOGGER.info("Generic charger stopped via %s", switch_entity)
             return True
@@ -9884,7 +9893,7 @@ async def _set_vehicle_amps_unchecked(
         params = _with_sigenergy_charger_capabilities(config_entry, params, hass)
         if amps == 0:
             if not _shared_stop_dispatch.get() and params.get("sigenergy_charger_type") == "evac":
-                _log_ev_stop_request("sigenergy", params, rate_reason=rate_stop_reason)
+                _log_ev_stop_request("sigenergy", params, hass=hass, entry=config_entry, rate_reason=rate_stop_reason)
             return await _stop_sigenergy_charger(hass, config_entry, params)
         config = _sigenergy_charger_config(config_entry, params)
         if config["charger_type"] == "evdc":
@@ -9988,7 +9997,7 @@ async def _set_vehicle_amps_unchecked(
                 ):
                     return False
                 if not _shared_stop_dispatch.get():
-                    _log_ev_stop_request("generic", params, rate_reason=rate_stop_reason)
+                    _log_ev_stop_request("generic", params, hass=hass, entry=config_entry, rate_reason=rate_stop_reason)
                 if switch_domain:
                     _mark_shared_stop_dispatch()
                     await hass.services.async_call(
