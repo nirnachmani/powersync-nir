@@ -13493,7 +13493,7 @@ class AutomationDetailView(HomeAssistantView):
             )
 
         try:
-            automation = store.get(int(automation_id))
+            automation = store.get_by_id(int(automation_id))
             if not automation:
                 return web.json_response(
                     {"success": False, "error": "Automation not found"},
