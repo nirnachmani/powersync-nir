@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 import uuid
 
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -37,7 +38,7 @@ def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def atomic_write(path, text, mode=0o600):
+def atomic_write(path, text, mode=0o600, *, durable=False):
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
                                      prefix=f".{path.name}.", delete=False) as tmp:
         temporary = Path(tmp.name)
@@ -45,9 +46,99 @@ def atomic_write(path, text, mode=0o600):
             tmp.write(text)
             tmp.flush()
             temporary.chmod(mode)
+            if durable:
+                os.fsync(tmp.fileno())
             temporary.replace(path)
+            if durable:
+                parent = os.open(path.parent, os.O_DIRECTORY)
+                try:
+                    os.fsync(parent)
+                finally:
+                    os.close(parent)
         finally:
             temporary.unlink(missing_ok=True)
+
+
+def resend_key(profile):
+    # Reuse the named profile's existing Resend credential, not worker output.
+    import yaml
+    config = yaml.safe_load((profile / 'config.yaml').read_text(encoding='utf-8'))
+    key = os.path.expandvars(config['mcp_servers']['resend']['env']['RESEND_API_KEY'])
+    if not re.fullmatch(r're_[A-Za-z0-9_-]+', key):
+        raise ValueError('Invalid Resend credential configuration')
+    return key
+
+
+class NoMailRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def send_decision_email(profile, message, identity, *, current):
+    req = Request('https://api.resend.com/emails', data=json.dumps(message).encode('utf-8'), headers={
+        'Authorization': 'Bearer ' + resend_key(profile), 'Content-Type': 'application/json',
+        'Idempotency-Key': 'powersync-decision-' + identity, 'User-Agent': 'PowerSync-Maintainer/1.6',
+    })
+    opener = build_opener(NoMailRedirect())
+    if not current():
+        return None  # No HTTP request was attempted; the same decision may be reconfirmed.
+    with opener.open(req, timeout=20) as response:
+        accepted = json.loads(response.read(16384))['id']
+    return str(uuid.UUID(accepted))
+
+
+def decision_is_current(repo, ledger, record):
+    request, cycle = record['request'], record['cycle']
+    active = read_json(ledger.with_suffix('.active-cycle.json'))
+    if (request['cycle_id'], cycle['id'], cycle['target'], cycle['repo']) != (
+            active['supervision_id'], active['supervision_id'], active['target'], str(repo)):
+        return False
+    snapshot = ledger_next(repo, ledger, active['target'])
+    return (snapshot['checkpoint'], git(repo, 'rev-parse', 'HEAD')) == (request['checkpoint'], request['head'])
+
+
+def decision_alert(profile, record, *, current, send=send_decision_email):
+    """Called only for a live, pinned decision while holding the launcher lock."""
+    if record.get('status') != 'needs_decision':
+        return {'status': 'not_a_decision'}
+    route_path = profile / 'state/maintainer-decision-email.json'
+    # One durable receipt per request, even across changes to the last report.
+    try:
+        if not route_path.is_file():
+            return {'status': 'not_configured'}
+        request = record['request']
+        identity = request['cycle_id'] + '-' + request['id']
+        if not re.fullmatch(r'[0-9a-f]{32}-[0-9a-f]{16}', identity):
+            return {'status': 'invalid_request'}
+        if not current():
+            return {'status': 'stale_request'}
+        receipt = profile / 'state' / ('maintainer-decision-email-' + identity + '.json')
+        if receipt.exists():
+            previous = read_json(receipt)
+            if previous.get('status') != 'stale_request':
+                return previous
+        route = read_json(route_path)
+        sender, recipient = route['from'], route['to']
+        if not all(re.fullmatch(r'[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}', v) for v in (sender, recipient)):
+            raise ValueError('Invalid decision email route')
+        # The full request can contain arbitrary worker evidence. Never email it.
+        message = {'from': sender, 'to': [recipient], 'subject': 'PowerSync: decision needed',
+                   'text': f"PowerSync is paused for decision {request['id']}.\n\n"
+                           'Ask Hermes to show this PowerSync decision and its options.'}
+        # Do not make a request unless this marker is durable. Do not retry if ambiguous.
+        atomic_write(receipt, json.dumps({'status': 'attempt_started'}), durable=True)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        return {'status': 'delivery_unconfirmed', 'error_type': type(error).__name__}
+    try:
+        accepted = send(profile, message, identity, current=current)
+        result = {'status': 'accepted', 'provider_id': accepted} if accepted else {'status': 'stale_request'}
+    except Exception as error:  # optional delivery must not erase or reopen a decision
+        result = {'status': 'delivery_unconfirmed', 'error_type': type(error).__name__}
+    try:
+        atomic_write(receipt, json.dumps(result), durable=True)
+    except OSError:
+        return {**result, 'receipt_write_failed': True}
+    return result
 
 
 def configure(profile, name, config):
@@ -378,7 +469,7 @@ def run_supervised(repo, ledger, report, config, turn, exchange, active, state, 
     if pending and (pending.get('cycle_id'), pending.get('checkpoint'), pending.get('head')) != (
             cycle['id'], now['checkpoint'], previous['candidate_head']):
         pending = None
-        supervisor.store(request=None)
+        supervisor.store(request=None, decision_alert=None)
     if pending:
         supervisor.store(status='needs_decision')
         return 'needs_decision', 1, now
@@ -446,7 +537,7 @@ def run_supervised(repo, ledger, report, config, turn, exchange, active, state, 
         proposed = actual['proposal']
         if result == 'blocked' and judge['decision'] == 'escalate' and valid_choice(proposed):
             identifier = request_id(actual)
-            supervisor.store(status='needs_decision', evidence=actual,
+            supervisor.store(status='needs_decision', evidence=actual, decision_alert=None,
                              request={"id": identifier, "checkpoint": now['checkpoint'], "head": head,
                                       "cycle_id": cycle['id'],
                                       "reason": judge['reason'], "question": proposed['question'],
@@ -572,9 +663,17 @@ def main(launcher):
                                                writer_idle=lambda: no_background_writer(profile))
             summary = {"status": status, **({k: snapshot[k] for k in ("target", "checkpoint", "remaining")} if snapshot else {})}
             if status in {'needs_decision', 'operational_blocker'}:
-                record = read_json(report.with_name('maintainer-supervision.json'))
+                record_path = report.with_name('maintainer-supervision.json')
+                record = read_json(record_path)
                 summary['request' if status == 'needs_decision' else 'operational'] = record.get(
                     'request' if status == 'needs_decision' else 'operational')
+                if status == 'needs_decision':
+                    summary['decision_alert'] = decision_alert(
+                        profile, record, current=lambda: decision_is_current(repo, ledger, record))
+                    try:
+                        atomic_write(record_path, json.dumps({**record, 'decision_alert': summary['decision_alert']}))
+                    except OSError:
+                        summary['decision_alert_report_write_failed'] = True
         print(json.dumps(summary))
         return code
     except BlockingIOError:
@@ -608,7 +707,9 @@ def recheck(profile, launcher, request_id=None):
             raise ValueError('No operational blocker recorded')
         if record.get('unconfirmed_supervisor_turn'):
             raise ValueError('Confirm the prior supervisor turn ended before reopening')
-        atomic_write(path, json.dumps({**record, 'status': 'recheck', 'request': None}))
+        updated = {**record, 'status': 'recheck', 'request': None}
+        updated.pop('decision_alert', None)
+        atomic_write(path, json.dumps(updated))
 
 
 if __name__ == "__main__":
