@@ -2514,6 +2514,56 @@ def test_unshared_live_solar_uses_only_an_unmodelled_adopted_slot(monkeypatch, b
     assert coordinator._last_ev_charge_by_vehicle_w[physical] == [0.0, 3840.0]
 
 
+@pytest.mark.parametrize("backend, vehicle", [("generic", "generic_ev"), ("sigenergy", "sigenergy_charger")])
+@pytest.mark.parametrize("source, draw_kw, export_w, other_w, expected", [
+    ("unavailable_now", 1.92, 2500, 0, []),
+    ("unavailable_now", 0.0, 2500, 0, [0]),
+    ("unavailable_now", 1.92, -2500, 0, [0]),
+    ("unavailable_now", 1.92, 2500, 800, [0]),
+    ("economic_zero", 1.92, 2500, 0, [0]),
+])
+def test_smart_solar_holds_live_rate_only_for_an_availability_zero(
+    monkeypatch, backend, vehicle, source, draw_kw, export_w, other_w, expected,
+):
+    now = datetime.now(timezone.utc)
+    entry = _Entry()
+    entry.options = {f"{backend}_charger_enabled": True, "sigenergy_charger_type": "evac"}
+    hass = _Hass([])
+    current = SimpleNamespace(timestamp=now - timedelta(minutes=1))
+    future = SimpleNamespace(timestamp=current.timestamp + timedelta(minutes=5))
+    schedule = SimpleNamespace(last_updated=now, actions=[current, future])
+    coordinator = SimpleNamespace(
+        _enabled=True, _get_current_action=lambda: current, _current_schedule=schedule,
+        _last_optimizer_result=SimpleNamespace(schedule=schedule, feasible=True, degraded=False),
+        _last_ev_charge_schedule_updated=now,
+        _last_ev_charge_by_vehicle_w={vehicle: [0.0, 0.0], "another_ev": [other_w, 0.0]},
+        _last_ev_optimizer_policy={vehicle: {"current": {
+            "window_source": source, "constraint_reason": source, "max_power_kw": 0.0,
+            "allow_grid": False, "allow_battery": False, "allow_solar": False,
+        }}},
+    )
+    hass.data["power_sync"][entry.entry_id]["optimization_coordinator"] = coordinator
+    state = _solar_surplus_state(current_amps=8)
+    state["params"].update(charger_type=backend, owner_mode="smart_schedule_solar_surplus",
+                           vehicle_id=vehicle, household_buffer_kw=0, min_charge_amps=6,
+                           charger_amps_entity="number.ev_amps")
+    monkeypatch.setattr(actions, "_dynamic_ev_state", {entry.entry_id: {vehicle: state}})
+    monkeypatch.setattr(actions.dt_util, "now", lambda: now, raising=False)
+    writes = _install_solar_surplus_runtime_stubs(monkeypatch, {
+        "battery_soc": 100, "grid_power": -export_w, "battery_power": 0,
+        "solar_power": 5000, "load_power": 2500,
+    })
+    monkeypatch.setattr(actions, "_get_observed_ev_power_reading_kw", AsyncMock(return_value=(draw_kw, True)))
+    monkeypatch.setattr(actions, "_read_sigenergy_charger_power_kw", AsyncMock(return_value=draw_kw))
+    start = AsyncMock(return_value=True)
+    monkeypatch.setattr(actions, "_action_start_ev_charging", start)
+
+    asyncio.run(actions._dynamic_ev_update_surplus(hass, entry, entry.entry_id, vehicle))
+
+    assert writes == expected
+    start.assert_not_awaited()
+
+
 def test_solar_surplus_parallel_reserve_blocks_sigenergy_battery_charge_surplus():
     surplus_kw = actions._calculate_solar_surplus(
         {

@@ -10907,6 +10907,32 @@ def _unmodeled_solar_schedule(hass, entry, vehicle_id, params):
     return None
 
 
+def _optimizer_zero_from_unavailability(hass, entry, vehicle_id, params):
+    """Identify the exact adopted first-slot zero caused only by old availability."""
+    slot = _optimizer_ev_slot(hass, entry, vehicle_id, params)
+    if slot is None or slot[2:] != (0, 0.0):
+        return False
+    coordinator, profile, _, _ = slot
+    schedule = coordinator._current_schedule
+    result = getattr(coordinator, "_last_optimizer_result", None)
+    if (getattr(result, "schedule", None) is not schedule
+            or not getattr(result, "feasible", False) or getattr(result, "degraded", True)):
+        return False
+    try:
+        now = dt_util.now().timestamp()
+        start = schedule.actions[0].timestamp.timestamp()
+        end = (schedule.actions[1].timestamp.timestamp() if len(schedule.actions) > 1 else
+               start + 60 * getattr(getattr(coordinator, "_config", None), "interval_minutes", 5))
+        policy = coordinator._last_ev_optimizer_policy[profile]["current"]
+        return (start <= now < end
+                and policy["constraint_reason"] == policy["window_source"] == "unavailable_now"
+                and policy["max_power_kw"] == 0
+                and all(policy[f"allow_{source}"] is False for source in ("grid", "battery", "solar"))
+                and all(float(series[0]) == 0 for series in coordinator._last_ev_charge_by_vehicle_w.values()))
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError, OSError):
+        return False
+
+
 def _shared_solar_discovery_allowed_at_zero(hass, config_entry, vehicle_id, params):
     """A power ceiling is not a PV measurement; preserve an audited Solar deferral."""
     if (not params.get('shared_loadpoint_binding')
@@ -14001,6 +14027,26 @@ async def _dynamic_ev_update_surplus_impl(
         )
     entry_data = hass.data.get(DOMAIN, {}).get(entry_id, {})
     headroom = entry_data.get("solar_ev_headroom")
+    # Keep an already measured, live-safe rate for the remainder of an
+    # availability-only zero. Do not turn it into permission to start, ramp,
+    # or supersede an opportunity allocation or a pending stop.
+    if (planned_ev_charge_kw == 0 and params.get("owner_mode") == "smart_schedule_solar_surplus"
+            and params.get("charger_type") in {"generic", "sigenergy"}
+            and (params["charger_type"] == "generic"
+                 or str(config_entry.options.get("sigenergy_charger_type",
+                     config_entry.data.get("sigenergy_charger_type", "evac"))).lower() == "evac")
+            and state.get("charging_started") and not state.get("stop_outcome")
+            and gap_reason is None and battery_soc is not None and not competing_fresh
+            and not getattr(headroom, "lease", None) and not entry_data.get("solar_ev_load_probe")
+            and not _phase_load_management_applies(hass, config_entry, params)
+            and current_vehicle_power_available and observed_current_power_kw > _ACTIVE_EV_POWER_EPSILON_KW
+            and min_amps <= effective_current_amps <= min(available_amps, max_amps)
+            and all(type(live_status.get(key)) in (int, float) and math.isfinite(live_status[key])
+                    and live_status[key] <= 0 for key in ("grid_power", "battery_power"))
+            and _optimizer_zero_from_unavailability(hass, config_entry, vehicle_id, params)):
+        state.pop("smart_solar_optimizer_pause", None)
+        state["reason"] = "Holding measured solar charging until the availability plan refreshes"
+        return
     unmodeled_schedule = None
     if (planned_ev_charge_kw == 0 and gap_reason is None and battery_soc is not None
             and not getattr(headroom, "lease", None) and not state.get("stop_outcome")
