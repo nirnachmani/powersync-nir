@@ -49,6 +49,7 @@ _STUB_MODULE_NAMES = (
     "homeassistant.util",
     "homeassistant.util.dt",
     "power_sync",
+    "power_sync.automations",
     "power_sync.coordinator",
     "power_sync.const",
     "power_sync.curtailment_config",
@@ -129,6 +130,10 @@ def _install_power_sync_stubs() -> None:
     ps_module = types.ModuleType("power_sync")
     ps_module.__path__ = [str(COMPONENT_ROOT)]
     sys.modules["power_sync"] = ps_module
+
+    automation_module = types.ModuleType("power_sync.automations")
+    automation_module.__path__ = [str(COMPONENT_ROOT / "automations")]
+    sys.modules["power_sync.automations"] = automation_module
 
     coordinator_module = types.ModuleType("power_sync.coordinator")
     coordinator_module.normalize_custom_power_kw = lambda value: value
@@ -7692,6 +7697,43 @@ def test_free_import_charge_lowers_command_when_live_site_headroom_drops(opt_mod
 
     assert battery.force_charge_calls == [(10, 8500, False)]
     assert coordinator._optimizer_force_state["power_w"] == 8500
+
+
+@pytest.mark.parametrize("price", [0.0, 0.12])
+def test_sigenergy_battery_charge_shares_home_power_mains_with_ev(opt_module, price):
+    battery = _FakeBattery()
+    coordinator = _execution_coordinator(opt_module, battery, soc=0.25)
+    coordinator.battery_system = "sigenergy"
+    coordinator._config.max_grid_import_w = None
+    coordinator._config.max_charge_w = 5000
+    coordinator._last_import_prices = [price]
+    entry_data = coordinator.hass.data.setdefault(opt_module.DOMAIN, {}).setdefault(coordinator.entry_id, {})
+    entry_data["automation_store"] = SimpleNamespace(
+        _data={"home_power_settings": {"phase_type": "single", "max_grid_import_amps": 38,
+                                       "default_voltage": 230}},
+    )
+    coordinator.energy_coordinator = SimpleNamespace(last_update_success=True, data={
+        "solar_power": 3.4, "load_power": 0.5, "site_load_power": 7.7,
+        "grid_power": 4.3, "battery_power": 0.0, "last_update": opt_module.dt_util.utcnow(),
+    })
+    action = SimpleNamespace(action="charge", power_w=5000)
+    asyncio.run(coordinator._execute_optimizer_action(action))
+    assert battery.force_charge_calls == [(10, 4250, False)]
+
+    battery.force_charge_calls.clear()
+    coordinator.energy_coordinator.data.update(grid_power=14.0, battery_power=-5.0, site_load_power=9.0,
+                                                solar_power=0.0, last_update=opt_module.dt_util.utcnow())
+    battery.restore_normal_result = False
+    asyncio.run(coordinator._execute_optimizer_action(action))
+    assert battery.force_charge_calls == []
+    assert coordinator._optimizer_force_state["active"] is True
+
+    battery.restore_normal_result = True
+    asyncio.run(coordinator._execute_optimizer_action(action))
+    assert battery.force_charge_calls == []
+    assert battery.restore_normal_calls >= 1
+    assert coordinator._last_executed_action == "self_consumption"
+    assert coordinator._optimizer_force_state["active"] is False
 
 
 def test_sigenergy_spread_import_keeps_scheduled_free_charge_target(opt_module):

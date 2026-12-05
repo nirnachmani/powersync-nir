@@ -355,6 +355,29 @@ _SIGENERGY_EXPORT_HANDOFF_BASE = 'd4d9d56314d4ab4ab37941c814cb522ac5418108'
 _SIGENERGY_EXPORT_HANDOFF_DELTA = '43483ebeee5f6b0264f3e62003d01d2a0a37301cbecc750a7a2c70641124de42'
 
 
+def _before_mains_charge_limit(actual: str) -> str:
+    # Upstream 53ae7e89: the adopted schedule stays unchanged; only command
+    # power and restore behavior under a configured live mains limit may differ.
+    previous = _git_show("0388221b3198877e18df66d1a9b2fb7b71b2e9ca", COORDINATOR)
+    diff = "\n".join(difflib.unified_diff(
+        previous.splitlines(), actual.splitlines(), fromfile="pre_mains_charge_limit",
+        tofile="mains_charge_limit", lineterm="",
+    ))
+    expected = "e675c42ccb035ef9cfa07c0bb1b676433657f7b3dc18218d34c80b17d83dda74"
+    return previous if hashlib.sha256(diff.encode()).hexdigest() == expected else actual
+
+
+def test_mains_charge_allowlist_rejects_grid_headroom_and_restore_bypasses():
+    actual = (ROOT / COORDINATOR).read_text(encoding="utf-8")
+    assert _before_mains_charge_limit(actual) != actual
+    for old, new in (("return min(command_w, limit_w)", "return command_w"),
+                     ("if restored is False:\n                            _LOGGER.warning(\"Optimizer: Mains charge",
+                      "if False:\n                            _LOGGER.warning(\"Optimizer: Mains charge")):
+        edited = actual.replace(old, new, 1)
+        assert edited != actual
+        assert _before_mains_charge_limit(edited) == edited
+
+
 def _before_grid_charge_cap_units(actual: str) -> str:
     # Upstream 80d50154: normalize only the settings boundary, not stored prices.
     previous = _git_show("2923ba60812769148b1d03afa3a8d926c48e5fd6", COORDINATOR)
@@ -367,7 +390,7 @@ def _before_grid_charge_cap_units(actual: str) -> str:
 
 
 def test_grid_charge_cap_units_allowlist_rejects_scale_and_gate_mutations():
-    actual = (ROOT / COORDINATOR).read_text(encoding="utf-8")
+    actual = _before_mains_charge_limit((ROOT / COORDINATOR).read_text(encoding="utf-8"))
     assert _before_grid_charge_cap_units(actual) != actual
     for old, new in (("return round(parsed / 100.0, 8)", "return parsed"),
                      ("def _grid_charge_allowed_slots(", "def _unreviewed_grid_charge_allowed_slots(")):
@@ -379,7 +402,7 @@ def test_grid_charge_cap_units_allowlist_rejects_scale_and_gate_mutations():
 def _before_sigenergy_export_handoffs(actual: str, path: Path) -> str:
     if path != COORDINATOR:
         return actual
-    actual = _before_grid_charge_cap_units(actual)
+    actual = _before_grid_charge_cap_units(_before_mains_charge_limit(actual))
     previous = _git_show(_SIGENERGY_EXPORT_HANDOFF_BASE, path)
     delta = '\n'.join(difflib.unified_diff(previous.splitlines(), actual.splitlines(),
                                           fromfile='nir17', tofile='sigenergy_export_handoffs', lineterm=''))
