@@ -1,3 +1,13 @@
+<!-- release: v2.12.1984-nir.1 -->
+
+## v2.12.1984-nir.1 — reviewed upstream catch-up
+
+- Smart Schedule now uses one vehicle-wide Charge from policy. For the reviewed Profile A, migration selects Cheapest, removes Thursday/Saturday Solar Only overrides, and changes the home-battery consume floor from 35% to 0%. The 35 c/kWh ceiling and departure times stay. To restore the floor, choose Solar + home battery and set it to 35%; that mode applies every day and is not Cheapest.
+- Preserve the selected logical EV and existing shared charger handoff. Queued Smart stops no longer tear down a Boost that acquires the charger while they wait. Price-Level rate changes continue to respect live limits and the owned session.
+- Queue fresh Amber price intervals through the same site optimizer. Improve battery efficiency learning, local plan diagnostics, and the dashboard and AI plan explanations. The fork does not patch a second battery-only schedule into the accepted EV/site plan.
+- Expose weather and forecast-source settings and optionally use an administrator-configured Solcast caching proxy. Keep existing Android routes and direct Solcast behavior.
+- Source release only. No Home Assistant installation or device operation was performed.
+
 <!-- release: v2.12.1895-nir.18 -->
 
 ## v2.12.1895-nir.18 — Sigenergy export handoffs
