@@ -223,6 +223,18 @@ def test_day_ahead_keeps_cited_story_or_falls_back_without_changing_legacy_field
     assert module.prepare_model_output(value, {**context, "day_story": {"status": "unavailable"}})["day_ahead"] is None
 
 
+def test_day_ahead_accepts_cited_range_dashes_but_preserves_negative_price_signs():
+    module = _load_module()
+    story = {"status": "available", "price_events": [
+        {"id": "e1", "price_text": "5c/kWh"},
+        {"id": "e2", "price_text": "-5c/kWh"},
+    ], "milestones": [{"id": "m1", "grid_export_kwh": 10}, {"id": "m2", "grid_export_kwh": 12}]}
+    assert module.day_ahead_grounded("The plan exports 10-12 kWh.", ["m1", "m2"], story)
+    assert not module.day_ahead_grounded("The plan exports 10-14 kWh.", ["m1", "m2"], story)
+    assert not module.day_ahead_grounded("Import is -5c/kWh.", ["e1"], story)
+    assert module.day_ahead_grounded("Import is -5c/kWh.", ["e2"], story)
+
+
 def test_context_is_compact_deterministic_and_excludes_private_fields():
     module = _load_module()
     context = module.build_compact_context(_snapshot())

@@ -1489,7 +1489,9 @@ def plan_guard_fingerprint(
 _ISO_DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}(?=\b|T\d)", re.I)
 _STORY_TIME = re.compile(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b(?:\s+(Mon|Tue|Wed|Thu|Fri|Sat|Sun)\b)?", re.I)
 _STORY_24H_TIME = re.compile(r"\b\d{1,2}:\d{2}\b")
-_STORY_NUMBER = re.compile(r"-?\d+(?:,\d{3})*(?:\.\d+)?")
+# A dash following a number joins range endpoints; a sign at the start of a
+# number (including a negative tariff) is still part of that number.
+_STORY_NUMBER = re.compile(r"(?:(?<![\w.])-)?\d+(?:,\d{3})*(?:\.\d+)?")
 
 
 def _story_time_key(match: re.Match[str]) -> tuple[int, int, str, str]:
