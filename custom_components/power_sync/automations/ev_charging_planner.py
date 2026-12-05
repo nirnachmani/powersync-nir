@@ -8115,6 +8115,18 @@ class AutoScheduleExecutor:
             and battery_soc is not None
             and soc_hold is None and availability.reason is None
         )
+        if (not should_charge and source == "waiting" and standalone_free_grid
+                and settings._canonical_source is not None and price_hold is None):
+            # The enabled site optimizer handles solar opportunities through its
+            # adopted allocation. Only standalone Smart may add a live window.
+            from .actions import _calculate_solar_surplus
+
+            solar_policy = await self._get_solar_surplus_config()
+            if solar_surplus_price_allows_charging(current_export_price_cents, solar_policy):
+                spare_kw = _calculate_solar_surplus(live_status, 0.0, solar_policy, self.hass)
+                if spare_kw >= max(1.5, settings.get_min_surplus_kw()) or running_mode == "smart_schedule_solar_surplus":
+                    should_charge, source = True, "solar_surplus"
+                    reason = f"Measured spare solar ({spare_kw:.1f} kW) outside the standalone schedule"
         if (
             should_charge and price_hold is None
             and source == "solar_surplus"

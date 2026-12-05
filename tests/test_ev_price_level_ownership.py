@@ -11748,6 +11748,9 @@ def test_preserve_mode_handoff_does_not_release_battery():
         ("outside", 0, True, False, None),
         ("outside", -5, True, False, None),
         ("outside", 0, False, False, "grid_free"),
+        ("outside-canonical", 20, False, False, "solar_surplus"),
+        ("outside-unified", 20, False, False, None),
+        ("outside-expensive-export", 20, False, False, None),
     ),
 )
 def test_smart_schedule_free_grid_preserves_adopted_solar(
@@ -11758,7 +11761,7 @@ def test_smart_schedule_free_grid_preserves_adopted_solar(
     monkeypatch.setattr(ev_planner.dt_util, "now", lambda: now)
     monkeypatch.setattr(ev_planner, "get_ev_location", AsyncMock(return_value="home"))
     monkeypatch.setattr(ev_planner, "is_ev_plugged_in", AsyncMock(return_value=True))
-    monkeypatch.setattr(ev_pricing, "get_current_export_price", lambda *_: 0)
+    monkeypatch.setattr(ev_pricing, "get_current_export_price", lambda *_: 45 if route == "outside-expensive-export" else 0)
 
     hass = _FakeHass(states={"sensor.selected": "a"})
     hass.data["power_sync"]["entry-1"]["automation_store"]._data["solar_surplus_config"] = {
@@ -11771,7 +11774,7 @@ def test_smart_schedule_free_grid_preserves_adopted_solar(
     entry.options = {f"{backend}_charger_enabled": True, "sigenergy_charger_type": "evac"}
     vehicle = {"generic": "generic_ev", "sigenergy": "sigenergy_charger"}[backend]
     entry_data = hass.data["power_sync"][entry.entry_id]
-    if route in {"adopted", "no-adoption"}:
+    if route in {"adopted", "no-adoption", "outside-unified"}:
         entry_data["optimization_coordinator"] = SimpleNamespace(
             _enabled=True, _current_schedule=SimpleNamespace(last_updated=now),
             _adopted_smart_handover={},
@@ -11807,6 +11810,11 @@ def test_smart_schedule_free_grid_preserves_adopted_solar(
         limit_grid_import=grid_import_limited,
         min_charge_amps=1,
     )
+    if route.startswith('outside-'):
+        settings.apply_canonical_source({
+            'charge_from': 'cheapest', 'home_battery_floor': 0, 'grid_after_floor': False,
+            'must_reach_by_departure': priority is ev_planner.ChargingPriority.TIME_CRITICAL,
+        })
     state = executor.get_state(vehicle)
     state.last_plan_update = now.replace(tzinfo=None)
     draft = state.current_plan = ev_planner.ChargingPlan(
@@ -11816,7 +11824,7 @@ def test_smart_schedule_free_grid_preserves_adopted_solar(
         target_time=(now + timedelta(hours=17)).isoformat(),
         energy_needed_kwh=4.8,
         windows=[ev_planner.PlannedChargingWindow(
-            start_time=(now + timedelta(minutes=13 if route == "outside" else -13)).isoformat(),
+            start_time=(now + timedelta(minutes=13 if route.startswith("outside") else -13)).isoformat(),
             end_time=(now + timedelta(minutes=30)).isoformat(),
             source="solar_surplus",
             estimated_power_kw=7.0,
