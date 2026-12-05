@@ -514,6 +514,7 @@ def _run_fast_load_following_case(
     applied_device_limit_w: int | None = None,
     monitoring_mode: bool = False,
     allow_monitoring_curtailment: bool = False,
+    control_mode: str | None = "load_following",
 ):
     """Run the extracted timer callback against one generation lifecycle."""
     entry_id = "entry-id"
@@ -536,7 +537,7 @@ def _run_fast_load_following_case(
     )
     live_entry_data = {
         "aemo_dispatch_generation": old_generation,
-        "inverter_control_mode": "load_following",
+        "inverter_control_mode": control_mode,
         "inverter_last_state": "curtailed",
         "inverter_controller": controller,
         "inverter_power_limit_w": current_limit,
@@ -568,6 +569,8 @@ def _run_fast_load_following_case(
         await asyncio.sleep(0)
         if kind == "replacement":
             domain_data[entry_id] = replacement_entry_data
+        elif kind == "mode_cleared":
+            live_entry_data.pop("inverter_control_mode")
         status = {
             "load_power": load_power,
             "battery_power": battery_power,
@@ -675,6 +678,29 @@ def test_load_following_preserves_legacy_load_and_battery_charge_addition():
     )
 
     assert controller_calls == [1_557]
+
+
+@pytest.mark.parametrize("brand,mode,expected", [
+    ("sigenergy", None, []),
+    ("sigenergy", "curtailed", []),
+    ("sigenergy", "load_following", [2361]),
+    ("fronius", "curtailed", [2361]),
+])
+def test_fast_ac_refresh_requires_powersync_commanded_curtailment(brand, mode, expected):
+    _, status_calls, commands, updates, _ = _run_fast_load_following_case(
+        "live", brand=brand, control_mode=mode, load_power=2361,
+    )
+    assert commands == expected
+    assert bool(status_calls) == bool(expected)
+    assert bool(updates) == bool(expected)
+
+
+def test_fast_ac_refresh_rechecks_commanded_mode_before_write():
+    _, status_calls, commands, updates, _ = _run_fast_load_following_case(
+        "mode_cleared", brand="sigenergy",
+    )
+    assert status_calls == [True]
+    assert commands == updates == []
 
 
 def test_load_following_fails_closed_for_incomplete_home_load():

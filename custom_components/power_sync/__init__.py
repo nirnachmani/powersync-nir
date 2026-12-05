@@ -43666,6 +43666,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
             control_mode = entry_data.get("inverter_control_mode")
             inverter_last_state = entry_data.get("inverter_last_state")
+            commanded_modes = (INVERTER_CONTROL_MODE_LOAD_FOLLOWING, INVERTER_CONTROL_MODE_SHUTDOWN)
+            if inverter_brand != "fronius" and control_mode not in commanded_modes:
+                # A poll can notice an external limit; it cannot grant the
+                # fast loop authority to refresh it. Fronius has a separate
+                # simple-curtail command that also uses the curtailed mode.
+                return
             if control_mode not in INVERTER_CONTROL_MODES:
                 control_mode = (
                     INVERTER_CONTROL_MODE_LOAD_FOLLOWING
@@ -43705,6 +43711,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     if production and production.blocks_export_control:
                         return None
                     current_control_mode = entry_data.get("inverter_control_mode")
+                    if inverter_brand != "fronius" and current_control_mode not in commanded_modes:
+                        return None
                     if current_control_mode not in INVERTER_CONTROL_MODES:
                         current_control_mode = (
                             INVERTER_CONTROL_MODE_LOAD_FOLLOWING
