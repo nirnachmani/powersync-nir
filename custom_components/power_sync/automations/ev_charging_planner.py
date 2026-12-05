@@ -6684,11 +6684,11 @@ class AutoScheduleExecutor:
 
     def get_all_states(self, *, enabled_only: bool = False) -> Dict[str, dict]:
         """Get API-safe vehicle states, optionally limited to enabled schedules."""
-        from .shared_start_receipt import waiting_profile_for_mode
+        from .shared_start_receipt import inactive_profile_for_mode
 
         states: Dict[str, dict] = {}
         settings_by_vehicle = getattr(self, "_settings", {}) or {}
-        waiting_profile = waiting_profile_for_mode(self.hass, self.config_entry, "smart_schedule")
+        inactive_profile, inactive_reason = inactive_profile_for_mode(self.hass, self.config_entry, "smart_schedule")
 
         for vehicle_id, state in self._state.items():
             settings = settings_by_vehicle.get(vehicle_id)
@@ -6717,9 +6717,9 @@ class AutoScheduleExecutor:
                     "started_at": None,
                     "plan_summary": None,
                 })
-            elif vehicle_id == waiting_profile:
+            elif vehicle_id == inactive_profile:
                 state_data.update(is_charging=False, started_at=None, last_decision="waiting",
-                                  last_decision_reason="Awaiting physical charger Start confirmation")
+                                  last_decision_reason=inactive_reason)
 
             states[vehicle_id] = state_data
 
@@ -14856,25 +14856,25 @@ class PriceLevelChargingExecutor:
         settings = self._get_settings()
 
         # Build per-vehicle state info
-        from .shared_start_receipt import waiting_profile_for_mode
+        from .shared_start_receipt import inactive_profile_for_mode
 
-        waiting_profile = waiting_profile_for_mode(self.hass, self.config_entry, "price_level")
+        inactive_profile, inactive_reason = inactive_profile_for_mode(self.hass, self.config_entry, "price_level")
         vehicle_states = {}
         for vin, state in self._vehicle_states.items():
-            waiting = vin == waiting_profile
+            waiting = vin == inactive_profile
             vehicle_states[vin] = {
                 "is_charging": state.is_charging and not waiting,
                 "charging_mode": "" if waiting else state.charging_mode,
                 "last_decision": "waiting" if waiting else state.last_decision,
-                "last_decision_reason": "Awaiting physical charger Start confirmation" if waiting else state.last_decision_reason,
+                "last_decision_reason": inactive_reason if waiting else state.last_decision_reason,
             }
-        only_pending = waiting_profile is not None and not any(row["is_charging"] for row in vehicle_states.values())
+        only_waiting = inactive_profile is not None and not any(row["is_charging"] for row in vehicle_states.values())
         return {
             "enabled": settings.get("enabled", False),
-            "is_charging": self._state.is_charging and not only_pending,
-            "charging_mode": "" if only_pending else self._state.charging_mode,
-            "last_decision": "waiting" if only_pending else self._state.last_decision,
-            "last_decision_reason": "Awaiting physical charger Start confirmation" if only_pending else self._state.last_decision_reason,
+            "is_charging": self._state.is_charging and not only_waiting,
+            "charging_mode": "" if only_waiting else self._state.charging_mode,
+            "last_decision": "waiting" if only_waiting else self._state.last_decision,
+            "last_decision_reason": inactive_reason if only_waiting else self._state.last_decision_reason,
             "preserve_home_battery_active": self._preserve_home_battery_active,
             "settings": settings,
             "vehicle_states": vehicle_states,  # Per-vehicle state tracking
@@ -15513,15 +15513,16 @@ class ScheduledChargingExecutor:
 
     def get_state(self) -> dict:
         """Get current state for API."""
-        from .shared_start_receipt import waiting_profile_for_mode
+        from .shared_start_receipt import inactive_profile_for_mode
 
         settings = self._get_settings()
-        waiting = waiting_profile_for_mode(self.hass, self.config_entry, "scheduled") is not None
+        inactive_profile, inactive_reason = inactive_profile_for_mode(self.hass, self.config_entry, "scheduled")
+        waiting = inactive_profile is not None
         return {
             "enabled": settings.get("enabled", False),
             "is_charging": self._state.is_charging and not waiting,
             "last_decision": "waiting" if waiting else self._state.last_decision,
-            "last_decision_reason": "Awaiting physical charger Start confirmation" if waiting else self._state.last_decision_reason,
+            "last_decision_reason": inactive_reason if waiting else self._state.last_decision_reason,
             "preserve_home_battery_active": self._preserve_home_battery_active,
             "settings": settings,
             "vehicle_results": dict(getattr(self, "_vehicle_results", {})),
@@ -16014,10 +16015,27 @@ class EVChargingModeCoordinator:
 
     def get_state(self) -> dict:
         """Get coordinator state for API."""
+        from .shared_start_receipt import inactive_profile_for_mode
+
+        active_modes = []
+        inactive_reason = None
+        for label in self._active_modes:
+            profile, reason = inactive_profile_for_mode(self.hass, self.config_entry, _coordinator_owner_mode([label]))
+            if profile is not None and label == "Price-Level":
+                price = get_price_level_executor()
+                if price is not None and price.config_entry is self.config_entry and any(
+                    vin != profile and state.is_charging for vin, state in price._vehicle_states.items()
+                ):
+                    profile = None  # Don't hide another vehicle's Price-Level charge.
+            if profile is not None:
+                inactive_reason = reason
+            else:
+                active_modes.append(label)
+        inactive = inactive_reason is not None and not active_modes
         return {
-            "is_charging": self._is_charging,
-            "active_modes": self._active_modes,
-            "last_reason": self._last_reason,
+            "is_charging": self._is_charging and not inactive,
+            "active_modes": active_modes,
+            "last_reason": inactive_reason if inactive else self._last_reason,
         }
 
 

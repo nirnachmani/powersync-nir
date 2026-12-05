@@ -1,7 +1,9 @@
 """Shared Price-Level at nonpositive tariffs, from live policy to charger I/O."""
 import asyncio
+import ast
 from datetime import datetime, timedelta, timezone
 from importlib import import_module
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -12,6 +14,23 @@ from test_ev_price_level_ownership import ev_planner
 from test_shared_loadpoint_action_guard import _Entry, _Hass, actions
 from test_shared_pause_evac_behavior import FakeEvac
 from test_shared_stop_storage import Store
+from test_sigenergy_ev_charger import charger_module
+
+
+async def _price_status(hass, entry):
+    """Call the real authenticated view without booting the HTTP transport."""
+    api_file = Path(__file__).resolve().parents[1] / 'custom_components/power_sync/__init__.py'
+    handler, = (node for node in ast.parse(api_file.read_text()).body
+                if isinstance(node, ast.ClassDef) and node.name == 'PriceLevelChargingStatusView')
+    env = {'__name__': 'power_sync', '__package__': 'power_sync',
+           'HomeAssistantView': object, 'HomeAssistant': object, 'ConfigEntry': object,
+           'web': SimpleNamespace(json_response=lambda result, status=200: (status, result))}
+    exec(compile(ast.Module(body=[handler], type_ignores=[]), str(api_file), 'exec'), env)
+    view = env['PriceLevelChargingStatusView'](hass, entry)
+    assert view.url == '/api/power_sync/ev/price_level_charging/status' and view.requires_auth
+    code, response = await view.get(None)
+    assert code == 200 and response['success']
+    return response['status']
 
 
 @pytest.mark.parametrize('backend,tariff,timing,limit_kw,no_grid,expire_start,feedback', [
@@ -19,15 +38,19 @@ from test_shared_stop_storage import Store
       for backend in ('generic', 'sigenergy') for tariff, timing in ((0, 'charge_now'), (-5, 'optimize_timing'))
       for limit_kw, no_grid in ((1.0, False), (4.0, True), (4.0, False))),
     pytest.param('sigenergy', -5, 'optimize_timing', 4.0, False, True, None, id='evac-expired-start'),
+    pytest.param('sigenergy', -5, 'optimize_timing', 4.0, False, False, 'evac-conflict', id='evac-conflict'),
+    pytest.param('sigenergy', -5, 'optimize_timing', 4.0, False, False, 'evac-idle', id='evac-idle'),
     *(pytest.param('generic', -5, 'charge_now', 4.0, False, False, feedback, id=f'generic-{feedback}')
       for feedback in ('conflict', 'poll_conflict', 'late_conflict', 'status_only', 'unavailable_meter', 'cached_zero', 'positive_meter',
-                       'retained_meter', 'retained_meter_own_idle', 'retained_meter_status_only',
+                       'physical_meter_idle', 'retained_meter', 'retained_meter_own_idle', 'retained_meter_status_only',
                        'retained_meter_outage', 'retained_meter_reconfigured', 'retained_meter_replaced_lease',
                        'retained_meter_selector_bounce', 'lost_meter', 'lost_feedback',
                        'new_status', 'expired_conflict', 'expired_replacement', 'established_outage',
                        'lost_without_conflict')),
 ])
-def test_nonpositive_price_requires_usable_site_grant(monkeypatch, tmp_path, backend, tariff, timing, limit_kw, no_grid, expire_start, feedback):
+def test_nonpositive_price_requires_usable_site_grant(request, monkeypatch, tmp_path, backend, tariff, timing, limit_kw, no_grid, expire_start, feedback):
+    native_module = request.getfixturevalue('charger_module') if feedback in ('evac-conflict', 'evac-idle') else None
+
     async def scenario():
         retained_meter = bool(feedback and feedback.startswith('retained_meter'))
         hass, entry = _Hass(profile_a_soc='60'), _Entry()
@@ -50,7 +73,7 @@ def test_nonpositive_price_requires_usable_site_grant(monkeypatch, tmp_path, bac
         switch.state = 'off'
         telemetry: dict[str, SimpleNamespace | None] = {'sensor.shared_ev_power': power}
         status = SimpleNamespace(state='connected', attributes={}, last_reported=power.last_reported)
-        if feedback:
+        if feedback and backend == 'generic':
             entry.options['generic_charger_status_entity'] = 'sensor.charger_status'
             telemetry['sensor.charger_status'] = status
             if feedback in ('status_only', 'retained_meter_status_only'):
@@ -93,7 +116,7 @@ def test_nonpositive_price_requires_usable_site_grant(monkeypatch, tmp_path, bac
                 switch.state = 'on'
                 if feedback:
                     status.state, status.last_reported = 'charging', datetime.now(timezone.utc)
-                if feedback in (None, 'positive_meter', 'conflict', 'poll_conflict') or (
+                if feedback in (None, 'positive_meter', 'physical_meter_idle', 'conflict', 'poll_conflict') or (
                         retained_meter and feedback != 'retained_meter_status_only'):
                     power.state = '0' if feedback in ('conflict', 'poll_conflict') else str(amperage * 230)
                     power.last_reported = datetime.now(timezone.utc)
@@ -175,7 +198,7 @@ def test_nonpositive_price_requires_usable_site_grant(monkeypatch, tmp_path, bac
             controller.start_charging.assert_not_awaited()
             assert physical not in actions._dynamic_ev_state.get(entry.entry_id, {})
             return
-        if feedback:
+        if feedback and backend == 'generic':
             reconcile = import_module('power_sync.automations.external_session_reconciler').reconcile_selected_shared_loadpoint_cycle
             calls = lambda: [item.args[:2] for item in hass.services.async_call.await_args_list]
             assert calls().count(('switch', 'turn_on')) == 1
@@ -283,7 +306,7 @@ def test_nonpositive_price_requires_usable_site_grant(monkeypatch, tmp_path, bac
             assert not manager.active_sessions[physical].pending
             assert calls().count(('switch', 'turn_on')) == 1 and ('switch', 'turn_off') not in calls()
             actions._send_expo_push.assert_awaited_once()
-            if retained_meter or feedback in ('positive_meter', 'status_only', 'unavailable_meter'):
+            if retained_meter or feedback in ('positive_meter', 'physical_meter_idle', 'status_only', 'unavailable_meter'):
                 ownership = import_module('power_sync.automations.ev_ownership')
                 session = manager.active_sessions[physical]
                 receipt = data['_shared_start_receipts'][physical]
@@ -301,7 +324,14 @@ def test_nonpositive_price_requires_usable_site_grant(monkeypatch, tmp_path, bac
                     assert float(power.state) > 50
                 if saved_meter is not None and feedback != 'retained_meter':
                     saved_meter.state = '3450'
-                if feedback == 'retained_meter_own_idle':
+                test_idle = feedback in ('retained_meter_own_idle', 'physical_meter_idle')
+                mode_coordinator = None
+                if test_idle:
+                    assert (await _price_status(hass, entry))['vehicle_states'][profile]['is_charging']
+                    mode_coordinator = ev_planner.EVChargingModeCoordinator(hass, entry)
+                    monkeypatch.setattr(ev_planner, 'get_scheduled_charging_executor', lambda: None)
+                    await mode_coordinator.evaluate(live, tariff)
+                    assert mode_coordinator.get_state()['is_charging']
                     power.state, status.state = '0', 'connected'
                 elif feedback == 'retained_meter_outage':
                     power.state = status.state = 'unavailable'
@@ -330,10 +360,18 @@ def test_nonpositive_price_requires_usable_site_grant(monkeypatch, tmp_path, bac
                     assert not actions.is_shared_stop_fenced(hass, entry, physical)
                     assert calls().count(('switch', 'turn_on')) == 1 and ('switch', 'turn_off') not in calls()
                     actions._send_expo_push.assert_awaited_once()
-                    if feedback == 'retained_meter_own_idle':
+                    if test_idle:
                         assert context['physical_active'] is False, context
                         assert context['observed_at'] == reported
                         assert '_shared_charging_observation' not in runtime
+                        projection = await _price_status(hass, entry)
+                        row = projection['vehicle_states'][profile]
+                        assert not projection['is_charging'] and not row['is_charging'], projection
+                        assert row['last_decision'] == 'waiting'
+                        assert executor._vehicle_states[profile].is_charging
+                        assert mode_coordinator is not None
+                        assert mode_coordinator.get_state()['is_charging'] is False
+                        assert mode_coordinator._active_modes == ['Price-Level']
                     elif feedback == 'retained_meter_outage':
                         assert context['physical_active'] is None, context
                         assert '_shared_charging_observation' not in runtime
@@ -347,14 +385,17 @@ def test_nonpositive_price_requires_usable_site_grant(monkeypatch, tmp_path, bac
                         assert context['evidence'] == ('fresh_power' if has_power else 'managed_charging_status')
                         assert context['observed_at'] == reported
                         assert runtime['_shared_charging_observation'][:2] == (session.id, reported)
-                if feedback == 'retained_meter_own_idle':
+                if test_idle:
                     # The same session can regain an observation, not a second
                     # Start notification, from new matching physical power.
-                    assert saved_meter is not None
-                    saved_meter.state, power.state = '0', '3450'
-                    saved_meter.last_reported = power.last_reported = datetime.now(timezone.utc)
+                    power.state, power.last_reported = '3450', datetime.now(timezone.utc)
+                    if saved_meter is not None:
+                        saved_meter.state, saved_meter.last_reported = '0', power.last_reported
                     assert (await reconcile(hass, entry))['origin'] == 'powersync'
                     assert runtime['_shared_charging_observation'][:2] == (session.id, power.last_reported)
+                    assert (await _price_status(hass, entry))['vehicle_states'][profile]['is_charging']
+                    assert mode_coordinator is not None
+                    assert mode_coordinator.get_state()['is_charging']
                     actions._send_expo_push.assert_awaited_once()
                     assert calls().count(('switch', 'turn_on')) == 1 and ('switch', 'turn_off') not in calls()
             if feedback == 'established_outage':
@@ -375,6 +416,60 @@ def test_nonpositive_price_requires_usable_site_grant(monkeypatch, tmp_path, bac
             native = SimpleNamespace(charger_type='evac', raw_state=2, is_connected=True, is_charging=False, power_kw=0.)
             reconcile = import_module('power_sync.automations.external_session_reconciler').reconcile_selected_shared_loadpoint_cycle
             read_native = AsyncMock(return_value=native)
+            if native_module is not None:
+                # Exercise the real register decoder, not a synthesized charging boolean.
+                reader = native_module.SigenergyEVChargerController(host='charger.invalid', charger_type='evac')
+                reader._read_input_registers = controller._read_input_registers
+
+                def set_registers(state, watts):
+                    controller._read_input_registers.return_value = [state, 0, 0, 0, watts] + [0] * 7
+
+                session = manager.active_sessions[physical]
+                set_registers(4 if feedback == 'evac-conflict' else 2, 0)
+                context = await reconcile(hass, entry, read_evac_state=reader.read_state)
+                assert context['physical_active'] is (None if feedback == 'evac-conflict' else False), context
+                assert context['origin'] == 'unknown'
+                assert session.pending and '_shared_charging_observation' not in runtime
+                view = await _price_status(hass, entry)
+                assert not view['vehicle_states'][profile]['is_charging']
+                assert view['vehicle_states'][profile]['last_decision'] == 'waiting'
+                actions._send_expo_push.assert_not_awaited()
+                set_registers(4, 3450)
+                if feedback == 'evac-conflict':
+                    # Supersede even positive feedback while history promotion is waiting.
+                    lock = manager._session_lock
+                    async with lock:
+                        queued = asyncio.create_task(reconcile(hass, entry, read_evac_state=reader.read_state))
+                        for _ in range(20):
+                            if lock._waiters:
+                                break
+                            await asyncio.sleep(0)
+                        assert lock._waiters, 'valid native sample must reach the history lock'
+                        entry.options['sigenergy_charger_host'] = 'replacement.invalid'
+                    context = await asyncio.wait_for(queued, 2)
+                    assert (context['origin'], context['physical_active']) == ('unknown', None)
+                    assert session.pending and '_shared_charging_observation' not in runtime
+                    actions._send_expo_push.assert_not_awaited()
+                    entry.options['sigenergy_charger_host'] = 'charger.invalid'
+                context = await reconcile(hass, entry, read_evac_state=reader.read_state)
+                assert (context['origin'], context['physical_active']) == ('powersync', True)
+                assert not session.pending and (await _price_status(hass, entry))['vehicle_states'][profile]['is_charging']
+                set_registers(2, 0)
+                for _ in range(2):
+                    context = await reconcile(hass, entry, read_evac_state=reader.read_state)
+                    assert context['physical_active'] is False
+                    state = (await _price_status(hass, entry))['vehicle_states'][profile]
+                    assert not state['is_charging'] and state['last_decision'] == 'waiting', state
+                    assert manager.active_sessions[physical] is session and not session.pending
+                    assert executor._vehicle_states[profile].is_charging
+                set_registers(4, 3450)
+                context = await reconcile(hass, entry, read_evac_state=reader.read_state)
+                assert (context['origin'], context['physical_active']) == ('powersync', True)
+                assert (await _price_status(hass, entry))['vehicle_states'][profile]['is_charging']
+                controller.start_charging.assert_awaited_once()
+                controller.stop_charging.assert_not_awaited()
+                actions._send_expo_push.assert_awaited_once()
+                return
             assert (await reconcile(hass, entry, read_evac_state=read_native))['physical_active'] is False
             status = executor.get_state()
             assert not status['is_charging'] and not status['vehicle_states'][profile]['is_charging']

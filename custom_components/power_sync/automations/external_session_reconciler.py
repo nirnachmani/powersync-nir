@@ -641,7 +641,7 @@ async def reconcile_selected_shared_loadpoint_cycle(
 
     from .shared_start_receipt import (
         current_receipt, expired_start_for_stop, generic_pending_receipt, generic_receipt_observation,
-        observe as observe_start_dispatch, start_evidence_in_window,
+        native_start_config_matches, observe as observe_start_dispatch, start_evidence_in_window,
     )
 
     def managed_generic_observation(expected_receipt: dict | None, sample_now: datetime) -> SharedLoadpointObservation | None:
@@ -668,6 +668,9 @@ async def reconcile_selected_shared_loadpoint_cycle(
     fresh_start_power = False
     start_observed_at = None
     evac_idle_power_confirmed = False
+    evac_continuation = False
+    waiting_native = False
+    same_native_observer: Callable[[], bool] | None = None
     if loadpoint_id == "generic_ev":
         current = now if now is not None else datetime.now(timezone.utc)
         cycle_observation = None
@@ -724,6 +727,37 @@ async def reconcile_selected_shared_loadpoint_cycle(
             observation=cycle_observation,
         )
     elif loadpoint_id == "sigenergy_charger":
+        waiting_native = bool(runtime and runtime.get("_shared_start_waiting") and getattr(session, "pending", False))
+        expected_native = (current_receipt(hass, config_entry, entry_data, loadpoint_id, active_profile_id)
+                           if isinstance(entry_data, dict) else None)
+
+        def native_observation_lease() -> dict | None:
+            if expected_native is None:
+                return None
+            from .actions import is_shared_stop_fenced
+            from .ev_ownership import get_ev_ownership
+
+            lease_id, lease = get_ev_ownership(hass, config_entry, loadpoint_id)
+            return lease if lease_id == loadpoint_id and not is_shared_stop_fenced(hass, config_entry, loadpoint_id) else None
+
+        native_lease = native_observation_lease()
+        evac_continuation = bool(expected_native and expected_native.get("confirmed")
+                                 and session_id and expected_native.get("session_id") == session_id
+                                 and getattr(session, "pending", True) is False
+                                 and native_start_config_matches(config_entry, expected_native))
+        if expected_native:
+            expected_native.pop("evac_idle_observation", None)
+
+        def native_observation_still_current() -> bool:
+            current_sessions = getattr(manager, "active_sessions", None)
+            return (expected_native is not None and expected_native.get("session_id") == session_id
+                    and current_receipt(hass, config_entry, entry_data, loadpoint_id, active_profile_id) is expected_native
+                    and native_lease is not None and native_observation_lease() is native_lease
+                    and entry_data.get("session_manager") is manager
+                    and isinstance(current_sessions, Mapping) and current_sessions.get(loadpoint_id) is session
+                    and native_start_config_matches(config_entry, expected_native))
+
+        same_native_observer = native_observation_still_current
         if read_evac_state is None:
             state = ReconciliationState()
         else:
@@ -748,6 +782,17 @@ async def reconcile_selected_shared_loadpoint_cycle(
                             trusted_active = numeric_power > 0 or (raw_state in (4, 5) and charging)
                     except (TypeError, ValueError, OverflowError):
                         pass
+                if waiting_native or evac_continuation:
+                    # The normalized EVAC Charging state can be true at zero
+                    # watts. That proves neither activity nor confirmed idle.
+                    if (start_observed_at is None
+                            or (charging and not fresh_start_power)
+                            or (charging and waiting_native and not (
+                                native_observation_still_current() and start_evidence_in_window(expected_native, start_observed_at)
+                            ))
+                            or (evac_continuation and not native_observation_still_current())):
+                        trusted_active = fresh_start_power = False
+                        return None
                 if (
                     str(getattr(raw, "charger_type", "")).lower() == "evac"
                     and getattr(raw, "is_charging", None) is False
@@ -768,6 +813,9 @@ async def reconcile_selected_shared_loadpoint_cycle(
                 active_profile_id=active_profile_id,
                 now=now,
             )
+            if (expected_native is not None and evac_continuation and state.physical_active is False
+                    and evac_idle_power_confirmed and start_observed_at is not None and native_observation_still_current()):
+                expected_native["evac_idle_observation"] = (start_observed_at, native_lease)
     else:
         return None
 
@@ -799,8 +847,8 @@ async def reconcile_selected_shared_loadpoint_cycle(
                 at=status_observed_at or start_observed_at, now=datetime.now(timezone.utc),
                 active=status_observed_at is not None or (fresh_start_power and state.physical_active is True),
                 # Low draw clears the live observation, not the feedback
-                # source for a still-owned, exact managed Generic session.
-                idle=(not generic_continuation and status_observed_at is None and state.physical_active is False
+                # source for a still-owned, exact managed session.
+                idle=(not (generic_continuation or evac_continuation) and status_observed_at is None and state.physical_active is False
                       and state.evidence in ("fresh_power", "fresh_evac_state")
                       and (loadpoint_id == "generic_ev" or evac_idle_power_confirmed)),
             )
@@ -840,8 +888,16 @@ async def reconcile_selected_shared_loadpoint_cycle(
                     hass, config_entry, entry_data, loadpoint_id, active_profile_id,
                 ) is receipt)
                 and generic_start_still_current()
+                and (not waiting_native or (same_native_observer is not None and same_native_observer()))
             ),
         )
+
+    if (waiting_native and managed_active and (
+            getattr(session, "pending", True) or same_native_observer is None or not same_native_observer())):
+        # Endpoint, selector or lease can change while awaiting the history lock.
+        state.origin, state.physical_active, state.observed_at, state.evidence = "unknown", None, None, None
+        receipt = None
+        managed_active = False
 
     if status_observed_at is not None or (generic_pending_start and receipt is not None):
         if receipt and managed_active and generic_start_still_current() and getattr(session, "pending", True) is False:

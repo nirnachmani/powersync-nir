@@ -22,6 +22,7 @@ from test_shared_stop_storage import Store
     ('sigenergy', 'idle_expired_bounce'), ('sigenergy', 'late_power_expired_bounce'),
     ('sigenergy', 'idle_expired_replaced_lease'), ('sigenergy', 'idle_expired_selector_unresolved'),
     ('sigenergy', 'idle_expired_reconfigured_charger'), ('sigenergy', 'idle_expired_endpoint_changed_during_start'),
+    ('generic', 'smart_idle_status'), ('generic', 'scheduled_idle_status'),
 ])
 def test_confirmed_managed_start_notifies_exact_profile_once(monkeypatch, tmp_path, backend, outcome):
     async def scenario():
@@ -75,7 +76,7 @@ def test_confirmed_managed_start_notifies_exact_profile_once(monkeypatch, tmp_pa
                             AsyncMock(return_value=SimpleNamespace(fresh=True, charging=False)))
         profile = 'shared_ev_profile_a'
         params = {'vehicle_id': profile, 'charger_type': backend,
-                  'owner_mode': 'smart_schedule' if outcome == 'smart_status' else 'scheduled',
+                  'owner_mode': 'smart_schedule' if outcome in ('smart_status', 'smart_idle_status') else 'scheduled',
                   'dynamic_mode': 'battery_target', 'vehicle_name': 'wrong name',
                   'notify_on_start': outcome != 'notifications_disabled',
                   'max_charge_amps': 6, 'min_charge_amps': 6, 'voltage': 230, 'phases': 1}
@@ -91,20 +92,22 @@ def test_confirmed_managed_start_notifies_exact_profile_once(monkeypatch, tmp_pa
         assert session.pending
         scheduled = None
         smart = None
-        if outcome == 'smart_status':
+        if outcome in ('smart_status', 'smart_idle_status'):
             from test_ev_price_level_ownership import ev_planner
             smart = ev_planner.AutoScheduleExecutor(hass, entry, None)
             smart._settings[profile] = ev_planner.AutoScheduleSettings(vehicle_id=profile, enabled=True)
             smart_state = smart.get_state(profile)
             smart_state.is_charging, smart_state.last_decision = True, 'started'
-            assert not smart.get_all_states()[profile]['is_charging']
-            assert smart.get_all_states()[profile]['last_decision'] == 'waiting'
-        elif backend == 'sigenergy':
+            if backend == 'sigenergy':
+                assert not smart.get_all_states()[profile]['is_charging']
+                assert smart.get_all_states()[profile]['last_decision'] == 'waiting'
+        elif backend == 'sigenergy' or outcome == 'scheduled_idle_status':
             from test_ev_price_level_ownership import ev_planner
             scheduled = ev_planner.ScheduledChargingExecutor(hass, entry)
             scheduled.update_charging_state(True)  # The controller was armed by Scheduled Charging.
-            assert not scheduled.get_state()['is_charging']
-            assert scheduled.get_state()['last_decision'] == 'waiting'
+            if backend == 'sigenergy':
+                assert not scheduled.get_state()['is_charging']
+                assert scheduled.get_state()['last_decision'] == 'waiting'
         push.assert_not_awaited()  # A managed session record or transport ACK is not a start alert.
         # A later command failure can replace the command journal. It does not
         # turn the exact uninterrupted PowerSync session into an external one.
@@ -221,6 +224,35 @@ def test_confirmed_managed_start_notifies_exact_profile_once(monkeypatch, tmp_pa
             push.assert_not_awaited()
             return
         push.assert_awaited_once_with(hass, 'EV Charging', 'Road Trip EV started', notification_type='ev_charge_started')
+        if outcome.endswith('_idle_status'):
+            if smart is not None:
+                projection = lambda: smart.get_all_states()[profile]
+                internal_state = smart.get_state(profile)
+            else:
+                assert scheduled is not None
+                projection = scheduled.get_state
+                internal_state = scheduled._state
+
+            lease = ownership.get_ev_ownership(hass, entry, physical)[1]
+            for _ in range(2):
+                meter.state, meter.last_reported = '0', datetime.now(timezone.utc)
+                context = await reconciler.reconcile_selected_shared_loadpoint_cycle(hass, entry)
+                assert context['physical_active'] is False
+                status = projection()
+                assert not status['is_charging'] and status['last_decision'] == 'waiting', status
+                assert internal_state.is_charging
+                assert manager.active_sessions[physical] is session and not session.pending
+                assert ownership.get_ev_ownership(hass, entry, physical)[1] is lease
+            meter.state, meter.last_reported = 'unavailable', datetime.now(timezone.utc)
+            assert (await reconciler.reconcile_selected_shared_loadpoint_cycle(hass, entry))['physical_active'] is None
+            assert projection()['is_charging']  # Unknown is not verified idle.
+            meter.state, meter.last_reported = '1380', datetime.now(timezone.utc)
+            assert (await reconciler.reconcile_selected_shared_loadpoint_cycle(hass, entry))['physical_active'] is True
+            assert projection()['is_charging']
+            writes = [call.args[:2] for call in hass.services.async_call.await_args_list]
+            assert writes.count(('switch', 'turn_on')) == 1 and ('switch', 'turn_off') not in writes
+            push.assert_awaited_once()
+            return
         # Change the lease's owner mode while retaining the same exact session.
         ownership.claim_ev_ownership(hass, entry, physical, owner_mode='solar_surplus', session_id=session.id)
         meter.last_reported = datetime.now(timezone.utc)
