@@ -12490,6 +12490,8 @@ async def _stop_coordinated_charging(
             from .actions import _action_stop_ev_charging
             success = await _action_stop_ev_charging(hass, config_entry, params)
         else:
+            if charger_type in ("generic", "sigenergy"):
+                params["_coordinated_stop_command"] = command
             success = await _action_stop_ev_charging_dynamic(hass, config_entry, params)
         if success and charger_type == "zaptec" and cooldown_state is not None:
             cooldown_state.consecutive_stop_failures = 0

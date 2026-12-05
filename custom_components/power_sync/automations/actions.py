@@ -19413,6 +19413,21 @@ async def _action_stop_ev_charging_dynamic_locked(
             }
             vehicle_id = canonical_vehicle_id
 
+    coordinated_stop = params.get("_coordinated_stop_command")
+    if coordinated_stop is not None:
+        from .ev_charging_planner import _can_stop_loadpoint_for_mode
+
+        # Recheck against the resolved loadpoint after the physical lock and
+        # before touching the current runtime, timers or durable stop fence.
+        stop_untracked = bool(params.get("stop_untracked"))
+        if not _can_stop_loadpoint_for_mode(
+            hass, config_entry, vehicle_id,
+            expected_owner_mode=params["owner_mode"], command=coordinated_stop,
+            allow_unowned=stop_untracked, allow_no_owner=not stop_untracked,
+        ):
+            return False
+        params = {key: value for key, value in params.items() if key != "_coordinated_stop_command"}
+
     if params.get("stop_untracked") and params.get("charger_type") in ("generic", "sigenergy"):
         from .ev_ownership import ev_boost_dispatch_in_flight, get_active_ev_owner_mode
 

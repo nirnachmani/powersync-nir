@@ -6,6 +6,7 @@ import asyncio
 import importlib
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -194,14 +195,25 @@ def test_replacement_boost_keeps_its_own_dispatch_fence(monkeypatch, backend):
 
 
 @pytest.mark.parametrize("backend", ["generic", "evac"])
-def test_queued_untracked_stop_rechecks_boost_lease_before_physical_action(monkeypatch, backend):
+@pytest.mark.parametrize("untracked", [True, False])
+def test_queued_smart_stop_rechecks_boost_lease_before_physical_action(monkeypatch, caplog, backend, untracked):
+    caplog.set_level("INFO", logger="power_sync.automations.ev_charging_planner")
     async def scenario():
         h = _BoostHarness(monkeypatch, backend)
         planner = importlib.import_module("power_sync.automations.ev_charging_planner")
         monkeypatch.setattr(h.actions, "_action_stop_ev_charging_dynamic", h.real_stop)
+        set_amps = AsyncMock(return_value=False)
+        monkeypatch.setattr(h.actions, "_set_vehicle_amps", set_amps)
         coordinator = planner.EVChargingModeCoordinator(h.hass, h.entry)
+        if untracked:
+            stop = coordinator._stop_external_scheduled_charging("Waiting")
+        else:
+            stop = planner._stop_coordinated_charging(
+                h.hass, "power_sync", h.entry, expected_owner_mode="smart_schedule",
+                vehicle_vin="shared_ev_profile_a", reason="Waiting", command="stop_smart_schedule",
+            )
         async with h.actions._start_dynamic_lock:
-            queued = asyncio.create_task(coordinator._stop_external_scheduled_charging("Waiting"))
+            queued = asyncio.create_task(stop)
             await asyncio.sleep(0)
             assert not queued.done()
             assert (await h.start("shared_ev_profile_a"))["success"]
@@ -209,6 +221,10 @@ def test_queued_untracked_stop_rechecks_boost_lease_before_physical_action(monke
         state = h.states[h.entry.entry_id][h.physical]
         assert state["active"] and not state.get("pending_stop")
         assert h.ownership.get_ev_ownership(h.hass, h.entry, h.physical)[1]["owner_mode"] == "boost"
+        assert not h.timers[0].cancelled
+        set_amps.assert_not_awaited()
+        if not untracked:
+            assert "expected smart_schedule, found boost" in caplog.text
     asyncio.run(scenario())
 
 
