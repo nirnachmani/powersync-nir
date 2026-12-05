@@ -613,3 +613,63 @@ def test_measured_energy_listener_learns_cycle_hidden_between_solves():
     coordinator._observe_battery_efficiency = lambda **kw: pytest.fail("observation during teardown")
     on_update(coordinator)
     assert len(calls) == before
+
+
+def test_sigenergy_drifting_floor_recovers_learning_after_timeout():
+    learner = BatteryEfficiencyLearner()
+    start = datetime(2026, 11, 25, tzinfo=timezone.utc)
+    capacity = 46.8
+    # Five daily charge/discharge loops. Each next overnight reserve is
+    # slightly higher, so it never closes a cycle anchored at the old floor.
+    previous_soc = .20
+    for i in range(5 * 288):
+        day, tick = divmod(i, 288)
+        low = .20 + day * .005
+        next_low = low + .005
+        if tick <= 96:
+            soc = low
+        elif tick <= 156:
+            soc = low + (1 - low) * (tick - 96) / 60
+        elif tick <= 204:
+            soc = 1.0
+        elif tick <= 276:
+            soc = 1.0 - (1 - next_low) * (tick - 204) / 72
+        else:
+            soc = next_low
+        delta = (soc - previous_soc) * capacity * 12
+        learner.observe(timestamp=start + timedelta(minutes=5*i), soc=round(soc, 6),
+                        battery_power_kw=-delta / .95 if delta >= 0 else -delta * .95,
+                        capacity_kwh=capacity, topology_fingerprint="sigenergy|integrated_ac_power|ac_system|46800")
+        previous_soc = soc
+    assert learner.rejections["cycle_timeout"] == 1
+    assert len(learner.history) >= 2
+    # Five-minute samples straddle the abrupt direction changes in this trace.
+    assert learner.history[-1].round_trip_efficiency == pytest.approx(.95**2, abs=.03)
+
+
+def test_rejected_loop_waits_for_midpoint_after_reload_and_clears_for_new_topology():
+    start = datetime(2026, 11, 25, tzinfo=timezone.utc)
+    learner = BatteryEfficiencyLearner()
+
+    def feed(subject, minutes, soc, power):
+        return subject.observe(timestamp=start + timedelta(minutes=minutes), soc=soc, battery_power_kw=power,
+                               capacity_kwh=10, topology_fingerprint="sigenergy")
+
+    feed(learner, 0, .20, 0)
+    for i in range(1, 13):
+        feed(learner, i*5, .20 + .05*i, -6)
+    assert feed(learner, 65, .75, -6).rejection_reason == "power_soc_direction_mismatch"
+
+    restored = BatteryEfficiencyLearner.from_dict(json.loads(json.dumps(learner.to_dict())))
+    assert restored.diagnostics(now=start)["pending_anchor_soc"] == pytest.approx(.50)
+    assert not feed(restored, 70, .70, 3).changed
+    assert feed(restored, 75, .49, 3).changed
+    assert restored.diagnostics(now=start)["anchor_soc"] == pytest.approx(.49)
+
+    expired = BatteryEfficiencyLearner.from_dict(learner.to_dict())
+    assert feed(expired, 74 * 60, .30, 0).changed
+    assert expired.diagnostics(now=start)["pending_anchor_soc"] is None
+    assert expired.diagnostics(now=start)["anchor_soc"] == pytest.approx(.30)
+
+    learner.ensure_topology("other_extent")
+    assert learner.diagnostics(now=start)["pending_anchor_soc"] is None

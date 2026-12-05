@@ -357,6 +357,25 @@ _SIGENERGY_EXPORT_HANDOFF_BASE = 'd4d9d56314d4ab4ab37941c814cb522ac5418108'
 _SIGENERGY_EXPORT_HANDOFF_DELTA = '43483ebeee5f6b0264f3e62003d01d2a0a37301cbecc750a7a2c70641124de42'
 
 
+def _before_efficiency_midpoint(actual: str) -> str:
+    path = OPTIMIZATION / "battery_efficiency.py"
+    previous = _git_show("399f029b46fbf3b2f4aef4b3124b878d7b8bbb20", path)
+    diff = "\n".join(difflib.unified_diff(
+        previous.splitlines(), actual.splitlines(), fromfile="before_efficiency_midpoint",
+        tofile="efficiency_midpoint", lineterm="",
+    ))
+    expected = "805e5d5500fb37199ebac05033426be88bbe78cbca144a9ea2c874475a75af36"
+    return previous if hashlib.sha256(diff.encode()).hexdigest() == expected else actual
+
+
+def test_efficiency_midpoint_allowlist_does_not_relax_sample_acceptance():
+    actual = (ROOT / OPTIMIZATION / "battery_efficiency.py").read_text(encoding="utf-8")
+    assert _before_efficiency_midpoint(actual) != actual
+    edited = actual.replace("MIN_ROUND_TRIP_EFFICIENCY <= rte <= MAX_ROUND_TRIP_EFFICIENCY", "True", 1)
+    assert edited != actual
+    assert _before_efficiency_midpoint(edited) == edited
+
+
 def _before_export_buyback_observation(actual: str) -> str:
     # Upstream 5b5e2384: local economics diagnostics run after adoption only.
     previous = _git_show("3393410df266906d49d62c9ce56a17b2dbe4c055", COORDINATOR)
@@ -2041,7 +2060,7 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
         elif relative_path == OPTIMIZATION / "battery_efficiency.py":
             assert _git_show(_REVIEWED_CYCLE_BASE, relative_path) == expected
             assert _reviewed_cycle_diff_is_allowlisted(_git_show(_REVIEWED_MAINTENANCE_BASE, relative_path), relative_path)
-            assert _reviewed_maintenance_diff_is_allowlisted(actual, relative_path)
+            assert _reviewed_maintenance_diff_is_allowlisted(_before_efficiency_midpoint(actual), relative_path)
         elif relative_path in _HISTORICAL_EV_DELTAS:
             assert _git_show(_HISTORICAL_EV_PREDECESSOR, relative_path) == expected
             if relative_path in _UNIFIED_EV_DELTAS:
