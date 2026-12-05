@@ -525,8 +525,36 @@ _NARROW_ADMISSION_DELTAS = {
 }
 
 
+_EV_CONTROL_INCIDENT_BASE = "f776dc8d0b7c3fedd70540580aadde962d29f802"
+_EV_CONTROL_INCIDENT_DELTA = "fce85e62e663da8f37d03607b88ab20525a3339c046be0757db35798e81c0037"
+
+
+def _before_ev_control_incident(actual: str) -> str:
+    """Peel only the reviewed shared-EV coordinator changes, not site policy."""
+    previous = _git_show(_EV_CONTROL_INCIDENT_BASE, COORDINATOR)
+    delta = "\n".join(difflib.unified_diff(
+        previous.splitlines(), actual.splitlines(), fromfile="pre_ev_control_incident",
+        tofile="ev_control_incident", lineterm="",
+    ))
+    return previous if hashlib.sha256(delta.encode()).hexdigest() == _EV_CONTROL_INCIDENT_DELTA else actual
+
+
+def test_ev_control_incident_coordinator_rejects_expiry_or_proof_mutations():
+    actual = (ROOT / COORDINATOR).read_text(encoding="utf-8")
+    assert _before_ev_control_incident(actual) == _git_show(_EV_CONTROL_INCIDENT_BASE, COORDINATOR)
+    for before, after in (
+        ("if dt_util.now().timestamp() >= end.timestamp():", "if False:"),
+        ("(stats.get(\"ev_charge_now_joint\") or {}).get(\"adoptable\") is True", "True"),
+        ("price_request and float(request.get(\"price_cents\", math.inf)) <= 0", "price_request"),
+    ):
+        edited = actual.replace(before, after, 1)
+        assert edited != actual
+        assert _before_ev_control_incident(edited) == edited
+
+
 def _before_narrow_admission(actual: str, path: Path) -> str:
     if path == COORDINATOR:
+        actual = _before_ev_control_incident(actual)
         # Peel only the reviewed one-line publication fix on the exact nir.2 source.
         previous = _git_show('bf342c18b8a0e16c98ca4a9a29c740154b280040', path)
         if actual == previous.replace('        now = time.monotonic()', '        now = monotonic()', 1):

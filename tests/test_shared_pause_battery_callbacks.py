@@ -91,6 +91,8 @@ def test_active_shared_zero_export_uses_net_error_not_nominal_ev_power(rig, monk
 @pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
 @pytest.mark.parametrize('outcome', ['solar', 'grid_deficit', 'no_uptake', 'stale_sample'])
 def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch, backend, outcome):
+    from test_shared_pause_evac_behavior import FakeEvac
+    controller = FakeEvac()
     physical = 'generic_ev'
     if backend == 'sigenergy':
         physical = 'sigenergy_charger'
@@ -104,6 +106,7 @@ def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch
         async def read_kw(*_):
             return float(rig.power.state) / 1000
         monkeypatch.setattr(actions, '_read_sigenergy_charger_power_kw', read_kw)
+        monkeypatch.setattr(actions, '_new_sigenergy_charger', lambda _: controller)
     rig.runtime.update(current_amps=6, target_amps=6, session_id='observed-session')
     ownership.get_ev_ownership(rig.hass, rig.entry, physical)[1]['session_id'] = 'observed-session'
     rig.runtime['params'].update(voltage=240, max_charge_amps=32, notify_on_start=False)
@@ -120,9 +123,10 @@ def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch
     monkeypatch.setattr(actions, '_shared_opportunity_ceiling_amps', lambda *a: 32)
     monkeypatch.setattr(actions, '_shared_opportunity_handover_adopted', lambda *a, **k: True)
     monkeypatch.setattr(actions, '_optimizer_planned_ev_charge_kw', lambda *a: 7.68)
-    # The transport reports its applied limit. Separate #1 tests cover an
-    # unavailable or lagging transport; this case drives the real rate loop.
-    rate = AsyncMock(return_value=True)
+    # Keep the applied-limit adapters and ownership/write seams in the path.
+    # Only Modbus/HA responses, measured inputs and the grant reader are controlled.
+    rig.hass.states.get('switch.shared_ev').state = 'on'
+    rate = AsyncMock(wraps=actions._set_vehicle_amps)
     monkeypatch.setattr(actions, '_set_vehicle_amps', rate)
     rig.power.state = '1440'
     rig.live.update(battery_soc=100, battery_power=0, grid_power=0, solar_power=1940,
@@ -146,6 +150,11 @@ def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch
         await tick()
         assert [call.args[3] for call in rate.await_args_list] == [7]
         assert rig.runtime['current_amps'] == 7
+        if backend == 'generic':
+            assert rig.hass.services.async_call.await_args.args[:2] == ('number', 'set_value')
+        else:
+            controller.set_charging_amps.assert_awaited_once_with(7)
+            controller.start_charging.assert_not_awaited()
         data['solar_ev_headroom'].request.assert_not_awaited()
         await tick()  # Cached pre-command evidence cannot settle or stack a test.
         assert rate.await_count == 1
