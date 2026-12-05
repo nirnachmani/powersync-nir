@@ -1230,6 +1230,34 @@ class SigenergyController(InverterController):
             self._configured_discharge_rate_limit_kw = float(limit_kw)
         return success
 
+    async def ensure_solar_export_mode(self, *, authorized: Callable[[], bool]) -> bool:
+        """Verify no forced discharge; only neutralize a mode written by our optimizer."""
+        async with self._modbus_transaction():
+            if not authorized() or not await self.connect():
+                return False
+            enabled = await self._read_holding_registers(self.REG_REMOTE_EMS_ENABLE, 1)
+            if enabled == [0] and authorized():
+                self._optimizer_owned_discharge_mode = None
+                return True
+            if enabled != [1]:
+                return False
+            mode = await self._read_holding_registers(self.REG_REMOTE_EMS_CONTROL_MODE, 1)
+            if not authorized():
+                return False
+            if mode in ([self.REMOTE_EMS_MODE_SELF_CONSUMPTION], [self.REMOTE_EMS_MODE_STANDBY]):
+                self._optimizer_owned_discharge_mode = None
+                return True
+            owned_mode = getattr(self, "_optimizer_owned_discharge_mode", None)
+            if owned_mode is None or mode != [owned_mode]:
+                return False
+            if not await self.set_self_consumption_mode(authorized=authorized):
+                return False
+            observed_mode = await self._read_holding_registers(self.REG_REMOTE_EMS_CONTROL_MODE, 1)
+            if observed_mode != [self.REMOTE_EMS_MODE_SELF_CONSUMPTION] or not authorized():
+                return False
+            self._optimizer_owned_discharge_mode = None
+            return True
+
     async def set_self_consumption_mode(self, *, authorized: Callable[[], bool] | None = None) -> bool:
         """Set Remote EMS to maximum self-consumption mode.
 
@@ -1482,6 +1510,7 @@ class SigenergyController(InverterController):
         power_kw: float = 10.0,
         *,
         battery_discharge_kw: float | None = None,
+        optimizer_owned: bool = False,
     ) -> bool:
         """Force battery to discharge to grid/load.
 
@@ -1716,6 +1745,7 @@ class SigenergyController(InverterController):
                 _LOGGER.error("Failed to set Remote EMS control mode to discharge")
                 await self._rollback_force_discharge_registers(snapshot)
                 return False
+            self._optimizer_owned_discharge_mode = mode if optimizer_owned else None
             _LOGGER.info("Remote EMS control mode set to %s", mode_name)
 
             if requested_battery_kw is not None and requested_battery_kw > 0:

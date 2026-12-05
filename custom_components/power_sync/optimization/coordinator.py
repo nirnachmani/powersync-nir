@@ -9406,6 +9406,50 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if applied_action == action_name or applied_action != previous_action:
                 self._record_boundary_execution(current_action, applied_action)
 
+    async def async_reconsider_sigenergy_export(self, exit_threshold_cents: float) -> None:
+        """Give a DC-zero-blocked slot one fresh dispatch evaluation after release."""
+        if getattr(self, "_sigenergy_export_blocked_slot", None) is None:
+            return
+        async with self._execute_lock:
+            blocked_slot = getattr(self, "_sigenergy_export_blocked_slot", None)
+            state = self.hass.data.get("power_sync", {}).get(self.entry_id, {})
+            if (
+                blocked_slot is None or not self._enabled or not self._executor
+                or state.get("sigenergy_curtailment_state") != "normal"
+                or state.get("sigenergy_export_limit_owner") != "normal"
+                or state.get("sigenergy_dc_zero_write_pending")
+                or state.get("_sigenergy_curtailment_releasing")
+            ):
+                return
+            self._sigenergy_export_blocked_slot = None
+            controller = getattr(self.energy_coordinator, "_controller", None)
+            if controller is None:
+                return
+            cap = await controller.get_grid_export_limit_kw()
+            if (cap is None or cap <= 0 or self._sigenergy_zero_export_curtailment_active()
+                    or state.get("sigenergy_export_limit_owner") != "normal"
+                    or state.get("sigenergy_dc_zero_write_pending")
+                    or state.get("_sigenergy_curtailment_releasing")):
+                return
+            action = self._get_current_action()
+            name = getattr(action, "action", None)
+            slot = getattr(action, "timestamp", None)
+            revision = getattr(self, "_economic_mode_revision", 0)
+            if name not in EXPORT_ACTIONS or blocked_slot != (slot, revision):
+                return
+            interval = max(1, int(getattr(self._config, "interval_minutes", 5) or 5))
+            if not slot.timestamp() <= dt_util.utcnow().timestamp() < slot.timestamp() + interval * 60:
+                return
+            earnings = self._settled_solar_export_earnings_cents(action)
+            if earnings is None or earnings < exit_threshold_cents:
+                return
+            if (getattr(self, "_last_executed_action", None) == name
+                    and self._boundary_execution_matches_action(action, name)):
+                return
+            await self._execute_optimizer_action(action, execution_trigger="sigenergy_curtailment_release")
+            if getattr(self, "_last_executed_action", None) == name:
+                self._record_boundary_execution(action, name)
+
     def _solar_export_blocked_by_current_export(self) -> bool:
         """Recognize an observed zero limit or the active DC-zero owner."""
         if getattr(self, "battery_system", None) != "sigenergy":
@@ -11868,6 +11912,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         battery: Any,
         requested_w: float,
         total_battery_discharge_w: float | None = None,
+        *,
+        export_action: Any | None = None,
         **command_kwargs: Any,
     ) -> tuple[bool, float]:
         """Issue one export-increasing write through the centralized guard.
@@ -11877,13 +11923,16 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         snapshot version immediately before the actuator write.
         """
         if self._sigenergy_zero_export_curtailment_active():
+            slot = getattr(export_action, "timestamp", None)
+            if slot is not None and getattr(self, "battery_system", None) == "sigenergy":
+                self._sigenergy_export_blocked_slot = (slot, getattr(self, "_economic_mode_revision", 0))
             # Curtailment owns the export-limit register while it is active.
             # Raising the ceiling here would export at a price the user's own
             # curtailment threshold rejected, and nothing clears the cached
             # curtailment state, so the site would keep reporting "curtailed".
             _LOGGER.info(
                 "Optimizer: export command blocked — Sigenergy zero-export "
-                "curtailment is active (export earnings below threshold)"
+                "curtailment still owns the export limit"
             )
             force_state = getattr(self, "_optimizer_force_state", None)
             if (
@@ -11901,6 +11950,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     await battery.set_self_consumption_mode()
             return False, 0.0
 
+        blocked_slot = getattr(self, "_sigenergy_export_blocked_slot", None)
+        if blocked_slot is not None and blocked_slot[0] == getattr(export_action, "timestamp", None):
+            self._sigenergy_export_blocked_slot = None
         guard = self._network_export_guard()
         applied_w = 0.0
         from .planning_run import require_current_dispatch
@@ -11908,6 +11960,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         async def _writer(power_w: float) -> bool:
             nonlocal applied_w
             require_current_dispatch(self)
+            if self._sigenergy_zero_export_curtailment_active():
+                slot = getattr(export_action, "timestamp", None)
+                if slot is not None and getattr(self, "battery_system", None) == "sigenergy":
+                    self._sigenergy_export_blocked_slot = (slot, getattr(self, "_economic_mode_revision", 0))
+                return False
             applied_w = max(0.0, float(power_w))
             writer_kwargs = dict(command_kwargs)
             if (
@@ -12648,6 +12705,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Execute an optimizer action on the battery."""
         from .planning_run import require_current_dispatch
 
+        observer = None
         try:
             observer = self.hass.data.get('power_sync', {}).get(self.entry_id, {}).get('decision_diagnostics')
             if observer is not None:
@@ -13355,7 +13413,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 allowed, applied_power_w = (
                                     await self._force_discharge_through_export_guard(
                                         battery,
-                                        (
+                                        export_action=action,
+                                        requested_w=(
                                             grid_export_limit_w
                                             if grid_export_limit_w is not None
                                             else force_power_w
@@ -13594,6 +13653,22 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 remaining_minutes,
                                 action.action,
                             )
+                            if force_type == "discharge" and observer is not None:
+                                try:
+                                    slot_start = getattr(action, "timestamp", None)
+                                    expires = self._as_utc_datetime(force_state.get("hardware_expires_at"))
+                                    observer.emit("optimizer", {
+                                        "event": "optimizer_dispatch_hold",
+                                        "reason": "force_discharge_anti_cycling",
+                                        "trace_id": getattr(self, "_decision_diagnostic_trace_id", None) or getattr(self, "_last_diagnostic_plan_trace_id", None),
+                                        "planned_action": action.action,
+                                        "effective_action": getattr(self, "_last_executed_action", None),
+                                        "slot_start": slot_start.isoformat() if isinstance(slot_start, datetime) else None,
+                                        "hardware_expires_at": expires.isoformat() if expires else None,
+                                        "grid_export_limit_w": force_state.get("grid_export_limit_w"),
+                                    })
+                                except Exception:
+                                    pass  # Diagnostics must never change dispatch.
                             return
 
                     # Clear force state BEFORE calling restore_normal so that
@@ -14137,6 +14212,27 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     )
                     effective_action = "self_consumption"
                 else:
+                    if self.battery_system == "sigenergy":
+                        from .planning_run import optimizer_dispatch_is_current
+
+                        def authorized_solar_mode() -> bool:
+                            active = self._get_active_force_state()
+                            owner = self.hass.data.get("power_sync", {}).get(self.entry_id, {}).get("sigenergy_export_limit_owner")
+                            return (
+                                getattr(self, "_enabled", True)
+                                and optimizer_dispatch_is_current(self)
+                                and not (active.get("active") and active.get("source") != "optimizer")
+                                and owner not in ("dc_zero", "manual_force")
+                            )
+
+                        controller = getattr(self.energy_coordinator, "_controller", None)
+                        if not controller or not await controller.ensure_solar_export_mode(
+                            authorized=authorized_solar_mode,
+                        ):
+                            _LOGGER.warning("Profit Max: Sigenergy non-discharge mode not confirmed; skipping solar hold")
+                            return
+                        if not authorized_solar_mode():
+                            return
                     timestamp = getattr(action, "timestamp", None)
                     generation = (
                         timestamp.isoformat()
@@ -14248,7 +14344,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     force_result, discharge_power = (
                         await self._force_discharge_through_export_guard(
                             battery,
-                            (
+                            export_action=action,
+                            requested_w=(
                                 grid_export_limit_w
                                 if grid_export_limit_w is not None
                                 else discharge_power

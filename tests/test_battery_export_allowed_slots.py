@@ -5690,8 +5690,8 @@ class _FakeSolarExportHold:
         return self.clear_result
 
 
-@pytest.mark.parametrize("floor", [0.0, 0.30])
-def test_solar_export_action_records_effective_only_after_hold_confirmation(opt_module, floor):
+@pytest.mark.parametrize("floor, mode_confirmed", [(0.0, True), (0.30, True), (0.0, False)])
+def test_solar_export_action_records_effective_only_after_hold_confirmation(opt_module, floor, mode_confirmed):
     battery = _FakeBattery()
     coordinator = _execution_coordinator(opt_module, battery, soc=0.50)
     coordinator.battery_system = "sigenergy"
@@ -5699,6 +5699,10 @@ def test_solar_export_action_records_effective_only_after_hold_confirmation(opt_
     coordinator._last_settlement_export_prices = [0.09]
     hold = _FakeSolarExportHold()
     coordinator._solar_export_hold = hold
+    async def ensure_mode(*, authorized):
+        assert authorized() and not hold.applied
+        return mode_confirmed
+    coordinator.energy_coordinator = SimpleNamespace(_controller=SimpleNamespace(ensure_solar_export_mode=ensure_mode))
     action = SimpleNamespace(
         action="solar_export",
         power_w=4000,
@@ -5707,11 +5711,54 @@ def test_solar_export_action_records_effective_only_after_hold_confirmation(opt_
 
     asyncio.run(coordinator._execute_optimizer_action(action))
 
+    if not mode_confirmed:
+        assert not hold.applied and not hold.active
+        assert coordinator._last_executed_action == "self_consumption"
+        assert not battery.self_consumption_calls
+        return
     assert hold.applied == [("entry-1", action.timestamp.isoformat())]
     assert coordinator._last_executed_planned_action == "solar_export"
     assert coordinator._last_executed_action == "solar_export"
     assert battery.force_charge_calls == []
     assert battery.force_discharge_calls == []
+
+
+def test_sigenergy_current_export_from_solver_dispatches_after_verified_dc_release(opt_module):
+    class Battery(_FakeBattery):
+        async def force_discharge(self, duration_minutes=60, power_w=5000, _extend_hardware=False,
+                                  _tariff_duration=None, *, battery_discharge_w=None):
+            assert battery_discharge_w == pytest.approx(9041.1)
+            return await super().force_discharge(duration_minutes, power_w, _extend_hardware, _tariff_duration)
+
+    battery = Battery()
+    coordinator = _execution_coordinator(opt_module, battery, soc=.98)
+    coordinator.battery_system = 'sigenergy'
+    coordinator._enabled = True
+    slot = datetime(2026, 12, 4, 7, 40, tzinfo=timezone.utc)
+    now = slot + timedelta(seconds=67)
+    opt_module.dt_util.utcnow = opt_module.dt_util.now = lambda: now
+    action = SimpleNamespace(action='export', power_w=9041.1, battery_discharge_w=9041.1, timestamp=slot)
+    coordinator._current_schedule = SimpleNamespace(actions=[action])
+    coordinator._settled_solar_export_earnings_cents = lambda _: 26.34
+    state = {'sigenergy_export_limit_owner': 'dc_zero', 'sigenergy_curtailment_state': 'curtailed'}
+    coordinator.hass.data['power_sync'] = {coordinator.entry_id: state}
+
+    class Controller:
+        async def get_grid_export_limit_kw(self): return 10.0
+
+    coordinator.energy_coordinator = SimpleNamespace(_controller=Controller(), data={})
+
+    async def run():
+        coordinator._execute_lock = asyncio.Lock()
+        await coordinator._execute_optimizer_action(action)
+        assert not battery.force_discharge_calls
+        state.update(sigenergy_export_limit_owner='normal', sigenergy_curtailment_state='normal')
+        await coordinator.async_reconsider_sigenergy_export(2.2)
+        await coordinator.async_reconsider_sigenergy_export(2.2)
+        assert len(battery.force_discharge_calls) == 1
+        assert coordinator._last_executed_action == 'export'
+
+    asyncio.run(run())
 
 
 def test_fresh_solar_export_waits_at_unsettled_dynamic_boundary(opt_module):
@@ -5960,6 +6007,10 @@ def test_solar_export_failed_fallback_keeps_previous_action_and_retries(
     coordinator._last_executed_action = "charge"
     coordinator._last_executed_planned_action = "charge"
     coordinator._solar_export_hold = _FakeSolarExportHold(apply_result=False)
+    from unittest.mock import AsyncMock
+    coordinator.energy_coordinator = SimpleNamespace(
+        _controller=SimpleNamespace(ensure_solar_export_mode=AsyncMock(return_value=True)),
+    )
     action = SimpleNamespace(
         action="solar_export", power_w=4000,
         timestamp=datetime(2026, 10, 23, 6, 15, tzinfo=timezone.utc),
@@ -9632,6 +9683,10 @@ def test_optimizer_owned_force_discharge_holds_when_future_export_remains(opt_mo
         ),
     ]
     coordinator._current_schedule = SimpleNamespace(actions=shuffled_actions)
+    events = []
+    coordinator.hass.data.setdefault('power_sync', {}).setdefault(coordinator.entry_id, {})[
+        'decision_diagnostics'
+    ] = SimpleNamespace(emit=lambda stream, row: events.append((stream, row)))
 
     asyncio.run(coordinator._execute_optimizer_action(shuffled_actions[0]))
 
@@ -9639,6 +9694,13 @@ def test_optimizer_owned_force_discharge_holds_when_future_export_remains(opt_mo
     assert battery.restore_normal_calls == 0
     assert coordinator._optimizer_force_state["active"] is True
     assert coordinator._last_executed_action == "export"
+    hold = [row for stream, row in events if stream == 'optimizer' and row['event'] == 'optimizer_dispatch_hold']
+    assert len(hold) == 1
+    assert hold[0]['reason'] == 'force_discharge_anti_cycling'
+    assert hold[0]['planned_action'] == 'self_consumption'
+    assert hold[0]['effective_action'] == 'export'
+    assert hold[0]['slot_start'] == shuffled_actions[0].timestamp.isoformat()
+    assert hold[0]['hardware_expires_at'] == (start + timedelta(minutes=10)).isoformat()
 
 
 def test_optimizer_owned_force_discharge_cancels_when_export_window_ends(opt_module):

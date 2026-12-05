@@ -331,13 +331,36 @@ _INDEPENDENT_OPPORTUNITY_DELTAS = {
 }
 
 
+_SIGENERGY_EXPORT_HANDOFF_BASE = 'd4d9d56314d4ab4ab37941c814cb522ac5418108'
+_SIGENERGY_EXPORT_HANDOFF_DELTA = '43483ebeee5f6b0264f3e62003d01d2a0a37301cbecc750a7a2c70641124de42'
+
+
+def _before_sigenergy_export_handoffs(actual: str, path: Path) -> str:
+    if path != COORDINATOR:
+        return actual
+    previous = _git_show(_SIGENERGY_EXPORT_HANDOFF_BASE, path)
+    delta = '\n'.join(difflib.unified_diff(previous.splitlines(), actual.splitlines(),
+                                          fromfile='nir17', tofile='sigenergy_export_handoffs', lineterm=''))
+    return previous if hashlib.sha256(delta.encode()).hexdigest() == _SIGENERGY_EXPORT_HANDOFF_DELTA else actual
+
+
 def _before_independent_opportunity(actual: str, path: Path) -> str:
     if path not in _INDEPENDENT_OPPORTUNITY_DELTAS:
         return actual
     previous = _git_show('b4db825b74b6487296ddd9243e01f3399b38be5b', path)
-    delta = '\n'.join(difflib.unified_diff(previous.splitlines(), actual.splitlines(),
+    reviewed = _before_sigenergy_export_handoffs(actual, path)
+    delta = '\n'.join(difflib.unified_diff(previous.splitlines(), reviewed.splitlines(),
                                           fromfile='nir16', tofile='independent_ev_opportunity', lineterm=''))
     return previous if hashlib.sha256(delta.encode()).hexdigest() == _INDEPENDENT_OPPORTUNITY_DELTAS[path] else actual
+
+
+def test_sigenergy_export_handoff_allowlist_rejects_bypassing_release_price():
+    actual = (ROOT / COORDINATOR).read_text(encoding='utf-8')
+    assert _before_sigenergy_export_handoffs(actual, COORDINATOR) == _git_show(_SIGENERGY_EXPORT_HANDOFF_BASE, COORDINATOR)
+    changed = actual.replace('earnings < exit_threshold_cents', 'False', 1)
+    assert changed != actual
+    assert _before_sigenergy_export_handoffs(changed, COORDINATOR) == changed
+    assert _before_independent_opportunity(changed, COORDINATOR) == changed
 
 
 def test_opportunity_admission_allowlist_rejects_unreviewed_edits():

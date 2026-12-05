@@ -17,6 +17,26 @@ def load_writer():
     return module
 
 
+def test_dispatch_hold_reaches_disk_with_plan_effective_mode_and_expiry(tmp_path):
+    module = load_writer()
+    event = {
+        'event': 'optimizer_dispatch_hold', 'reason': 'force_discharge_anti_cycling',
+        'trace_id': 'a' * 32, 'planned_action': 'self_consumption', 'effective_action': 'export',
+        'slot_start': '2026-12-04T19:10:00+10:30', 'hardware_expires_at': '2026-12-04T19:15:00+10:30',
+        'grid_export_limit_w': 5626.2,
+    }
+
+    async def exercise():
+        writer = module.AsyncDecisionWriter(tmp_path)
+        writer.start()
+        assert writer.emit('optimizer', event)
+        await writer.close()
+
+    asyncio.run(exercise())
+    record = json.loads(next(tmp_path.glob('optimizer-*.jsonl')).read_text())
+    assert {k: record[k] for k in event} == event
+
+
 def test_headroom_lifecycle_reaches_real_writer(tmp_path):
     from test_solar_ev_headroom import Site
     module = load_writer()

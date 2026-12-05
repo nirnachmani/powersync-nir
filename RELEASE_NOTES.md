@@ -1,3 +1,11 @@
+<!-- release: v2.12.1895-nir.18 -->
+
+## v2.12.1895-nir.18 — Sigenergy export handoffs
+
+- Reconsider a current-slot battery export that was blocked by PowerSync's zero-export curtailment after a confirmed release and positive limit readback. Reuse normal dispatch safeguards, not a cached hardware command.
+- Verify the Sigenergy EMS mode before applying a solar-only export hold, and clear a lingering optimizer-owned forced discharge without canceling manual control or raising the export cap.
+- Report intentional discharge anti-cycling holds separately from the plan, including the command's expiry. The anti-cycling policy is unchanged.
+
 <!-- release: v2.12.1895-nir.16 -->
 
 ## v2.12.1895-nir.16 — Smart Schedule starts and handover

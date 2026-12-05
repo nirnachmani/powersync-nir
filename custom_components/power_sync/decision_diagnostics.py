@@ -144,7 +144,7 @@ class AsyncDecisionWriter:
         if self._closing or self._task is None:
             self.dropped += 1
             return False
-        if stream not in {'ev', 'optimizer'} or event.get('event') not in {'solar_headroom', 'shared_opportunity_adoption', 'shared_opportunity_decision', 'shared_opportunity_execution', 'shared_stop_dispatched', 'shared_start_dispatched', 'shared_start_observation', 'smart_schedule_plan', 'pause', 'solve', 'first', 'lost', 'shared_pause_requested', 'battery_target_decision', 'solar_export_slot', 'solar_export_budget', 'solar_battery_floor', 'solar_rate_decision', 'dynamic_stop_requested', 'dynamic_stop_result', 'stop_observation', 'price_level_decision', 'smart_schedule_decision', 'ownership_claimed', 'ownership_released', 'ev_command', 'ownership_blocked', 'shared_policy_decision', 'shared_observation', 'optimizer_action', 'optimizer_action_result', 'command_handler_requested', 'command_handler_result', 'price_level_result', 'smart_schedule_policy', 'solar_production_state', 'sigenergy_curtailment_decision', 'sigenergy_curtailment_result', 'scheduled_policy', 'scheduled_price', 'solar_export_summary', 'smart_schedule_window', 'ownership_stop_blocked'}:
+        if stream not in {'ev', 'optimizer'} or event.get('event') not in {'solar_headroom', 'shared_opportunity_adoption', 'shared_opportunity_decision', 'shared_opportunity_execution', 'shared_stop_dispatched', 'shared_start_dispatched', 'shared_start_observation', 'smart_schedule_plan', 'pause', 'solve', 'first', 'lost', 'shared_pause_requested', 'battery_target_decision', 'solar_export_slot', 'solar_export_budget', 'solar_battery_floor', 'solar_rate_decision', 'dynamic_stop_requested', 'dynamic_stop_result', 'stop_observation', 'price_level_decision', 'smart_schedule_decision', 'ownership_claimed', 'ownership_released', 'ev_command', 'ownership_blocked', 'shared_policy_decision', 'shared_observation', 'optimizer_action', 'optimizer_action_result', 'optimizer_dispatch_hold', 'command_handler_requested', 'command_handler_result', 'price_level_result', 'smart_schedule_policy', 'solar_production_state', 'sigenergy_curtailment_decision', 'sigenergy_curtailment_result', 'scheduled_policy', 'scheduled_price', 'solar_export_summary', 'smart_schedule_window', 'ownership_stop_blocked'}:
             self.dropped += 1
             self._warn_health()
             return False
@@ -259,7 +259,14 @@ class AsyncDecisionWriter:
                     snapshot.setdefault('invalid_numeric_fields', []).append(key)
                 else:
                     snapshot[key] = value
-        for key in ('window_start', 'window_end', 'target_time', 'stop_dispatched_at'):
+        date_fields = ('window_start', 'window_end', 'target_time', 'stop_dispatched_at')
+        if event['event'] == 'optimizer_dispatch_hold':
+            date_fields += ('slot_start', 'hardware_expires_at')
+            if event.get('reason') == 'force_discharge_anti_cycling':
+                snapshot['reason'] = event['reason']
+            if event.get('effective_action') in ('export', 'discharge', 'battery_export'):
+                snapshot['effective_action'] = event['effective_action']
+        for key in date_fields:
             value = event.get(key)
             if value is None and key in event:
                 snapshot[key] = None
@@ -283,13 +290,14 @@ class AsyncDecisionWriter:
         for key in ('device_limit_confirmed', 'physical_converged', 'restore_required', 'grid_connected', 'enabled'):
             if key in event and (event[key] is None or type(event[key]) is bool):
                 snapshot[key] = event[key]
-        if event.get('reported_action') in {'self_consumption', 'charge', 'discharge', 'idle', 'no_discharge', 'solar_export', 'grid_charge', 'battery_export'}:
+        if event.get('reported_action') in {'self_consumption', 'charge', 'discharge', 'idle', 'no_discharge', 'solar_export', 'grid_charge', 'battery_export', 'export'}:
             snapshot['reported_action'] = event['reported_action']
-        if event.get('planned_action') in {'self_consumption', 'charge', 'discharge', 'idle', 'no_discharge', 'solar_export', 'grid_charge', 'battery_export'}:
+        if event.get('planned_action') in {'self_consumption', 'charge', 'discharge', 'idle', 'no_discharge', 'solar_export', 'grid_charge', 'battery_export', 'export'}:
             snapshot['planned_action'] = event['planned_action']
         if event.get('source') in {'grid', 'solar', 'solar_surplus', 'battery', 'scheduled',
                                     'price_level', 'price_level_recovery', 'price_level_opportunity', 'grid_free', 'grid_offpeak',
-                                    'grid_peak', 'grid_negative', 'grid_opportunistic', 'grid_deadline_fallback', 'waiting'}:
+                                    'grid_peak', 'grid_negative', 'grid_opportunistic', 'grid_deadline_fallback', 'waiting',
+                                    'sigenergy_curtailment_release'}:
             snapshot['source'] = event['source']
         if event.get('evidence') in {'fresh_power', 'stale_or_missing_power', 'fresh_evac_state',
                                      'stale_or_missing_evac', 'selector_unresolved', 'unknown'}:

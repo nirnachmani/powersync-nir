@@ -323,6 +323,47 @@ def test_ev_preserve_verifies_live_control_registers(sigenergy_module, enabled, 
     assert asyncio.run(controller.read_ev_no_discharge_mode(allow_force_charge=force_charge)) is expected
 
 
+@pytest.mark.parametrize('case', ['owned', 'manual', 'unknown', 'native', 'ack_only', 'superseded'])
+def test_solar_export_checks_actual_mode_and_only_releases_its_own_discharge(sigenergy_module, case):
+    controller = sigenergy_module.SigenergyController('test-host')
+    mode_reg = controller.REG_REMOTE_EMS_CONTROL_MODE
+    enable_reg = controller.REG_REMOTE_EMS_ENABLE
+    controller._optimizer_owned_discharge_mode = (
+        None if case == 'manual' else controller.REMOTE_EMS_MODE_DISCHARGE_ESS
+    )
+    registers = {enable_reg: [0 if case == 'native' else 1],
+                 mode_reg: None if case == 'unknown' else [controller.REMOTE_EMS_MODE_DISCHARGE_ESS]}
+    writes = []
+    eligible = True
+
+    async def read(address, count=1):
+        nonlocal eligible
+        if case == 'superseded' and address == mode_reg:
+            eligible = False
+        return registers[address]
+
+    async def write(address, value, *, authorized=None):
+        if authorized is not None and not authorized():
+            return False
+        writes.append((address, value))
+        if case != 'ack_only':
+            registers[address] = value
+        return True
+
+    controller.connect = AsyncMock(return_value=True)
+    controller._read_holding_registers = read
+    controller._write_holding_registers = write
+    ensure = getattr(controller, 'ensure_solar_export_mode', None)
+    assert ensure is not None, 'solar hold has no live EMS-mode check'
+    assert asyncio.run(ensure(authorized=lambda: eligible)) is (case in ('owned', 'native'))
+    if case in ('owned', 'ack_only'):
+        assert writes == [(enable_reg, [1]), (mode_reg, [controller.REMOTE_EMS_MODE_SELF_CONSUMPTION])]
+    else:
+        assert not writes
+    if case == 'owned':
+        assert controller._optimizer_owned_discharge_mode is None
+
+
 def test_force_charge_applies_requested_charge_limit_before_mode(sigenergy_module):
     controller = sigenergy_module.SigenergyController(host="127.0.0.1")
     writes: list[tuple[int, list[int]]] = []

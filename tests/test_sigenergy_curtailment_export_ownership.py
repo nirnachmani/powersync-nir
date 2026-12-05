@@ -46,6 +46,60 @@ DOMAIN = "power_sync"
 ENTRY_ID = "test_entry"
 
 
+@pytest.mark.parametrize('case', ['released', 'superseded', 'past_slot', 'below_threshold', 'recurtailed', 'already_dispatched', 'cap_still_zero', 'recurtailed_during_read'])
+def test_curtailment_release_reconsiders_only_one_live_current_export(case):
+    from datetime import datetime, timezone, timedelta
+    from unittest.mock import AsyncMock
+
+    async def run():
+        entry = {'sigenergy_export_limit_owner': 'dc_zero', 'sigenergy_curtailment_state': 'curtailed'}
+        slot = datetime(2026, 12, 4, 7, 40, tzinfo=timezone.utc)
+        action = SimpleNamespace(action='export', timestamp=slot)
+        latest = SimpleNamespace(action='export', timestamp=slot)
+        battery = _Battery()
+        class Controller:
+            async def get_grid_export_limit_kw(self):
+                if case == 'recurtailed_during_read':
+                    entry['sigenergy_curtailment_state'] = 'curtailed'
+                return None if case == 'cap_still_zero' else 10.0
+        coordinator = SimpleNamespace(
+            hass=SimpleNamespace(data={DOMAIN: {ENTRY_ID: entry}}), entry_id=ENTRY_ID,
+            energy_coordinator=SimpleNamespace(_controller=Controller()),
+            battery_system='sigenergy', _enabled=True, _executor=object(),
+            _execute_lock=asyncio.Lock(), _config=SimpleNamespace(interval_minutes=5),
+            _get_current_action=lambda: latest, _execute_optimizer_action=AsyncMock(),
+            _settled_solar_export_earnings_cents=lambda _: 26.34,
+            _boundary_execution_matches_action=lambda *_: case == 'already_dispatched',
+            _last_executed_action='export' if case == 'already_dispatched' else 'self_consumption',
+            _record_boundary_execution=lambda *_: None,
+            _network_export_guard=lambda: None,
+            _sigenergy_zero_export_curtailment_active=lambda: entry['sigenergy_curtailment_state'] == 'curtailed',
+        )
+        guard = _optimization_coordinator_method('_force_discharge_through_export_guard')
+        assert await guard(coordinator, battery, 10000, export_action=action) == (False, 0.0)
+        assert not battery.force_discharge_calls
+        if case != 'recurtailed':
+            entry.update(sigenergy_export_limit_owner='normal', sigenergy_curtailment_state='normal')
+        if case == 'superseded':
+            latest.action = 'self_consumption'
+        if case == 'below_threshold':
+            coordinator._settled_solar_export_earnings_cents = lambda _: 1.0
+        retry = _optimization_coordinator_method('async_reconsider_sigenergy_export')
+        now = slot.replace(minute=46 if case == 'past_slot' else 41)
+        retry.__globals__.update(dt_util=SimpleNamespace(utcnow=lambda: now),
+                                 EXPORT_ACTIONS={'export', 'discharge'}, timedelta=timedelta)
+        await retry(coordinator, 2.2)
+        await retry(coordinator, 2.2)
+        if case == 'released':
+            coordinator._execute_optimizer_action.assert_awaited_once_with(
+                latest, execution_trigger='sigenergy_curtailment_release',
+            )
+        else:
+            coordinator._execute_optimizer_action.assert_not_awaited()
+
+    asyncio.run(run())
+
+
 def _stub_package_namespace() -> dict[str, Any]:
     """Register a stub package so ``from ..const import DOMAIN`` resolves.
 
@@ -66,6 +120,10 @@ def _stub_package_namespace() -> dict[str, Any]:
         "ps_curtailment_stub.const", types.ModuleType("ps_curtailment_stub.const")
     )
     const.DOMAIN = DOMAIN  # type: ignore[attr-defined]
+    planning_run = sys.modules.setdefault(
+        "ps_curtailment_stub.optimization.planning_run", types.ModuleType("ps_curtailment_stub.optimization.planning_run")
+    )
+    planning_run.require_current_dispatch = lambda _coordinator: None
     return {
         "__name__": "ps_curtailment_stub.optimization.coordinator",
         "__package__": "ps_curtailment_stub.optimization",

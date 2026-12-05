@@ -29032,6 +29032,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                             entry_data.pop("_last_sigenergy_curtailment_reapply", None)
                         else:
                             _LOGGER.error("Sigenergy restore() failed")
+                        if success and (optimizer := entry_data.get("optimization_coordinator")):
+                            from .curtailment_config import get_curtailment_price_thresholds
+
+                            # Run after the curtailment writer releases its lock. The
+                            # optimizer re-reads the plan under its own dispatch lock.
+                            _, release_floor = get_curtailment_price_thresholds(entry)
+                            hass.async_create_background_task(
+                                optimizer.async_reconsider_sigenergy_export(release_floor),
+                                "powersync_sigenergy_export_after_curtailment",
+                            )
                     else:
                         _LOGGER.debug("Sigenergy already in normal mode, no action needed")
             except Exception as e:
@@ -33574,6 +33584,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 sigenergy_result = await _guarded_force_discharge_write(
                     lambda guarded_w: controller.force_discharge(
                         power_kw=guarded_w / 1000,
+                        optimizer_owned=source == "optimizer",
                         battery_discharge_kw=(
                             requested_battery_discharge_w / 1000
                             if requested_battery_discharge_w > 0
@@ -33959,6 +33970,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
                 prior_export_owner = entry_data.get("sigenergy_export_limit_owner", "normal")
                 entry_data["sigenergy_export_limit_owner"] = "manual_force"
+                if shared := getattr(entry_data.get("sigenergy_coordinator"), "_controller", None):
+                    shared._optimizer_owned_discharge_mode = None
                 # Enable Remote EMS + set discharge mode + set rate
                 power_w = command_power_w
                 power_kw = power_w / 1000
