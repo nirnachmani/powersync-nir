@@ -17157,7 +17157,7 @@ async def _dynamic_ev_update(
     paired_evac_kw = None
     boost = state.get("_evac_smart_boost_start")
     native_evac = params.get("charger_type") == "sigenergy" and params.get("sigenergy_charger_type") == "evac"
-    if native_evac:
+    if native_evac and params.get("shared_loadpoint_binding"):
         from ..ev_load import ObservedEvLoadSnapshot
 
         # A fleet reading is valid for site accounting, never as the draw to
@@ -17172,12 +17172,17 @@ async def _dynamic_ev_update(
                                if reading.physical_load_key == "sigenergy:evac"
                                and is_current_ev_power_observation(reading.observed_at)), None)
         observed_ev_power_kw = own_kw or 0.0
+    elif native_evac and share is not None:
+        # Preserve the legacy non-shared controller's metering behavior.
+        paired_evac_kw = _evac_meter_kw_at_site_sample(live_status, tolerance_kw=grid_import_tolerance_kw)
+        if paired_evac_kw is not None:
+            observed_ev_power_kw = paired_evac_kw
     current_ev_power_kw = (
         observed_ev_power_kw
         if observed_ev_power_kw > 0.05
         else (current_amps * voltage * phases) / 1000
     )
-    if native_evac:
+    if native_evac and params.get("shared_loadpoint_binding"):
         site_ev_power_kw = max(site_ev_power_kw, observed_ev_power_kw)
     else:
         site_ev_power_kw = current_ev_power_kw
@@ -17811,9 +17816,6 @@ async def _try_active_shared_opportunity_handover(
     None means authority changed while observing, so the caller must not Stop.
     The caller holds the existing transition and physical I/O locks.
     """
-    from .ev_charging_planner import (
-        _capture_shared_executor_stop, _complete_shared_executor_stop, get_ev_charging_coordinator,
-    )
     from .ev_ownership import claim_ev_ownership, get_ev_ownership, manual_stop_hold_reason, owner_family
     from .external_session_reconciler import generic_stop_observation_from_hass
 
@@ -17948,6 +17950,10 @@ async def _try_active_shared_opportunity_handover(
 
     # Commit both owners synchronously. Old callbacks cannot write under the
     # successor and history keeps the exact physical session and attribution.
+    from .ev_charging_planner import (
+        _capture_shared_executor_stop, _complete_shared_executor_stop, get_ev_charging_coordinator,
+    )
+
     snapshot = runtime.pop("executor_stop_snapshot", None) or _capture_shared_executor_stop(entry, lease)
     next_params = _with_sigenergy_charger_capabilities(entry, incoming, hass)
     runtime["params"] = next_params

@@ -261,6 +261,7 @@ def _publication_pipeline(*, rerun=True, rollover_prepared=None, rollover_result
                      fixed_ev_load_w=None, ev_policy_diagnostics=None,
                      smart_schedule_ev_load_w=None, price_level_expected_ev_load_w=None,
                      price_level_projection_payload=None, regression_recorder=None,
+                     diagnostic_observer=None,
                      published_grid_export_limits_w=None,
                      dt_util=SimpleNamespace(now=lambda: datetime(2026, 1, 1, tzinfo=timezone.utc)))
     namespace.update(solve_inputs or {})

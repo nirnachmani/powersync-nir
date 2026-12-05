@@ -2786,11 +2786,11 @@ def test_shared_zero_discovery_respects_only_a_current_solar_deferral(monkeypatc
 
 @pytest.mark.parametrize("potential_solar_kw,expect_charge", [(6.0, True), (1.35, False)])
 @pytest.mark.parametrize("sustained_minutes", [0, 2])
-@pytest.mark.parametrize("shared_zero", [False, True])
+@pytest.mark.parametrize("shared_without_lease", [False, True])
 def test_native_headroom_discovery_preserves_bootstrap_ramp_and_closes_export(
-    monkeypatch, potential_solar_kw, expect_charge, sustained_minutes, shared_zero,
+    monkeypatch, potential_solar_kw, expect_charge, sustained_minutes, shared_without_lease,
 ):
-    """Real EV loop + native handler: strong PV ramps; ticket160 stays at zero."""
+    """Legacy probe still ramps; an unverified shared controller cannot open export."""
     import ast
     from power_sync.solar_ev_headroom import SolarEVHeadroom, candidate_token
 
@@ -2911,22 +2911,22 @@ def test_native_headroom_discovery_preserves_bootstrap_ramp_and_closes_export(
         clock=lambda: plant["seconds"], utcnow=utcnow,
     )
     entry_data["solar_ev_headroom"] = runtime
-    adopt_at = 130 if sustained_minutes else 70
-    if shared_zero:
+    if shared_without_lease:
         state["params"].update(shared_loadpoint_binding=True, owner_mode="solar_surplus",
                                active_logical_vehicle_id="shared_ev_profile_a")
-        monkeypatch.setattr(actions, "_optimizer_planned_ev_charge_kw",
-                            lambda *_: 0. if plant["seconds"] < adopt_at else 3.)
+        monkeypatch.setattr(actions, "_optimizer_planned_ev_charge_kw", lambda *_: 0.)
 
     async def scenario():
         for _ in range(16):
             await actions._dynamic_ev_update_surplus(hass, entry, entry.entry_id, vehicle_id)
-            if shared_zero and plant["seconds"] == 0:
-                assert plant["export_limit"] == 12600  # Discovery only; no allocation yet.
-                assert rates == []
-            if shared_zero and plant["seconds"] < adopt_at:
-                assert rates == []
             plant["seconds"] += 10
+        if shared_without_lease:
+            # The valid shared path is exercised through the real load-only
+            # trial in test_shared_pause_battery_callbacks.py.
+            assert plant["export_limit"] == 0
+            assert runtime.lease is None
+            assert writes == rates == []
+            return
         if not expect_charge:
             assert rates == []
             plant["seconds"] = runtime.lease["deadline"]

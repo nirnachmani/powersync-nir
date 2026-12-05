@@ -1595,6 +1595,9 @@ def test_real_price_policy_to_solver_adoption_and_controller(monkeypatch, price_
     from test_ev_price_level_ownership import ev_planner
     from test_shared_loadpoint_action_guard import _Hass, _Entry, actions, _generic_params
     from test_shared_stop_storage import Store
+    # These stand-alone HA objects reuse entry-1. Never inherit another
+    # suite's runtime or its outstanding handover/confirmation state.
+    monkeypatch.setattr(actions, '_dynamic_ev_state', {})
     optimizer_module = importlib.import_module('power_sync.optimization.battery_optimizer')
     merge = _extract_coordinator_method('_merge_shared_opportunity')
     adopt = _extract_coordinator_method('_adopt_solved_ev_series')
