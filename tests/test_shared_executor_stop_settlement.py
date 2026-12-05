@@ -1423,6 +1423,14 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
         price_runtime = actions._dynamic_ev_state[entry.entry_id][physical]
         assert price_runtime['params']['owner_mode'] == 'price_level_recovery'
         assert command_count('start') == 1
+        if backend == 'sigenergy':
+            # A Modbus acknowledgement does not make this a running session
+            # for the subsequent rate/rollover assertions.
+            from power_sync.automations.external_session_reconciler import reconcile_selected_shared_loadpoint_cycle
+            await reconcile_selected_shared_loadpoint_cycle(hass, entry, read_evac_state=AsyncMock(
+                return_value=SimpleNamespace(charger_type='evac', raw_state=4, is_connected=True,
+                                             is_charging=True, power_kw=6.4)))
+            assert price_runtime['charging_started']
         if both_economic:
             assert price_runtime['current_amps'] == 28  # 6.44 kW within the adopted 6.5 kW.
             if backend == 'generic':

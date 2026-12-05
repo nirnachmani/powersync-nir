@@ -3713,6 +3713,7 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None):
         return bool(preserve_ready() and solar_ready() and boost_ready() and policy_data_ready() and _shared_callback_authorized(config_entry, physical)
                     and lease is not None and get_ev_ownership(hass, config_entry, physical)[1] is lease
                     and current is runtime and (current is None or current.get("session_id") == session)
+                    and not (current and current.get("_shared_start_waiting"))
                     and not is_shared_stop_fenced(hass, config_entry, physical)
                     and resolved and resolved.get("vehicle_id") == physical
                     and (params.get('_shared_idle_free_grid') is not _SHARED_IDLE_FREE_GRID
@@ -9763,7 +9764,9 @@ async def _set_vehicle_amps(
     vehicle_id: str,
     amps: int,
     params: dict,
-    *, headroom_abort_id: str | None = None,
+    *,
+    headroom_abort_id: str | None = None,
+    expected_pause_lease: dict | None = None,
 ) -> bool | None:
     """Route shared runtime pauses through the transition fence before I/O."""
     # Each rate request must derive its own applied limit; a previous phase
@@ -9771,6 +9774,8 @@ async def _set_vehicle_amps(
     params.pop("_phase_load_management_applied_amps", None)
     if amps > 0 and config_entry is not None:
         runtime = _dynamic_ev_state.get(config_entry.entry_id, {}).get(vehicle_id)
+        if runtime and runtime.get("_shared_start_waiting"):
+            return False  # Do not replay or adjust a submitted native Start yet.
         if (runtime and runtime.get("_policy_input_gaps")
                 and (runtime.get("params") or {}).get("owner_mode") == params.get("owner_mode")):
             return False
@@ -9793,6 +9798,8 @@ async def _set_vehicle_amps(
             lease_id, lease = get_ev_ownership(hass, config_entry, physical)
             if (not state or not state.get("active") or state.get("pending_stop")
                     or state.get("params") is not params or lease_id != physical or not lease
+                    or (expected_pause_lease is not None and (lease is not expected_pause_lease
+                        or lease.get("session_id") != state.get("session_id")))
                     or lease.get("owner") != "powersync" or lease.get("active_profile_id") != profile
                     or owner_family(lease.get("owner_mode")) != owner_family(params.get("owner_mode") or params.get("dynamic_mode"))):
                 return False
@@ -13549,6 +13556,7 @@ async def _shared_zero_export_idle_trial(
             and isinstance(price, (int, float)) and not isinstance(price, bool) and math.isfinite(price) and price > 0
             and get_automation_import_price(data) == price and not production.get("restore_required")
             and production.get("state", "normal") not in {"stop_pending", "limit_confirmed", "external_control", "control_error"}
+            and data.get("inverter_last_state") != "curtailed" and not live.get("ac_production_curtailed")
             and not params.get("no_grid_import") and not params.get("no_battery_discharge")
             and getattr(site, "last_update_success", False) and _native_zero_export(latest_site)
             and is_current_ev_power_observation(latest_site.get("evac_plant_observed_at"), max_age=timedelta(seconds=30))
@@ -13607,6 +13615,8 @@ async def _shared_zero_export_idle_trial(
             if await _set_vehicle_amps(hass, entry, physical, safe_amps, after) and current_policy():
                 state["current_amps"] = state["target_amps"] = _phase_applied_amps(after, safe_amps)
                 probe["reduced_at"] = datetime.now(dt_timezone.utc)
+            elif not current_policy():
+                await headroom.expire(probe)
             return  # Verify the new operating point before turning a trial into normal charging.
 
         def ordinary_solar_ready():
@@ -13654,7 +13664,8 @@ async def _shared_zero_export_idle_trial(
     def authorize():
         return current_policy() and headroom.lease is probe and headroom.trial_is_current()
 
-    experimental = {**params, "_exact_runtime_rate_params": params, "_unmodeled_solar_write_ready": authorize}
+    experimental = {**params, "_exact_runtime_rate_params": params, "_unmodeled_solar_write_ready": authorize,
+                    "_shared_solar_load_trial": True}
     experimental.pop("_opportunity_generation", None)  # No ordinary plan authority for the pulse.
     try:
         success = authorize() and await _set_vehicle_amps(hass, entry, physical, amps, experimental)
@@ -14907,7 +14918,16 @@ async def _dynamic_ev_update_surplus_impl(
         and (params.get("charger_type") == "generic" or params.get("sigenergy_charger_type") == "evac")
     )
     retest_offer = None
+    retest_rollback = False
     retest = state.get("_zero_export_active_retest")
+
+    def trial_rate_can_be_verified():
+        if not _active_shared_sigen_limit(hass, params, state):
+            return False
+        switch = params.get("charger_switch_entity") if params.get("charger_type") == "generic" else None
+        return not switch or (getattr(hass.states.get(switch), "state", None) == "on"
+                              and not _generic_switch_needs_reset(hass, switch))
+
     if active_native_test or retest:
         from .ev_ownership import get_ev_ownership, manual_stop_hold_reason
         from .ev_pricing import get_automation_import_price
@@ -14943,21 +14963,29 @@ async def _dynamic_ev_update_surplus_impl(
             and not getattr(headroom, "lease", None) and not getattr(headroom, "saved", {}).get("pending")
             and unmodeled_schedule is None and isinstance(price, (int, float)) and price > 0
             and not live_status.get("ac_production_curtailed")
-            and site_at == live_status.get("evac_plant_observed_at")
-            and (params.get("charger_type") != "generic" or params.get("charger_amps_entity")))
+            and site_at == live_status.get("evac_plant_observed_at") and trial_rate_can_be_verified())
         if retest and retest["session"] == token and retest["lease"] is lease:
             baseline = retest["amps"]
-            if (allowed and cap is not None and cap >= baseline + 1
-                    and sample and sample[0] >= retest["settled_after"] and current_amps == baseline + 1):
+            if not allowed or cap is None or cap < baseline + 1 or time.monotonic() >= retest["deadline"]:
+                retest_rollback = True
+            elif sample and sample[0] >= retest["settled_after"] and current_amps == baseline + 1:
                 from ..solar_ev_headroom import active_load_retest_supported
                 if active_load_retest_supported(retest["sample"], sample, deficit_kw=zero_export_deficit_kw):
                     state.pop("_zero_export_active_retest", None)
                 else:
+                    retest_rollback = True
+            if retest_rollback:
+                if current_amps <= baseline and not _has_pending_sigen_limit(state):
+                    state.pop("_zero_export_active_retest", None)
+                    retest_rollback = False
+                else:
+                    # A probe's authority is finite. Use the normal authorized
+                    # reduction, or fence a Stop of this lease if it cannot be verified.
                     executable_available_amps = min(executable_available_amps, baseline)
-            elif not allowed or cap is None or cap < baseline + 1 or time.monotonic() >= retest["deadline"]:
-                executable_available_amps = min(executable_available_amps, baseline)
-            if current_amps <= baseline and not _has_pending_sigen_limit(state) and retest.get("dispatched"):
-                state.pop("_zero_export_active_retest", None)
+                    if cap is None or cap < min_amps:
+                        state["reason"] = "Active Solar test ended without authority to restore its rate"
+                        await _set_vehicle_amps(hass, config_entry, vehicle_id, 0, params, expected_pause_lease=lease)
+                        return
         elif retest:
             state.pop("_zero_export_active_retest", None)
         elif (allowed and cap is not None and cap >= current_amps + 1
@@ -14996,7 +15024,7 @@ async def _dynamic_ev_update_surplus_impl(
                 if effective_current_amps == 0:
                     state["high_surplus_start"] = None
                 return  # Wait for a post-closure sample before another command.
-        elif (not active_native_test and unmodeled_schedule is None and gap_reason is None and battery_soc is not None and not lease
+        elif (not active_native_test and not retest_rollback and unmodeled_schedule is None and gap_reason is None and battery_soc is not None and not lease
               and (optimizer_ceiling_amps != 0 or (effective_current_amps == 0
                    and current_vehicle_power_available and observed_current_power_kw <= 0.05
                    and _shared_solar_discovery_allowed_at_zero(hass, config_entry, vehicle_id, params)))
@@ -15199,6 +15227,8 @@ async def _dynamic_ev_update_surplus_impl(
                 paired_solar = (isinstance(solar_request, dict)
                     and solar_request.get('economic_solar') is not None
                     and params.get('_opportunity_generation') == solar_request.get('generation'))
+                if state.get("_shared_start_waiting"):
+                    return
                 if paired_solar:
                     if (not await _shared_opportunity_revalidate(hass, config_entry, vehicle_id, params)
                             or _session_was_replaced('paired Solar policy refresh')):
@@ -15211,6 +15241,11 @@ async def _dynamic_ev_update_surplus_impl(
                     if not solar_write_ready():
                         return
                     start_success = await _set_vehicle_amps(hass, config_entry, vehicle_id, new_amps, command_params)
+                    started_at_target = bool(start_success)
+                elif (params.get("shared_loadpoint_binding") and params.get("sigenergy_charger_type") == "evac"
+                      and owner_family(params.get("owner_mode")) != "manual"):
+                    # Keep the limit and the exact Start dispatch boundary separate.
+                    start_success = await _set_vehicle_amps(hass, config_entry, vehicle_id, new_amps, params)
                     started_at_target = bool(start_success)
                 else:
                     start_success = await _action_start_ev_charging(
@@ -15240,7 +15275,7 @@ async def _dynamic_ev_update_surplus_impl(
                     return
 
                 state["last_start_command_at"] = datetime.now()
-                state["charging_started"] = True
+                state["charging_started"] = not state.get("_shared_start_waiting")
                 # The physical restart satisfied this sustained-surplus
                 # window. If Tesla telemetry remains stopped, require a new
                 # window after the post-command grace period instead of
@@ -15363,8 +15398,13 @@ async def _dynamic_ev_update_surplus_impl(
                 "cause": ("Solar Surplus: optimizer planned 0 kW for this slot" if optimizer_ceiling_amps == 0
                           else f"Solar Surplus: {state['reason']}"),
             }
-        if new_amps > 0 and unmodeled_schedule is not None and not solar_write_ready():
+        if new_amps > 0 and unmodeled_schedule is not None and not solar_write_ready() and not retest_rollback:
             return
+        if retest_rollback and new_amps > 0:
+            # A rollback is only a verified active limit change, never a Start.
+            ordinary_ready = command_params.get("_unmodeled_solar_write_ready", lambda: True)
+            command_params = {**command_params, "_exact_runtime_rate_params": params,
+                "_unmodeled_solar_write_ready": lambda: ordinary_ready() and trial_rate_can_be_verified()}
         if retest_offer is not None and new_amps == effective_current_amps + 1:
             _, probe_lease, probe_request, probe_sample, probe_params = retest_offer
 
@@ -15376,6 +15416,7 @@ async def _dynamic_ev_update_surplus_impl(
                         and get_automation_import_price(entry_data) == price
                         and not is_shared_stop_fenced(hass, config_entry, vehicle_id)
                         and not manual_stop_hold_reason(hass, config_entry, vehicle_id)
+                        and entry_data.get("inverter_last_state") != "curtailed" and trial_rate_can_be_verified()
                         and is_current_ev_power_observation(probe_sample[0], max_age=timedelta(seconds=30))
                         and (_shared_opportunity_ceiling_amps(hass, config_entry, vehicle_id, probe_params) or 0) >= new_amps)
 
@@ -15392,6 +15433,10 @@ async def _dynamic_ev_update_surplus_impl(
         if retest_offer is not None and retest is not None:
             retest["dispatched"] = True
         if _session_was_replaced("amp adjustment"):
+            return
+        if retest_rollback and new_amps > 0 and not success:
+            state["reason"] = "Active Solar test rollback was not verified"
+            await _set_vehicle_amps(hass, config_entry, vehicle_id, 0, params, expected_pause_lease=retest["lease"])
             return
         if new_amps == 0 and not success:
             # False can mean a pre-command block OR a backend error after
@@ -15412,6 +15457,8 @@ async def _dynamic_ev_update_surplus_impl(
                 applied_amps = min(applied_amps, max_after_set)
             state["current_amps"] = applied_amps
             state["target_amps"] = applied_amps
+            if retest_rollback and applied_amps <= retest["amps"]:
+                state.pop("_zero_export_active_retest", None)
             from .ev_ownership import update_ev_ownership_details
 
             updated_ownership = update_ev_ownership_details(
@@ -15424,7 +15471,7 @@ async def _dynamic_ev_update_surplus_impl(
                 state["ownership"] = updated_ownership
             if applied_amps > 0:
                 state["external_start_detection_armed"] = False
-                state["charging_started"] = True
+                state["charging_started"] = not state.get("_shared_start_waiting")
                 state.pop("last_stop_command_at", None)
             else:
                 # Wait for a confirmed stopped observation before treating a
@@ -19338,6 +19385,8 @@ async def _action_start_ev_charging_dynamic_locked(
                 start_amps = min(start_amps, ceiling)
             if charger_type == "sigenergy":
                 start_params["_sigenergy_start_after_rate_limit"] = True
+            start_entry = hass.data.get(DOMAIN, {}).get(entry_id, {})
+            previous_native_receipt = start_entry.get("_shared_start_receipts", {}).get(vehicle_id)
             pending_starts = None
             if charger_type == "generic" and (
                 _shared_generic_automatic_start(start_params) or start_params.get("require_physical_start_confirmation")
@@ -19363,20 +19412,25 @@ async def _action_start_ev_charging_dynamic_locked(
                 if boost_start is not None:
                     boost_start["started_at"] = datetime.now(dt_timezone.utc)
             if not start_success:
-                _LOGGER.info(
-                    "Dynamic EV: Could not set charger to %sA and start %s charging",
-                    start_amps,
-                    charger_type,
-                )
-                record_ev_command(
-                    hass,
-                    config_entry,
-                    vehicle_id,
-                    command=f"start_{owner_mode}",
-                    success=False,
-                    reason="current limit or physical start failed",
-                )
-                return False
+                from .ev_ownership import get_ev_ownership
+
+                native_receipt = start_entry.get("_shared_start_receipts", {}).get(vehicle_id)
+                if (charger_type == "sigenergy" and native_receipt is not None
+                        and native_receipt is not previous_native_receipt and native_receipt.get("waiting_for_power")
+                        and native_receipt["lease"] is get_ev_ownership(hass, config_entry, vehicle_id)[1]):
+                    # The write may have reached the charger. Bind the exact
+                    # submitted attempt below rather than allowing a replay.
+                    _LOGGER.info("Dynamic EV: EVAC Start dispatched without acknowledgement; awaiting observation")
+                else:
+                    _LOGGER.info(
+                        "Dynamic EV: Could not set charger to %sA and start %s charging",
+                        start_amps, charger_type,
+                    )
+                    record_ev_command(
+                        hass, config_entry, vehicle_id, command=f"start_{owner_mode}",
+                        success=False, reason="current limit or physical start failed",
+                    )
+                    return False
         else:
             require_physical_confirmation = bool(
                 params.get("require_physical_start_confirmation")
@@ -19834,7 +19888,9 @@ async def _action_start_ev_charging_dynamic_locked(
         hass.data[DOMAIN][entry_id]["dynamic_ev_state"] = _dynamic_ev_state[entry_id]
 
     mode_label = "solar surplus" if dynamic_mode == "solar_surplus" else "battery target"
-    _LOGGER.info(f"⚡ Dynamic EV charging started ({mode_label} mode, vehicle={vehicle_id})")
+    _LOGGER.info("⚡ Dynamic EV %s (%s mode, vehicle=%s)",
+                 "awaiting Start confirmation" if session_runtime.get("_shared_start_waiting") else "controller armed",
+                 mode_label, vehicle_id)
 
     # Send push notification if enabled
     # For solar_surplus mode, skip the immediate notification — a notification will be
@@ -20380,6 +20436,12 @@ async def _settle_pending_shared_stop(hass, config_entry, vid, state, vehicles):
         state["current_amps"] = 0
         state["target_amps"] = 0
         state["charging_started"] = False
+        state.pop("_zero_export_active_retest", None)
+        waiting = state.pop("_shared_start_waiting", None)
+        if waiting is not None:
+            receipts = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {}).get("_shared_start_receipts", {})
+            if id(receipts.get(vid)) == waiting:
+                receipts.pop(vid)
         # A stopped startup trial is not a pending verification of any future
         # charge. A later positive request must qualify under current policy.
         state.pop("_evac_smart_boost_start", None)
@@ -20587,6 +20649,15 @@ async def _action_stop_ev_charging_dynamic_locked(
             for candidate_id in vehicle_ids_to_stop
             if vehicles.get(candidate_id) is expected_state
         ]
+    if (start_receipt := params.get("_expected_shared_start_receipt")) is not None:
+        from .shared_start_receipt import current_receipt, waiting_start_expired
+
+        data = hass.data.get(DOMAIN, {}).get(entry_id, {})
+        if (len(vehicle_ids_to_stop) != 1 or expected_state is None or expected_state.get("pending_stop")
+                or expected_state.get("_shared_start_waiting") != id(start_receipt)
+                or current_receipt(hass, config_entry, data, vehicle_ids_to_stop[0], start_receipt["profile"]) is not start_receipt
+                or not waiting_start_expired(start_receipt, datetime.now(dt_timezone.utc))):
+            return False
     if "_expected_solar_stop_lease" in params:
         from .ev_ownership import get_ev_ownership
         from .shared_loadpoint import resolve_active_shared_profile

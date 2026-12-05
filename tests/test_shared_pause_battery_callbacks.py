@@ -88,8 +88,12 @@ def test_active_shared_zero_export_uses_net_error_not_nominal_ev_power(rig, monk
         assert call is not None and 0 <= call.args[3] < amps
 
 
-@pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
-@pytest.mark.parametrize('outcome', ['solar', 'grid_deficit', 'no_uptake', 'stale_sample'])
+@pytest.mark.parametrize('backend,outcome', [
+    *((backend, outcome) for backend in ('generic', 'sigenergy')
+      for outcome in ('solar', 'grid_deficit', 'no_uptake', 'stale_sample',
+                      'grant_expired', 'rollback_unconfirmed')),
+    ('generic', 'unverified_actuator'),
+])
 def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch, backend, outcome):
     from test_shared_pause_evac_behavior import FakeEvac
     controller = FakeEvac()
@@ -126,6 +130,15 @@ def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch
     # Keep the applied-limit adapters and ownership/write seams in the path.
     # Only Modbus/HA responses, measured inputs and the grant reader are controlled.
     rig.hass.states.get('switch.shared_ev').state = 'on'
+    if backend == 'generic':
+        limit = rig.hass.states.get('number.shared_ev_amps')
+        if outcome != 'unverified_actuator':
+            monkeypatch.setattr(actions, '_is_sigen_evac_current_entity',
+                                lambda _hass, entity: entity == 'number.shared_ev_amps')
+        async def report_current(domain, service, payload, **_):
+            if (domain, service) == ('number', 'set_value'):
+                limit.state, limit.last_reported = str(payload['value']), datetime.now(timezone.utc)
+        rig.hass.services.async_call.side_effect = report_current
     rate = AsyncMock(wraps=actions._set_vehicle_amps)
     monkeypatch.setattr(actions, '_set_vehicle_amps', rate)
     rig.power.state = '1440'
@@ -148,6 +161,10 @@ def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch
     async def scenario():
         nonlocal monotonic
         await tick()
+        if outcome == 'unverified_actuator':
+            rate.assert_not_awaited()
+            assert rig.runtime['current_amps'] == 6
+            return
         assert [call.args[3] for call in rate.await_args_list] == [7]
         assert rig.runtime['current_amps'] == 7
         if backend == 'generic':
@@ -158,6 +175,34 @@ def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch
         data['solar_ev_headroom'].request.assert_not_awaited()
         await tick()  # Cached pre-command evidence cannot settle or stack a test.
         assert rate.await_count == 1
+        if outcome in {'grant_expired', 'rollback_unconfirmed'}:
+            rig.runtime['params']['_opportunity_generation'] = 'current-slot-1'
+            monotonic += 70
+            if outcome == 'grant_expired':
+                monkeypatch.setattr(actions, '_shared_opportunity_ceiling_amps', lambda *a: None)
+                monkeypatch.setattr(actions, '_shared_opportunity_handover_adopted', lambda *a, **k: False)
+            elif backend == 'generic':
+                async def fail_rate(domain, service, *_args, **_kwargs):
+                    if (domain, service) == ('number', 'set_value'):
+                        raise TimeoutError('no acknowledgement of the lower current')
+                rig.hass.services.async_call.side_effect = fail_rate
+            else:
+                controller.set_verified_evac_charging_amps.return_value = None
+                controller.set_verified_evac_charging_amps.side_effect = None
+            await tick()
+            pending = rig.runtime['pending_stop']
+            assert pending['session_id'] == 'observed-session'
+            assert rig.runtime['current_amps'] == 7  # Stop has not been observed yet.
+            if backend == 'generic':
+                assert rig.hass.services.async_call.await_args.args[:2] == ('switch', 'turn_off')
+                rig.power.state, rig.power.last_reported = '0', datetime.now(timezone.utc)
+            else:
+                controller.stop_charging.assert_awaited_once()
+                controller._read_input_registers.return_value = [2] + [0] * 11
+            await actions.async_reconcile_pending_shared_stops(rig.hass, rig.entry)
+            assert not rig.runtime.get('pending_stop') and rig.runtime['current_amps'] == 0
+            assert not rig.runtime.get('_zero_export_active_retest')
+            return
         if outcome == 'stale_sample':
             monotonic += 70
             await tick()
@@ -187,7 +232,8 @@ def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize('outcome', ['settled_solar', 'no_uptake', 'production_block', 'tariff_changed'])
+@pytest.mark.parametrize('outcome', ['settled_solar', 'no_uptake', 'production_block', 'tariff_changed',
+                                     'production_curtails_during_trial', 'production_curtails_at_write'])
 @pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
 def test_idle_zero_export_discovery_applies_full_allowed_test_load_not_export_opening(rig, monkeypatch, outcome, backend):
     from test_solar_ev_headroom import Site
@@ -240,13 +286,23 @@ def test_idle_zero_export_discovery_applies_full_allowed_test_load_not_export_op
     data['solar_ev_headroom'] = headroom = site.make_runtime()
     # Exercise the production command router and adapter on the successful
     # path. No-uptake cases inject a transport acknowledgement without flow.
-    writes = AsyncMock(wraps=actions._set_vehicle_amps) if outcome == 'settled_solar' else AsyncMock(return_value=True)
+    real_writes = outcome in {'settled_solar', 'production_curtails_during_trial', 'production_curtails_at_write'}
+    writes = AsyncMock(wraps=actions._set_vehicle_amps) if real_writes else AsyncMock(return_value=True)
     monkeypatch.setattr(actions, '_set_vehicle_amps', writes)
     async def service(domain, service, *_, **__):
         if (domain, service) == ('switch', 'turn_on'):
             rig.hass.states.get('switch.shared_ev').state = 'on'
             rig.power.state, rig.power.last_reported = '7680', datetime.now(timezone.utc)
     rig.hass.services.async_call.side_effect = service
+    if outcome == 'production_curtails_at_write':
+        # Invalidate the trial between the current and Start writes.
+        async def curtail(*_, **__):
+            data['inverter_last_state'] = 'curtailed'
+            return True
+        if backend == 'sigenergy':
+            controller.set_charging_amps.side_effect = curtail
+        else:
+            rig.hass.services.async_call.side_effect = curtail
 
     async def tick():
         await actions._dynamic_ev_update_surplus(rig.hass, rig.entry, rig.entry.entry_id, physical)
@@ -271,9 +327,22 @@ def test_idle_zero_export_discovery_applies_full_allowed_test_load_not_export_op
             writes.assert_not_awaited()
             assert headroom.lease is None
             return
-        assert [call.args[3] for call in writes.await_args_list] == [32]
+        assert [call.args[3] for call in writes.await_args_list if call.args[3] > 0] == [32]
         assert not rig.runtime['charging_started']  # A transport return is not uptake.
-        if outcome == 'tariff_changed':
+        if outcome == 'production_curtails_at_write':
+            if backend == 'sigenergy':
+                controller.start_charging.assert_not_awaited()
+            else:
+                assert ('switch', 'turn_on') not in [call.args[:2] for call in rig.hass.services.async_call.await_args_list]
+            assert 'trial-cleanup' in site.calls
+        elif outcome == 'production_curtails_during_trial':
+            data['inverter_last_state'] = 'curtailed'
+            rig.live['ac_production_curtailed'] = True
+            observe(power_w=7680, pv_w=7680, settled_key='commanded_at')
+            await tick()
+            assert [call.args[3] for call in writes.await_args_list] == [32]
+            assert 'trial-cleanup' in site.calls
+        elif outcome == 'tariff_changed':
             data['amber_prices']['import_cents'] = -5
             await tick()
             assert 'trial-cleanup' in site.calls
@@ -320,6 +389,7 @@ def test_idle_zero_export_discovery_applies_full_allowed_test_load_not_export_op
                     ('number', 'set_value'), ('switch', 'turn_on'), ('number', 'set_value')]
             assert 'trial-cleanup' not in site.calls
         assert headroom.lease is None
+        assert 'release' not in site.calls
         assert 'reapply-and-readback' not in site.calls
     asyncio.run(scenario())
 

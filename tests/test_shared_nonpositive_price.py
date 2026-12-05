@@ -14,10 +14,13 @@ from test_shared_pause_evac_behavior import FakeEvac
 from test_shared_stop_storage import Store
 
 
-@pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
-@pytest.mark.parametrize('tariff,timing', [(0, 'charge_now'), (-5, 'optimize_timing')])
-@pytest.mark.parametrize('limit_kw,no_grid', [(1.0, False), (4.0, True), (4.0, False)])
-def test_nonpositive_price_requires_usable_site_grant(monkeypatch, backend, tariff, timing, limit_kw, no_grid):
+@pytest.mark.parametrize('backend,tariff,timing,limit_kw,no_grid,expire_start', [
+    *((backend, tariff, timing, limit_kw, no_grid, False)
+      for backend in ('generic', 'sigenergy') for tariff, timing in ((0, 'charge_now'), (-5, 'optimize_timing'))
+      for limit_kw, no_grid in ((1.0, False), (4.0, True), (4.0, False))),
+    pytest.param('sigenergy', -5, 'optimize_timing', 4.0, False, True, id='evac-expired-start'),
+])
+def test_nonpositive_price_requires_usable_site_grant(monkeypatch, tmp_path, backend, tariff, timing, limit_kw, no_grid, expire_start):
     async def scenario():
         hass, entry = _Hass(profile_a_soc='60'), _Entry()
         physical = 'generic_ev' if backend == 'generic' else 'sigenergy_charger'
@@ -73,6 +76,10 @@ def test_nonpositive_price_requires_usable_site_grant(monkeypatch, backend, tari
             _current_schedule=None, _get_current_action=lambda: None)
         data = hass.data['power_sync'][entry.entry_id]
         data.update(automation_store=store, amber_prices={'import_cents': tariff}, optimization_coordinator=coordinator)
+        from test_pending_charging_sessions import _manager
+        _, manager = _manager(tmp_path)
+        data['session_manager'] = manager
+        monkeypatch.setattr(import_module('power_sync.automations.ev_charging_session'), 'get_session_manager', lambda: manager)
         executor = ev_planner.PriceLevelChargingExecutor(hass, entry)
         executor._get_home_battery_soc = AsyncMock(return_value=85)
         executor._get_ev_soc = AsyncMock(return_value=60)
@@ -129,6 +136,33 @@ def test_nonpositive_price_requires_usable_site_grant(monkeypatch, backend, tari
         runtime = actions._dynamic_ev_state[entry.entry_id][physical]
         assert runtime['current_amps'] == 15
         assert runtime['params']['_opportunity_generation'] == request['generation']
+        if backend == 'sigenergy':
+            native = SimpleNamespace(charger_type='evac', raw_state=2, is_connected=True, is_charging=False, power_kw=0.)
+            reconcile = import_module('power_sync.automations.external_session_reconciler').reconcile_selected_shared_loadpoint_cycle
+            read_native = AsyncMock(return_value=native)
+            assert (await reconcile(hass, entry, read_evac_state=read_native))['physical_active'] is False
+            status = executor.get_state()
+            assert not status['is_charging'] and not status['vehicle_states'][profile]['is_charging']
+            assert status['vehicle_states'][profile]['last_decision'] == 'waiting'
+            assert manager.active_sessions[physical].pending
+            await executor.evaluate_all_vehicles(tariff)
+            controller.start_charging.assert_awaited_once()
+            assert actions._dynamic_ev_state[entry.entry_id][physical] is runtime
+            if expire_start:
+                data['_shared_start_receipts'][physical]['at'] -= timedelta(seconds=91)
+                await reconcile(hass, entry, read_evac_state=read_native)
+                assert runtime['pending_stop']
+                controller.stop_charging.assert_awaited_once()
+                controller._read_input_registers.return_value = [2] + [0] * 11
+                await actions.async_reconcile_pending_shared_stops(hass, entry)
+                assert not executor.get_state()['vehicle_states'][profile]['is_charging']
+                assert physical not in actions._dynamic_ev_state.get(entry.entry_id, {})
+                assert physical not in manager.active_sessions
+                controller.start_charging.assert_awaited_once()
+                return
+            native.raw_state, native.is_charging, native.power_kw = 4, True, 3.45
+            await reconcile(hass, entry, read_evac_state=read_native)
+            assert executor.get_state()['vehicle_states'][profile]['is_charging']
         begin(True)
         live.update(ev_power=3450, grid_power=3950, load_power=3950)
         if backend == 'sigenergy':

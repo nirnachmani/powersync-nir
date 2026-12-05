@@ -6684,8 +6684,11 @@ class AutoScheduleExecutor:
 
     def get_all_states(self, *, enabled_only: bool = False) -> Dict[str, dict]:
         """Get API-safe vehicle states, optionally limited to enabled schedules."""
+        from .shared_start_receipt import waiting_profile_for_mode
+
         states: Dict[str, dict] = {}
         settings_by_vehicle = getattr(self, "_settings", {}) or {}
+        waiting_profile = waiting_profile_for_mode(self.hass, self.config_entry, "smart_schedule")
 
         for vehicle_id, state in self._state.items():
             settings = settings_by_vehicle.get(vehicle_id)
@@ -6714,6 +6717,9 @@ class AutoScheduleExecutor:
                     "started_at": None,
                     "plan_summary": None,
                 })
+            elif vehicle_id == waiting_profile:
+                state_data.update(is_charging=False, started_at=None, last_decision="waiting",
+                                  last_decision_reason="Awaiting physical EVAC Start confirmation")
 
             states[vehicle_id] = state_data
 
@@ -14850,21 +14856,25 @@ class PriceLevelChargingExecutor:
         settings = self._get_settings()
 
         # Build per-vehicle state info
+        from .shared_start_receipt import waiting_profile_for_mode
+
+        waiting_profile = waiting_profile_for_mode(self.hass, self.config_entry, "price_level")
         vehicle_states = {}
         for vin, state in self._vehicle_states.items():
+            waiting = vin == waiting_profile
             vehicle_states[vin] = {
-                "is_charging": state.is_charging,
-                "charging_mode": state.charging_mode,
-                "last_decision": state.last_decision,
-                "last_decision_reason": state.last_decision_reason,
+                "is_charging": state.is_charging and not waiting,
+                "charging_mode": "" if waiting else state.charging_mode,
+                "last_decision": "waiting" if waiting else state.last_decision,
+                "last_decision_reason": "Awaiting physical EVAC Start confirmation" if waiting else state.last_decision_reason,
             }
-
+        only_pending = waiting_profile is not None and not any(row["is_charging"] for row in vehicle_states.values())
         return {
             "enabled": settings.get("enabled", False),
-            "is_charging": self._state.is_charging,
-            "charging_mode": self._state.charging_mode,
-            "last_decision": self._state.last_decision,
-            "last_decision_reason": self._state.last_decision_reason,
+            "is_charging": self._state.is_charging and not only_pending,
+            "charging_mode": "" if only_pending else self._state.charging_mode,
+            "last_decision": "waiting" if only_pending else self._state.last_decision,
+            "last_decision_reason": "Awaiting physical EVAC Start confirmation" if only_pending else self._state.last_decision_reason,
             "preserve_home_battery_active": self._preserve_home_battery_active,
             "settings": settings,
             "vehicle_states": vehicle_states,  # Per-vehicle state tracking
@@ -15503,12 +15513,15 @@ class ScheduledChargingExecutor:
 
     def get_state(self) -> dict:
         """Get current state for API."""
+        from .shared_start_receipt import waiting_profile_for_mode
+
         settings = self._get_settings()
+        waiting = waiting_profile_for_mode(self.hass, self.config_entry, "scheduled") is not None
         return {
             "enabled": settings.get("enabled", False),
-            "is_charging": self._state.is_charging,
-            "last_decision": self._state.last_decision,
-            "last_decision_reason": self._state.last_decision_reason,
+            "is_charging": self._state.is_charging and not waiting,
+            "last_decision": "waiting" if waiting else self._state.last_decision,
+            "last_decision_reason": "Awaiting physical EVAC Start confirmation" if waiting else self._state.last_decision_reason,
             "preserve_home_battery_active": self._preserve_home_battery_active,
             "settings": settings,
             "vehicle_results": dict(getattr(self, "_vehicle_results", {})),

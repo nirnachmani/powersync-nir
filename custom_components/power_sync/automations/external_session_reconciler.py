@@ -681,10 +681,13 @@ async def reconcile_selected_shared_loadpoint_cycle(
     else:
         return None
 
-    from .shared_start_receipt import current_receipt, observe as observe_start_dispatch
+    from .shared_start_receipt import current_receipt, observe as observe_start_dispatch, waiting_start_expired
 
     receipt = None
+    waiting = runtime.get("_shared_start_waiting") if runtime is not None else None
     if isinstance(entry_data, dict):
+        if waiting:
+            trusted_active = False  # Only the exact post-dispatch receipt can promote a pending native Start.
         receipt = observe_start_dispatch(
             hass, config_entry, entry_data, loadpoint_id, active_profile_id,
             at=start_observed_at, now=datetime.now(timezone.utc),
@@ -692,13 +695,14 @@ async def reconcile_selected_shared_loadpoint_cycle(
             idle=(state.physical_active is False and state.evidence in ("fresh_power", "fresh_evac_state")
                   and (loadpoint_id == "generic_ev" or evac_idle_power_confirmed)),
         )
-        if receipt and state.origin != "settling":
+        if receipt and state.origin != "settling" and not (runtime and runtime.get("pending_stop")):
             state.origin = "powersync"
 
     promote: Any = getattr(manager, "promote_pending_session", None)
     sessions = getattr(manager, "active_sessions", None)
     current_session = sessions.get(loadpoint_id) if isinstance(sessions, Mapping) else None
-    managed_active = bool(receipt and receipt.get("session_id") == session_id and state.origin == "powersync")
+    managed_active = bool(receipt and receipt.get("session_id") == session_id and state.origin == "powersync"
+                          and not (runtime and runtime.get("pending_stop")))
     if ((trusted_active or managed_active) and session_id and callable(promote)
             and isinstance(entry_data, dict) and entry_data.get("session_manager") is manager
             and resolve_active_shared_profile(hass, config_entry) == active_profile_id
@@ -718,6 +722,26 @@ async def reconcile_selected_shared_loadpoint_cycle(
                 ) is receipt)
             ),
         )
+
+    if runtime is not None and waiting and isinstance(entry_data, dict) and not runtime.get("pending_stop"):
+        exact_receipt = current_receipt(hass, config_entry, entry_data, loadpoint_id, active_profile_id)
+        if exact_receipt is not None and id(exact_receipt) == waiting:
+            if receipt is exact_receipt and managed_active:
+                exact_receipt.update(confirmed=True, waiting_for_power=False)
+                runtime.pop("_shared_start_waiting", None)
+                runtime["charging_started"] = True
+                from .actions import _optimized_recovery_rate_scope
+
+                _optimized_recovery_rate_scope(hass, config_entry, loadpoint_id, runtime, runtime["params"])
+            elif waiting_start_expired(exact_receipt, datetime.now(timezone.utc)):
+                # Retain the lease until post-Stop observation. A short idle or
+                # unknown startup report is not a reason to resend Start.
+                from .actions import _action_stop_ev_charging_dynamic
+
+                await _action_stop_ev_charging_dynamic(hass, config_entry, {
+                    **runtime["params"], "vehicle_id": loadpoint_id, "_expected_state": runtime,
+                    "_expected_shared_start_receipt": exact_receipt, "stop_reason": "EVAC Start was not observed",
+                })
 
     if (runtime is not None and isinstance(entry_data, dict)
             and entry_data.get("dynamic_ev_state", {}).get(loadpoint_id) is runtime

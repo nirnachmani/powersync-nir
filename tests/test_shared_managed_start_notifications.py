@@ -13,13 +13,18 @@ from test_shared_pause_evac_behavior import FakeEvac
 from test_shared_stop_storage import Store
 
 
-@pytest.mark.parametrize('outcome', ['charging', 'idle', 'different_profile', 'notifications_disabled'])
-@pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
+@pytest.mark.parametrize('backend,outcome', [
+    *((backend, outcome) for backend in ('generic', 'sigenergy')
+      for outcome in ('charging', 'idle', 'different_profile', 'notifications_disabled')),
+    ('sigenergy', 'delayed'), ('sigenergy', 'idle_expired'), ('sigenergy', 'ack_lost'),
+    ('sigenergy', 'rejected_before_start'), ('sigenergy', 'smart_status'),
+])
 def test_confirmed_managed_start_notifies_exact_profile_once(monkeypatch, tmp_path, backend, outcome):
     async def scenario():
         hass, entry = _Hass(profile_a_soc='45'), _Entry()
         hass.states.async_all = lambda: []
-        entry.options = {**entry.options, 'shared_loadpoint_profile_a_name': 'Road Trip EV'}
+        entry.options = {**entry.options, 'shared_loadpoint_profile_a_name': 'Road Trip EV',
+                         'shared_loadpoint_profile_a_soc_entity': 'sensor.tank_soc'}
         physical = 'generic_ev' if backend == 'generic' else 'sigenergy_charger'
         if backend == 'sigenergy':
             entry.options.update(generic_charger_enabled=False, sigenergy_charger_enabled=True,
@@ -45,18 +50,52 @@ def test_confirmed_managed_start_notifies_exact_profile_once(monkeypatch, tmp_pa
         monkeypatch.setattr(session_module, 'get_session_manager', lambda: manager)
         push = AsyncMock()
         monkeypatch.setattr(actions, '_send_expo_push', push)
-        monkeypatch.setattr(actions, '_new_sigenergy_charger', lambda *_: FakeEvac())
+        controller = FakeEvac()
+        if outcome == 'ack_lost':
+            async def unacknowledged_start(amps=None):
+                await controller.start(amps)  # The actual write seam was reached.
+                return False
+            controller.start_charging.side_effect = unacknowledged_start
+        elif outcome == 'rejected_before_start':
+            controller.start_charging.side_effect = None  # Connection failed before invoking the write guard.
+            controller.start_charging.return_value = False
+        monkeypatch.setattr(actions, '_new_sigenergy_charger', lambda *_: controller)
         monkeypatch.setattr(actions, '_get_tesla_live_status', AsyncMock(return_value={
             'battery_soc': 80, 'solar_power': 0, 'grid_power': 500, 'battery_power': 0}))
         monkeypatch.setattr(actions, '_observe_shared_loadpoint_for_direct_lease',
                             AsyncMock(return_value=SimpleNamespace(fresh=True, charging=False)))
-        params = {'vehicle_id': 'shared_ev_profile_a', 'charger_type': backend,
-                  'owner_mode': 'scheduled', 'dynamic_mode': 'battery_target', 'vehicle_name': 'wrong name',
+        profile = 'shared_ev_profile_a'
+        params = {'vehicle_id': profile, 'charger_type': backend,
+                  'owner_mode': 'smart_schedule' if outcome == 'smart_status' else 'scheduled',
+                  'dynamic_mode': 'battery_target', 'vehicle_name': 'wrong name',
                   'notify_on_start': outcome != 'notifications_disabled',
                   'max_charge_amps': 6, 'min_charge_amps': 6, 'voltage': 230, 'phases': 1}
-        assert await actions._action_start_ev_charging_dynamic(hass, entry, params)
+        result = await actions._action_start_ev_charging_dynamic(hass, entry, params)
+        if outcome == 'rejected_before_start':
+            assert not result and physical not in manager.active_sessions
+            assert physical not in data.get('_shared_start_receipts', {})
+            controller.stop_charging.assert_not_awaited()
+            return
+        assert result
         session = manager.active_sessions[physical]
+        runtime = actions._dynamic_ev_state[entry.entry_id][physical]
         assert session.pending
+        scheduled = None
+        smart = None
+        if outcome == 'smart_status':
+            from test_ev_price_level_ownership import ev_planner
+            smart = ev_planner.AutoScheduleExecutor(hass, entry, None)
+            smart._settings[profile] = ev_planner.AutoScheduleSettings(vehicle_id=profile, enabled=True)
+            smart_state = smart.get_state(profile)
+            smart_state.is_charging, smart_state.last_decision = True, 'started'
+            assert not smart.get_all_states()[profile]['is_charging']
+            assert smart.get_all_states()[profile]['last_decision'] == 'waiting'
+        elif backend == 'sigenergy':
+            from test_ev_price_level_ownership import ev_planner
+            scheduled = ev_planner.ScheduledChargingExecutor(hass, entry)
+            scheduled.update_charging_state(True)  # The controller was armed by Scheduled Charging.
+            assert not scheduled.get_state()['is_charging']
+            assert scheduled.get_state()['last_decision'] == 'waiting'
         push.assert_not_awaited()  # A managed session record or transport ACK is not a start alert.
         # A later command failure can replace the command journal. It does not
         # turn the exact uninterrupted PowerSync session into an external one.
@@ -68,21 +107,54 @@ def test_confirmed_managed_start_notifies_exact_profile_once(monkeypatch, tmp_pa
         native = SimpleNamespace(charger_type='evac', raw_state=4, is_connected=True,
                                  is_charging=True, power_kw=1.38)
         read_native = AsyncMock(return_value=native)
-        if outcome == 'idle':
+        if outcome in {'idle', 'idle_expired'}:
             native.raw_state, native.is_charging, native.power_kw = 2, False, 0.0
             meter.state, meter.last_reported = '0', datetime.now(timezone.utc)
         if outcome == 'different_profile':
             selector.state, selector.last_changed = 'tesla', datetime.now(timezone.utc)
         # Generic's existing report can be newer than dispatch but just
         # before history session creation; it belongs to this exact attempt.
+        if outcome == 'idle_expired':
+            data['_shared_start_receipts'][physical]['at'] -= timedelta(seconds=91)
+            await reconciler.reconcile_selected_shared_loadpoint_cycle(hass, entry, read_evac_state=read_native)
+            assert runtime.get('pending_stop'), 'expired idle Start needs exact post-Stop verification'
+            controller.stop_charging.assert_awaited_once_with()
+            assert manager.active_sessions[physical] is session and session.pending
+            await actions.async_reconcile_pending_shared_stops(hass, entry)
+            assert runtime.get('pending_stop')  # Unknown evidence does not release a Stop fence.
+            controller._read_input_registers.return_value = [2] + [0] * 11
+            await actions.async_reconcile_pending_shared_stops(hass, entry)
+            assert physical not in actions._dynamic_ev_state.get(entry.entry_id, {})
+            assert physical not in manager.active_sessions
+            controller.start_charging.assert_awaited_once()
+            push.assert_not_awaited()
+            return
+        if outcome in {'delayed', 'ack_lost'}:
+            read_native.return_value = None
+            result = await reconciler.reconcile_selected_shared_loadpoint_cycle(hass, entry, read_evac_state=read_native)
+            assert result['physical_active'] is None and session.pending
+            assert not runtime['charging_started']
+            await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
+            controller.start_charging.assert_awaited_once()
+            controller.set_charging_amps.assert_awaited_once()
+            controller.stop_charging.assert_not_awaited()
+            push.assert_not_awaited()
+            read_native.return_value = native
         result = await reconciler.reconcile_selected_shared_loadpoint_cycle(hass, entry, read_evac_state=read_native)
         if outcome in {'idle', 'different_profile'}:
             assert result['origin'] != 'powersync'
             assert session.pending
+            if backend == 'sigenergy':
+                assert not runtime['charging_started']
             push.assert_not_awaited()
             return
         assert result['origin'] == 'powersync'
         assert not session.pending
+        assert runtime['charging_started']
+        if scheduled is not None:
+            assert scheduled.get_state()['is_charging']
+        if smart is not None:
+            assert smart.get_all_states()[profile]['is_charging']
         if outcome == 'notifications_disabled':
             push.assert_not_awaited()
             return

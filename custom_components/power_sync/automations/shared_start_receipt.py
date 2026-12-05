@@ -9,7 +9,7 @@ _START_WINDOW = timedelta(seconds=90)
 
 def record_dispatch(hass, entry, physical, params, runtime):
     """Record the Start write boundary, not an acknowledgement or a rate write."""
-    from .ev_ownership import get_ev_ownership
+    from .ev_ownership import get_ev_ownership, owner_family
     from .shared_loadpoint import binding_for_entry, resolve_active_shared_profile
 
     if not params.get("shared_loadpoint_binding"):
@@ -24,12 +24,18 @@ def record_dispatch(hass, entry, physical, params, runtime):
     states = hass.data["power_sync"][entry.entry_id].setdefault(_RECEIPTS, {})
     session_id = runtime.get("session_id") if runtime else None
     state = hass.states.get(binding.connected_vehicle_entity)
-    states[physical] = {
+    receipt = states[physical] = {
         "profile": profile, "binding": binding, "selection": getattr(state, "last_changed", None),
         "at": datetime.now(timezone.utc), "lease": lease, "runtime": runtime, "session_id": session_id,
         "notify": params.get("notify_on_start", True),
         "announced": bool(runtime and session_id and runtime.get("_start_announced_session") == session_id),
     }
+    if (physical == "sigenergy_charger" and not params.get("_evac_smart_boost_start_ready")
+            and not params.get("_shared_solar_load_trial") and owner_family(lease.get("owner_mode")) != "manual"):
+        receipt["waiting_for_power"] = True
+        if runtime is not None:
+            runtime["_shared_start_waiting"] = id(receipt)
+            runtime["charging_started"] = False
 
 
 def bind_session(entry_data, physical, runtime, previous_lease, lease):
@@ -38,6 +44,9 @@ def bind_session(entry_data, physical, runtime, previous_lease, lease):
     if (receipt and receipt["lease"] is previous_lease and receipt["runtime"] is None
             and receipt["session_id"] is None and receipt["profile"] == runtime.get("active_profile_id")):
         receipt.update(runtime=runtime, session_id=runtime.get("session_id"), lease=lease)
+        if receipt.get("waiting_for_power"):
+            runtime["_shared_start_waiting"] = id(receipt)
+            runtime["charging_started"] = False
 
 
 def current_receipt(hass, entry, entry_data, physical, profile):
@@ -61,9 +70,26 @@ def current_receipt(hass, entry, entry_data, physical, profile):
     if (runtime is not receipt["runtime"] or (runtime is not None and not runtime.get("active"))
             or (runtime is not None and runtime.get("session_id") != receipt["session_id"])):
         return None
-    if lease is not receipt["lease"] and (not receipt["session_id"] or lease.get("session_id") != receipt["session_id"]):
+    if lease is not receipt["lease"] and (
+        receipt.get("waiting_for_power") or not receipt["session_id"] or lease.get("session_id") != receipt["session_id"]
+    ):
         return None
     return receipt
+
+
+def waiting_start_expired(receipt, now):
+    return bool(receipt and receipt.get("waiting_for_power") and now - receipt["at"] >= _START_WINDOW)
+
+
+def waiting_profile_for_mode(hass, entry, mode):
+    """Project pending Start separately from the executor's internal ownership flag."""
+    from .ev_ownership import owner_family
+
+    data = hass.data.get("power_sync", {}).get(entry.entry_id, {})
+    runtime = data.get("dynamic_ev_state", {}).get("sigenergy_charger")
+    if runtime and runtime.get("_shared_start_waiting") and owner_family(runtime["params"].get("owner_mode")) == mode:
+        return runtime.get("active_profile_id")
+    return None
 
 
 def observe(hass, entry, entry_data, physical, profile, *, at, now, active, idle):
@@ -71,6 +97,8 @@ def observe(hass, entry, entry_data, physical, profile, *, at, now, active, idle
     receipt = current_receipt(hass, entry, entry_data, physical, profile)
     if not receipt or at is None or not receipt["at"] <= at <= now:
         return None
+    if receipt.get("waiting_for_power"):
+        return receipt if active and not waiting_start_expired(receipt, at) else None
     if (idle and receipt.get("confirmed")) or (not receipt.get("confirmed") and at - receipt["at"] > _START_WINDOW):
         entry_data[_RECEIPTS].pop(physical, None)
         return None
