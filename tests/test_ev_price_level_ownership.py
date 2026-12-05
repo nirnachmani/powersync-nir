@@ -11688,6 +11688,9 @@ def test_preserve_mode_handoff_does_not_release_battery():
         ("low-surplus", 15, False, False, "solar_surplus"),
         ("low-surplus", 0, True, False, "solar_surplus"),
         ("low-surplus", 0, False, True, "solar_surplus"),
+        ("outside", 0, True, False, None),
+        ("outside", -5, True, False, None),
+        ("outside", 0, False, False, "grid_free"),
     ),
 )
 def test_smart_schedule_free_grid_preserves_adopted_solar(
@@ -11756,7 +11759,7 @@ def test_smart_schedule_free_grid_preserves_adopted_solar(
         target_time=(now + timedelta(hours=17)).isoformat(),
         energy_needed_kwh=4.8,
         windows=[ev_planner.PlannedChargingWindow(
-            start_time=(now - timedelta(minutes=13)).isoformat(),
+            start_time=(now + timedelta(minutes=13 if route == "outside" else -13)).isoformat(),
             end_time=(now + timedelta(minutes=30)).isoformat(),
             source="solar_surplus",
             estimated_power_kw=7.0,
@@ -11765,6 +11768,7 @@ def test_smart_schedule_free_grid_preserves_adopted_solar(
             reason="solar_forecast",
         )],
     )
+    draft.standalone_no_grid = grid_import_limited
 
     if route == "adopted":
         from dataclasses import replace
@@ -11787,6 +11791,10 @@ def test_smart_schedule_free_grid_preserves_adopted_solar(
         "ev_power": 0,
     }, current_price_cents=price))
 
+    if source is None:
+        executor._start_charging.assert_not_awaited()
+        assert state.last_decision == "waiting"
+        return
     executor._start_charging.assert_awaited_once()
     call = executor._start_charging.await_args
     assert call is not None

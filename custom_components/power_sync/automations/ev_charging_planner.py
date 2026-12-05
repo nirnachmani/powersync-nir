@@ -4677,6 +4677,7 @@ class ChargingPlanner:
         min_battery_soc: int = DEFAULT_SOLAR_SURPLUS_MIN_BATTERY_SOC,
         is_time_critical: bool = False,
         priority: ChargingPriority = ChargingPriority.COST_OPTIMIZED,
+        no_grid: bool = False,
     ) -> Tuple[bool, str, str]:
         """
         Real-time decision: should we charge right now?
@@ -4738,7 +4739,7 @@ class ChargingPlanner:
 
                 if window_start <= comparison_now < window_end:
                     optimized = getattr(window, "reason", None) == "optimizer"
-                    if (optimized and window.source.startswith("grid_")
+                    if (not no_grid and optimized and window.source.startswith("grid_")
                             and current_price_cents is not None
                             and current_price_cents <= FREE_GRID_PRICE_EPSILON_CENTS):
                         return True, f"Free grid power ({current_price_cents:.1f}c/kWh)", "grid_free"
@@ -4770,7 +4771,7 @@ class ChargingPlanner:
                 target_time_local is not None and now < target_time_local
             )
         if (
-            current_price_cents is not None
+            not no_grid and current_price_cents is not None
             and current_price_cents <= FREE_GRID_PRICE_EPSILON_CENTS
             and free_grid_deadline_pending
         ):
@@ -7919,6 +7920,7 @@ class AutoScheduleExecutor:
             min_battery_soc=effective_home_min,
             is_time_critical=is_time_critical,
             priority=effective_priority,
+            no_grid=effective_limit_grid,
         )
 
         # The planner can refuse before the executor's tariff guard sees a
