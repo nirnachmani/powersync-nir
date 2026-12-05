@@ -4632,8 +4632,11 @@ def test_scheduled_battery_supply_holds_rate_inside_grid_tolerance(monkeypatch, 
 
 @pytest.mark.parametrize("backend,vehicle", [("generic", "generic_ev"), ("sigenergy", "sigenergy_charger")])
 @pytest.mark.parametrize("target_kw,battery_w", [(0, 0), (3, -3000)])
+@pytest.mark.parametrize("grid_rule,expected", [
+    ("strict", 0), ("fresh_floor", 20), ("old_floor", 0), ("recovered_soc", 0), ("missing_soc", 0),
+])
 def test_smart_no_grid_ceiling_sheds_ev_import_even_with_battery_target(
-    monkeypatch, backend, vehicle, target_kw, battery_w,
+    monkeypatch, backend, vehicle, target_kw, battery_w, grid_rule, expected,
 ):
     """An idle or charging ESS is not proof that the EV may use grid."""
     hass = _Hass([])
@@ -4654,10 +4657,17 @@ def test_smart_no_grid_ceiling_sheds_ev_import_even_with_battery_target(
                         "max_inverter_kw": 10, "min_charge_amps": 6, "max_charge_amps": 32,
                         "voltage": 240, "phases": 1, "no_grid_import": True,
                         "pause_below_soc": 35, "stop_at_battery_floor": True}}
+    if grid_rule != "strict":
+        state["params"].update(no_grid_import=False, stop_at_battery_floor=False,
+                               _smart_grid_after_floor_pct=35,
+                               _smart_grid_after_floor_at=actions.time.monotonic() - (100 if grid_rule == "old_floor" else 0))
+        telemetry["battery_soc"] = 36 if grid_rule == "recovered_soc" else 35
+        if grid_rule == "missing_soc":
+            telemetry.pop("battery_soc")
     monkeypatch.setitem(actions._dynamic_ev_state, "entry-1", {vehicle: state})
     asyncio.run(actions._dynamic_ev_update(hass, entry, "entry-1", vehicle))
-    assert state["current_amps"] == 0
-    assert [call.args[3] for call in setter.await_args_list] == [0]
+    assert state["current_amps"] == expected
+    assert [call.args[3] for call in setter.await_args_list] == [expected]
 
 
 @pytest.mark.parametrize("no_grid", [False, True])
@@ -7291,6 +7301,31 @@ def test_dynamic_single_smart_schedule_start_waits_for_site_headroom(monkeypatch
     assert start_calls == []
     assert set_amps_calls == []
     assert actions._dynamic_ev_state == {}
+
+
+@pytest.mark.parametrize("backend,vehicle", [("generic", "generic_ev"), ("sigenergy", "sigenergy_charger")])
+@pytest.mark.parametrize("soc", [36, None])
+def test_grid_after_floor_start_rechecks_live_soc_before_charger_write(monkeypatch, backend, vehicle, soc):
+    live = AsyncMock(return_value={"battery_soc": soc, "grid_power": 500, "battery_power": 0,
+                                  "solar_power": 0, "load_power": 500, "ev_power": 0})
+    monkeypatch.setattr(actions, "_get_initial_smart_schedule_live_status", live)
+    physical_start = AsyncMock(return_value=True)
+    physical_rate = AsyncMock(return_value=True)
+    monkeypatch.setattr(actions, "_action_start_ev_charging", physical_start)
+    monkeypatch.setattr(actions, "_set_vehicle_amps", physical_rate)
+    monkeypatch.setitem(actions._dynamic_ev_state, "entry-1", {})
+    result = asyncio.run(actions._action_start_ev_charging_dynamic(_Hass([]), _Entry(), {
+        "vehicle_id": vehicle, "vehicle_vin": vehicle, "dynamic_mode": "battery_target",
+        "owner_mode": "smart_schedule", "charger_type": backend, "sigenergy_charger_type": "evac",
+        "charger_switch_entity": "switch.ev", "charger_amps_entity": "number.ev_current",
+        "target_battery_charge_kw": 0, "max_grid_import_kw": 12.5,
+        "min_charge_amps": 6, "max_charge_amps": 20, "voltage": 240, "phases": 1,
+        "_smart_grid_after_floor_pct": 35, "_smart_grid_after_floor_at": actions.time.monotonic(),
+    }, context=None))
+    assert result is False
+    live.assert_awaited_once()
+    physical_start.assert_not_awaited()
+    physical_rate.assert_not_awaited()
 
 
 def test_dynamic_single_smart_schedule_start_uses_safe_site_headroom(monkeypatch):

@@ -10949,6 +10949,18 @@ def _shared_solar_discovery_allowed_at_zero(hass, config_entry, vehicle_id, para
     return not deferral_current
 
 
+def _smart_grid_after_floor_current(params, live_status) -> bool:
+    """Require current floor evidence as well as the executor's grid decision."""
+    from .live_status import known_home_battery_soc
+
+    floor = params.get("_smart_grid_after_floor_pct")
+    decided = params.get("_smart_grid_after_floor_at")
+    soc = known_home_battery_soc(live_status or {})
+    return (type(floor) in (int, float) and type(decided) in (int, float)
+            and soc is not None and 0 <= soc <= floor <= 100
+            and 0 <= time.monotonic() - decided <= _SMART_SCHEDULE_AUTHORIZATION_MAX_AGE_SECONDS)
+
+
 def _smart_paid_grid_share(hass, config_entry, vehicle_id, params, *, starting=False):
     """Keep a mixed Smart authorization until an exact newer solve replaces it."""
     if (params.get("owner_mode") != "smart_schedule"
@@ -15950,7 +15962,6 @@ async def _dynamic_ev_update(
         return
     params = state.get("params") or {}
 
-    no_grid_import = params.get("no_grid_import", False)
     prioritise_ev = _prioritise_switch_only_price_level(hass, config_entry, params)
     # The current optimizer interval outranks the battery target at session start.
     target_battery_charge_kw = _resolve_battery_reservation_kw(
@@ -15993,6 +16004,10 @@ async def _dynamic_ev_update(
         return
     physical_restart_required = bool(state.get("physical_restart_required"))
     expected_ownership = state.get("ownership")
+    grid_rule = (params.get("no_grid_import", False), params.get("_smart_grid_after_floor_pct"))
+    no_grid_import = grid_rule[0] or (
+        grid_rule[1] is not None and not _smart_grid_after_floor_current(params, live_status)
+    )
     scheduled_floor_active = owner_mode == "scheduled" and not no_grid_import
 
     def _session_still_owns_vehicle() -> bool:
@@ -16005,7 +16020,9 @@ async def _dynamic_ev_update(
             or current_params.get("dynamic_mode")
             or ""
         ).lower()
-        if current_owner_mode != owner_mode:
+        if (current_owner_mode != owner_mode or grid_rule != (
+            current_params.get("no_grid_import", False), current_params.get("_smart_grid_after_floor_pct"),
+        )):
             return False
         current_ownership = current_state.get("ownership")
         return (
@@ -16017,7 +16034,7 @@ async def _dynamic_ev_update(
         params.get("charger_type") == "sigenergy"
         and not params.get("supports_rate_control", True)
     )
-    share = _smart_paid_grid_share(hass, config_entry, vehicle_id, params)
+    share = None if no_grid_import else _smart_paid_grid_share(hass, config_entry, vehicle_id, params)
     if rate_control_unsupported and share is None:
         state["target_amps"] = current_amps
         state["reason"] = (
@@ -17871,12 +17888,16 @@ async def _action_start_ev_charging_dynamic_locked(
     else:
         paid_share = None
     boost_start: dict[str, Any] | None = None
-    if (dynamic_mode == "battery_target" and (initial_site_headroom_start or paid_share is not None)
+    grid_after_floor = params.get("_smart_grid_after_floor_pct") is not None
+    if (dynamic_mode == "battery_target" and (initial_site_headroom_start or paid_share is not None or grid_after_floor)
             and not defer_battery_target_start):
         live_status = await _get_initial_smart_schedule_live_status(
             hass,
             config_entry,
         )
+        if grid_after_floor and not _smart_grid_after_floor_current(params, live_status):
+            _explain_start_refusal("grid_after_floor")
+            return False
         initial_reserve_kw = _resolve_battery_reservation_kw(
             session_target_kw=mode_params.get("target_battery_charge_kw", 0.0),
             reserve_battery_charge=params.get("reserve_battery_charge", True),
@@ -18324,6 +18345,8 @@ async def _action_start_ev_charging_dynamic_locked(
         "charger_type": charger_type,
         **mode_params,
         "_smart_paid_grid_share": params.get("_smart_paid_grid_share"),
+        "_smart_grid_after_floor_pct": params.get("_smart_grid_after_floor_pct"),
+        "_smart_grid_after_floor_at": params.get("_smart_grid_after_floor_at"),
         "_smart_max_grid_price_cents": params.get("_smart_max_grid_price_cents"),
         # Resolve site settings again on each tick. Keep only the session's
         # explicit ceiling here so a live setting change can take effect.

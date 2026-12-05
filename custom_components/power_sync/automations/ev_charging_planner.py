@@ -8160,6 +8160,35 @@ class AutoScheduleExecutor:
                 continue
 
         state.current_window = current_window
+        # Relax this per-day setting only on a valid grid decision at the
+        # floor. An idle ESS or a solar/battery window is not grid authority.
+        grid_after_floor_pct = None
+        if (
+            effective_limit_grid and not effective_stop_at_floor
+            and not effective_preserve_home_battery and not data_hold
+            and should_charge and source.startswith("grid")
+            and current_price_cents is not None and battery_soc is not None
+            and (effective_charger_type == "generic" or (
+                effective_charger_type == "sigenergy"
+                and str(opts.get("sigenergy_charger_type") or "evac").lower() == "evac"
+            ))
+            and (not getattr(coordinator, "_enabled", False)
+                 or execution_plan is not state.current_plan)
+        ):
+            reserve_reader = getattr(coordinator, "_hardware_reserve_ratio", None)
+            reserve_ratio = reserve_reader() if callable(reserve_reader) else None
+            reserve = float(reserve_ratio) * 100 if isinstance(reserve_ratio, (int, float)) else 0.0
+            floor = max(effective_consume_level, reserve)
+            if 0 < floor and battery_soc <= floor:
+                grid_after_floor_pct = floor
+
+        if availability.still_running() and self.get_execution_plan(vehicle_id, state) is execution_plan:
+            runtime_params = (availability.runtime or {}).get("params") or {}
+            if runtime_params.get("owner_mode") == "smart_schedule":
+                runtime_params["no_grid_import"] = effective_limit_grid and grid_after_floor_pct is None
+                runtime_params["_smart_grid_after_floor_pct"] = grid_after_floor_pct
+                runtime_params["_smart_grid_after_floor_at"] = time.monotonic()
+
         try:
             observer = self.hass.data.get('power_sync', {}).get(self.config_entry.entry_id, {}).get('decision_diagnostics')
             if observer is not None:
@@ -8194,6 +8223,7 @@ class AutoScheduleExecutor:
                     limit_grid_import=effective_limit_grid,
                     current_window=current_window,
                 ),
+                **({"grid_after_floor_pct": grid_after_floor_pct} if grid_after_floor_pct is not None else {}),
             )
             if started is not False and state.is_charging:
                 if (
@@ -9263,6 +9293,8 @@ class AutoScheduleExecutor:
         state: AutoScheduleState,
         source: str,
         force_max_rate: bool = False,
+        *,
+        grid_after_floor_pct: float | None = None,
     ) -> bool:
         """Coalesce one full dynamic start transaction per physical vehicle."""
         failure = getattr(self, "_start_failure_state", {}).get(vehicle_id)
@@ -9305,6 +9337,7 @@ class AutoScheduleExecutor:
                 state,
                 source,
                 force_max_rate=force_max_rate,
+                grid_after_floor_pct=grid_after_floor_pct,
             )
         finally:
             starts_in_flight.discard(physical_vehicle_id)
@@ -9316,6 +9349,8 @@ class AutoScheduleExecutor:
         state: AutoScheduleState,
         source: str,
         force_max_rate: bool = False,
+        *,
+        grid_after_floor_pct: float | None = None,
     ) -> bool:
         """Start dynamic charging after per-vehicle admission succeeds."""
         from .actions import _action_start_ev_charging_dynamic
@@ -9463,7 +9498,10 @@ class AutoScheduleExecutor:
             "pre_charge_wake_off_service": settings.pre_charge_wake_off_service,
             "pre_charge_wake_on_service_data": settings.pre_charge_wake_on_service_data,
             "pre_charge_wake_off_service_data": settings.pre_charge_wake_off_service_data,
-            "no_grid_import": settings.get_effective_limit_grid_import(dt_util.now().weekday()),
+            "no_grid_import": (grid_after_floor_pct is None and
+                               settings.get_effective_limit_grid_import(dt_util.now().weekday())),
+            "_smart_grid_after_floor_pct": grid_after_floor_pct,
+            "_smart_grid_after_floor_at": time.monotonic(),
             **battery_params,
             "target_battery_charge_kw": target_battery_charge_kw,
             "max_export_price_cents": get_solar_surplus_max_export_price_cents(
