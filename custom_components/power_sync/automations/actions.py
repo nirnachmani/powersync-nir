@@ -639,12 +639,15 @@ def _generic_start_confirmation_evidence(
     hass: HomeAssistant,
     params: Dict[str, Any],
     command_started_at: datetime,
+    *, start_receipt: dict | None = None,
 ) -> list[str]:
     """Return fresh Generic charger state/power evidence after a start."""
     if _shared_generic_automatic_start(params):
         from .external_session_reconciler import generic_start_observation_from_hass
+        from .shared_start_receipt import generic_receipt_observation
 
-        observation = generic_start_observation_from_hass(hass, params, command_started_at)
+        observation = (generic_receipt_observation(hass, start_receipt) if start_receipt is not None
+                       else generic_start_observation_from_hass(hass, params, command_started_at))
         if observation.charging is not True:
             return []
         if observation.power_kw is not None:
@@ -687,6 +690,7 @@ async def _wait_for_generic_physical_start(
     hass: HomeAssistant,
     params: Dict[str, Any],
     command_started_at: datetime,
+    *, start_receipt: dict | None = None,
 ) -> tuple[bool, str]:
     """Require fresh Generic charger status or measured power after start."""
     if not (
@@ -713,6 +717,7 @@ async def _wait_for_generic_physical_start(
             hass,
             params,
             command_started_at,
+            start_receipt=start_receipt,
         )
         if evidence:
             return True, ", ".join(sorted(evidence))
@@ -3704,6 +3709,7 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None):
         return lambda: preserve_ready() and solar_ready() and policy_data_ready()
     from .ev_ownership import get_ev_ownership
     from .shared_loadpoint import resolve_shared_loadpoint_command, resolve_shared_profile_soc
+    from .shared_start_receipt import generic_start_waiting
     profile = str(params.get("active_logical_vehicle_id") or params.get("logical_vehicle_id") or "")
     lease = get_ev_ownership(hass, config_entry, physical)[1]
     runtime = _dynamic_ev_state.get(config_entry.entry_id, {}).get(physical)
@@ -3721,6 +3727,7 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None):
                     and lease is not None and get_ev_ownership(hass, config_entry, physical)[1] is lease
                     and current is runtime and (current is None or current.get("session_id") == session)
                     and not (current and current.get("_shared_start_waiting"))
+                    and not (physical == "generic_ev" and generic_start_waiting(hass, config_entry, entry, current))
                     and not is_shared_stop_fenced(hass, config_entry, physical)
                     and resolved and resolved.get("vehicle_id") == physical
                     and (params.get('_shared_idle_free_grid') is not _SHARED_IDLE_FREE_GRID
@@ -6067,13 +6074,14 @@ async def _action_start_ev_charging(
                 identity = _generic_start_lease_identity(start_lease)
                 command_started_at = datetime.now(dt_timezone.utc)
                 dispatched = False
+                start_receipt = None
 
                 def mark_start_dispatch():
-                    nonlocal command_started_at, dispatched
+                    nonlocal command_started_at, dispatched, start_receipt
                     command_started_at = datetime.now(dt_timezone.utc)
                     dispatched = True
                     from .shared_start_receipt import record_dispatch
-                    record_dispatch(hass, config_entry, physical_id, params, runtime)
+                    start_receipt = record_dispatch(hass, config_entry, physical_id, params, runtime)
 
                 confirmed = False
                 try:
@@ -6082,7 +6090,9 @@ async def _action_start_ev_charging(
                         on_start_dispatch=mark_start_dispatch,
                     )
                     if started:
-                        observed, _ = await _wait_for_generic_physical_start(hass, params, command_started_at)
+                        observed, _ = await _wait_for_generic_physical_start(
+                            hass, params, command_started_at, start_receipt=start_receipt,
+                        )
                         confirmed = bool(observed and authorize_shared_write()
                                          and _generic_start_lease_identity(start_lease) == identity)
                     started = confirmed
@@ -9784,7 +9794,7 @@ async def _set_vehicle_amps(
     if amps > 0 and config_entry is not None:
         runtime = _dynamic_ev_state.get(config_entry.entry_id, {}).get(vehicle_id)
         if runtime and runtime.get("_shared_start_waiting"):
-            return False  # Do not replay or adjust a submitted native Start yet.
+            return False  # Do not replay or adjust a submitted Start awaiting evidence.
         if (runtime and runtime.get("_policy_input_gaps")
                 and (runtime.get("params") or {}).get("owner_mode") == params.get("owner_mode")):
             return False
@@ -10273,6 +10283,7 @@ async def _set_vehicle_amps_unchecked(
             else None
         )
         start_dispatched = False
+        start_receipt = None
 
         if not switch_entity and not amps_entity:
             _LOGGER.error(
@@ -10426,12 +10437,12 @@ async def _set_vehicle_amps_unchecked(
                         return False
 
                     def mark_initial_current_dispatch():
-                        nonlocal start_dispatched, confirmation_started_at
+                        nonlocal start_dispatched, confirmation_started_at, start_receipt
                         start_dispatched = True
                         if not switch_entity:  # Here the current write itself is Start.
                             confirmation_started_at = datetime.now(dt_timezone.utc)
                             from .shared_start_receipt import record_dispatch
-                            record_dispatch(hass, config_entry, vehicle_id, params, start_runtime)
+                            start_receipt = record_dispatch(hass, config_entry, vehicle_id, params, start_runtime)
 
                     try:
                         dispatch_kw = {"on_dispatch": mark_initial_current_dispatch} if automatic_start else {}
@@ -10492,7 +10503,7 @@ async def _set_vehicle_amps_unchecked(
                         switch_kwargs["before_turn_on"] = admit_switch_start
                     if confirmation_started_at is not None or automatic or priority_switch or diagnostic_link or boost_pilot:
                         def on_start_dispatch():
-                            nonlocal automatic_start, confirmation_started_at, start_dispatched, boost_stop_identity
+                            nonlocal automatic_start, confirmation_started_at, start_dispatched, boost_stop_identity, start_receipt
                             # Even a rate update can energize a switch that went
                             # off during setup. Only post-switch reports count.
                             automatic_start |= automatic
@@ -10510,7 +10521,7 @@ async def _set_vehicle_amps_unchecked(
                                 confirmation_started_at = datetime.now(dt_timezone.utc)
                             start_dispatched = True
                             from .shared_start_receipt import record_dispatch
-                            record_dispatch(hass, config_entry, vehicle_id, params, start_runtime)
+                            start_receipt = record_dispatch(hass, config_entry, vehicle_id, params, start_runtime)
                             if diagnostic_link:
                                 _record_shared_start_evidence(hass, config_entry, params, 'generic', 'shared_start_dispatched')
 
@@ -10554,6 +10565,7 @@ async def _set_vehicle_amps_unchecked(
                         else:
                             confirmed, evidence = await _wait_for_generic_physical_start(
                                 hass, params, confirmation_started_at,
+                                start_receipt=start_receipt,
                             )
                         if confirmed and (
                             not _generic_shared_start_still_authorized(hass, config_entry, vehicle_id, params)

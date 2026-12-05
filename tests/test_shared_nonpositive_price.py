@@ -20,7 +20,10 @@ from test_shared_stop_storage import Store
       for limit_kw, no_grid in ((1.0, False), (4.0, True), (4.0, False))),
     pytest.param('sigenergy', -5, 'optimize_timing', 4.0, False, True, None, id='evac-expired-start'),
     *(pytest.param('generic', -5, 'charge_now', 4.0, False, False, feedback, id=f'generic-{feedback}')
-      for feedback in ('conflict', 'late_conflict', 'status_only', 'unavailable_meter', 'cached_zero', 'positive_meter')),
+      for feedback in ('conflict', 'poll_conflict', 'late_conflict', 'status_only', 'unavailable_meter', 'cached_zero', 'positive_meter',
+                       'retained_meter', 'retained_meter_status_only', 'lost_meter', 'lost_feedback',
+                       'new_status', 'expired_conflict', 'expired_replacement', 'established_outage',
+                       'lost_without_conflict')),
 ])
 def test_nonpositive_price_requires_usable_site_grant(monkeypatch, tmp_path, backend, tariff, timing, limit_kw, no_grid, expire_start, feedback):
     async def scenario():
@@ -43,17 +46,29 @@ def test_nonpositive_price_requires_usable_site_grant(monkeypatch, tmp_path, bac
         switch = original_get('switch.shared_ev')
         switch.state = 'off'
         telemetry: dict[str, SimpleNamespace | None] = {'sensor.shared_ev_power': power}
+        status = SimpleNamespace(state='connected', attributes={}, last_reported=power.last_reported)
         if feedback:
-            status = SimpleNamespace(state='connected', attributes={}, last_reported=power.last_reported)
             entry.options['generic_charger_status_entity'] = 'sensor.charger_status'
             telemetry['sensor.charger_status'] = status
-            if feedback == 'status_only':
+            if feedback in ('status_only', 'retained_meter_status_only'):
                 entry.options.pop('generic_charger_power_entity')
                 telemetry['sensor.shared_ev_power'] = None
             elif feedback == 'unavailable_meter':
                 power.state = 'unavailable'
-            monkeypatch.setattr(actions, '_GENERIC_START_CONFIRMATION_TIMEOUT_SECONDS', 0)
-        hass.states.get = lambda entity_id: telemetry[entity_id] if entity_id in telemetry else original_get(entity_id)
+            monkeypatch.setattr(actions, '_GENERIC_START_CONFIRMATION_TIMEOUT_SECONDS', .03 if feedback == 'poll_conflict' else 0)
+        meter_drop_queued = False
+
+        def feedback_state(entity_id):
+            nonlocal meter_drop_queued
+            if (feedback == 'poll_conflict' and not meter_drop_queued and entity_id == 'sensor.shared_ev_power'
+                    and switch.state == 'on'):
+                meter_drop_queued = True
+                asyncio.get_running_loop().call_soon(setattr, power, 'state', 'unavailable')
+            return telemetry[entity_id] if entity_id in telemetry else original_get(entity_id)
+
+        hass.states.get = feedback_state
+        if feedback == 'poll_conflict':
+            monkeypatch.setattr(actions, '_GENERIC_START_CONFIRMATION_POLL_SECONDS', .001)
         live = {'battery_soc': 85, 'battery_power': 0, 'solar_power': 0, 'grid_power': 500,
                 'load_power': 500, 'ev_power': 0}
         monkeypatch.setattr(actions, '_get_tesla_live_status', AsyncMock(return_value=live))
@@ -75,8 +90,8 @@ def test_nonpositive_price_requires_usable_site_grant(monkeypatch, tmp_path, bac
                 switch.state = 'on'
                 if feedback:
                     status.state, status.last_reported = 'charging', datetime.now(timezone.utc)
-                if feedback in (None, 'positive_meter', 'conflict'):
-                    power.state = '0' if feedback == 'conflict' else str(amperage * 230)
+                if feedback in (None, 'positive_meter', 'conflict', 'poll_conflict', 'retained_meter'):
+                    power.state = '0' if feedback in ('conflict', 'poll_conflict') else str(amperage * 230)
                     power.last_reported = datetime.now(timezone.utc)
             elif (domain, service) == ('switch', 'turn_off'):
                 switch.state = 'off'
@@ -88,6 +103,11 @@ def test_nonpositive_price_requires_usable_site_grant(monkeypatch, tmp_path, bac
             'no_grid_import': no_grid,
         }, vehicle_charging_configs=[{'vehicle_id': profile, 'charger_type': backend,
                                         'max_amps': 32, 'min_amps': 6, 'voltage': 230, 'phases': 1}])
+        if feedback in ('retained_meter', 'retained_meter_status_only'):
+            telemetry['sensor.retained_profile_meter'] = SimpleNamespace(
+                state='0', attributes={'unit_of_measurement': 'W'}, last_reported=datetime.now(timezone.utc),
+            )
+            store._data['vehicle_charging_configs'][0]['charger_power_entity'] = 'sensor.retained_profile_meter'
         coordinator = SimpleNamespace(hass=hass, config_entry=entry, _enabled=True,
             _schedule_settings_reoptimization=Mock(), _config=SimpleNamespace(interval_minutes=60),
             _last_planned_ev_load_forecast_w=None, _last_effective_ev_load_forecast_w=None,
@@ -155,41 +175,120 @@ def test_nonpositive_price_requires_usable_site_grant(monkeypatch, tmp_path, bac
             reconcile = import_module('power_sync.automations.external_session_reconciler').reconcile_selected_shared_loadpoint_cycle
             calls = lambda: [item.args[:2] for item in hass.services.async_call.await_args_list]
             assert calls().count(('switch', 'turn_on')) == 1
-            if feedback == 'late_conflict':
+            late_conflicts = ('late_conflict', 'lost_meter', 'lost_feedback', 'new_status',
+                              'expired_conflict', 'expired_replacement')
+            if feedback in late_conflicts:
                 # Status was valid when observed; a meter reports low draw before
                 # the pending history session has been reconciled.
                 power.last_reported = datetime.now(timezone.utc)
+                if feedback == 'late_conflict':
+                    runtime = actions._dynamic_ev_state[entry.entry_id][physical]
+                    before = calls()
+                    assert not await actions._set_vehicle_amps(hass, entry, physical, 13, runtime['params'])
+                    assert calls() == before, 'new contradictory evidence must block positive writes before reconciliation'
+            if feedback == 'lost_without_conflict':
+                status.state = power.state = 'unavailable'
             context = await reconcile(hass, entry)
             state = executor.get_state()['vehicle_states'][profile]
-            if feedback in ('conflict', 'late_conflict'):
+            if feedback in ('conflict', 'poll_conflict', 'lost_without_conflict', *late_conflicts):
                 assert state['is_charging'] is False and state['last_decision'] == 'waiting', state
                 assert context['physical_active'] is not True
                 actions._send_expo_push.assert_not_awaited()
                 runtime = actions._dynamic_ev_state.get(entry.entry_id, {}).get(physical, {})
                 assert '_shared_charging_observation' not in runtime
-                if feedback == 'conflict':
+                if feedback in ('conflict', 'poll_conflict'):
+                    if feedback == 'poll_conflict':
+                        assert meter_drop_queued and power.state == 'unavailable'
                     assert calls().count(('switch', 'turn_off')) == 1
                     assert actions.is_shared_stop_fenced(hass, entry, physical)
                     await actions.async_reconcile_pending_shared_stops(hass, entry)
                     assert actions.is_shared_stop_fenced(hass, entry, physical), 'pre-Stop 0 W cannot settle the fence'
                     await executor.evaluate_all_vehicles(tariff)
                     assert calls().count(('switch', 'turn_on')) == 1
-                    power.last_reported = datetime.now(timezone.utc)
+                    power.state, power.last_reported = '0', datetime.now(timezone.utc)
                     await actions.async_reconcile_pending_shared_stops(hass, entry)
                     assert not actions.is_shared_stop_fenced(hass, entry, physical)
                     actions._send_expo_push.assert_not_awaited()
                     return
                 assert manager.active_sessions[physical].pending
                 assert ('switch', 'turn_off') not in calls()
+                session = manager.active_sessions[physical]
+                if feedback in ('lost_meter', 'lost_feedback', 'new_status', 'lost_without_conflict'):
+                    power.state, power.last_reported = 'unavailable', datetime.now(timezone.utc)
+                    if feedback == 'lost_feedback':
+                        status.state = 'unavailable'
+                    assert executor.get_state()['vehicle_states'][profile]['is_charging'] is False
+                    await reconcile(hass, entry)
+                    assert manager.active_sessions[physical] is session and session.pending
+                    actions._send_expo_push.assert_not_awaited()
+                    assert executor.get_state()['vehicle_states'][profile]['last_decision'] == 'waiting'
+                    before = calls()
+                    assert not await actions._set_vehicle_amps(hass, entry, physical, 13, runtime['params'])
+                    assert calls() == before
+                if feedback in ('expired_conflict', 'expired_replacement'):
+                    ownership = import_module('power_sync.automations.ev_ownership')
+                    receipt = data['_shared_start_receipts'][physical]
+                    lease = ownership.get_ev_ownership(hass, entry, physical)[1]
+                    receipt['at'] -= timedelta(seconds=91)
+                    power.last_reported = datetime.now(timezone.utc)
+                    if feedback == 'expired_replacement':
+                        lock = data['_shared_physical_io_locks'][physical]
+                        async with lock:
+                            stop = asyncio.create_task(reconcile(hass, entry))
+                            for _ in range(20):
+                                if lock._waiters:
+                                    break
+                                await asyncio.sleep(0)
+                            assert lock._waiters, 'expired Start should reach physical serialization'
+                            replacement = ownership.claim_ev_ownership(hass, entry, physical, owner_mode='scheduled',
+                                session_id='replacement', extra={'active_profile_id': profile})
+                            assert replacement is not lease
+                        await asyncio.wait_for(stop, 2)
+                        assert ownership.get_ev_ownership(hass, entry, physical)[1] is replacement
+                        assert ('switch', 'turn_off') not in calls()
+                        assert not actions.is_shared_stop_fenced(hass, entry, physical)
+                    else:
+                        await reconcile(hass, entry)
+                        assert actions.is_shared_stop_fenced(hass, entry, physical)
+                        await actions.async_reconcile_pending_shared_stops(hass, entry)
+                        assert actions.is_shared_stop_fenced(hass, entry, physical), 'pre-Stop 0 W cannot settle'
+                        assert ownership.get_ev_ownership(hass, entry, physical)[1] is lease
+                        await reconcile(hass, entry)
+                        await executor.evaluate_all_vehicles(tariff)
+                        assert calls().count(('switch', 'turn_on')) == calls().count(('switch', 'turn_off')) == 1
+                        power.last_reported = datetime.now(timezone.utc)
+                        await actions.async_reconcile_pending_shared_stops(hass, entry)
+                        assert not actions.is_shared_stop_fenced(hass, entry, physical)
+                        assert physical not in manager.active_sessions
+                        assert physical not in actions._dynamic_ev_state.get(entry.entry_id, {})
+                        assert ownership.get_ev_ownership(hass, entry, physical)[1] is None
+                    actions._send_expo_push.assert_not_awaited()
+                    return
                 # A later matching report can still confirm the original Start.
-                power.state, power.last_reported = '3450', datetime.now(timezone.utc)
+                if feedback == 'new_status':
+                    status.last_reported = datetime.now(timezone.utc)
+                else:
+                    power.state, power.last_reported = '3450', datetime.now(timezone.utc)
                 context = await reconcile(hass, entry)
                 state = executor.get_state()['vehicle_states'][profile]
+                assert manager.active_sessions[physical] is session
             assert state['is_charging'] and state['last_decision'] == 'started', state
             assert context['origin'] == 'powersync' and context['physical_active'] is True
+            if feedback == 'retained_meter':
+                assert context['evidence'] == 'fresh_power' and context['observed_at'] == power.last_reported
             assert not manager.active_sessions[physical].pending
             assert calls().count(('switch', 'turn_on')) == 1 and ('switch', 'turn_off') not in calls()
             actions._send_expo_push.assert_awaited_once()
+            if feedback == 'established_outage':
+                session = manager.active_sessions[physical]
+                data['_shared_start_receipts'][physical]['at'] -= timedelta(seconds=91)
+                status.state = power.state = 'unavailable'
+                await reconcile(hass, entry)
+                assert not actions.is_shared_stop_fenced(hass, entry, physical)
+                assert executor.get_state()['vehicle_states'][profile]['is_charging'] is True
+                assert manager.active_sessions[physical] is session and not session.pending
+                assert ('switch', 'turn_off') not in calls()
+                actions._send_expo_push.assert_awaited_once()
             return
         runtime = actions._dynamic_ev_state[entry.entry_id][physical]
         assert runtime['current_amps'] == 15

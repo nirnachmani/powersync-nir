@@ -1,6 +1,7 @@
 """In-memory attribution for shared charger Start dispatch and observation."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 
 _RECEIPTS = "_shared_start_receipts"
@@ -43,6 +44,7 @@ def record_dispatch(hass, entry, physical, params, runtime, *, physical_config=N
         if runtime is not None:
             runtime["_shared_start_waiting"] = id(receipt)
             runtime["charging_started"] = False
+    return receipt
 
 
 def bind_session(entry_data, physical, runtime, previous_lease, lease):
@@ -78,10 +80,46 @@ def current_receipt(hass, entry, entry_data, physical, profile):
             or (runtime is not None and runtime.get("session_id") != receipt["session_id"])):
         return None
     if lease is not receipt["lease"] and (
-        receipt.get("waiting_for_power") or not receipt["session_id"] or lease.get("session_id") != receipt["session_id"]
+        receipt.get("waiting_for_power") or generic_pending_receipt(entry_data, runtime) is receipt
+        or not receipt["session_id"] or lease.get("session_id") != receipt["session_id"]
     ):
         return None
     return receipt
+
+
+def generic_pending_receipt(entry_data, runtime):
+    """Return the dispatched Start for the exact still-unpromoted history session."""
+    receipt = entry_data.get(_RECEIPTS, {}).get("generic_ev")
+    if not runtime or not receipt or not receipt.get("generic_config") or receipt["runtime"] is not runtime:
+        return None
+    manager = entry_data.get("session_manager")
+    sessions = getattr(manager, "active_sessions", None)
+    session = sessions.get("generic_ev") if isinstance(sessions, Mapping) else None
+    if (not getattr(session, "pending", False) or not receipt["session_id"]
+            or getattr(session, "id", None) != receipt["session_id"] or receipt["session_id"] != runtime.get("session_id")
+            or getattr(session, "logical_vehicle_id", None) != receipt["profile"]
+            or getattr(session, "loadpoint_id", None) != "generic_ev"):
+        return None
+    return receipt
+
+
+def generic_receipt_observation(hass, receipt, *, now=None):
+    """Remember contrary power on this dispatch, even if the meter disappears."""
+    from .external_session_reconciler import generic_start_observation_from_hass
+
+    sample = generic_start_observation_from_hass(
+        hass, receipt["generic_config"], receipt["at"], now=now,
+        contradicted_at=receipt.get("contradicted_at"),
+    )
+    if sample.charging is False:
+        previous = receipt.get("contradicted_at")
+        if previous is None or sample.observed_at > previous:
+            receipt["contradicted_at"] = sample.observed_at
+    return sample
+
+
+def start_evidence_in_window(receipt, observed_at):
+    return observed_at is not None and receipt["at"] < observed_at <= receipt["at"] + _START_WINDOW
 
 
 def waiting_start_expired(receipt, now):
@@ -96,18 +134,11 @@ def expired_start_for_stop(hass, entry, entry_data, physical, profile, now):
         binding_for_entry, canonical_shared_loadpoint_id, resolve_active_shared_profile, shared_physical_charger_fields,
     )
 
-    if physical != "sigenergy_charger":
-        return None
     receipt = entry_data.get(_RECEIPTS, {}).get(physical)
-    if (not receipt or not waiting_start_expired(receipt, now) or receipt["profile"] != profile
+    if (not receipt or now - receipt["at"] < _START_WINDOW or receipt["profile"] != profile
             or receipt["binding"] != binding_for_entry(entry)
             or resolve_active_shared_profile(hass, entry) != profile
             or canonical_shared_loadpoint_id(entry, profile) != physical):
-        return None
-    try:
-        if receipt["physical_config"] != _sigenergy_charger_config(entry, shared_physical_charger_fields(entry)):
-            return None
-    except (TypeError, ValueError):
         return None
     runtime = entry_data.get("dynamic_ev_state", {}).get(physical)
     lease_id, lease = get_ev_ownership(hass, entry, physical)
@@ -120,7 +151,44 @@ def expired_start_for_stop(hass, entry, entry_data, physical, profile, now):
             or lease.get("session_id") != receipt["session_id"]
             or lease.get("owner_mode") != runtime["params"].get("owner_mode")):
         return None
+    physical_fields = shared_physical_charger_fields(entry)
+    if physical == "generic_ev":
+        if generic_pending_receipt(entry_data, runtime) is not receipt or receipt["generic_config"] != physical_fields:
+            return None
+        sample = generic_receipt_observation(hass, receipt, now=now)
+        # Missing telemetry alone is not a new Stop policy. An unresolved
+        # physical contradiction may expire, never an established charge.
+        if not receipt.get("contradicted_at") or (
+            sample.charging is True and start_evidence_in_window(receipt, sample.observed_at)
+        ):
+            return None
+    elif physical == "sigenergy_charger" and receipt.get("waiting_for_power"):
+        try:
+            if receipt["physical_config"] != _sigenergy_charger_config(entry, physical_fields):
+                return None
+        except (TypeError, ValueError):
+            return None
+    else:
+        return None
     return receipt
+
+
+def generic_start_waiting(hass, entry, data, runtime):
+    """Check unresolved Generic Start before projection or another positive write."""
+    # Once questioned, this Start remains waiting until reconciliation commits
+    # new matching evidence (or settles its fenced Stop).
+    receipt = generic_pending_receipt(data, runtime)
+    if receipt is None:
+        return False
+    if runtime.get("_shared_start_waiting") == id(receipt):
+        return True
+    from .shared_loadpoint import shared_physical_charger_fields
+
+    if (receipt is not current_receipt(hass, entry, data, "generic_ev", runtime.get("active_profile_id"))
+            or receipt["generic_config"] != shared_physical_charger_fields(entry)):
+        return True
+    sample = generic_receipt_observation(hass, receipt)
+    return not (sample.charging is True and start_evidence_in_window(receipt, sample.observed_at))
 
 
 def waiting_profile_for_mode(hass, entry, mode):
@@ -129,33 +197,13 @@ def waiting_profile_for_mode(hass, entry, mode):
 
     data = hass.data.get("power_sync", {}).get(entry.entry_id, {})
     runtimes = data.get("dynamic_ev_state", {})
-    runtime = runtimes.get("sigenergy_charger")
-    if runtime and runtime.get("_shared_start_waiting") and owner_family(runtime["params"].get("owner_mode")) == mode:
-        return runtime.get("active_profile_id")
-
-    # A fresh low reading can arrive after Generic's synchronous status-based
-    # success but before history promotion. Report the unverified Start without
-    # tearing down the exact attempt or making it eligible for a second Start.
-    runtime = runtimes.get("generic_ev")
-    if not runtime or owner_family(runtime["params"].get("owner_mode")) != mode:
-        return None
-    profile = runtime.get("active_profile_id")
-    receipt = current_receipt(hass, entry, data, "generic_ev", profile)
-    if not receipt or not receipt.get("session_id"):
-        return None
-    manager = data.get("session_manager")
-    session = getattr(manager, "active_sessions", {}).get("generic_ev")
-    if (session is None or not getattr(session, "pending", False) or session.id != receipt["session_id"]
-            or session.logical_vehicle_id != profile or session.loadpoint_id != "generic_ev"):
-        return None
-    from .external_session_reconciler import generic_start_observation_from_hass
-    from .shared_loadpoint import shared_physical_charger_fields
-
-    config = receipt.get("generic_config")
-    if config and config == shared_physical_charger_fields(entry):
-        observation = generic_start_observation_from_hass(hass, config, receipt["at"])
-        if observation.charging is False:
-            return profile
+    for physical in ("sigenergy_charger", "generic_ev"):
+        runtime = runtimes.get(physical)
+        if not runtime or owner_family((runtime.get("params") or {}).get("owner_mode")) != mode:
+            continue
+        if ((physical == "sigenergy_charger" and runtime.get("_shared_start_waiting"))
+                or (physical == "generic_ev" and generic_start_waiting(hass, entry, data, runtime))):
+            return runtime.get("active_profile_id")
     return None
 
 

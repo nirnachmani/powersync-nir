@@ -1636,7 +1636,7 @@ def test_real_price_policy_to_solver_adoption_and_controller(monkeypatch, price_
     monkeypatch.setattr(ev_planner, 'is_ev_plugged_in', AsyncMock(return_value=True))
     monkeypatch.setattr(ev_planner, 'discover_all_tesla_vehicles', AsyncMock(return_value=[]))
     monkeypatch.setattr(actions, '_is_vehicle_charge_complete', AsyncMock(return_value=False))
-    async def observed_start(*args):
+    async def observed_start(*args, **kwargs):
         if price_change_phase == 'confirm':
             data['amber_prices']['import_cents'] = 20
         return True, 'controlled fresh readback'

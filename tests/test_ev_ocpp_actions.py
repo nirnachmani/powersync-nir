@@ -5441,7 +5441,7 @@ def test_price_level_switch_only_admits_full_draw_at_write(
             },
         )
     if scenario == "already-on":
-        async def confirm_existing(_hass, _params, _started_at):
+        async def confirm_existing(_hass, _params, _started_at, **_kwargs):
             return True, "already-on observation"
         monkeypatch.setattr(actions, "_wait_for_generic_physical_start", confirm_existing)
     params = {
