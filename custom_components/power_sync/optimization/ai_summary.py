@@ -45,9 +45,9 @@ AI_SUMMARY_MODELS = {
     "chatgpt": "gpt-6.1-sol",
     "local_openai_compatible": "",
 }
-EXPLAINER_CONTRACT_VERSION = "powersync.optimizer-explainer.v3"
-PROMPT_VERSION = "3"
-SCHEMA_VERSION = "3"
+EXPLAINER_CONTRACT_VERSION = "powersync.optimizer-explainer.v4"
+PROMPT_VERSION = "4"
+SCHEMA_VERSION = "4"
 MAX_CONTEXT_WINDOWS = 24
 MAX_ACTION_EXPLANATIONS = 3
 MAX_NARRATIVE_WORDS = 140
@@ -59,7 +59,11 @@ SUMMARY_TEXT_LIMITS = {
     "expected_outcome": 180,
 }
 MAX_FORECAST_EVIDENCE_SLOTS = 24
+DAY_AHEAD_MAX_CHARS = 480
+DAY_AHEAD_MAX_WORDS = 75
+MAX_DAY_AHEAD_FACT_IDS = 10
 LOCAL_OPENAI_MAX_TOKENS = 2048
+PROVIDER_MAX_OUTPUT_TOKENS = 1600
 DEFAULT_LOCAL_AI_TIMEOUT_SECONDS = 120
 MIN_LOCAL_AI_TIMEOUT_SECONDS = 30
 MAX_LOCAL_AI_TIMEOUT_SECONDS = 600
@@ -121,6 +125,15 @@ MODEL_OUTPUT_SCHEMA: dict[str, Any] = {
             "maxItems": 2,
             "items": {"type": "string", "maxLength": 160},
         },
+        "day_ahead": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "maxLength": DAY_AHEAD_MAX_CHARS},
+                "fact_ids": {"type": "array", "maxItems": MAX_DAY_AHEAD_FACT_IDS, "items": {"type": "string"}},
+            },
+            "required": ["text", "fact_ids"],
+            "additionalProperties": False,
+        },
     },
     "required": [
         "headline",
@@ -130,6 +143,7 @@ MODEL_OUTPUT_SCHEMA: dict[str, Any] = {
         "expected_outcome",
         "action_explanations",
         "caveats",
+        "day_ahead",
     ],
     "additionalProperties": False,
 }
@@ -149,7 +163,13 @@ Forecast values attached to an action window are server-generated evidence. Link
 forecast values to a window only when that evidence says the matching plan snapshot
 is available. Do not create a forecast-to-decision link from any other fact.
 
-Write in this priority order:
+First, in day_ahead, tell a short day-ahead story (at most 70 words) from
+day_story only. Cite the supplied IDs in fact_ids and use the exact supplied
+local time labels and currency units. Describe forecast prices and planned
+actions as estimates, not measured delivery. If day_story.status is not
+"available", return empty text and fact_ids. Never write raw ISO dates.
+
+For the existing decision fields, write in this priority order:
 1. What is happening now.
 2. What happens next and when.
 3. The strongest reason supported by supplied prices, forecasts, constraints, or
@@ -170,8 +190,8 @@ Say "power the home from the battery" instead of "perform self-consumption", and
 "battery charge" instead of "State of Charge". Describe what the plan calls for;
 planned power is not a measured output and window peak power is not a constant
 rate. If monitoring_mode is true, say PowerSync sends no commands. Negative
-savings mean a higher cost than the baseline, not a saving. Use an explicit local
-date for the next action so a cached "tomorrow" cannot silently change meaning.
+savings mean a higher cost than the baseline, not a saving. Use the supplied
+local time labels, not relative dates such as "tomorrow" or raw timestamps.
 
 Use plain homeowner-oriented wording. Use local times and the supplied currency and
 unit metadata. Round unnecessary precision naturally. Prefer comparative reasons
@@ -1466,6 +1486,109 @@ def plan_guard_fingerprint(
     )
 
 
+_ISO_DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}(?=\b|T\d)", re.I)
+_STORY_TIME = re.compile(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b(?:\s+(Mon|Tue|Wed|Thu|Fri|Sat|Sun)\b)?", re.I)
+_STORY_24H_TIME = re.compile(r"\b\d{1,2}:\d{2}\b")
+_STORY_NUMBER = re.compile(r"-?\d+(?:,\d{3})*(?:\.\d+)?")
+
+
+def _story_time_key(match: re.Match[str]) -> tuple[int, int, str, str]:
+    return int(match[1]), int(match[2] or 0), match[3].lower(), (match[4] or "").lower()
+
+
+def _day_story_facts(story: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
+    if story.get("status") != "available":
+        return {}
+    return {fact["id"]: fact for fact in (
+        *story.get("price_events", []), *story.get("milestones", []), story.get("day_summary"),
+    ) if isinstance(fact, Mapping) and isinstance(fact.get("id"), str)}
+
+
+def day_ahead_grounded(text: str, fact_ids: list[str], story: Mapping[str, Any]) -> bool:
+    """Require known citations and check numeric claims against the cited values."""
+    facts = _day_story_facts(story)
+    if not text or not fact_ids or _ISO_DATE.search(text) or any(fact_id not in facts for fact_id in fact_ids):
+        return False
+    allowed_times: set[tuple[int, int, str, str]] = set()
+    allowed_numbers: set[float] = set()
+    for fact_id in fact_ids:
+        for key, field in facts[fact_id].items():
+            if isinstance(field, str) and key.endswith("_label"):
+                allowed_times.update(_story_time_key(m) for m in _STORY_TIME.finditer(field))
+            elif isinstance(field, str) and key.endswith("_text"):
+                allowed_numbers.update(float(m[0].replace(",", "")) for m in _STORY_NUMBER.finditer(field))
+            elif not isinstance(field, bool) and isinstance(field, (int, float)):
+                allowed_numbers.add(field)
+                if "price" in key:
+                    allowed_numbers.add(field * 100)
+    if any(_story_time_key(m) not in allowed_times for m in _STORY_TIME.finditer(text)):
+        return False
+    remaining = _STORY_TIME.sub(" ", text)
+    if _STORY_24H_TIME.search(remaining):
+        return False
+    for match in _STORY_NUMBER.finditer(remaining):
+        number = match[0].replace(",", "")
+        value = float(number)
+        tolerance = 0.5 * 10 ** -len(number.partition(".")[2]) + 1e-9
+        if not any(abs(value - allowed) <= tolerance for allowed in allowed_numbers):
+            return False
+    return True
+
+
+def _template_day_ahead(story: Mapping[str, Any]) -> dict[str, Any] | None:
+    if not _day_story_facts(story):
+        return None
+    events = story.get("price_events", [])
+    milestones = story.get("milestones", [])
+    sentences: list[str] = []
+    used: list[str] = []
+    spike = next((e for e in events if e["kind"] in {"export_price_spike", "import_price_spike"} and e.get("peak_price_text")), None)
+    peak = next((e for e in events if e["kind"] == "export_price_peak" and e.get("price_text")), None)
+    if spike:
+        tariff = "Export" if spike["kind"].startswith("export") else "Import"
+        sentences.append(f"{tariff} prices are forecast to spike to {spike['peak_price_text']} around {spike['peak_time_label']}.")
+        used.append(spike["id"])
+    elif peak and peak["price_text"] != peak.get("typical_price_text"):
+        sentences.append(f"The forecast export price peaks at {peak['price_text']} around {peak['time_label']}.")
+        used.append(peak["id"])
+    for action in ("charge", "export"):
+        milestone = next((m for m in milestones if m["action"] == action), None)
+        if not milestone:
+            continue
+        if action == "charge" and milestone.get("end_battery_percent") is not None:
+            sentences.append(f"The plan charges the battery to {milestone['end_battery_percent']}% by {milestone['end_label']}.")
+        elif action == "export" and milestone.get("grid_export_kwh"):
+            sentence = (f"The plan exports about {milestone['grid_export_kwh']:g} kWh from "
+                        f"{milestone['start_label']} to {milestone['end_label']}")
+            if milestone.get("export_value_text"):
+                sentence += f", worth about {milestone['export_value_text']}"
+            sentences.append(sentence + ".")
+        else:
+            continue
+        used.append(milestone["id"])
+    summary = story.get("day_summary", {})
+    if len(sentences) < 3 and summary.get("end_battery_percent") is not None:
+        sentences.append(f"The battery is planned to be at {summary['end_battery_percent']}% by {summary['to_label']}.")
+        used.append(summary["id"])
+    return {"text": " ".join(sentences), "fact_ids": used, "source": "plan"} if sentences else None
+
+
+def finalize_day_ahead(candidate: Any, context: Mapping[str, Any]) -> dict[str, Any] | None:
+    story = context.get("day_story")
+    if not isinstance(story, Mapping):
+        return None
+    if isinstance(candidate, Mapping) and set(candidate) == {"text", "fact_ids"}:
+        text = _strict_output_text(candidate.get("text"), DAY_AHEAD_MAX_CHARS)
+        ids = candidate.get("fact_ids")
+        if (
+            text and len(text.split()) <= DAY_AHEAD_MAX_WORDS and isinstance(ids, list)
+            and 0 < len(ids) <= MAX_DAY_AHEAD_FACT_IDS and all(isinstance(key, str) for key in ids)
+            and day_ahead_grounded(text, ids, story)
+        ):
+            return {"text": text, "fact_ids": list(dict.fromkeys(ids)), "source": "ai"}
+    return _template_day_ahead(story)
+
+
 def validate_model_output(
     value: Any,
     windows: list[Mapping[str, Any]],
@@ -1485,7 +1608,7 @@ def validate_model_output(
         "action_explanations",
         "caveats",
     }
-    if set(value) != required:
+    if set(value) not in (required, required | {"day_ahead"}):
         raise AISummaryError(
             "invalid_provider_response",
             "The AI provider returned an unexpected response shape.",
@@ -1682,6 +1805,8 @@ def prepare_model_output(value: Any, context: Mapping[str, Any]) -> dict[str, An
     """Apply one presentation policy to every provider without paid retries."""
     windows = list(context["action_windows"])
     validated = validate_model_output(value, windows)
+    if _ISO_DATE.search(validated["next"]):
+        validated["next"] = _plan_summary(context)["next"]
     validated["expected_outcome"] = _cost_outcome(context)
     if context.get("forecast_evidence", {}).get("status") != "available":
         notice = "Forecast evidence is unavailable for this plan snapshot."
@@ -1700,7 +1825,8 @@ def prepare_model_output(value: Any, context: Mapping[str, Any]) -> dict[str, An
     # Keep older clients on the same final wording as the decision-first UI.
     validated["overview"] = " ".join(validated[key] for key in ("headline", "now", "next"))
     validated["strategy"] = " ".join(validated[key] for key in ("why_it_matters", "expected_outcome"))
-    return {**validated, "summary_source": source}
+    return {**validated, "summary_source": source,
+            "day_ahead": finalize_day_ahead(value.get("day_ahead"), context)}
 
 
 def _provider_error(status: int) -> AISummaryError:
@@ -1818,7 +1944,7 @@ class GeminiAISummaryProvider:
                 "model": model,
                 "input": f"{SYSTEM_PROMPT}\n\nPLAN_CONTEXT_JSON:\n{canonical_context_json(context)}",
                 "store": False,
-                "generation_config": {"max_output_tokens": 1200},
+                "generation_config": {"max_output_tokens": PROVIDER_MAX_OUTPUT_TOKENS},
                 "response_format": {
                     "type": "text",
                     "mime_type": "application/json",
@@ -1873,7 +1999,7 @@ class GrokAISummaryProvider:
                     },
                 ],
                 "temperature": 0.2,
-                "max_tokens": 1200,
+                "max_tokens": PROVIDER_MAX_OUTPUT_TOKENS,
                 "response_format": {
                     "type": "json_schema",
                     "json_schema": {
@@ -1922,7 +2048,7 @@ class OpenRouterAISummaryProvider:
                 ],
                 # Temperature is optional and unsupported by some reasoning
                 # routes. Requiring it excludes otherwise schema-capable models.
-                "max_tokens": 1200,
+                "max_tokens": PROVIDER_MAX_OUTPUT_TOKENS,
                 "response_format": {
                     "type": "json_schema",
                     "json_schema": {

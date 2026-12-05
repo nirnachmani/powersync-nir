@@ -46,6 +46,8 @@ EV, tariff, or hardware.
 
 The explanation opens with a short headline and four compact answers: **Right now**, **Next**, **Why this plan**, and **Expected outcome**. Every AI provider uses the same brevity limits. Cost comparisons use the supplied plan figures: a higher estimated cost is described as more than the baseline, rather than negative savings. Monitoring-only operation and important forecast limitations stay visible.
 
+When the schedule supplies enough information, **The day ahead** appears before those answers. It describes forecast prices and planned activity over the next day, not actual battery or grid delivery. PowerSync checks the times and amounts in the AI story against the plan facts it cites and uses a plan-written story when that check fails.
+
 Expand **Details** to see the optional timeline. **Forecast windows** stays collapsed separately; opening it shows only each window’s average solar and home-use power. Expand an individual window for its forecast range and, where available, **Five-minute readings**. These are forecast inputs for the saved plan, not proof of battery activity or the cause of a decision.
 
 If a provider returns a valid but overlong answer, PowerSync shows a short **Plan summary** built from the supplied plan facts without another AI request. Invalid or truncated answers retain the previous explanation or show an error. Generate or refresh an explanation after updating to use the new wording; an older cached explanation is still identified as an older plan.

@@ -7,6 +7,42 @@ import subprocess
 STRATEGY_PATH = Path(__file__).resolve().parent.parent / "custom_components/power_sync/frontend/power-sync-strategy.js"
 
 
+def test_day_ahead_renders_as_text_without_replacing_decision_fields():
+    result = subprocess.run([
+        "node", "-e", r"""
+        const assert = require('node:assert/strict');
+        const fs = require('node:fs');
+        const vm = require('node:vm');
+        const source = fs.readFileSync(process.argv[1], 'utf8');
+        const start = source.indexOf('class PowerSyncAIPlanExplanation');
+        const end = source.indexOf("if (!customElements.get('power-sync-ai-plan-explanation'))", start);
+        class Element {
+          constructor() { this.children = []; }
+          append(...children) { this.children.push(...children); }
+          addEventListener() {}
+          get childElementCount() { return this.children.length; }
+        }
+        const ctx = { HTMLElement: Element, document: { createElement: () => new Element() } };
+        vm.runInNewContext(source.slice(start, end) + '\nglobalThis.Card = PowerSyncAIPlanExplanation;', ctx);
+        const card = Object.create(ctx.Card.prototype);
+        card._meta = {};
+        const literal = '<b>Planned export at 1:30 pm</b>';
+        card._summary = { now: 'Battery is charging.', day_ahead: { text: literal, source: 'plan' } };
+        const body = new Element();
+        card._renderContent(body);
+        const story = body.children.find(child => child.className === 'day-ahead');
+        assert.equal(story.children[0].textContent, 'The day ahead');
+        assert.equal(story.children[1].textContent, literal);
+        assert.ok(body.children.some(child => child.children.some(node => node.textContent === 'Battery is charging.')));
+        const legacy = new Element();
+        delete card._summary.day_ahead;
+        card._renderContent(legacy);
+        assert.ok(!legacy.children.some(child => child.className === 'day-ahead'));
+        """, str(STRATEGY_PATH),
+    ], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
 def test_chatgpt_account_controls_keep_credentials_in_memory_and_use_api_contract():
     """Exercise sign-in, errors, cancellation, account settings and permissions."""
     runtime_checks = r"""

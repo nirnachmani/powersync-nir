@@ -201,6 +201,28 @@ def test_day_story_computes_aligned_plan_facts_without_live_soc():
     assert module.build_compact_context(snapshot)["day_story"]["status"] == "unavailable"
 
 
+@pytest.mark.parametrize("ungrounded", [None, "72c/kWh at 1:30 pm", "70c/kWh at 2:30 pm", "2026-08-01"])
+def test_day_ahead_keeps_cited_story_or_falls_back_without_changing_legacy_fields(ungrounded):
+    module = _load_module()
+    context = module.build_compact_context(_snapshot())
+    peak = next(fact for fact in context["day_story"]["price_events"] if fact["kind"] == "export_price_peak")
+    original = _model_output()
+    value = {
+        **original,
+        "next": "Export at 2026-08-01T13:00:00+10:00.",
+        "day_ahead": {"text": f"The forecast export peak is {ungrounded or '70c/kWh at 1:30 pm'}.", "fact_ids": [peak["id"]]},
+    }
+    result = module.prepare_model_output(value, context)
+    assert result["day_ahead"]["source"] == ("ai" if ungrounded is None else "plan")
+    if ungrounded:
+        assert ungrounded not in result["day_ahead"]["text"]
+    assert "1:00 pm" in result["next"] and "2026-08-01" not in result["next"]
+    assert result["overview"] == " ".join(result[key] for key in ("headline", "now", "next"))
+    assert result["important_actions"][0]["window_id"] == original["action_explanations"][0]["window_id"]
+    assert module.prepare_model_output(original, context)["day_ahead"]["source"] == "plan"
+    assert module.prepare_model_output(value, {**context, "day_story": {"status": "unavailable"}})["day_ahead"] is None
+
+
 def test_context_is_compact_deterministic_and_excludes_private_fields():
     module = _load_module()
     context = module.build_compact_context(_snapshot())
@@ -225,7 +247,7 @@ def test_context_is_compact_deterministic_and_excludes_private_fields():
         "predicted_savings_today": 2.3,
         "baseline_cost_today": 3.5,
     }
-    assert context["instruction_contract_version"] == "powersync.optimizer-explainer.v3"
+    assert context["instruction_contract_version"] == "powersync.optimizer-explainer.v4"
     assert context["units"] == {
         "power": "kW",
         "energy": "kWh",
@@ -366,11 +388,13 @@ def test_context_treats_configured_ev_without_active_plan_as_valid_empty_state()
     assert "ev_plan" not in context["missing_inputs"]
 
 
-def test_v3_prompt_is_provider_neutral_decision_first_and_descriptive_only():
+def test_v4_prompt_is_provider_neutral_decision_first_and_descriptive_only():
     module = _load_module()
 
-    assert module.PROMPT_VERSION == "3"
-    assert module.SCHEMA_VERSION == "3"
+    assert module.PROMPT_VERSION == "4"
+    assert module.SCHEMA_VERSION == "4"
+    assert "day_ahead" in module.MODEL_OUTPUT_SCHEMA["required"]
+    assert "fact_ids" in module.SYSTEM_PROMPT
     assert "PowerSync Optimizer Explainer contract" in module.SYSTEM_PROMPT
     assert "What is happening now" in module.SYSTEM_PROMPT
     assert "What happens next and when" in module.SYSTEM_PROMPT
@@ -488,7 +512,7 @@ def test_model_output_is_strict_and_server_owns_action_metadata():
     context = module.build_compact_context(_snapshot())
     output = module.validate_model_output(_model_output(), context["action_windows"])
 
-    assert output["contract_version"] == "powersync.optimizer-explainer.v3"
+    assert output["contract_version"] == "powersync.optimizer-explainer.v4"
     assert output["overview"] == " ".join(
         _model_output()[key] for key in ("headline", "now", "next")
     )

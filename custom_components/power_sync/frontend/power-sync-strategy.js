@@ -5041,6 +5041,17 @@ class PowerSyncAIPlanExplanation extends HTMLElement {
       headline.textContent = summary.headline;
       body.append(headline);
     }
+    const dayAhead = summary.day_ahead?.text;
+    if (typeof dayAhead === 'string' && dayAhead.trim()) {
+      const story = document.createElement('section');
+      story.className = 'day-ahead';
+      const heading = document.createElement('h4');
+      heading.textContent = 'The day ahead';
+      const paragraph = document.createElement('p');
+      paragraph.textContent = dayAhead.trim();
+      story.append(heading, paragraph);
+      body.append(story);
+    }
     if (hasDecisionContract) {
       this._appendTextBlock(body, 'Right now', summary.now);
       this._appendTextBlock(body, 'Next', summary.next);
@@ -5100,6 +5111,8 @@ class PowerSyncAIPlanExplanation extends HTMLElement {
         .notice { padding:9px 10px; border-radius:9px; background:rgba(var(--rgb-orange-color,255,152,0),0.13); }
         .headline { font-size:16px; font-weight:700; line-height:1.4; }
         .summary-row { margin:8px 0; line-height:1.5; }
+        .day-ahead { margin:8px 0 12px; padding:10px 12px; border-radius:10px; background:rgba(var(--rgb-primary-color, 3, 169, 244), 0.08); }
+        .day-ahead h4 { margin:0 0 4px; }
         .explanation-details { margin-top:12px; }
         .forecast-window { margin-inline-start:10px; }
         .forecast-window > summary { font-weight:400; font-size:13px; }
