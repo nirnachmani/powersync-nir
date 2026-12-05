@@ -4209,6 +4209,40 @@ def test_scheduled_none_price_fails_closed_without_current_retail_slot(
     assert "price" in reason.lower()
 
 
+@pytest.mark.parametrize("vehicle_id,missing", [("generic_ev", 50), ("shared_ev_profile_a", None)])
+def test_missing_smart_soc_warns_once_and_rearms_after_live_reading(monkeypatch, caplog, vehicle_id, missing):
+    from importlib import import_module
+    import logging
+
+    entry = SimpleNamespace(entry_id="entry-1", data={}, options={
+        "generic_charger_enabled": True, "generic_charger_soc_entity": "sensor.car_soc",
+    })
+    hass = _FakeHass(states={}, entries=[entry])
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, planner=SimpleNamespace())
+    # Model a subsequent cache expiry without a storage write or time delay.
+    monkeypatch.setattr(executor, "_cache_vehicle_soc", AsyncMock())
+    shared = import_module(f"{ev_planner.__package__}.shared_loadpoint")
+    reading = None
+    monkeypatch.setattr(shared, "resolve_shared_profile_soc", lambda *_: reading)
+
+    def warnings_count():
+        return sum(r.levelno == logging.WARNING and vehicle_id in r.message for r in caplog.records)
+
+    async def cycle():
+        nonlocal reading
+        assert all([await executor._get_vehicle_soc(vehicle_id) == missing for _ in range(3)])
+        assert warnings_count() == 1
+        reading = SimpleNamespace(value=61)
+        hass.states._states["sensor.car_soc"] = SimpleNamespace(entity_id="sensor.car_soc", state="61", attributes={})
+        assert await executor._get_vehicle_soc(vehicle_id) == 61
+        reading = None
+        hass.states._states.pop("sensor.car_soc")
+        assert await executor._get_vehicle_soc(vehicle_id) == missing
+        assert warnings_count() == 2
+
+    asyncio.run(cycle())
+
+
 def test_explicit_fleet_schedule_does_not_borrow_multi_ble_soc():
     entry = SimpleNamespace(
         entry_id="entry-1",

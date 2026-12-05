@@ -5663,6 +5663,7 @@ class AutoScheduleExecutor:
         # Cached SoC values per vehicle (persisted to storage)
         # Used when vehicle is asleep and can't report live SoC
         self._cached_soc: Dict[str, dict] = {}  # {vehicle_id: {"soc": int, "updated": isoformat}}
+        self._missing_soc_warned: set[str] = set()
 
         # Store reference for saving cached SoC
         self._store = None
@@ -6891,6 +6892,13 @@ class AutoScheduleExecutor:
 
         await self._force_save_cached_soc()
 
+    def _log_missing_soc(self, vehicle_id: str, message: str) -> None:
+        if vehicle_id in self._missing_soc_warned:
+            _LOGGER.debug(message, vehicle_id)
+        else:
+            self._missing_soc_warned.add(vehicle_id)
+            _LOGGER.warning(message, vehicle_id)
+
     async def _get_vehicle_soc(self, vehicle_id: str) -> Optional[int]:
         """Get current SoC for a vehicle from Home Assistant entities.
 
@@ -6918,6 +6926,7 @@ class AutoScheduleExecutor:
             )
             if sample is not None:
                 live_soc = int(sample.value)
+                self._missing_soc_warned.discard(vehicle_id)
                 await self._cache_vehicle_soc(vehicle_id, live_soc)
                 return live_soc
 
@@ -6931,10 +6940,10 @@ class AutoScheduleExecutor:
                 )
                 return cached_soc
 
-            _LOGGER.warning(
+            self._log_missing_soc(
+                vehicle_id,
                 "Shared logical profile %s has no valid live or fresh cached SoC; "
                 "skipping Smart Schedule",
-                vehicle_id,
             )
             return None
 
@@ -7059,6 +7068,7 @@ class AutoScheduleExecutor:
 
         # If we got a live SoC, cache it and return
         if live_soc is not None:
+            self._missing_soc_warned.discard(vehicle_id)
             await self._cache_vehicle_soc(vehicle_id, live_soc)
             return live_soc
 
@@ -7069,7 +7079,7 @@ class AutoScheduleExecutor:
             return cached_soc
 
         # No cached value available - use default
-        _LOGGER.warning(f"Could not find SoC for vehicle {vehicle_id} and no cached value, using default 50%")
+        self._log_missing_soc(vehicle_id, "Could not find SoC for vehicle %s and no cached value, using default 50%%")
         return 50
 
     async def _get_vehicle_location(self, vehicle_id: str) -> str:
