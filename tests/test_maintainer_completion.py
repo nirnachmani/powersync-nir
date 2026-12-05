@@ -400,7 +400,7 @@ def test_stale_decision_does_not_block_after_candidate_changes(supervised):
     record.write_text(json.dumps({
         'cycle': {'repo': str(repo), 'target': active['target'], 'start': active['start'], 'id': active['supervision_id']},
         'status': 'needs_decision', 'request': {'id': 'stale', 'checkpoint': 'stale', 'head': 'stale'},
-        'owner_reply': {'instruction': 'old authorization'},
+        'owner_reply': {'instruction': 'old authorization'}, 'decision_alert': {'status': 'accepted'},
     }))
 
     def turn(prompt, _):
@@ -408,4 +408,5 @@ def test_stale_decision_does_not_block_after_candidate_changes(supervised):
         return 'worker', False, False
 
     guard.run_cycle(*supervised, turn, supervisor_exchange=supervisor_fixture([]))
-    assert guard.read_json(record)['request'] is None
+    state = guard.read_json(record)
+    assert state['request'] is None and state['decision_alert'] is None
