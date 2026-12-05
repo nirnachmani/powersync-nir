@@ -996,6 +996,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # complete and re-command the battery after disable() already
         # restored normal operation.
         self._price_reoptimize_task: asyncio.Task | None = None
+        self._price_replan_pending = False
 
     def _monitoring_mode_active(self) -> bool:
         """Return True when monitoring mode should block hardware writes."""
@@ -5821,13 +5822,23 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._last_price_triggered_optimization = now
         self._last_price_triggered_generation = generation
 
-        # Re-optimize with new prices and update dashboard sensors. Track the
-        # task handle so disable() can cancel it — otherwise a price-solve
-        # already in flight when disable() runs would complete afterwards
-        # and re-command the battery (see OB-10).
-        self._price_reoptimize_task = self.hass.async_create_background_task(
-            self._run_optimization(), "powersync_price_reoptimize"
-        )
+        # Keep one tracked worker. A new settled interval must not be dropped
+        # just because a full site solve still owns the optimization lock.
+        self._price_replan_pending = True
+        task = getattr(self, "_price_reoptimize_task", None)
+        if task is None or task.done():
+            self._price_reoptimize_task = self.hass.async_create_background_task(
+                self._run_price_updates(), "powersync_price_reoptimize"
+            )
+
+    async def _run_price_updates(self) -> None:
+        """Drain price updates through the same guarded site planner."""
+        while self._enabled and self._price_replan_pending:
+            self._price_replan_pending = False
+            if getattr(self, "_economic_replan_pending", False):
+                # The queued settings solve has not read prices yet.
+                continue
+            await self._run_optimization(force=True, execution_trigger="price_update")
 
     async def enable(self) -> bool:
         """Enable optimization and start the built-in optimizer."""
@@ -6249,6 +6260,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._enabled = False
         self._lifecycle_generation = getattr(self, "_lifecycle_generation", 0) + 1
         self._economic_replan_pending = False
+        self._price_replan_pending = False
         if run := getattr(self, "_active_optimization_run", None):
             run.superseded.set()
         self._stop_cost_tracking_listeners()
@@ -7614,6 +7626,14 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             if not self._enabled or lifecycle_generation != getattr(self, "_lifecycle_generation", 0):
                 return False
+            if execution_trigger == "price_update":
+                # Any intervals received while this worker waited for the lock
+                # are already visible to the new solve. A later interval will
+                # set the flag again and receive another pass.
+                self._price_replan_pending = False
+                force_state = self._get_active_force_state()
+                if force_state.get("active") and force_state.get("source") == "optimizer":
+                    return False
             self._active_optimization_run = planning_run
             if asyncio.current_task() is getattr(self, "_settings_reoptimize_task", None):
                 self._settings_reoptimize_requested = False

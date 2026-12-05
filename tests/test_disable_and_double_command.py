@@ -144,6 +144,56 @@ def test_price_update_reoptimizes_for_new_settled_interval_inside_cooldown(opt_m
     assert len(scheduled) == 1
 
 
+@pytest.mark.parametrize("force_started", [False, True])
+def test_settled_prices_during_busy_solve_reach_the_optimizer_once(opt_module, monkeypatch, force_started):
+    async def scenario():
+        coordinator, _ = _price_update_coordinator(
+            opt_module, current_interval_end="2026-09-04T09:45:00+00:00", last_generation=None,
+        )
+        now = datetime(2026, 9, 4, 9, 43, tzinfo=timezone.utc)
+        monkeypatch.setattr(opt_module.dt_util, "utcnow", lambda: now)
+        coordinator._optimization_lock = asyncio.Lock()
+        coordinator._optimizer = SimpleNamespace()
+        coordinator._energy_telemetry_ready = lambda: True
+        coordinator._wait_for_deferred_enable_restore = lambda: asyncio.sleep(0, result=True)
+        coordinator._wait_for_restart_force_restore = _noop_async
+        tasks, started = [], []
+
+        def spawn(coro, name):
+            task = asyncio.create_task(coro, name=name)
+            tasks.append(task)
+            return task
+
+        coordinator.hass = SimpleNamespace(async_create_background_task=spawn, data={})
+        superseded = importlib.import_module("power_sync.optimization.planning_run").OptimizerPlanSuperseded
+
+        def read_inputs():
+            started.append(coordinator._price_update_generation_key())
+            # Stop at the real serialized solve boundary, before any hardware I/O.
+            raise superseded()
+
+        coordinator._profit_max_terminal_weight = read_inputs
+        async with coordinator._optimization_lock:
+            coordinator._on_price_update()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            for row in coordinator.price_coordinator.data["current"]:
+                row["nemTime"] = "2026-09-04T09:50:00+00:00"
+            coordinator._on_price_update()
+            coordinator._on_price_update()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert started == []
+            if force_started:
+                coordinator._get_active_force_state = lambda: {"active": True, "source": "optimizer"}
+
+        await asyncio.wait_for(asyncio.gather(*tasks), 1)
+        assert started == ([] if force_started else [("2026-09-04T09:50:00+00:00",)])
+        assert len(tasks) == 1
+
+    asyncio.run(scenario())
+
+
 # ---------------------------------------------------------------------------
 # OB-10: price-triggered solve survives disable()
 # ---------------------------------------------------------------------------

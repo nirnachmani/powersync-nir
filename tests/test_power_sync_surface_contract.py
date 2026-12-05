@@ -376,8 +376,34 @@ def test_efficiency_midpoint_allowlist_does_not_relax_sample_acceptance():
     assert _before_efficiency_midpoint(edited) == edited
 
 
+def _before_settled_price_queue(actual: str) -> str:
+    # Upstream 5d60bb00: coalesce price requests; do not patch adopted plans.
+    previous = _git_show("097ccb7e6e4b2b67f321f2c12222cceb4cf663b4", COORDINATOR)
+    diff = "\n".join(difflib.unified_diff(
+        previous.splitlines(), actual.splitlines(), fromfile="before_settled_price_queue",
+        tofile="settled_price_queue", lineterm="",
+    ))
+    expected = "07234191bfb7f364f24fe9429eb7f4050fe9a4946a5163acf6ed443c16384c67"
+    return previous if hashlib.sha256(diff.encode()).hexdigest() == expected else actual
+
+
+def test_settled_price_queue_allowlist_rejects_parallel_or_untracked_dispatch():
+    actual = (ROOT / COORDINATOR).read_text(encoding="utf-8")
+    assert _before_settled_price_queue(actual) != actual
+    for old, new in (
+        ('await self._run_optimization(force=True, execution_trigger="price_update")',
+         'await self._execute_cached_current_action_if_changed()'),
+        ('if task is None or task.done():\n            self._price_reoptimize_task',
+         'if True:\n            self._price_reoptimize_task'),
+    ):
+        edited = actual.replace(old, new, 1)
+        assert edited != actual
+        assert _before_settled_price_queue(edited) == edited
+
+
 def _before_amber_story_labels(actual: str) -> str:
     # Upstream 01598542: only metadata for the exact adopted retail intervals.
+    actual = _before_settled_price_queue(actual)
     previous = _git_show("a1f0c2e6b62608ca5fdb853b12b9042cd524dda6", COORDINATOR)
     diff = "\n".join(difflib.unified_diff(
         previous.splitlines(), actual.splitlines(), fromfile="before_amber_story",

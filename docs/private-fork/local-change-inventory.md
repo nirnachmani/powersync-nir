@@ -449,6 +449,15 @@ caller and port only the missing outcome; don't copy a second planning path.
   review the source delta and behavior before extending the exact protected
   lineage, never as a shortcut to make a failed gate pass.
 
+- Upstream `5d60bb00`: queue the latest settled price behind a busy site
+  solve and coalesce companion callbacks. The locked regression went from
+  zero follow-up solves to one with the newest interval; an optimizer force
+  that started during the wait is still respected. The fork does not apply
+  upstream's two-hour battery-only patch to the adopted plan: fixed EV
+  demand alone does not preserve source allocation, site limits and the
+  shared charger's acceptance proof. The full site planner still owns adoption
+  and dispatch, so there is no claim of a faster physical response mid-solve.
+
 - Upstream `fb0e847b`: Smart uses saved Solar household margin and optional
   battery reserve in the standalone preview and forecast-only unified Smart
   slots, without creating dispatch authority. With 5 kW PV, 1 kW native load
