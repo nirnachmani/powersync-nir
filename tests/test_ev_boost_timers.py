@@ -119,6 +119,100 @@ class _BoostHarness:
 
 
 @pytest.mark.parametrize("backend", ["generic", "evac"])
+def test_automatic_untracked_stop_does_not_interrupt_inflight_boost(monkeypatch, backend):
+    async def scenario():
+        h = _BoostHarness(monkeypatch, backend)
+        planner = importlib.import_module("power_sync.automations.ev_charging_planner")
+        entered, release = asyncio.Event(), asyncio.Event()
+        dispatches = []
+
+        async def delayed(hass, entry, commands):
+            entered.set()
+            await release.wait()
+            return False  # No lease will be created; the fence must still clear.
+
+        async def stop(hass, entry, params):
+            dispatches.append(params)
+            return True
+
+        monkeypatch.setattr(h.actions, "execute_actions", delayed)
+        monkeypatch.setattr(h.actions, "_action_stop_ev_charging_dynamic", stop)
+        coordinator = planner.EVChargingModeCoordinator(h.hass, h.entry)
+        pending = asyncio.create_task(h.start("shared_ev_profile_a"))
+        await asyncio.wait_for(entered.wait(), 1)
+        try:
+            assert await planner._can_stop_external_scheduled_session(h.hass, h.entry) == (
+                False, "Boost is starting on the loadpoint",
+            )
+            stopped = await coordinator._stop_external_scheduled_charging("Waiting")
+            assert stopped is False and dispatches == []
+            assert not await planner._stop_coordinated_charging(
+                h.hass, "power_sync", h.entry, expected_owner_mode="smart_schedule",
+                vehicle_vin="shared_ev_profile_a", reason="Waiting", stop_untracked=True,
+            )
+            assert dispatches == []
+        finally:
+            release.set()
+            response = await pending
+        assert response["success"] is False
+        assert await coordinator._stop_external_scheduled_charging("Waiting")
+        assert [params["vehicle_id"] for params in dispatches] == [h.physical]
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("backend", ["generic", "evac"])
+def test_replacement_boost_keeps_its_own_dispatch_fence(monkeypatch, backend):
+    async def scenario():
+        h = _BoostHarness(monkeypatch, backend)
+        entered = [asyncio.Event(), asyncio.Event()]
+        finish = [asyncio.Event(), asyncio.Event()]
+        calls = 0
+
+        async def delayed(hass, entry, commands):
+            nonlocal calls
+            index = calls
+            calls += 1
+            entered[index].set()
+            await finish[index].wait()
+            return False
+
+        monkeypatch.setattr(h.actions, "execute_actions", delayed)
+        first = asyncio.create_task(h.start("shared_ev_profile_a"))
+        await asyncio.wait_for(entered[0].wait(), 1)
+        replacement = asyncio.create_task(h.start("shared_ev_profile_a", 2))
+        try:
+            await asyncio.wait_for(entered[1].wait(), 1)
+            finish[0].set()
+            assert not (await first)["success"]
+            assert h.ownership.ev_boost_dispatch_in_flight(h.hass, h.entry, h.physical)
+        finally:
+            finish[0].set()
+            finish[1].set()
+            await asyncio.gather(first, replacement)
+        assert not h.ownership.ev_boost_dispatch_in_flight(h.hass, h.entry, h.physical)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("backend", ["generic", "evac"])
+def test_queued_untracked_stop_rechecks_boost_lease_before_physical_action(monkeypatch, backend):
+    async def scenario():
+        h = _BoostHarness(monkeypatch, backend)
+        planner = importlib.import_module("power_sync.automations.ev_charging_planner")
+        monkeypatch.setattr(h.actions, "_action_stop_ev_charging_dynamic", h.real_stop)
+        coordinator = planner.EVChargingModeCoordinator(h.hass, h.entry)
+        async with h.actions._start_dynamic_lock:
+            queued = asyncio.create_task(coordinator._stop_external_scheduled_charging("Waiting"))
+            await asyncio.sleep(0)
+            assert not queued.done()
+            assert (await h.start("shared_ev_profile_a"))["success"]
+        assert await queued is False
+        state = h.states[h.entry.entry_id][h.physical]
+        assert state["active"] and not state.get("pending_stop")
+        assert h.ownership.get_ev_ownership(h.hass, h.entry, h.physical)[1]["owner_mode"] == "boost"
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("backend", ["generic", "evac"])
 def test_shared_boost_handoff_old_expiry_never_stops_new_profile(monkeypatch, backend):
     async def scenario():
         h = _BoostHarness(monkeypatch, backend)

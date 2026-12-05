@@ -19162,7 +19162,13 @@ class ChargingBoostView(HomeAssistantView):
                 }
             }]
 
-            success = await execute_actions(self._hass, self._config_entry, actions)
+            if action_params.get("charger_type") in ("generic", "sigenergy"):
+                from .automations.ev_ownership import ev_boost_dispatch
+
+                with ev_boost_dispatch(self._hass, self._config_entry, boost_vehicle_id):
+                    success = await execute_actions(self._hass, self._config_entry, actions)
+            else:
+                success = await execute_actions(self._hass, self._config_entry, actions)
 
             if success:
                 from .automations import actions as ev_actions

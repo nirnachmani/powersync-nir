@@ -19256,6 +19256,15 @@ async def _action_stop_ev_charging_dynamic_locked(
             }
             vehicle_id = canonical_vehicle_id
 
+    if params.get("stop_untracked") and params.get("charger_type") in ("generic", "sigenergy"):
+        from .ev_ownership import ev_boost_dispatch_in_flight, get_active_ev_owner_mode
+
+        # A queued stop may enter the physical lock after a Boost acquired its
+        # lease. Recheck before cancelling a pending start or touching hardware.
+        if (ev_boost_dispatch_in_flight(hass, config_entry, vehicle_id)
+                or get_active_ev_owner_mode(hass, config_entry, vehicle_id) == "boost"):
+            return False
+
     if params.get("_expected_state") is None:
         pending_starts = hass.data.get(DOMAIN, {}).get(entry_id, {}).get(
             "_pending_generic_ev_starts", {}

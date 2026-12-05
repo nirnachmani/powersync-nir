@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -316,6 +317,32 @@ def _entry_data(hass: Any, entry_id: str) -> dict[str, Any]:
     from ..const import DOMAIN
 
     return hass.data.setdefault(DOMAIN, {}).setdefault(entry_id, {})
+
+
+@contextmanager
+def ev_boost_dispatch(hass: Any, config_entry: Any, loadpoint_id: str) -> Iterator[None]:
+    """Fence an exact physical loadpoint before a Boost owns its lease."""
+    entry = _entry_data(hass, config_entry.entry_id)
+    starts = entry.setdefault("_ev_boost_dispatches", {})
+    intents = starts.setdefault(loadpoint_id, set())
+    intent = object()
+    intents.add(intent)
+    try:
+        yield
+    finally:
+        intents.discard(intent)
+        if not intents:
+            starts.pop(loadpoint_id, None)
+        if not starts:
+            entry.pop("_ev_boost_dispatches", None)
+
+
+def ev_boost_dispatch_in_flight(hass: Any, config_entry: Any, loadpoint_id: str | None) -> bool:
+    """Read the transient fence without acquiring or renewing ownership."""
+    from ..const import DOMAIN
+
+    entry = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {})
+    return bool(entry.get("_ev_boost_dispatches", {}).get(loadpoint_id))
 
 
 def _discard_recovered_ev_ownership(entry: dict[str, Any], vehicle_id: Any) -> None:

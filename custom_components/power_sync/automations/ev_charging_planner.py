@@ -10286,15 +10286,20 @@ def _can_stop_loadpoint_for_mode(
     """Return whether a mode may send a physical stop command."""
     try:
         from .ev_ownership import (
+            ev_boost_dispatch_in_flight,
             owner_family,
             record_ev_command,
         )
 
         active_mode = _get_active_dynamic_ev_mode(hass, config_entry, vehicle_id or "_default")
+        boost_starting = allow_unowned and ev_boost_dispatch_in_flight(hass, config_entry, vehicle_id)
+        if boost_starting:
+            active_mode = "boost"
         if active_mode and owner_family(active_mode) == owner_family(expected_owner_mode):
             return True
         if (
             active_mode
+            and not boost_starting
             and _dynamic_ev_owner_suspended_control(
                 hass, config_entry, vehicle_id or "_default"
             )
@@ -15315,7 +15320,14 @@ async def _can_stop_external_scheduled_session(
     charger_type = _configured_charger_type(opts)
     try:
         from .actions import DEFAULT_VEHICLE_ID
-        from .ev_ownership import EXTERNAL_OWNER_MODE, get_active_ev_owner_mode, get_ev_ownership, owner_family
+        from .ev_ownership import (
+            EXTERNAL_OWNER_MODE, ev_boost_dispatch_in_flight, get_active_ev_owner_mode,
+            get_ev_ownership, owner_family,
+        )
+
+        physical = {"generic": "generic_ev", "sigenergy": "sigenergy_charger"}.get(charger_type)
+        if physical and ev_boost_dispatch_in_flight(hass, config_entry, physical):
+            return False, "Boost is starting on the loadpoint"
 
         active_mode = (
             _get_active_dynamic_ev_mode(hass, config_entry, DEFAULT_VEHICLE_ID)
@@ -15361,6 +15373,10 @@ async def _find_external_scheduled_charging_vehicle(
         if not can_stop:
             return None, False, reason
         if await is_ev_actively_charging(hass, config_entry):
+            if charger_type in ("generic", "sigenergy"):
+                can_stop, reason = await _can_stop_external_scheduled_session(hass, config_entry)
+                if not can_stop:
+                    return None, False, reason
             if _claim_external_charging_ownership(
                 hass,
                 config_entry,
