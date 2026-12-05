@@ -58,6 +58,30 @@ def usable_discovery_sample(status, *, now=None):
             and not status.get("ac_production_curtailed"))
 
 
+def active_load_retest_sample(status, at, now, paired_w, ev_kw):
+    """Read the same active EV and site sample; never use fleet-only power."""
+    if not isinstance(at, datetime) or at.tzinfo is None or not 0 <= (now - at).total_seconds() <= 30:
+        return None
+    load_w = status.get("site_load_power")
+    if load_w is None and status.get("home_load_basis", "includes_ev") == "includes_ev":
+        load_w = status.get("load_power")
+    pv_w = status.get("solar_power")
+    if any(not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value)
+           for value in (paired_w, ev_kw, load_w, pv_w)):
+        return None
+    if paired_w <= 50 or load_w < paired_w or pv_w <= 50 or abs(ev_kw * 1000 - paired_w) > 150:
+        return None
+    return at, paired_w, pv_w, load_w - paired_w
+
+
+def active_load_retest_supported(baseline, sample, *, deficit_kw):
+    """A command or a fresh EV sample alone does not prove extra solar."""
+    _, old_ev, old_pv, old_house = baseline
+    _, ev, pv, house = sample
+    return bool(deficit_kw is not None and deficit_kw <= 0 and ev - old_ev >= 60
+                and abs(house - old_house) <= 150 and pv - old_pv >= ev - old_ev - 80)
+
+
 def idle_load_probe(entry_data, vehicle_id, state, status, *, eligible,
                     min_amps, power_kw, power_available, clock, utcnow, schedule):
     """Bound the legacy zero-export load trial separately from measured surplus.

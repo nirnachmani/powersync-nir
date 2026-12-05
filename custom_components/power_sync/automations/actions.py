@@ -14548,6 +14548,7 @@ async def _dynamic_ev_update_surplus_impl(
     site_data = hass.data.get(DOMAIN, {}).get(entry_id, {})
     discovery = site_data.get('solar_ev_headroom')
     powers = tuple(live_status.get(key) for key in ('grid_power', 'battery_power', 'solar_power'))
+    zero_export_deficit_kw = None
     if (params.get('shared_loadpoint_binding') and params.get('charger_type') in {'generic', 'sigenergy'}
             and params.get('surplus_calculation', 'grid_based') == 'grid_based'
             and live_status.get('native_zero_export') is True and gap_reason is None
@@ -14567,6 +14568,7 @@ async def _dynamic_ev_update_surplus_impl(
         )
         deficit_kw = (grid_power_kw + battery_discharge_kw
                       + max(0.0, reserve_kw - battery_charge_kw) - grid_import_tolerance_kw)
+        zero_export_deficit_kw = deficit_kw
         if _site_sample_predates_ev_rate_change(live_status, state):
             deficit_kw = 0.0  # Do not spend the same transient error twice.
         available_amps = max(0.0, current_amps - max(0.0, deficit_kw) * 1000 / (voltage * phases))
@@ -14728,6 +14730,75 @@ async def _dynamic_ev_update_surplus_impl(
             optimizer_ceiling_amps,
         )
 
+    # An active zero-export retest is a one-amp rate adjustment, not an
+    # export-limit release. Leave legacy/Sungrow and pending restoration alone.
+    active_native_test = bool(
+        params.get("shared_loadpoint_binding") and params.get("owner_mode") == "solar_surplus"
+        and current_amps > 0 and live_status.get("native_zero_export") is True
+        and (params.get("charger_type") == "generic" or params.get("sigenergy_charger_type") == "evac")
+    )
+    retest_offer = None
+    retest = state.get("_zero_export_active_retest")
+    if active_native_test or retest:
+        from .ev_ownership import get_ev_ownership, manual_stop_hold_reason
+        from .ev_pricing import get_automation_import_price
+        from ..solar_ev_headroom import active_load_retest_sample
+
+        now = datetime.now(dt_timezone.utc)
+        paired_status = live_status
+        if params.get("charger_type") == "sigenergy":
+            site_at = live_status.get("evac_site_observed_at")
+            paired_w = live_status.get("evac_power_at_site_sample") if site_at == live_status.get("evac_plant_observed_at") else None
+        else:
+            paired = _generic_evac_boost_observation(hass, config_entry, params)
+            paired_status, paired_kw = paired if paired is not None else ({}, None)
+            site_at = paired_status.get("evac_plant_observed_at")
+            paired_w = paired_kw * 1000 if paired_kw is not None else None
+        sample = active_load_retest_sample(paired_status, site_at, now, paired_w,
+                                            observed_current_power_kw if current_vehicle_power_available else None)
+        token = state.get("session_id")
+        lease = get_ev_ownership(hass, config_entry, vehicle_id)[1]
+        request = entry_data.get("_shared_opportunity_request")
+        profile = params.get("active_logical_vehicle_id")
+        retest_params = {**params, "_opportunity_generation": request.get("generation")} if (
+            isinstance(request, dict) and request.get("generation") and request.get("profile") == profile
+            and (request.get("mode") == "solar_surplus" or request.get("economic_solar") is not None)
+        ) else None
+        cap = _shared_opportunity_ceiling_amps(hass, config_entry, vehicle_id, retest_params) if retest_params else None
+        price = get_automation_import_price(entry_data)
+        allowed = bool(active_native_test and token and lease and lease.get("session_id") == token
+            and lease.get("owner") == "powersync" and lease.get("active_profile_id") == profile
+            and lease.get("owner_mode") == "solar_surplus" and not manual_stop_hold_reason(hass, config_entry, vehicle_id)
+            and not is_shared_stop_fenced(hass, config_entry, vehicle_id) and not state.get("pending_stop")
+            and not state.get("external_manual_override") and not state.get("stop_outcome")
+            and not getattr(headroom, "lease", None) and not getattr(headroom, "saved", {}).get("pending")
+            and unmodeled_schedule is None and isinstance(price, (int, float)) and price > 0
+            and not live_status.get("ac_production_curtailed")
+            and site_at == live_status.get("evac_plant_observed_at")
+            and (params.get("charger_type") != "generic" or params.get("charger_amps_entity")))
+        if retest and retest["session"] == token and retest["lease"] is lease:
+            baseline = retest["amps"]
+            if (allowed and cap is not None and cap >= baseline + 1
+                    and sample and sample[0] >= retest["settled_after"] and current_amps == baseline + 1):
+                from ..solar_ev_headroom import active_load_retest_supported
+                if active_load_retest_supported(retest["sample"], sample, deficit_kw=zero_export_deficit_kw):
+                    state.pop("_zero_export_active_retest", None)
+                else:
+                    executable_available_amps = min(executable_available_amps, baseline)
+            elif not allowed or cap is None or cap < baseline + 1 or time.monotonic() >= retest["deadline"]:
+                executable_available_amps = min(executable_available_amps, baseline)
+            if current_amps <= baseline and not _has_pending_sigen_limit(state) and retest.get("dispatched"):
+                state.pop("_zero_export_active_retest", None)
+        elif retest:
+            state.pop("_zero_export_active_retest", None)
+        elif (allowed and cap is not None and cap >= current_amps + 1
+              and max_amps > current_amps >= min_amps and zero_export_deficit_kw is not None
+              and zero_export_deficit_kw <= 0 and not _site_sample_predates_ev_rate_change(live_status, state)
+              and not _has_pending_sigen_limit(state) and sample and optimizer_ceiling_amps is not None
+              and optimizer_ceiling_amps >= current_amps + 1
+              and time.monotonic() >= entry_data.get("_active_solar_retest_after", 0)):
+            executable_available_amps = max(executable_available_amps, current_amps + 1)
+            retest_offer = (cap, lease, request, sample, retest_params)
     if headroom is not None:
         lease = headroom.lease
         if lease and lease["candidate"][0] == vehicle_id and lease["candidate"][1] is state:
@@ -14742,7 +14813,7 @@ async def _dynamic_ev_update_surplus_impl(
                 if effective_current_amps == 0:
                     state["high_surplus_start"] = None
                 return  # Wait for a post-closure sample before another command.
-        elif (unmodeled_schedule is None and gap_reason is None and battery_soc is not None and not lease
+        elif (not active_native_test and unmodeled_schedule is None and gap_reason is None and battery_soc is not None and not lease
               and (optimizer_ceiling_amps != 0 or (effective_current_amps == 0
                    and current_vehicle_power_available and observed_current_power_kw <= 0.05
                    and _shared_solar_discovery_allowed_at_zero(hass, config_entry, vehicle_id, params)))
@@ -15111,7 +15182,31 @@ async def _dynamic_ev_update_surplus_impl(
             }
         if new_amps > 0 and unmodeled_schedule is not None and not solar_write_ready():
             return
+        if retest_offer is not None and new_amps == effective_current_amps + 1:
+            _, probe_lease, probe_request, probe_sample, probe_params = retest_offer
+
+            def probe_ready():
+                return (not _session_was_replaced("active Solar retest")
+                        and state.get("params") is params and state.get("current_amps") == effective_current_amps
+                        and get_ev_ownership(hass, config_entry, vehicle_id)[1] is probe_lease
+                        and entry_data.get("_shared_opportunity_request") is probe_request
+                        and get_automation_import_price(entry_data) == price
+                        and not is_shared_stop_fenced(hass, config_entry, vehicle_id)
+                        and not manual_stop_hold_reason(hass, config_entry, vehicle_id)
+                        and is_current_ev_power_observation(probe_sample[0], max_age=timedelta(seconds=30))
+                        and (_shared_opportunity_ceiling_amps(hass, config_entry, vehicle_id, probe_params) or 0) >= new_amps)
+
+            if not probe_ready() or state.get("_zero_export_active_retest"):
+                return
+            entry_data["_active_solar_retest_after"] = time.monotonic() + 120
+            retest = {"session": state.get("session_id"), "lease": probe_lease, "amps": effective_current_amps,
+                      "sample": probe_sample, "deadline": time.monotonic() + 60,
+                      "settled_after": datetime.now(dt_timezone.utc) + timedelta(seconds=15)}
+            state["_zero_export_active_retest"] = retest
+            command_params = {**probe_params, "_unmodeled_solar_write_ready": probe_ready}
         success = started_at_target or await _set_vehicle_amps(hass, config_entry, vehicle_id, new_amps, command_params)
+        if retest_offer is not None and retest is not None:
+            retest["dispatched"] = True
         if _session_was_replaced("amp adjustment"):
             return
         if new_amps == 0 and not success:
@@ -17573,6 +17668,9 @@ async def _try_active_shared_opportunity_handover(
     if (incoming_mode != "solar_surplus" and (amps > start_amps
             or (incoming.get("fixed_charge_amps") is not None and amps > incoming["fixed_charge_amps"]))):
         return False
+    probe = runtime.get("_zero_export_active_retest")
+    if probe and time.monotonic() < probe["deadline"]:
+        return None  # Do not displace the session while its finite test settles.
     if _has_pending_sigen_limit(runtime) or _phase_load_management_applies(hass, entry, incoming):
         return False  # The command-neutral path cannot verify a new phase limit.
     if (prior.get("voltage", 240), prior.get("phases", 1)) != (incoming.get("voltage", 240), incoming.get("phases", 1)):

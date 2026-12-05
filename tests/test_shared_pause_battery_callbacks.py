@@ -88,6 +88,96 @@ def test_active_shared_zero_export_uses_net_error_not_nominal_ev_power(rig, monk
         assert call is not None and 0 <= call.args[3] < amps
 
 
+@pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
+@pytest.mark.parametrize('outcome', ['solar', 'grid_deficit', 'no_uptake', 'stale_sample'])
+def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch, backend, outcome):
+    physical = 'generic_ev'
+    if backend == 'sigenergy':
+        physical = 'sigenergy_charger'
+        rig.entry.options = {**rig.entry.options, 'generic_charger_enabled': False,
+            'sigenergy_charger_enabled': True, 'sigenergy_charger_type': 'evac',
+            'sigenergy_charger_host': 'charger.invalid'}
+        ownership.claim_ev_ownership(rig.hass, rig.entry, physical, owner_mode='solar_surplus',
+                                     extra={'active_profile_id': 'shared_ev_profile_a'})
+        actions._dynamic_ev_state[rig.entry.entry_id] = {physical: rig.runtime}
+        rig.runtime['params'].update(charger_type=backend, sigenergy_charger_type='evac', vehicle_id=physical)
+        async def read_kw(*_):
+            return float(rig.power.state) / 1000
+        monkeypatch.setattr(actions, '_read_sigenergy_charger_power_kw', read_kw)
+    rig.runtime.update(current_amps=6, target_amps=6, session_id='observed-session')
+    ownership.get_ev_ownership(rig.hass, rig.entry, physical)[1]['session_id'] = 'observed-session'
+    rig.runtime['params'].update(voltage=240, max_charge_amps=32, notify_on_start=False)
+    data = rig.hass.data['power_sync'][rig.entry.entry_id]
+    data.update(amber_prices={'import_cents': 12},
+                _shared_opportunity_request={'profile': 'shared_ev_profile_a', 'mode': 'solar_surplus',
+                                             'generation': 'current-slot-1'})
+    data['automation_store']._data['solar_surplus_config'] = {'enabled': True}
+    data['solar_ev_headroom'] = SimpleNamespace(lease=None, request=AsyncMock(return_value=False),
+        saved={'not_before': 9999, 'pending': False})
+    clock = datetime.now(timezone.utc)
+    monotonic = 1000.
+    monkeypatch.setattr(actions.time, 'monotonic', lambda: monotonic)
+    monkeypatch.setattr(actions, '_shared_opportunity_ceiling_amps', lambda *a: 32)
+    monkeypatch.setattr(actions, '_shared_opportunity_handover_adopted', lambda *a, **k: True)
+    monkeypatch.setattr(actions, '_optimizer_planned_ev_charge_kw', lambda *a: 7.68)
+    # The transport reports its applied limit. Separate #1 tests cover an
+    # unavailable or lagging transport; this case drives the real rate loop.
+    rate = AsyncMock(return_value=True)
+    monkeypatch.setattr(actions, '_set_vehicle_amps', rate)
+    rig.power.state = '1440'
+    rig.live.update(battery_soc=100, battery_power=0, grid_power=0, solar_power=1940,
+                    load_power=1940, native_zero_export=True, is_curtailed=True,
+                    site_observed_at=clock, evac_plant_observed_at=clock)
+    def refresh_site():
+        rig.live['evac_site_observed_at'] = rig.live['evac_plant_observed_at']
+        rig.live['evac_power_at_site_sample'] = float(rig.power.state)
+        data['sigenergy_coordinator'] = SimpleNamespace(last_update_success=True, data={
+            **{key: rig.live[key] / 1000 for key in ('solar_power', 'grid_power', 'battery_power', 'load_power')},
+            'last_update': rig.live['site_observed_at'], 'evac_plant_observed_at': rig.live['evac_plant_observed_at'],
+            'battery_level': 100,
+        })
+    refresh_site()
+
+    async def tick():
+        await actions._dynamic_ev_update_surplus(rig.hass, rig.entry, rig.entry.entry_id, physical)
+
+    async def scenario():
+        nonlocal monotonic
+        await tick()
+        assert [call.args[3] for call in rate.await_args_list] == [7]
+        assert rig.runtime['current_amps'] == 7
+        data['solar_ev_headroom'].request.assert_not_awaited()
+        await tick()  # Cached pre-command evidence cannot settle or stack a test.
+        assert rate.await_count == 1
+        if outcome == 'stale_sample':
+            monotonic += 70
+            await tick()
+            assert [call.args[3] for call in rate.await_args_list] == [7, 6]
+            assert rig.runtime['current_amps'] == 6
+            return
+        monotonic += 35
+        measured = datetime.now(timezone.utc)
+        # Move the trial's settling boundary without changing process clocks.
+        rig.runtime['_zero_export_active_retest']['settled_after'] = measured
+        rig.power.last_reported = measured
+        rig.live.update(site_observed_at=measured, evac_plant_observed_at=measured)
+        if outcome != 'no_uptake':
+            rig.power.state = '1680'
+            rig.live.update(load_power=2180)
+        if outcome == 'solar':
+            rig.live['solar_power'] = 2180
+        if outcome == 'grid_deficit':
+            rig.live['grid_power'] = 240
+        refresh_site()
+        await tick()
+        assert [call.args[3] for call in rate.await_args_list] == ([7] if outcome == 'solar' else [7, 6])
+        assert rig.runtime['current_amps'] == (7 if outcome == 'solar' else 6)
+        await tick()
+        assert rate.await_count == (1 if outcome == 'solar' else 2)
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize('next_target, reported', [(6, '6'), (6, '32'), (8, '6'), (32, '6'), (None, '6')])
 @pytest.mark.parametrize('service_timeout', [False, True])
 def test_sigenergy_ess_active_rate_only_advances_on_device_report(rig, monkeypatch, next_target, reported, service_timeout):
