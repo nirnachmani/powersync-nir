@@ -13592,6 +13592,36 @@ class PriceLevelChargingExecutor:
             state.last_decision = "unplugged"
             state.last_decision_reason = "Vehicle not plugged in"
 
+    def _retire_ended_generic_session(self, vehicle_id: str, state: PriceLevelChargingState, *, shared: bool) -> None:
+        """Retire stale Price-Level state without dispatching a Stop or settling a fence."""
+        if (not state.is_charging or state.pending_shared_stop
+                or getattr(state, "start_pending", False) or getattr(state, "stop_pending", False)):
+            return
+        from .actions import _dynamic_ev_state, is_shared_stop_fenced
+        from .ev_ownership import get_ev_ownerships, owner_family
+
+        hass, entry = self.hass, self.config_entry
+        physical = "generic_ev"
+        data = hass.data.get(self._domain, {}).get(entry.entry_id, {})
+        pending = data.get("_pending_generic_ev_starts") or {}
+        if physical in pending or vehicle_id in pending or is_shared_stop_fenced(hass, entry, physical):
+            return
+        lease = get_ev_ownerships(hass, entry).get(physical) or {}
+        runtime = _dynamic_ev_state.get(entry.entry_id, {}).get(physical) or {}
+        if runtime.get("pending_stop") or runtime.get("stop_outcome"):
+            return
+        for record in (lease, runtime if runtime.get("active") else {}):
+            if (not shared or record.get("active_profile_id") == vehicle_id) and owner_family(
+                (record.get("params") or record).get("owner_mode")
+            ) == "price_level":
+                return
+        if shared and lease.get("active_profile_id") != vehicle_id:
+            # An absent or different profile lease does not settle a handoff.
+            # The shared settlement path owns that proof and hold.
+            return
+        state.is_charging = False
+        state.charging_mode = ""
+
     async def adopt_observed_shared_session(
         self,
         binding_id: str,
@@ -14462,6 +14492,8 @@ class PriceLevelChargingExecutor:
                     _LOGGER.info("Price-level charging: shared EV selector unresolved; not commanding charger")
                     return results
                 pseudo_vin = selected or "generic_ev"
+                vehicle_state = self._get_or_create_vehicle_state(pseudo_vin)
+                self._retire_ended_generic_session(pseudo_vin, vehicle_state, shared=shared)
                 decision, availability_hold = await _coordinated_live_decision(self, current_price_cents, pseudo_vin, "price_level")
                 if decision is None or (shared and _selected_shared_coordinated_vehicle(
                     self.hass, self.config_entry,
@@ -14474,7 +14506,6 @@ class PriceLevelChargingExecutor:
                 if shared and _selected_shared_coordinated_vehicle(self.hass, self.config_entry)[1] != selected:
                     return results
                 if hold is not None:
-                    vehicle_state = self._get_or_create_vehicle_state(pseudo_vin)
                     vehicle_state.last_decision = "charging"
                     vehicle_state.last_decision_reason = hold
                     results[pseudo_vin] = (False, hold, "")
@@ -14499,7 +14530,6 @@ class PriceLevelChargingExecutor:
                 except Exception as err:
                     _LOGGER.debug("Price-level shared decision ledger record failed: %s", err)
 
-                vehicle_state = self._get_or_create_vehicle_state(pseudo_vin)
                 _LOGGER.debug(
                     f"Generic Charger decision: should_charge={should_charge}, reason={reason}"
                 )

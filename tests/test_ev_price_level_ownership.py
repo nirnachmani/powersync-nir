@@ -4309,6 +4309,10 @@ def fake_actions(monkeypatch):
     actions.DEFAULT_VEHICLE_ID = "_default"
     actions._canonical_dynamic_tesla_vehicle_id = lambda h, e, vin: vin
     actions._dynamic_ev_state = {}
+    vars(actions)["is_shared_stop_fenced"] = lambda h, e, vid: bool(
+        h.data["power_sync"][e.entry_id].get("_shared_stop_fences", {}).get(vid)
+        or actions._dynamic_ev_state.get(e.entry_id, {}).get(vid, {}).get("pending_stop")
+    )
     actions._is_vehicle_charge_complete = AsyncMock(return_value=False)
 
     async def resolve_max_grid_import_kw(hass, config_entry, params=None):
@@ -5183,6 +5187,8 @@ def test_price_level_adopted_shared_session_prevents_allowed_restart_and_uses_no
     assert state.is_charging is True
     assert state.charging_mode == "price_level"
     assert state.last_decision_reason == "Adopted observed external Price-Level session"
+    ownership = importlib.import_module("power_sync.automations.ev_ownership")
+    ownership.claim_ev_ownership(executor.hass, executor.config_entry, binding_id, owner_mode="price_level")
 
     asyncio.run(executor.evaluate_all_vehicles(5))
     starts.assert_not_awaited()
@@ -11560,6 +11566,8 @@ def test_generic_price_level_preserve_follows_current_charge_readback(
         from power_sync.automations.ev_ownership import record_manual_stop_hold
         record_manual_stop_hold(hass, entry, "generic_ev")
 
+    ownership = importlib.import_module("power_sync.automations.ev_ownership")
+    ownership.claim_ev_ownership(hass, entry, "generic_ev", owner_mode="price_level_opportunity")
     executor = ev_planner.PriceLevelChargingExecutor(hass, entry)
     state = executor._get_or_create_vehicle_state("generic_ev")
     state.is_charging = True
@@ -11605,6 +11613,8 @@ def test_generic_stopped_price_level_preserve_retains_scheduled_intent(
     monkeypatch.setattr(ev_planner, "discover_all_tesla_vehicles", _no_vehicles)
     monkeypatch.setattr(ev_planner, "get_scheduled_charging_executor", lambda:
                         SimpleNamespace(_preserve_home_battery_active=True))
+    ownership = importlib.import_module("power_sync.automations.ev_ownership")
+    ownership.claim_ev_ownership(hass, entry, "generic_ev", owner_mode="price_level_opportunity")
     executor = ev_planner.PriceLevelChargingExecutor(hass, entry)
     executor._get_or_create_vehicle_state("generic_ev").is_charging = True
     executor._set_preserve_home_battery_intent("charging")
@@ -11712,6 +11722,46 @@ def test_generic_price_level_readback_is_conservative(status, power, age, expect
     assert ev_planner._generic_charger_charge_state(hass, {
         "charger_status_entity": "sensor.status", "charger_power_entity": "sensor.power",
     }) is expected
+
+
+@pytest.mark.parametrize("owner,pending,retained", [
+    (None, False, False), ("solar_surplus", False, False),
+    ("price_level_opportunity", False, True), (None, True, True),
+])
+def test_generic_price_level_retires_stale_hold_only_after_ownership_ends(
+    monkeypatch, fake_actions, owner, pending, retained,
+):
+    hass = _FakeHass(price_settings={"preserve_home_battery": True})
+    entry = _FakeConfigEntry()
+    entry.options = {"generic_charger_enabled": True, "generic_charger_status_entity": "sensor.status"}
+    hass.states._states["sensor.status"] = SimpleNamespace(
+        state="Stopped", attributes={}, last_reported=datetime.now(timezone.utc) - timedelta(minutes=10),
+    )
+    if owner:
+        ownership = importlib.import_module("power_sync.automations.ev_ownership")
+        ownership.claim_ev_ownership(hass, entry, "generic_ev", owner_mode=owner)
+    runtime = dict(hass.data["power_sync"][entry.entry_id])
+    hass.data["power_sync"][entry.entry_id] = runtime
+    if pending:
+        runtime["_pending_generic_ev_starts"] = {"generic_ev": {}}
+    monkeypatch.setattr(ev_planner, "discover_all_tesla_vehicles", _no_vehicles)
+    monkeypatch.setattr(ev_planner, "get_scheduled_charging_executor", lambda: None)
+    executor = ev_planner.PriceLevelChargingExecutor(hass, entry)
+    state = executor._get_or_create_vehicle_state("generic_ev")
+    state.is_charging = True
+    state.charging_mode = "price_level_opportunity"
+    executor._set_preserve_home_battery_intent("Charging")
+    executor.get_charging_decision = AsyncMock(return_value=(False, "Above price cap", ""))
+    executor._stop_charging = AsyncMock(return_value=False)
+    executor._start_charging = AsyncMock()
+
+    asyncio.run(executor.evaluate_all_vehicles(40))
+
+    hold = runtime["scheduled_ev_preserve_state"]
+    assert state.is_charging is retained
+    assert hold["active"] is retained
+    assert executor._stop_charging.await_count == int(retained)
+    executor._start_charging.assert_not_awaited()
 
 
 def test_shared_generic_stopped_readback_releases_only_origin_profile_hold(
