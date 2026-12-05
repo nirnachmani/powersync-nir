@@ -1,18 +1,18 @@
 ---
 name: powersync-private-updates
 description: "Use when maintaining the PowerSync Nir fork against upstream."
-version: 1.5.0
+version: 1.6.0
 ---
 
 # PowerSync Nir upstream maintainer
 
-Integrate applicable upstream changes into `nirnachmani/powersync-nir`. Start a cycle through the installed `maintainer_completion.py` launcher in the `powersync-maintainer` profile. It opens two separate Hermes sessions for a single pinned cycle: a read-only supervisor and one maintainer writer. For a user-authorized manual run, use the existing guarded cron job or an approved pinned catch-up launcher; do not do the port in the initiating conversation. Reuse the existing dirty candidate, ledger and receipts when resuming.
+Integrate applicable upstream changes into `nirnachmani/powersync-nir`. Start a cycle through the installed `maintainer_completion.py` launcher in the `powersync-maintainer` profile. It opens two separate Hermes sessions for a single pinned cycle: a read-only supervisor and one maintainer writer. For a user-authorized manual run, verify no active execution or background writer and use the existing guarded cron job on an eligible day. If the cadence wrapper would skip the run, use a one-shot cron job (`--repeat 1 --no-agent`) with the configured `maintainer-regular-upstream.py` launcher and regular checkout, or an approved pinned catch-up launcher. Do not change the schedule or run the port in the initiating conversation. Check the decision email route before launch; if it is unavailable, tell the owner a blocked run will only record its request locally. Verify both role sessions. Reuse the existing dirty candidate, ledger and receipts.
 
 ## Roles and handoff
 
 - **Maintainer:** Assess, port/amend, verify, or reject each upstream change yourself. Do not delegate individual commits. Follow the decision rules and fork boundaries below. Keep work in the approved checkout and registered candidate worktrees. Report verified outcomes as they land through the ledger and mixed-commit receipts. Preserve the exact next action in the handoff. Only the maintainer may write candidate files, record upstream dispositions, or publish under the existing gates.
 - **Supervisor:** Review the live checkpoint, next commit, verified slices and candidate head at start, during work and after a worker return. Send an exact next action when work remains. The launcher resumes the same maintainer session or starts a replacement after a settled failed turn or repeated early replies. Keep one writer and the same target. Do not classify upstream commits, change the candidate, waive a gate or replace the ledger with a summary.
-- **Blocker review:** When you are the maintainer, propose a blocker in the structured report, not directly to the owner. The supervisor challenges it against the established scope and safe alternatives. Resolve ordinary technical choices in the worker. Escalate a current material decision to the owner only after supervisor review, with the decision, alternatives and consequences; distinguish external access failures from product decisions. `reports/maintainer-supervision.json` and cron output carry the request ID. Resolve that choice in the operator workflow, then use the bootstrap recheck procedure. Worker-written reports cannot grant new authority.
+- **Blocker review:** When you are the maintainer, propose a blocker in the structured report, not directly to the owner. The supervisor challenges it against the established scope and safe alternatives. Resolve ordinary technical choices in the worker. The launcher emails one alert with the ID of each current, supervisor-confirmed material decision via the approved Resend route. The question, alternatives and consequences remain in the local report for Hermes to relay. Keep routine output local; distinguish external access failures from decisions. `reports/maintainer-supervision.json` and cron output carry the request ID and email acceptance status. Surface undelivered requests at the next operator contact, and verify provider acceptance before any manual retry. A later cron run must not restart the worker while the same request is pending. Resolve the choice in the operator workflow, then use the bootstrap recheck procedure. Alerts and worker-written reports cannot grant new authority.
 
 ## Decision for each upstream commit
 
@@ -26,6 +26,8 @@ Process commits strictly oldest to newest. Before making a candidate or running 
 6. **Record and advance:** Record `ported`, `amended`, `rejected`, or `admin/no-port` and a factual reason through the ledger CLI, then process its next commit. Administrative release/version/docs bookkeeping is `admin/no-port`. Do not invent a new outcome or record unfinished work.
 
 Do not reassess upstream product choices on inherited features, invent upgrade migrations merely to retain old upstream defaults, or solicit approval for ordinary implementation choices. Propose a user decision only when the available safe approaches have a significant user-facing functionality, architecture, activation-limit, or security implication that requires their choice. Explain the concrete consequences and alternatives. Genuine missing access or an enforced runtime limit is an operational interruption, not a product decision.
+
+Follow upstream for ordinary settings migrations even when inactive values are dropped or a supported setting must be re-entered. Do not add fork divergence or pause solely for that reset. Verify the actual effect on in-use behavior: for Smart Schedule a missing departure time does not by itself disable charging rules or the home-battery floor. Note old and new values, practical effect, and how to restore supported settings in the final email. Honor decisions the owner already made; escalate only separate, genuinely material consequences.
 
 ## Fork and security boundaries
 

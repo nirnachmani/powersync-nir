@@ -138,8 +138,18 @@ The supervision record also fences an unconfirmed supervisor turn; verify it
 settled before manually recovering that supervisor. The writer runs foreground
 commands; a live Hermes background process in the profile blocks replacement.
 
-On `needs_decision`, relay the question and choices from the cron result or
-supervision record to the owner. Resolve the decision in the operator workflow
+To enable decision email only, provision a private `state/maintainer-decision-email.json`
+with the owner's approved `from` and `to` addresses. The launcher uses the named
+profile's existing `mcp_servers.resend.env.RESEND_API_KEY` (PyYAML is required for
+the launcher interpreter). Never commit the route or credential. A current
+`needs_decision` attempts one email, even if later cron ticks see the same request.
+The email contains only the decision ID. Review the question and alternatives in
+Hermes rather than forwarding the potentially sensitive worker evidence by email.
+Check `decision_alert` in the supervision record or cron output. `accepted` is
+provider acceptance, not inbox delivery; check with the provider before manually
+retrying an unconfirmed attempt. Routine cron output can stay local.
+
+On `needs_decision`, resolve the decision in the operator workflow
 (for example, apply a reviewed change to the fork policy or candidate). Then
 reopen the exact request so the supervisor can reassess the actual state. A
 local report or free-form answer never gives the maintainer new authority.
