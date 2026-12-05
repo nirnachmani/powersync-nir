@@ -17335,6 +17335,10 @@ async def _action_start_ev_charging_dynamic_locked(
             if shared_binding is not None else None),
     )
     if not allowed:
+        if _lease and _lease.get("stop_settling"):
+            _explain_start_refusal("stop_unconfirmed")
+        elif _lease and _lease.get("owner") == "powersync":
+            _explain_start_refusal("owner_busy")
         reason = block_reason or "another EV mode owns this loadpoint"
         _LOGGER.info(
             "Dynamic EV: %s start blocked for %s because %s",
@@ -17429,6 +17433,8 @@ async def _action_start_ev_charging_dynamic_locked(
             allow_smart_yield=(_shared_smart_has_inactive_intent(hass, config_entry, vehicle_id, params)
                 if shared_binding is not None else None),
         ):
+            if not v_state.get("external_manual_override"):
+                _explain_start_refusal("owner_busy")
             reason = f"{existing_owner_mode} already owns this loadpoint"
             _LOGGER.info(
                 "Dynamic EV: %s start blocked for %s because legacy state says %s",

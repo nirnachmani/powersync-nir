@@ -8359,7 +8359,7 @@ class AutoScheduleExecutor:
             from .actions import is_shared_stop_fenced
             from .ev_ownership import ev_boost_dispatch_in_flight
 
-            if (vehicle_id not in self._start_in_flight
+            if (owner_lookup_id not in self._start_in_flight and vehicle_id not in self._start_in_flight
                     and not _get_active_dynamic_ev_mode(self.hass, self.config_entry, owner_lookup_id)
                     and not ev_boost_dispatch_in_flight(self.hass, self.config_entry, owner_lookup_id)
                     and not is_shared_stop_fenced(self.hass, self.config_entry, owner_lookup_id)):
@@ -8567,10 +8567,12 @@ class AutoScheduleExecutor:
                         await self._restore_curtailment(state)
                 if state.is_charging:
                     state.last_decision = "charging"
-                    reason = f"{reason}; controller switch retry scheduled"
+                    suffix = "controller switch"
                 else:
                     state.last_decision = "waiting"
-                    reason = f"{reason}; start retry scheduled"
+                    suffix = "start"
+                wait = "retry scheduled" if vehicle_id in self._start_failure_state else "deferred"
+                reason = f"{reason}; {suffix} {wait}"
                 state.last_decision_reason = reason
         elif not should_charge:
             self._clear_start_failure(vehicle_id)
@@ -9904,15 +9906,19 @@ class AutoScheduleExecutor:
                 if charger_type == "tesla":
                     state.current_plan = None
                     state.current_window = None
-                count, delay = self._record_start_failure(vehicle_id)
                 refusal = latest_start_refusal(self.hass, self.config_entry, params)
+                current_refusal = refusal if refusal and refusal != prior_refusal else None
+                if current_refusal and current_refusal.get("code") in {"owner_busy", "stop_unconfirmed"}:
+                    _LOGGER.debug("Auto-schedule: start for %s deferred: %s", vehicle_id, current_refusal["reason"])
+                    return False
+                count, delay = self._record_start_failure(vehicle_id)
                 _LOGGER.warning(
                     "Auto-schedule: Failed to start charging for %s "
                     "(attempt %d; retry in %ds)%s",
                     vehicle_id,
                     count,
                     delay,
-                    f": {refusal['reason']}" if success is False and refusal and refusal != prior_refusal else "",
+                    f": {current_refusal['reason']}" if success is False and current_refusal else "",
                 )
                 return False
         except Exception as e:

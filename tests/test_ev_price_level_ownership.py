@@ -10177,6 +10177,34 @@ def test_smart_grid_ignores_battery_source_start_floor(
 
 
 @pytest.mark.parametrize('backend, physical', [('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger')])
+@pytest.mark.parametrize('phase,counted', [('boost', False), ('settling', False), ('refused', True)])
+def test_smart_start_cooldown_distinguishes_waiting_from_failure(monkeypatch, backend, physical, phase, counted):
+    actions = importlib.import_module('power_sync.automations.actions')
+    ownership = importlib.import_module('power_sync.automations.ev_ownership')
+    hass, entry = _FakeHass(), _FakeConfigEntry()
+    entry.options = {f'{backend}_charger_enabled': True, 'sigenergy_charger_type': 'evac'}
+    monkeypatch.setattr(ev_planner.dt_util, 'now', lambda: datetime.now(timezone.utc))
+    monkeypatch.setattr(actions, '_start_dynamic_lock', asyncio.Lock())
+    monkeypatch.setitem(actions._dynamic_ev_state, entry.entry_id, {})
+    if phase == 'boost':
+        ownership.claim_ev_ownership(hass, entry, physical, owner_mode='boost')
+    elif phase == 'settling':
+        ownership.claim_ev_ownership(hass, entry, physical, owner_mode='external', owner='external', extra={
+            'stop_settling': True,
+            'stop_settling_expires_at': (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(),
+        })
+    else:
+        monkeypatch.setattr(actions, '_action_start_ev_charging_dynamic_locked', AsyncMock(return_value=False))
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, planner=SimpleNamespace())
+    settings = ev_planner.AutoScheduleSettings(enabled=True, vehicle_id=physical, charger_type=backend)
+    state = executor.get_state(physical)
+    assert not asyncio.run(executor._start_charging(physical, settings, state, 'grid_offpeak'))
+    assert (physical in executor._start_failure_state) == counted
+    assert not state.is_charging
+    hass.services.async_call.assert_not_awaited()
+
+
+@pytest.mark.parametrize('backend, physical', [('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger')])
 @pytest.mark.parametrize('shared,phase,expect_start', [
     (False, 'ended', True), (True, 'ended', True), (True, 'boost', False),
     (True, 'pending_stop', False), (True, 'missing_home_soc', False),

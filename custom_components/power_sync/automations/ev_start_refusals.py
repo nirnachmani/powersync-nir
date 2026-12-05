@@ -25,6 +25,7 @@ _REASONS = {
     "unconfirmed": "Start was refused or not confirmed; no specific reason was recorded.",
     "profile_not_selected": "The requested logical EV is not the selected shared charger profile.",
     "plan_superseded": "The current site plan does not authorize this start.",
+    "owner_busy": "Another PowerSync mode currently owns this loadpoint.",
     "stop_unconfirmed": "Waiting for fresh idle evidence for the previous shared charger session.",
     "invalid_current": "No valid charge current within the configured and entity bounds.",
     "phase_headroom": "Per-phase mains headroom could not support the start rate.",
