@@ -11,7 +11,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 import codecs
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import hashlib
 import ipaddress
 import json
@@ -795,6 +795,182 @@ def forecast_evidence_for_display(
     return result
 
 
+_STORY_ACTION_LABELS = {
+    "charge": "charge the battery", "export": "export to the grid",
+    "discharge": "power the home from the battery", "consume": "power the home from the battery",
+    "self_consumption": "power the home from the battery", "idle": "hold the battery",
+}
+_STORY_CURRENCIES = {"AUD": "$", "NZD": "$", "USD": "$", "CAD": "$", "GBP": "£", "EUR": "€"}
+_STORY_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def _story_timestamp(value: Any) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+def _story_time_label(moment: datetime | None, first_date: date | None) -> str | None:
+    if moment is None or first_date is None:
+        return None
+    suffix = "am" if moment.hour < 12 else "pm"
+    label = f"{moment.hour % 12 or 12}:{moment.minute:02d} {suffix}"
+    return label if moment.date() == first_date else f"{label} {_STORY_WEEKDAYS[moment.weekday()]}"
+
+
+def _story_money(value: float, units: Mapping[str, Any], *, price: bool = False) -> str | None:
+    currency = units.get("currency")
+    if not isinstance(currency, str) or not re.fullmatch(r"[A-Z]{3}", currency):
+        return None
+    unit = units.get("minor_price_unit")
+    if price and abs(value) < 1 and unit in ("c/kWh", "p/kWh", "¢/kWh"):
+        return f"{value * 100:.2f}".rstrip("0").rstrip(".") + unit
+    sign = "-" if value < 0 else ""
+    text = f"{sign}{_STORY_CURRENCIES.get(currency, currency + ' ')}{abs(value):.2f}"
+    return text + "/kWh" if price else text
+
+
+def _story_runs(indices: list[int]) -> list[list[int]]:
+    runs: list[list[int]] = []
+    for index in indices:
+        if runs and index == runs[-1][-1] + 1:
+            runs[-1].append(index)
+        else:
+            runs.append([index])
+    return runs
+
+
+def build_day_story(
+    snapshot: Mapping[str, Any], windows: list[Mapping[str, Any]], units: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Derive bounded facts directly from the accepted schedule, never live SOC."""
+    schedule = snapshot.get("schedule")
+    if not isinstance(schedule, Mapping):
+        return {"status": "unavailable", "reason": "no_schedule"}
+    raw = schedule.get("timestamps")
+    if not isinstance(raw, list) or len(raw) < 2:
+        return {"status": "unavailable", "reason": "no_schedule"}
+    moments: list[datetime] = []
+    for value in raw:
+        moment = _story_timestamp(value)
+        if moment is None:
+            return {"status": "unavailable", "reason": "invalid_timestamps"}
+        moments.append(moment)
+    first = moments[0]
+    ends = moments[1:] + [moments[-1] + (moments[-1] - moments[-2])]
+    durations = [(end.timestamp() - start.timestamp()) / 3600 for start, end in zip(moments, ends, strict=True)]
+    if any(not 0 < hours <= 2 for hours in durations):
+        return {"status": "unavailable", "reason": "invalid_timestamps"}
+    indices = [i for i, end in enumerate(ends) if end.timestamp() - first.timestamp() <= 24 * 3600]
+
+    def label(index: int, *, end: bool = False) -> str | None:
+        return _story_time_label((ends if end else moments)[index], first.date())
+
+    def aligned(key: str) -> list[float | None]:
+        values = schedule.get(key)
+        if not isinstance(values, list) or len(values) != len(moments):
+            return [None] * len(moments)
+        return [_finite_number(value, 6) for value in values]
+
+    imports, exports, soc = (aligned(key) for key in ("import_price", "export_price", "soc"))
+    flows = {f"{key}_kwh": aligned(f"{source}_w") for key, source in (
+        ("grid_import", "grid_import"), ("grid_export", "grid_export"),
+        ("battery_charge", "charge"), ("battery_discharge", "discharge"),
+    )}
+
+    def with_energy(fact: dict[str, Any], slots: list[int]) -> None:
+        for key, series in flows.items():
+            energies = {i: power * durations[i] / 1000 for i in slots
+                        if (power := series[i]) is not None and power >= 0}
+            if len(energies) != len(slots):
+                continue
+            energy = math.fsum(energies.values())
+            fact[key] = round(energy, 1)
+            price_series = exports if key == "grid_export_kwh" else imports if key == "grid_import_kwh" else None
+            if energy <= 0 or price_series is None:
+                continue
+            active = {i: amount for i, amount in energies.items() if amount > 0}
+            priced = [amount * price for i, amount in active.items() if (price := price_series[i]) is not None]
+            if len(priced) == len(active):
+                value = math.fsum(priced)
+                fact["export_value_text" if key == "grid_export_kwh" else "import_cost_text"] = _story_money(value, units)
+                if key == "grid_export_kwh":
+                    fact["average_export_price_text"] = _story_money(value / energy, units, price=True)
+
+    events: list[dict[str, Any]] = []
+    for kind, series, floor in (("export", exports, .50), ("import", imports, 1.00)):
+        prices = {i: price for i in indices if (price := series[i]) is not None}
+        if not prices:
+            continue
+        ordered = sorted(prices.values())
+        typical = ordered[len(ordered) // 2]
+        peak = max(prices, key=prices.__getitem__) if kind == "export" else min(prices, key=prices.__getitem__)
+        events.append({"kind": "export_price_peak" if kind == "export" else "import_price_low",
+                       "time_label": label(peak), "price": prices[peak],
+                       "price_text": _story_money(prices[peak], units, price=True),
+                       "typical_price_text": _story_money(typical, units, price=True)})
+        spikes = _story_runs([i for i, price in prices.items() if price >= max(floor, 3 * typical)])
+        for run in sorted(spikes, key=lambda run: -max(prices[i] for i in run))[:3]:
+            peak = max(run, key=lambda i: prices[i])
+            events.append({"kind": f"{kind}_price_spike", "start_label": label(run[0]),
+                           "end_label": label(run[-1], end=True), "peak_time_label": label(peak),
+                           "peak_price": prices[peak], "peak_price_text": _story_money(prices[peak], units, price=True),
+                           "typical_price_text": _story_money(typical, units, price=True)})
+        if kind == "import":
+            for run in _story_runs([i for i, price in prices.items() if price < 0])[:2]:
+                lowest = min(prices[i] for i in run)
+                events.append({"kind": "negative_import_price", "start_label": label(run[0]),
+                               "end_label": label(run[-1], end=True), "lowest_price": lowest,
+                               "lowest_price_text": _story_money(lowest, units, price=True)})
+    for i, event in enumerate(events, 1):
+        event["id"] = f"e{i}"
+
+    phases: list[tuple[str, list[int], list[str]]] = []
+    for window in windows:
+        start, end = (_story_timestamp(window.get(key)) for key in ("start", "end"))
+        action = window.get("action")
+        if start is None or end is None or action not in _STORY_ACTION_LABELS:
+            continue
+        slots = [i for i in indices if start <= moments[i] and ends[i] <= end]
+        if not slots:
+            continue
+        if phases and phases[-1][0] == action and phases[-1][1][-1] + 1 == slots[0]:
+            phases[-1][1].extend(slots)
+            phases[-1][2].append(window["window_id"])
+        else:
+            phases.append((action, slots, [window["window_id"]]))
+    milestones: list[dict[str, Any]] = []
+    for action, slots, ids in phases:
+        start_soc = soc[slots[0] - 1] if slots[0] > 0 else None
+        end_soc = soc[slots[-1]]
+        fact = {"action": action, "action_label": _STORY_ACTION_LABELS[action],
+                "start_label": label(slots[0]), "end_label": label(slots[-1], end=True), "window_ids": ids}
+        if start_soc is not None and 0 <= start_soc <= 1:
+            fact["start_battery_percent"] = round(start_soc * 100)
+        if end_soc is not None and 0 <= end_soc <= 1:
+            fact["end_battery_percent"] = round(end_soc * 100)
+        with_energy(fact, slots)
+        movement = abs(end_soc - start_soc) if end_soc is not None and start_soc is not None else 0
+        if movement >= .02 or any(fact.get(key, 0) >= .3 for key in flows) or (
+            action in {"charge", "export"} and all(key not in fact for key in flows)
+        ):
+            milestones.append({"id": f"m{len(milestones) + 1}", **fact})
+        if len(milestones) == 6:
+            break
+    if not milestones and not events:
+        return {"status": "unavailable", "reason": "no_material_facts"}
+    summary: dict[str, Any] = {"id": "d1", "from_label": label(indices[0]), "to_label": label(indices[-1], end=True)}
+    with_energy(summary, indices)
+    end_soc = soc[indices[-1]]
+    if end_soc is not None and 0 <= end_soc <= 1:
+        summary["end_battery_percent"] = round(end_soc * 100)
+    return {"status": "available", "price_events": events, "milestones": milestones, "day_summary": summary}
+
+
 def build_compact_context(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     """Build canonical, privacy-bounded context from an optimizer API snapshot."""
     if not snapshot.get("optimizer_available"):
@@ -826,6 +1002,8 @@ def build_compact_context(snapshot: Mapping[str, Any]) -> dict[str, Any]:
             http_status=409,
         )
 
+    first = _story_timestamp(timestamps[0]) if timestamps else None
+    first_date = first.date() if first is not None else None
     windows: list[dict[str, Any]] = []
     for index, item in enumerate(action_ranges[:MAX_CONTEXT_WINDOWS]):
         if not isinstance(item, Mapping):
@@ -840,6 +1018,9 @@ def build_compact_context(snapshot: Mapping[str, Any]) -> dict[str, Any]:
             "start": start,
             "end": end,
             "action": action,
+            "action_label": _STORY_ACTION_LABELS.get(action),
+            "start_label": _story_time_label(_story_timestamp(start), first_date),
+            "end_label": _story_time_label(_story_timestamp(end), first_date),
             # Consolidated API ranges retain the peak slot power. Name and
             # normalize it explicitly so providers cannot describe it as a
             # constant interval-wide value.
@@ -1086,7 +1267,10 @@ def build_compact_context(snapshot: Mapping[str, Any]) -> dict[str, Any]:
         },
         "next_material_action": {
             "action": snapshot.get("next_action"),
+            "action_label": _STORY_ACTION_LABELS.get(snapshot.get("next_action"))
+            if isinstance(snapshot.get("next_action"), str) else None,
             "time": snapshot.get("next_action_time"),
+            "time_label": _story_time_label(_story_timestamp(snapshot.get("next_action_time")), first_date),
             "power_kw": (
                 round(next_power_w / 1000, 1)
                 if (
@@ -1099,6 +1283,7 @@ def build_compact_context(snapshot: Mapping[str, Any]) -> dict[str, Any]:
             ),
         },
         "action_windows": windows,
+        "day_story": build_day_story(snapshot, windows, units),
         "price_summary": {
             "import": import_price_summary,
             "export": export_price_summary,
@@ -1203,6 +1388,7 @@ def _fingerprint_payload(
             "current_status",
             "next_material_action",
             "action_windows",
+            "day_story",
             "price_summary",
             "forecast",
             "forecast_evidence",

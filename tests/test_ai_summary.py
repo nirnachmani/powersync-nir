@@ -173,6 +173,34 @@ def _model_output() -> dict:
     }
 
 
+def test_day_story_computes_aligned_plan_facts_without_live_soc():
+    module = _load_module()
+    snapshot = _snapshot()
+    snapshot["schedule"]["timestamps"].append("2026-08-01T14:00:00+10:00")
+    snapshot["schedule"].update(
+        charge_w=[4000, 4000, 0, 0, 0], grid_import_w=[4000, 4000, 0, 0, 0],
+        grid_export_w=[0, 0, 2000, 4000, 0], export_price=[.03, .04, .65, .70, .08],
+        soc=[.25, .35, .45, .38, .37],
+    )
+    context = module.build_compact_context(snapshot)
+    story = context["day_story"]
+    assert story["status"] == "available"
+    spike = next(event for event in story["price_events"] if event["kind"] == "export_price_spike")
+    assert (spike["start_label"], spike["end_label"], spike["peak_price_text"]) == ("1:00 pm", "2:00 pm", "70c/kWh")
+    charge, export = story["milestones"]
+    assert charge["end_battery_percent"] == 35 and "start_battery_percent" not in charge
+    assert export["grid_export_kwh"] == 3.0 and export["export_value_text"] == "$2.05"
+    assert context["next_material_action"]["time_label"] == "1:00 pm"
+    snapshot["battery_soc_percent"] = 80.0
+    updated = module.build_compact_context(snapshot)
+    assert updated["day_story"] == story
+    assert module.plan_guard_fingerprint(context, "gemini", "model") == module.plan_guard_fingerprint(updated, "gemini", "model")
+    assert "must-not-leak" not in module.canonical_context_json(context)
+
+    snapshot["schedule"]["timestamps"][2] = "2026-08-01T12:29:00+10:00"
+    assert module.build_compact_context(snapshot)["day_story"]["status"] == "unavailable"
+
+
 def test_context_is_compact_deterministic_and_excludes_private_fields():
     module = _load_module()
     context = module.build_compact_context(_snapshot())
