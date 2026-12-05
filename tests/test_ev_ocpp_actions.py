@@ -13757,7 +13757,8 @@ def test_solar_surplus_reconciles_external_generic_below_floor(
     assert len(hass.services.calls) == 1
 
 
-def test_solar_surplus_yields_external_generic_session_without_command(monkeypatch):
+@pytest.mark.parametrize("boost_vehicle", [None, "generic_ev", "another_ev"])
+def test_solar_surplus_yields_external_generic_session_without_command(monkeypatch, boost_vehicle):
     now = datetime.now(timezone.utc)
     hass = _Hass([
         _State(
@@ -13802,17 +13803,29 @@ def test_solar_surplus_yields_external_generic_session_without_command(monkeypat
             "phases": 1,
         },
     }
-    actions._dynamic_ev_state.clear()
-    actions._dynamic_ev_state["entry-1"] = {"generic_ev": state}
+    monkeypatch.setattr(actions, "_dynamic_ev_state", {"entry-1": {"generic_ev": state}})
+    ownership = importlib.import_module("power_sync.automations.ev_ownership")
 
-    asyncio.run(actions._dynamic_ev_update_surplus(hass, entry, "entry-1", "generic_ev"))
+    def update():
+        asyncio.run(actions._dynamic_ev_update_surplus(hass, entry, "entry-1", "generic_ev"))
+
+    if boost_vehicle:
+        with ownership.ev_boost_dispatch(hass, entry, boost_vehicle):
+            update()
+            if boost_vehicle == "generic_ev":
+                assert ownership.get_ev_ownership(hass, entry, "generic_ev")[1] is None
+                assert not state.get("external_manual_override")
+                assert hass.services.calls == []
+        if boost_vehicle == "generic_ev":
+            update()  # The next observation can establish external ownership again.
+    else:
+        update()
 
     assert hass.services.calls == []
     assert state["external_manual_override"] is True
     assert "External manual charging active" in state["reason"]
-    from power_sync.automations.ev_ownership import get_ev_ownership
 
-    lease = get_ev_ownership(hass, entry, "generic_ev")[1]
+    lease = ownership.get_ev_ownership(hass, entry, "generic_ev")[1]
     assert lease["owner"] == "external"
 
 

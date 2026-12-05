@@ -13239,6 +13239,7 @@ async def _dynamic_ev_update_surplus_impl(
         can_claim_ev_ownership,
         claim_ev_ownership,
         ensure_external_ev_ownership,
+        ev_boost_dispatch_in_flight,
         get_external_control_policy,
         get_ev_ownership,
         record_ev_command,
@@ -13529,6 +13530,10 @@ async def _dynamic_ev_update_surplus_impl(
         and observed_current_power_kw > _ACTIVE_EV_POWER_EPSILON_KW
     )
     if external_generic_charge_active:
+        if ev_boost_dispatch_in_flight(hass, config_entry, vehicle_id):
+            # The exact physical loadpoint is in a live Boost start. Its draw
+            # is not evidence to release Solar's lease or claim external control.
+            return
         if yield_external_control:
             release_ev_ownership(
                 hass,
