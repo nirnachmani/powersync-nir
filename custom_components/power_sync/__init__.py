@@ -1607,6 +1607,7 @@ def _project_shared_logical_vehicles(
     hass,
     config_entry,
     physical_vehicle: dict,
+    *, native_read=None,
 ) -> list[dict] | None:
     """Project one configured shared Generic/EVAC loadpoint into two logical EVs.
 
@@ -1641,7 +1642,15 @@ def _project_shared_logical_vehicles(
     ) != physical_id:
         return None
 
+    from .automations.shared_start_receipt import managed_display_evidence
+
     selected_profile_id = resolve_active_shared_profile(hass, config_entry)
+    evidence = managed_display_evidence(hass, config_entry, physical_id, selected_profile_id, native_read=native_read)
+    charging_state = physical_vehicle.get("charging_state") or "Disconnected"
+    if evidence == "charging":
+        charging_state = "Charging"
+    elif evidence is not None and charging_state == "Charging":
+        charging_state = "Connected" if physical_vehicle.get("is_plugged_in") else "Disconnected"
     updated_at = physical_vehicle.get("data_updated_at") or dt_util.now().isoformat()
     records: list[dict] = []
     for profile_id in (PROFILE_A_ID, PROFILE_B_ID):
@@ -1655,10 +1664,7 @@ def _project_shared_logical_vehicles(
                 "display_name": binding.profile_name(profile_id) or profile_id,
                 "model": physical_vehicle.get("model"),
                 "battery_level": sample.value if sample is not None else None,
-                "charging_state": (
-                    physical_vehicle.get("charging_state") or "Disconnected"
-                    if selected else "Disconnected"
-                ),
+                "charging_state": charging_state if selected else "Disconnected",
                 "charge_limit_soc": (
                     physical_vehicle.get("charge_limit_soc") if selected else None
                 ),
@@ -15741,7 +15747,9 @@ class EVVehiclesView(HomeAssistantView):
                     continue
 
                 from .sigenergy_charger import sigenergy_charger_state_to_vehicle
+                from .automations.shared_start_receipt import capture_native_display_read
 
+                native_scope = capture_native_display_read(self._hass, entry)
                 state = await _read_sigenergy_charger_state_for_entry(entry, self._hass)
                 sigenergy_vehicle = sigenergy_charger_state_to_vehicle(
                     state or configured_state,
@@ -15753,7 +15761,7 @@ class EVVehiclesView(HomeAssistantView):
                     ),
                 )
                 logical_vehicles = _project_shared_logical_vehicles(
-                    self._hass, entry, sigenergy_vehicle
+                    self._hass, entry, sigenergy_vehicle, native_read=(native_scope, state),
                 )
                 vehicles.extend(logical_vehicles or [sigenergy_vehicle])
                 _LOGGER.debug(
@@ -20166,14 +20174,18 @@ class EVLoadpointStatusView(HomeAssistantView):
                 if generic_observation:
                     observed_vehicles.append(generic_observation)
 
+            native_read = None
             configured_sigenergy_state = _configured_sigenergy_charger_state(self._config_entry)
             if configured_sigenergy_state:
                 from .sigenergy_charger import sigenergy_charger_state_to_loadpoint_observation
+                from .automations.shared_start_receipt import capture_native_display_read
 
+                native_scope = capture_native_display_read(self._hass, self._config_entry)
                 sigenergy_state = await _read_sigenergy_charger_state_for_entry(
                     self._config_entry,
                     self._hass,
                 )
+                native_read = (native_scope, sigenergy_state)
                 observed_vehicles.append(
                     sigenergy_charger_state_to_loadpoint_observation(
                         sigenergy_state or configured_sigenergy_state,
@@ -20421,7 +20433,7 @@ class EVLoadpointStatusView(HomeAssistantView):
 
             payload = project_shared_loadpoint_status(
                 self._hass, self._config_entry, payload,
-                vehicle_configs=vehicle_configs,
+                vehicle_configs=vehicle_configs, native_read=native_read,
             )
             switch_entity = str(opts.get(CONF_GENERIC_CHARGER_SWITCH_ENTITY) or "").strip()
             from .automations.actions import _generic_charger_switch_domain

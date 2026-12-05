@@ -251,7 +251,7 @@ def resolve_shared_profile_soc(
 
 def project_shared_loadpoint_status(
     hass: Any, config_entry: Any, payload: dict[str, Any],
-    *, vehicle_configs: list[Mapping[str, Any]] | None = None,
+    *, vehicle_configs: list[Mapping[str, Any]] | None = None, native_read=None,
 ) -> dict[str, Any]:
     """Attribute a physical status row without changing metering or runtime keys."""
     binding = binding_for_entry(config_entry)
@@ -259,8 +259,12 @@ def project_shared_loadpoint_status(
     if binding is None or physical_id is None:
         return payload
 
+    from .shared_start_receipt import managed_display_evidence
+
     result = deepcopy(payload)
     selected = resolve_active_shared_profile(hass, config_entry)
+    evidence = managed_display_evidence(hass, config_entry, physical_id, selected,
+                                        native_read=native_read if physical_id == "sigenergy_charger" else None)
     result["shared_loadpoint_active"] = True
     result["shared_loadpoint_id"] = physical_id
     result["selected_vehicle_id"] = selected
@@ -272,6 +276,16 @@ def project_shared_loadpoint_status(
         sample = resolve_shared_profile_soc(hass, config_entry, selected) if selected else None
         row["soc"] = sample.value if sample else None
         row["shared_loadpoint"] = True
+        if evidence is not None:
+            row["actual_charging"] = evidence == "charging"
+            if evidence == "charging":
+                row["status"] = "charging"
+            elif evidence in ("pending", "unknown"):
+                row["confidence"] = "unknown"
+                if row.get("status") != "paused" and not row.get("stop_outcome"):
+                    row["status"] = "unknown"
+            elif row.get("status") == "charging":
+                row["status"] = "connected_idle" if row.get("connected") else "idle"
         if selected:
             from .ev_vehicle_capacity import resolve_ev_battery_capacity
 

@@ -22,7 +22,8 @@ from test_shared_stop_storage import Store
     ('sigenergy', 'idle_expired_bounce'), ('sigenergy', 'late_power_expired_bounce'),
     ('sigenergy', 'idle_expired_replaced_lease'), ('sigenergy', 'idle_expired_selector_unresolved'),
     ('sigenergy', 'idle_expired_reconfigured_charger'), ('sigenergy', 'idle_expired_endpoint_changed_during_start'),
-    ('generic', 'smart_idle_status'), ('generic', 'scheduled_idle_status'),
+    *((backend, outcome) for backend in ('generic', 'sigenergy')
+      for outcome in ('smart_idle_status', 'scheduled_idle_status')),
 ])
 def test_confirmed_managed_start_notifies_exact_profile_once(monkeypatch, tmp_path, backend, outcome):
     async def scenario():
@@ -234,9 +235,13 @@ def test_confirmed_managed_start_notifies_exact_profile_once(monkeypatch, tmp_pa
                 internal_state = scheduled._state
 
             lease = ownership.get_ev_ownership(hass, entry, physical)[1]
+            async def observe():
+                return await reconciler.reconcile_selected_shared_loadpoint_cycle(hass, entry, read_evac_state=read_native)
+
+            native.raw_state, native.is_charging, native.power_kw = 2, False, 0.0
             for _ in range(2):
                 meter.state, meter.last_reported = '0', datetime.now(timezone.utc)
-                context = await reconciler.reconcile_selected_shared_loadpoint_cycle(hass, entry)
+                context = await observe()
                 assert context['physical_active'] is False
                 status = projection()
                 assert not status['is_charging'] and status['last_decision'] == 'waiting', status
@@ -244,13 +249,22 @@ def test_confirmed_managed_start_notifies_exact_profile_once(monkeypatch, tmp_pa
                 assert manager.active_sessions[physical] is session and not session.pending
                 assert ownership.get_ev_ownership(hass, entry, physical)[1] is lease
             meter.state, meter.last_reported = 'unavailable', datetime.now(timezone.utc)
-            assert (await reconciler.reconcile_selected_shared_loadpoint_cycle(hass, entry))['physical_active'] is None
-            assert projection()['is_charging']  # Unknown is not verified idle.
+            native.raw_state, native.is_charging = 4, True  # Contradicted by 0 W.
+            assert (await observe())['physical_active'] is None
+            status = projection()
+            assert not status['is_charging'] and status['last_decision'] == 'waiting', status
+            assert 'unconfirmed' in status['last_decision_reason'].lower(), status
+            assert internal_state.is_charging  # An outage does not release policy ownership.
             meter.state, meter.last_reported = '1380', datetime.now(timezone.utc)
-            assert (await reconciler.reconcile_selected_shared_loadpoint_cycle(hass, entry))['physical_active'] is True
+            native.power_kw = 1.38
+            assert (await observe())['physical_active'] is True
             assert projection()['is_charging']
-            writes = [call.args[:2] for call in hass.services.async_call.await_args_list]
-            assert writes.count(('switch', 'turn_on')) == 1 and ('switch', 'turn_off') not in writes
+            if backend == 'sigenergy':
+                controller.start_charging.assert_awaited_once()
+                controller.stop_charging.assert_not_awaited()
+            else:
+                writes = [call.args[:2] for call in hass.services.async_call.await_args_list]
+                assert writes.count(('switch', 'turn_on')) == 1 and ('switch', 'turn_off') not in writes
             push.assert_awaited_once()
             return
         # Change the lease's owner mode while retaining the same exact session.

@@ -640,8 +640,9 @@ async def reconcile_selected_shared_loadpoint_cycle(
         session_id = None
 
     from .shared_start_receipt import (
-        current_receipt, expired_start_for_stop, generic_pending_receipt, generic_receipt_observation,
-        native_start_config_matches, observe as observe_start_dispatch, start_evidence_in_window,
+        capture_native_display_read, current_receipt, expired_start_for_stop, generic_pending_receipt,
+        generic_receipt_observation, managed_display_evidence, native_read_config_matches, native_start_config_matches,
+        observe as observe_start_dispatch, record_display_observation, start_evidence_in_window,
     )
 
     def managed_generic_observation(expected_receipt: dict | None, sample_now: datetime) -> SharedLoadpointObservation | None:
@@ -662,7 +663,7 @@ async def reconcile_selected_shared_loadpoint_cycle(
             return None
         return generic_receipt_observation(hass, expected_receipt, now=sample_now)
 
-    expected = generic_pending_start = generic_start_sample = None
+    expected = expected_native = generic_pending_start = generic_start_sample = None
     generic_managed_dispatch = generic_continuation = False
     trusted_active = False
     fresh_start_power = False
@@ -670,6 +671,7 @@ async def reconcile_selected_shared_loadpoint_cycle(
     evac_idle_power_confirmed = False
     evac_continuation = False
     waiting_native = False
+    native_display_read = None
     same_native_observer: Callable[[], bool] | None = None
     if loadpoint_id == "generic_ev":
         current = now if now is not None else datetime.now(timezone.utc)
@@ -745,8 +747,7 @@ async def reconcile_selected_shared_loadpoint_cycle(
                                  and session_id and expected_native.get("session_id") == session_id
                                  and getattr(session, "pending", True) is False
                                  and native_start_config_matches(config_entry, expected_native))
-        if expected_native:
-            expected_native.pop("evac_idle_observation", None)
+        native_endpoint_matched_at_read = False
 
         def native_observation_still_current() -> bool:
             current_sessions = getattr(manager, "active_sessions", None)
@@ -755,16 +756,22 @@ async def reconcile_selected_shared_loadpoint_cycle(
                     and native_lease is not None and native_observation_lease() is native_lease
                     and entry_data.get("session_manager") is manager
                     and isinstance(current_sessions, Mapping) and current_sessions.get(loadpoint_id) is session
-                    and native_start_config_matches(config_entry, expected_native))
+                    and native_endpoint_matched_at_read
+                    and native_read_config_matches(hass, config_entry, expected_native))
 
         same_native_observer = native_observation_still_current
         if read_evac_state is None:
             state = ReconciliationState()
         else:
             async def read_evac_for_stop_observation() -> Any | None:
-                nonlocal evac_idle_power_confirmed, trusted_active, fresh_start_power, start_observed_at
+                nonlocal evac_idle_power_confirmed, trusted_active, fresh_start_power, start_observed_at, native_display_read
+                nonlocal native_endpoint_matched_at_read
+                display_scope = capture_native_display_read(hass, config_entry) if expected_native else None
+                native_endpoint_matched_at_read = bool(display_scope and display_scope[0] and display_scope[0][3])
                 started = datetime.now(timezone.utc)
                 raw = await read_evac_state()
+                if display_scope is not None:
+                    native_display_read = (display_scope, raw)
                 elapsed = (datetime.now(timezone.utc) - started).total_seconds()
                 raw_state = getattr(raw, "raw_state", None)
                 charging = getattr(raw, "is_charging", None)
@@ -787,10 +794,9 @@ async def reconcile_selected_shared_loadpoint_cycle(
                     # watts. That proves neither activity nor confirmed idle.
                     if (start_observed_at is None
                             or (charging and not fresh_start_power)
-                            or (charging and waiting_native and not (
-                                native_observation_still_current() and start_evidence_in_window(expected_native, start_observed_at)
-                            ))
-                            or (evac_continuation and not native_observation_still_current())):
+                            or (expected_native is not None and not native_observation_still_current())
+                            or (charging and waiting_native and (expected_native is None
+                                or not start_evidence_in_window(expected_native, start_observed_at)))):
                         trusted_active = fresh_start_power = False
                         return None
                 if (
@@ -813,9 +819,6 @@ async def reconcile_selected_shared_loadpoint_cycle(
                 active_profile_id=active_profile_id,
                 now=now,
             )
-            if (expected_native is not None and evac_continuation and state.physical_active is False
-                    and evac_idle_power_confirmed and start_observed_at is not None and native_observation_still_current()):
-                expected_native["evac_idle_observation"] = (start_observed_at, native_lease)
     else:
         return None
 
@@ -966,6 +969,22 @@ async def reconcile_selected_shared_loadpoint_cycle(
             runtime["_shared_charging_observation"] = (session_id, start_observed_at, selection_changed)
         else:
             runtime.pop("_shared_charging_observation", None)
+
+    if loadpoint_id == "generic_ev" and generic_start_sample is not None and (
+        generic_continuation or managed_active
+    ):
+        record_display_observation(hass, config_entry, loadpoint_id, active_profile_id, expected,
+                                   generic_start_sample.charging, generic_start_sample.observed_at)
+    elif expected_native is not None:
+        # This cycle has completed its read; a missing or contradictory
+        # result replaces the previous display sample with unknown.
+        expected_native.pop("display_observation", None)
+        if native_display_read is not None and (evac_continuation or managed_active):
+            evidence = managed_display_evidence(hass, config_entry, loadpoint_id, active_profile_id,
+                                                native_read=native_display_read)
+            if (state.physical_active, evidence) in ((True, "charging"), (False, "idle")):
+                record_display_observation(hass, config_entry, loadpoint_id, active_profile_id, expected_native,
+                                           state.physical_active, start_observed_at)
 
     if (receipt and receipt.get("notify") and not receipt.get("announced") and session_id
             and receipt.get("session_id") == session_id and getattr(session, "pending", True) is False

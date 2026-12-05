@@ -1,6 +1,7 @@
 """In-memory attribution for shared charger Start dispatch and observation."""
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 
@@ -200,12 +201,145 @@ def generic_start_waiting(hass, entry, data, runtime):
     return not (sample.charging is True and start_evidence_in_window(receipt, sample.observed_at))
 
 
-def inactive_profile_for_mode(hass, entry, mode):
-    """Project pending Start or measured idle without changing mode ownership."""
+def native_read_config_matches(hass, entry, receipt):
+    """Require the native telemetry reader to address the dispatched endpoint."""
+    from ..sigenergy_charger_config import resolve_sigenergy_charger_connection
+
+    # The existing read path can fall back to retained charger settings. A
+    # good reading from that connection isn't evidence about this Start.
+    try:
+        config = resolve_sigenergy_charger_connection(entry, hass=hass)
+        return native_start_config_matches(entry, receipt) and receipt["physical_config"] == {
+            "host": str(config["host"]).strip(), "port": int(config["port"]),
+            "slave_id": int(config["slave_id"]), "charger_type": str(config["charger_type"]).lower(),
+        }
+    except (TypeError, ValueError):
+        return False
+
+
+def _managed_display_scope(hass, entry, physical, profile):
+    """Identify the managed display episode; do not use it to authorize I/O."""
+    data = getattr(hass, "data", {}).get("power_sync", {}).get(getattr(entry, "entry_id", None), {})
+    receipt = data.get(_RECEIPTS, {}).get(physical)
+    if not receipt or not (receipt.get("generic_config") or receipt.get("physical_config")):
+        return None
+    runtime = data.get("dynamic_ev_state", {}).get(physical)
+    if (not profile or profile != receipt["profile"] or runtime is None
+            or runtime is not receipt["runtime"] or not runtime.get("active")
+            or runtime.get("active_profile_id") != profile
+            or not receipt["session_id"] or runtime.get("session_id") != receipt["session_id"]):
+        return None
     from .actions import is_shared_stop_fenced
-    from .ev_ownership import get_ev_ownership, owner_family
-    from .external_session_reconciler import DEFAULT_FRESHNESS_SECONDS, generic_start_observation_from_hass
+    from .ev_ownership import get_ev_ownership
     from .shared_loadpoint import shared_physical_charger_fields
+
+    lease_id, lease = get_ev_ownership(hass, entry, physical)
+    sessions = getattr(data.get("session_manager"), "active_sessions", None)
+    session = sessions.get(physical) if isinstance(sessions, Mapping) else None
+    if (session is None or lease_id != physical or not lease
+            or lease.get("owner") != "powersync" or lease.get("active_profile_id") != profile
+            or lease.get("session_id") != receipt["session_id"]
+            or getattr(session, "id", None) != receipt["session_id"]
+            or getattr(session, "logical_vehicle_id", None) != profile
+            or getattr(session, "loadpoint_id", None) != physical):
+        return None
+    pending = session.pending
+    fenced = is_shared_stop_fenced(hass, entry, physical)
+    if fenced and not pending:
+        return None  # A dispatched Stop has a separate observation lifecycle.
+    exact = not fenced and current_receipt(hass, entry, data, physical, profile) is receipt and (
+        receipt["generic_config"] == shared_physical_charger_fields(entry)
+        if physical == "generic_ev" else native_read_config_matches(hass, entry, receipt)
+    )
+    return receipt, lease, session, exact
+
+
+def capture_native_display_read(hass, entry):
+    """Bind a display-only native read to the episode before awaiting Modbus."""
+    from .shared_loadpoint import resolve_active_shared_profile
+
+    profile = resolve_active_shared_profile(hass, entry)
+    return _managed_display_scope(hass, entry, "sigenergy_charger", profile), datetime.now(timezone.utc)
+
+
+def record_display_observation(hass, entry, physical, profile, receipt, charging, observed_at):
+    """Remember exact cycle evidence for synchronous mode status, not control."""
+    if charging is None or observed_at is None:
+        return
+    scope = _managed_display_scope(hass, entry, physical, profile)
+    if scope and scope[0] is receipt and scope[3] and not scope[2].pending:
+        receipt["display_observation"] = (charging, observed_at, scope[1])
+
+
+def managed_display_evidence(hass, entry, physical, profile, *, native_read=None, for_mode=None):
+    """Read-only classification shared by mode, vehicle and loadpoint publishers.
+
+    None means not a managed attempt; "unknown" means the exact controller
+    can still hold its lease, but the display has no current proof of draw.
+    Consumers must not use this projection for ownership, Start or Stop.
+    """
+    scope = _managed_display_scope(hass, entry, physical, profile)
+    if scope is None:
+        # A Modbus result from a replaced episode must not be projected under
+        # the newly selected identity, even if it no longer has a receipt.
+        return "unknown" if native_read is not None and native_read[0][0] is not None else None
+    receipt, lease, session, exact = scope
+    if for_mode is not None:
+        from .ev_ownership import owner_family
+
+        if owner_family(lease.get("owner_mode")) != for_mode:
+            return None
+    if not exact:
+        return "pending" if session.pending else "unknown"
+    from .external_session_reconciler import (
+        DEFAULT_FRESHNESS_SECONDS, GENERIC_ACTIVE_POWER_EPSILON_KW, generic_start_observation_from_hass,
+    )
+
+    now = datetime.now(timezone.utc)
+    observed, at, sampled_lease = receipt.get("display_observation", (None, None, None))
+    recent = sampled_lease is lease and at is not None and 0 <= (now - at).total_seconds() <= DEFAULT_FRESHNESS_SECONDS
+    if physical == "generic_ev":
+        sample = generic_start_observation_from_hass(
+            hass, receipt["generic_config"], receipt["at"], now=now, contradicted_at=receipt.get("contradicted_at"),
+        )
+        if session.pending:
+            runtime = receipt["runtime"]
+            if (runtime.get("_shared_start_waiting") == id(receipt) or sample.charging is not True
+                    or not start_evidence_in_window(receipt, sample.observed_at)):
+                return "pending"
+        if sample.charging is not None:
+            return "charging" if sample.charging else "idle"
+        # Preserve the mode's established short outage behavior only while
+        # its last exact observation was recent active draw, never after idle.
+        return "charging" if for_mode and recent and observed is True else "unknown"
+
+    if native_read is not None:
+        (before, read_at), raw = native_read
+        if (before is None or not before[3] or any(a is not b for a, b in zip(before[:3], scope[:3]))
+                or not receipt["at"] < read_at <= now
+                or (now - read_at).total_seconds() > DEFAULT_FRESHNESS_SECONDS):
+            return "unknown"
+        power = getattr(raw, "power_kw", None)
+        state = getattr(raw, "raw_state", None)
+        charging = getattr(raw, "is_charging", None)
+        if (getattr(raw, "charger_type", None) != "evac" or type(state) is not int or state not in (1, 2, 3, 4, 5)
+                or type(charging) is not bool or isinstance(power, bool) or not isinstance(power, (float, int))
+                or not math.isfinite(power) or power < 0
+                or charging != (power > GENERIC_ACTIVE_POWER_EPSILON_KW)):
+            return "unknown"
+        if not charging:
+            return "idle"
+        return "pending" if session.pending else "charging"
+    if session.pending:
+        return "pending"
+    if recent and observed is not None:
+        return "charging" if observed else "idle"
+    return "unknown"
+
+
+def inactive_profile_for_mode(hass, entry, mode):
+    """Project the managed charging observation without changing executor ownership."""
+    from .ev_ownership import owner_family
 
     data = hass.data.get("power_sync", {}).get(entry.entry_id, {})
     runtimes = data.get("dynamic_ev_state", {})
@@ -214,37 +348,13 @@ def inactive_profile_for_mode(hass, entry, mode):
         if not runtime or owner_family((runtime.get("params") or {}).get("owner_mode")) != mode:
             continue
         profile = runtime.get("active_profile_id")
-        if ((physical == "sigenergy_charger" and runtime.get("_shared_start_waiting"))
-                or (physical == "generic_ev" and generic_start_waiting(hass, entry, data, runtime))):
+        evidence = managed_display_evidence(hass, entry, physical, profile, for_mode=mode)
+        if evidence == "pending":
             return profile, "Awaiting physical charger Start confirmation"
-        if not profile or is_shared_stop_fenced(hass, entry, physical):
-            continue
-        receipt = current_receipt(hass, entry, data, physical, profile)
-        _, lease = get_ev_ownership(hass, entry, physical)
-        sessions = getattr(data.get("session_manager"), "active_sessions", None)
-        session = sessions.get(physical) if isinstance(sessions, Mapping) else None
-        if (not receipt or not receipt.get("confirmed") or not receipt.get("session_id")
-                or not lease or owner_family(lease.get("owner_mode")) != mode
-                or lease.get("session_id") != receipt["session_id"]
-                or getattr(session, "id", None) != receipt["session_id"]
-                or getattr(session, "logical_vehicle_id", None) != profile
-                or getattr(session, "loadpoint_id", None) != physical or getattr(session, "pending", True)):
-            continue
-        if physical == "generic_ev":
-            # Use the same canonical, post-dispatch feedback as reconciliation.
-            # Reading the API must not update the receipt or settle a Stop.
-            config = receipt.get("generic_config")
-            idle = config == shared_physical_charger_fields(entry) and (
-                generic_start_observation_from_hass(hass, config, receipt["at"]).charging is False
-            )
-        else:
-            observed_at, observed_lease = receipt.get("evac_idle_observation", (None, None))
-            idle = observed_lease is lease and observed_at is not None and (
-                0 <= (datetime.now(timezone.utc) - observed_at).total_seconds() <= DEFAULT_FRESHNESS_SECONDS
-                and native_start_config_matches(entry, receipt)
-            )
-        if idle:
+        if evidence == "idle":
             return profile, "Charger reports no charging draw"
+        if evidence == "unknown":
+            return profile, "Physical charging is unconfirmed"
     return None, None
 
 

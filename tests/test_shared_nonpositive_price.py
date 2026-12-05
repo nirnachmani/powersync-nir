@@ -1,10 +1,14 @@
 """Shared Price-Level at nonpositive tariffs, from live policy to charger I/O."""
 import asyncio
 import ast
+import json
+import logging
+import re
 from datetime import datetime, timedelta, timezone
 from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -33,6 +37,70 @@ async def _price_status(hass, entry):
     return response['status']
 
 
+async def _shared_charging_display(hass, entry, profile, *, charging, native_reader=None, power_kw=None):
+    """Exercise the authenticated vehicle/loadpoint views and downstream projections."""
+    api = Path(__file__).resolve().parents[1] / 'custom_components/power_sync/__init__.py'
+    names = {
+        'EVVehiclesView', 'EVLoadpointStatusView', '_project_shared_logical_vehicles',
+        '_generic_charger_observation_from_config', '_generic_charger_charging_state',
+        '_kw_from_power_state', '_kw_from_ev_power', '_configured_sigenergy_charger_state',
+        '_configured_sigenergy_charger_capabilities', '_get_ev_display_coordinator', '_ev_display_site_surplus_kw',
+    }
+    nodes: list[ast.stmt] = [node for node in ast.parse(api.read_text()).body
+             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name in names]
+    assert {getattr(node, 'name', None) for node in nodes} == names
+    const = import_module('power_sync.const')
+
+    async def read_native(_entry, _hass):
+        assert native_reader is not None
+        return await native_reader()
+
+    async def site_observations(*_args):
+        return []  # Site accounting isn't the loadpoint charging observer.
+
+    env = dict(vars(const), __name__='power_sync', __package__='power_sync', Any=Any,
+               HomeAssistantView=object, HomeAssistant=object, ConfigEntry=object, re=re, json=json,
+               dt_util=SimpleNamespace(now=lambda: datetime.now(timezone.utc), utcnow=lambda: datetime.now(timezone.utc)),
+               DOMAIN='power_sync', _LOGGER=logging.getLogger(__name__),
+               _read_sigenergy_charger_state_for_entry=read_native,
+               _get_ev_vehicles_status=lambda *_args: [], _get_ev_load_observations=site_observations,
+               normalize_home_power_settings=import_module('power_sync.automations.ev_phase_allocator').normalize_home_power_settings,
+               web=SimpleNamespace(Request=object, Response=object, json_response=lambda result, status=200:
+                                   SimpleNamespace(status=status, body=json.dumps(result))))
+    hass.config_entries = SimpleNamespace(async_entries=lambda domain: [entry] if domain == 'power_sync' else [])
+    entry.options[const.CONF_EV_PROVIDER] = 'offline_probe_no_tesla'
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(api), 'exec'), env)
+    vehicle_view = env['EVVehiclesView'](hass)
+    vehicle_view._get_byd_vehicles = lambda **kwargs: []
+    assert vehicle_view.url == '/api/power_sync/ev/vehicles' and vehicle_view.requires_auth
+    response = await vehicle_view.get(None)
+    payload = json.loads(response.body)
+    assert response.status == 200 and payload['success'], payload
+    selected, sibling = payload['vehicles']
+    assert selected['vehicle_id'] == profile and selected['display_name'] == 'Tank'
+    assert sibling['vehicle_id'] == 'shared_ev_profile_b' and sibling['charging_state'] == 'Disconnected'
+    assert sibling['charger_power'] is None
+
+    loadpoint_view = env['EVLoadpointStatusView'](hass, entry)
+    assert loadpoint_view.url == '/api/power_sync/ev/loadpoints/status' and loadpoint_view.requires_auth
+    hass.data['power_sync'][entry.entry_id].pop('ev_display_coordinator', None)
+    response = await loadpoint_view.get(None)
+    snapshot = json.loads(response.body)
+    assert response.status == 200 and snapshot['success'], snapshot
+    row, = snapshot['loadpoints']
+    assert row['vehicle_id'] == profile and row['vehicle_name'] == 'Tank'
+    display = import_module('power_sync.ev_display')
+    widget, = display.display_snapshot_to_widgets(snapshot)
+    sensor = display.display_snapshot_to_sensor_data(snapshot)
+    assert selected['is_plugged_in'] == row['connected'] == widget['is_connected'] == sensor['is_connected']
+    assert (selected['charging_state'] == 'Charging') is charging, selected
+    assert row['actual_charging'] is widget['is_charging'] is sensor['is_charging'] is charging, row
+    assert (row['status'] == 'charging') is charging, row
+    if power_kw is not None:
+        assert row['current_power_kw'] == selected['charger_power'] == pytest.approx(power_kw)
+    return selected, row, snapshot['site']
+
+
 @pytest.mark.parametrize('backend,tariff,timing,limit_kw,no_grid,expire_start,feedback', [
     *((backend, tariff, timing, limit_kw, no_grid, False, None)
       for backend in ('generic', 'sigenergy') for tariff, timing in ((0, 'charge_now'), (-5, 'optimize_timing'))
@@ -49,7 +117,7 @@ async def _price_status(hass, entry):
                        'lost_without_conflict')),
 ])
 def test_nonpositive_price_requires_usable_site_grant(request, monkeypatch, tmp_path, backend, tariff, timing, limit_kw, no_grid, expire_start, feedback):
-    native_module = request.getfixturevalue('charger_module') if feedback in ('evac-conflict', 'evac-idle') else None
+    native_module = request.getfixturevalue('charger_module') if feedback else None
 
     async def scenario():
         retained_meter = bool(feedback and feedback.startswith('retained_meter'))
@@ -217,6 +285,9 @@ def test_nonpositive_price_requires_usable_site_grant(request, monkeypatch, tmp_
                 status.state = power.state = 'unavailable'
             context = await reconcile(hass, entry)
             state = executor.get_state()['vehicle_states'][profile]
+            if feedback in ('late_conflict', 'status_only', 'cached_zero', 'positive_meter'):
+                await _shared_charging_display(hass, entry, profile, charging=feedback != 'late_conflict',
+                    power_kw={'late_conflict': 0, 'positive_meter': 3.45}.get(feedback))
             if feedback in ('conflict', 'poll_conflict', 'lost_without_conflict', *late_conflicts):
                 assert state['is_charging'] is False and state['last_decision'] == 'waiting', state
                 assert context['physical_active'] is not True
@@ -386,6 +457,18 @@ def test_nonpositive_price_requires_usable_site_grant(request, monkeypatch, tmp_
                         assert context['observed_at'] == reported
                         assert runtime['_shared_charging_observation'][:2] == (session.id, reported)
                 if test_idle:
+                    await _shared_charging_display(hass, entry, profile, charging=False, power_kw=0)
+                    # Cached charging status older than idle is not a
+                    # resumption when the physical meter disappears.
+                    power.state, status.state = 'unavailable', 'charging'
+                    status.last_reported = power.last_reported - timedelta(seconds=1)
+                    assert (await reconcile(hass, entry))['physical_active'] is None
+                    view = await _price_status(hass, entry)
+                    assert not view['vehicle_states'][profile]['is_charging']
+                    assert mode_coordinator is not None
+                    assert not mode_coordinator.get_state()['is_charging']
+                    _, row, _ = await _shared_charging_display(hass, entry, profile, charging=False)
+                    assert row['confidence'] == 'unknown'
                     # The same session can regain an observation, not a second
                     # Start notification, from new matching physical power.
                     power.state, power.last_reported = '3450', datetime.now(timezone.utc)
@@ -396,6 +479,7 @@ def test_nonpositive_price_requires_usable_site_grant(request, monkeypatch, tmp_
                     assert (await _price_status(hass, entry))['vehicle_states'][profile]['is_charging']
                     assert mode_coordinator is not None
                     assert mode_coordinator.get_state()['is_charging']
+                    await _shared_charging_display(hass, entry, profile, charging=True, power_kw=3.45)
                     actions._send_expo_push.assert_awaited_once()
                     assert calls().count(('switch', 'turn_on')) == 1 and ('switch', 'turn_off') not in calls()
             if feedback == 'established_outage':
@@ -408,6 +492,14 @@ def test_nonpositive_price_requires_usable_site_grant(request, monkeypatch, tmp_
                 assert manager.active_sessions[physical] is session and not session.pending
                 assert ('switch', 'turn_off') not in calls()
                 actions._send_expo_push.assert_awaited_once()
+                # The legacy display reports the numeric meter value even
+                # if it predates the usable evidence window. It cannot use
+                # that stale reading to classify this session as charging.
+                power.state = '3450'
+                power.last_reported = data['_shared_start_receipts'][physical]['at'] + timedelta(seconds=1)
+                assert datetime.now(timezone.utc) - power.last_reported > timedelta(seconds=60)
+                _, row, site = await _shared_charging_display(hass, entry, profile, charging=False)
+                assert row['confidence'] == 'unknown' and site['ev_power_kw'] == pytest.approx(3.45)
             return
         runtime = actions._dynamic_ev_state[entry.entry_id][physical]
         assert runtime['current_amps'] == 15
@@ -434,6 +526,10 @@ def test_nonpositive_price_requires_usable_site_grant(request, monkeypatch, tmp_
                 assert not view['vehicle_states'][profile]['is_charging']
                 assert view['vehicle_states'][profile]['last_decision'] == 'waiting'
                 actions._send_expo_push.assert_not_awaited()
+                _, row, site = await _shared_charging_display(hass, entry, profile, charging=False,
+                                                              native_reader=reader.read_state, power_kw=0)
+                if feedback == 'evac-conflict':
+                    assert row['confidence'] == 'unknown' and site['ev_power_kw'] == 0
                 set_registers(4, 3450)
                 if feedback == 'evac-conflict':
                     # Supersede even positive feedback while history promotion is waiting.
@@ -451,9 +547,20 @@ def test_nonpositive_price_requires_usable_site_grant(request, monkeypatch, tmp_
                     assert session.pending and '_shared_charging_observation' not in runtime
                     actions._send_expo_push.assert_not_awaited()
                     entry.options['sigenergy_charger_host'] = 'charger.invalid'
+                    # A valid reading from the retained reader's other unit
+                    # is not the dispatched charger's Start confirmation.
+                    legacy = {'vehicle_id': 'sigenergy_charger', 'sigenergy_charger_slave_id': 29}
+                    store._data['vehicle_charging_configs'].insert(0, legacy)
+                    context = await reconcile(hass, entry, read_evac_state=reader.read_state)
+                    assert (context['origin'], context['physical_active']) == ('unknown', None)
+                    assert session.pending and '_shared_charging_observation' not in runtime
+                    actions._send_expo_push.assert_not_awaited()
+                    store._data['vehicle_charging_configs'].remove(legacy)
                 context = await reconcile(hass, entry, read_evac_state=reader.read_state)
                 assert (context['origin'], context['physical_active']) == ('powersync', True)
                 assert not session.pending and (await _price_status(hass, entry))['vehicle_states'][profile]['is_charging']
+                await _shared_charging_display(hass, entry, profile, charging=True,
+                                               native_reader=reader.read_state, power_kw=3.45)
                 set_registers(2, 0)
                 for _ in range(2):
                     context = await reconcile(hass, entry, read_evac_state=reader.read_state)
@@ -462,10 +569,36 @@ def test_nonpositive_price_requires_usable_site_grant(request, monkeypatch, tmp_
                     assert not state['is_charging'] and state['last_decision'] == 'waiting', state
                     assert manager.active_sessions[physical] is session and not session.pending
                     assert executor._vehicle_states[profile].is_charging
+                set_registers(4, 0)
+                assert (await reconcile(hass, entry, read_evac_state=reader.read_state))['physical_active'] is None
+                assert not (await _price_status(hass, entry))['vehicle_states'][profile]['is_charging']
+                await _shared_charging_display(hass, entry, profile, charging=False,
+                                               native_reader=reader.read_state, power_kw=0)
                 set_registers(4, 3450)
                 context = await reconcile(hass, entry, read_evac_state=reader.read_state)
                 assert (context['origin'], context['physical_active']) == ('powersync', True)
                 assert (await _price_status(hass, entry))['vehicle_states'][profile]['is_charging']
+                if feedback == 'evac-conflict':
+                    # The display reader can resolve a retained slave ID that
+                    # differs from the endpoint to which Start was dispatched.
+                    legacy = {'vehicle_id': 'sigenergy_charger', 'sigenergy_charger_slave_id': 29}
+                    store._data['vehicle_charging_configs'].insert(0, legacy)
+                    _, row, site = await _shared_charging_display(hass, entry, profile, charging=False,
+                                                                   native_reader=reader.read_state)
+                    assert row['confidence'] == 'unknown' and site['ev_power_kw'] == pytest.approx(3.45)
+                    assert not (await _price_status(hass, entry))['vehicle_states'][profile]['is_charging']
+                    store._data['vehicle_charging_configs'].remove(legacy)
+
+                    async def read_then_replace_endpoint():
+                        sample = await reader.read_state()
+                        entry.options['sigenergy_charger_host'] = 'replacement.invalid'
+                        return sample
+
+                    await _shared_charging_display(hass, entry, profile, charging=False,
+                                                   native_reader=read_then_replace_endpoint)
+                    entry.options['sigenergy_charger_host'] = 'charger.invalid'
+                    await _shared_charging_display(hass, entry, profile, charging=True,
+                                                   native_reader=reader.read_state, power_kw=3.45)
                 controller.start_charging.assert_awaited_once()
                 controller.stop_charging.assert_not_awaited()
                 actions._send_expo_push.assert_awaited_once()
