@@ -2235,7 +2235,8 @@ def test_app_managed_sequential_tesla_id_deduplicates_with_vehicle_vin(monkeypat
 def _sigenergy_load_snapshot(
     monkeypatch, *, charger_type="evac", row_power=6.956,
     native_power=6.956, native_available=True, row_available=True,
-    row_age=0, auxiliary_power=0.0, extra_vehicles=(), alias=False,
+    row_age=0, auxiliary_power=0.0, extra_vehicles=(), alias=False, retained_generic=False,
+    retained_platform="sigen",
 ):
     power_sync = _power_sync_module()
     ev_load = importlib.import_module("power_sync.ev_load")
@@ -2274,10 +2275,58 @@ def _sigenergy_load_snapshot(
     entry = _Entry()
     const = importlib.import_module("power_sync.const")
     entry.options = {const.CONF_SIGENERGY_CHARGER_TYPE: charger_type}
+    if retained_generic:
+        helpers = importlib.import_module('homeassistant.helpers')
+        registry = SimpleNamespace(async_get=lambda entity_id: SimpleNamespace(
+            platform=retained_platform, unique_id='fixture_ac_charger_charging_power',
+        ) if entity_id == alias_entity else None)
+        monkeypatch.setattr(helpers, 'entity_registry', SimpleNamespace(async_get=lambda _: registry), raising=False)
+        entry.options = {**entry.options,
+            const.CONF_GENERIC_CHARGER_ENABLED: False, const.CONF_GENERIC_CHARGER_POWER_ENTITY: alias_entity,
+            const.CONF_SIGENERGY_CHARGER_ENABLED: True,
+            'shared_loadpoint_connected_vehicle_entity': 'sensor.connected_vehicle',
+            'shared_loadpoint_profile_a_name': 'Car A', 'shared_loadpoint_profile_a_state': 'a',
+            'shared_loadpoint_profile_b_name': 'Car B', 'shared_loadpoint_profile_b_state': 'b',
+        }
+        settings['previous_generic'] = SimpleNamespace(
+            vehicle_id='generic_ev', charger_type='generic', charger_power_entity=alias_entity, enabled=False,
+        )
+        settings['other_evse'] = SimpleNamespace(
+            vehicle_id='other_evse', charger_type='generic', charger_power_entity='sensor.other_evse_power', enabled=True,
+        )
+        hass = _Hass([_State(alias_entity, str(row_power), {'unit_of_measurement': 'kW'}),
+                      _State('sensor.other_evse_power', '1.2', {'unit_of_measurement': 'kW'})])
     observations = asyncio.run(power_sync._get_ev_load_observations(
         hass, entry, [row, *extra_vehicles],
     ))
     return ev_load, ev_load.aggregate_ev_load(observations, at=now), now
+
+
+@pytest.mark.parametrize('native_available,native_power', [(True, 6.956), (True, 0.), (False, 0.)])
+def test_native_evac_deduplicates_retained_generic_sigen_meter_but_preserves_other_evse(
+    monkeypatch, native_available, native_power,
+):
+    _, snapshot, _ = _sigenergy_load_snapshot(
+        monkeypatch, retained_generic=True, row_available=False,
+        native_available=native_available, native_power=native_power,
+        extra_vehicles=([{'vehicle_id': 'generic_ev', 'ev_power_kw': 7.82, 'is_charging': True}]
+                        if native_available else ()),
+    )
+    assert snapshot.power_kw == pytest.approx(1.2 + (native_power if native_available else 6.956))
+    components = {item.physical_load_key: item for item in snapshot.components}
+    assert set(components) == {'sigenergy:evac', 'generic:sensor.other_evse_power'}
+    assert components['sigenergy:evac'].source_key == (
+        'sigenergy_evac' if native_available else 'sensor.sigenergy_charger_power'
+    )
+
+
+def test_native_evac_does_not_alias_unverified_retained_meter(monkeypatch):
+    _, snapshot, _ = _sigenergy_load_snapshot(
+        monkeypatch, retained_generic=True, retained_platform='template',
+    )
+    assert {item.physical_load_key for item in snapshot.components} == {
+        'sigenergy:evac', 'generic:sensor.sigenergy_charger_power', 'generic:sensor.other_evse_power',
+    }
 
 
 def test_sigenergy_evac_home_load_counts_loadpoint_and_native_meter_once(monkeypatch):

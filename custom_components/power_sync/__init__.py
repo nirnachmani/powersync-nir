@@ -2729,9 +2729,11 @@ def _get_ev_vehicles_status(hass, entry) -> list:
 
 async def _get_ev_load_observations(hass, entry, vehicles=None):
     """Collect all supported charger powers as physical-load observations."""
+    from .automations.shared_loadpoint import binding_for_entry
     from .const import (
         CONF_GENERIC_CHARGER_ENABLED,
         CONF_GENERIC_CHARGER_POWER_ENTITY,
+        CONF_SIGENERGY_CHARGER_ENABLED,
         CONF_SIGENERGY_CHARGER_TYPE,
     )
     from .ev_load import (
@@ -2753,6 +2755,19 @@ async def _get_ev_load_observations(hass, entry, vehicles=None):
         if vehicle.get("site_presence") == "away"
     }
     away_vehicle_keys.discard("")
+    # A native EVAC selection can leave its former Generic meter saved in
+    # Smart Schedule. Treat that exact registered Sigen AC meter as another
+    # observation of the shared loadpoint, not another physical load.
+    native_shared_evac = (
+        config.get(CONF_SIGENERGY_CHARGER_ENABLED)
+        and not config.get(CONF_GENERIC_CHARGER_ENABLED)
+        and str(config.get(CONF_SIGENERGY_CHARGER_TYPE) or "evac").lower() == "evac"
+        and binding_for_entry(entry) is not None
+    )
+    retained_evac_meter = (
+        str(config.get(CONF_GENERIC_CHARGER_POWER_ENTITY) or "").strip()
+        if native_shared_evac else ""
+    )
 
     def _meter_physical_key(entity_id, charger_type="generic", settings=None):
         """Resolve an entity-backed meter to the same key as its native source."""
@@ -2774,6 +2789,12 @@ async def _get_ev_load_observations(hass, entry, vehicles=None):
 
             registry_entry = er_local.async_get(hass).async_get(entity_id)
             platform = str(getattr(registry_entry, "platform", "") or "").lower()
+            if (
+                platform == "sigen"
+                and entity_id == retained_evac_meter
+                and str(getattr(registry_entry, "unique_id", "")).endswith("_ac_charger_charging_power")
+            ):
+                return "sigenergy:evac"
             if platform == "ocpp":
                 prefix = extract_hacs_ocpp_prefix(entity_id.lower())
                 if prefix:
@@ -2802,7 +2823,10 @@ async def _get_ev_load_observations(hass, entry, vehicles=None):
         elif vehicle_id == "generic_ev":
             generic_entity = config.get(CONF_GENERIC_CHARGER_POWER_ENTITY)
             physical_key = _meter_physical_key(generic_entity)
-            kind = EvMeasurementKind.LOADPOINT_METER
+            kind = (
+                EvMeasurementKind.VEHICLE if physical_key == "sigenergy:evac"
+                else EvMeasurementKind.LOADPOINT_METER
+            )
         elif (
             vehicle_id == "sigenergy_charger"
             or str(vehicle.get("charger_type") or "").strip().lower() == "sigenergy"
@@ -2881,7 +2905,11 @@ async def _get_ev_load_observations(hass, entry, vehicles=None):
                     charger_type,
                     settings,
                 )
-                kind = EvMeasurementKind.LOADPOINT_METER
+                kind = (
+                    EvMeasurementKind.VEHICLE  # Fallback behind native EVAC readback, including native zero.
+                    if entity_id == retained_evac_meter and physical_key == 'sigenergy:evac'
+                    else EvMeasurementKind.LOADPOINT_METER
+                )
             observations.append(
                 EvLoadObservation(
                     physical_load_key=physical_key,

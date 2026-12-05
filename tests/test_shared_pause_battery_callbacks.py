@@ -141,6 +141,46 @@ def test_sigenergy_ess_active_rate_only_advances_on_device_report(rig, monkeypat
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize('source', ['paired_native', 'physical_snapshot', 'unavailable', 'stale'])
+def test_native_evac_rate_ceiling_does_not_charge_it_for_other_ev_power(rig, monkeypatch, source):
+    physical = 'sigenergy_charger'
+    rig.entry.options = {**rig.entry.options, 'generic_charger_enabled': False,
+                         'sigenergy_charger_enabled': True, 'sigenergy_charger_type': 'evac'}
+    ownership.claim_ev_ownership(rig.hass, rig.entry, physical, owner_mode='price_level_opportunity',
+                                 extra={'active_profile_id': 'shared_ev_profile_a'})
+    actions._dynamic_ev_state[rig.entry.entry_id] = {physical: rig.runtime}
+    rig.runtime['params'].update(charger_type='sigenergy', sigenergy_charger_type='evac', vehicle_id=physical,
+                                 owner_mode='price_level_opportunity', dynamic_mode='battery_target',
+                                 voltage=230, phases=1, reserve_battery_charge=False)
+    rig.runtime.update(current_amps=32, target_amps=32)
+    rig.live.update(battery_soc=90, battery_power=0, grid_power=1000, solar_power=16500,
+                    load_power=17500, ev_power=13940)
+    now = datetime.now(timezone.utc)
+    if source == 'paired_native':
+        rig.live.update(evac_site_observed_at=now, evac_plant_observed_at=now, evac_power_at_site_sample=6970)
+    elif source in {'physical_snapshot', 'stale'}:
+        from power_sync.ev_load import EvLoadObservation, ObservedEvLoadSnapshot, EvLoadQuality
+
+        own_at = now if source == 'physical_snapshot' else now - timedelta(minutes=3)
+        # Exaggerate the owned meter for the positive control: it must drive
+        # a reduction when current, but not when stale. The other load never does.
+        own = EvLoadObservation('sigenergy:evac', 'meter', 7.82, own_at)
+        other = EvLoadObservation('generic:sensor.second_ev', 'other', 6.12, now)
+        rig.hass.data['power_sync'][rig.entry.entry_id]['observed_ev_load_snapshot'] = (
+            ObservedEvLoadSnapshot(13.94, (own, other), now, EvLoadQuality.COMPLETE)
+        )
+    monkeypatch.setattr(actions, '_optimizer_planned_ev_charge_kw', lambda *_: 7.36)
+    limit = AsyncMock(return_value=False)
+    monkeypatch.setattr(actions, '_set_vehicle_amps', limit)
+    for _ in range(3):
+        asyncio.run(actions._dynamic_ev_update(rig.hass, rig.entry, rig.entry.entry_id, physical))
+    if source == 'physical_snapshot':
+        assert [call.args[3] for call in limit.await_args_list] == [30, 30, 30]
+    else:
+        limit.assert_not_awaited()
+    assert rig.runtime['current_amps'] == 32
+
+
 @pytest.mark.parametrize('confirmed_amps', [None, 6])
 @pytest.mark.parametrize('mode', ['solar_surplus', 'smart_schedule'])
 def test_native_evac_active_reduction_uses_readback_without_start_or_stop(rig, monkeypatch, confirmed_amps, mode):

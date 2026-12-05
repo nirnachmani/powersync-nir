@@ -16827,20 +16827,37 @@ async def _dynamic_ev_update(
     # battery_power: Positive = discharging, Negative = charging
     battery_power_kw = (live_status.get("battery_power", 0) or 0) / 1000
     grid_power_kw = (live_status.get("grid_power", 0) or 0) / 1000
-    observed_ev_power_kw = _live_status_power_kw(live_status, "ev_power")
+    site_ev_power_kw = _live_status_power_kw(live_status, "ev_power")
+    observed_ev_power_kw = site_ev_power_kw
     paired_evac_kw = None
     boost = state.get("_evac_smart_boost_start")
-    if params.get("sigenergy_charger_type") == "evac" and share is not None:
+    native_evac = params.get("charger_type") == "sigenergy" and params.get("sigenergy_charger_type") == "evac"
+    if native_evac:
+        from ..ev_load import ObservedEvLoadSnapshot
+
+        # A fleet reading is valid for site accounting, never as the draw to
+        # subtract from this charger's optimizer ceiling. Prefer the paired
+        # native sample, then the canonical (possibly alias-backed) meter.
         paired_evac_kw = _evac_meter_kw_at_site_sample(live_status, tolerance_kw=grid_import_tolerance_kw)
-        if paired_evac_kw is not None:
-            observed_ev_power_kw = paired_evac_kw
+        own_kw = paired_evac_kw
+        if own_kw is None:
+            snapshot = entry_data.get("observed_ev_load_snapshot")
+            if isinstance(snapshot, ObservedEvLoadSnapshot):
+                own_kw = next((reading.power_kw for reading in snapshot.components
+                               if reading.physical_load_key == "sigenergy:evac"
+                               and is_current_ev_power_observation(reading.observed_at)), None)
+        observed_ev_power_kw = own_kw or 0.0
     current_ev_power_kw = (
         observed_ev_power_kw
         if observed_ev_power_kw > 0.05
         else (current_amps * voltage * phases) / 1000
     )
+    if native_evac:
+        site_ev_power_kw = max(site_ev_power_kw, observed_ev_power_kw)
+    else:
+        site_ev_power_kw = current_ev_power_kw
     solar_power_kw = _live_status_power_kw(live_status, "solar_power")
-    home_load_kw = _non_ev_home_load_kw(live_status, current_ev_power_kw)
+    home_load_kw = _non_ev_home_load_kw(live_status, site_ev_power_kw)
     battery_soc = live_status.get("battery_soc", 0) or 0
 
     # Target battery power in same convention (negative = charging)
@@ -16923,7 +16940,7 @@ async def _dynamic_ev_update(
         )
         available_power_kw = min(
             available_power_kw,
-            max_inverter_kw - max(0, home_load_kw) - current_ev_power_kw,
+            max_inverter_kw - max(0, home_load_kw) - site_ev_power_kw,
             grid_reactive_kw,
         )
 
