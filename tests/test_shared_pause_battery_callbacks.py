@@ -1164,8 +1164,9 @@ def test_solar_opt_out_uses_selected_profile_and_fenced_stop(rig):
 
 
 @pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
-@pytest.mark.parametrize('soc,blocked', [('69', False), ('70', True), ('unavailable', True)])
-def test_solar_uses_selected_smart_target_at_admission_and_fenced_stop(rig, monkeypatch, backend, soc, blocked):
+@pytest.mark.parametrize('soc,blocked', [('69', False), ('70', False), ('71', False),
+                                        ('100', True), ('unavailable', True)])
+def test_shared_solar_uses_physical_ceiling_not_smart_departure_target(rig, monkeypatch, backend, soc, blocked):
     from test_ev_price_level_ownership import ev_planner as planner
 
     profile = 'shared_ev_profile_a'
@@ -1215,20 +1216,22 @@ def test_solar_uses_selected_smart_target_at_admission_and_fenced_stop(rig, monk
         guard = actions._shared_positive_write_guard(rig.hass, rig.entry, rig.runtime['params'])
         assert guard() is (not blocked)
         if not blocked:
-            selected.state = '70'
+            selected.state = '71'
+            assert guard()  # Crossing Smart's target does not revoke Solar.
+            selected.state = '100'
             assert not guard()  # Recheck immediately before an already-prepared write.
             assert await actions._solar_surplus_target_reason(
                 rig.hass, rig.entry, physical, {**rig.runtime['params'], 'owner_mode': 'smart_schedule_solar_surplus'},
             ) is None
             executor._settings[profile].enabled = False
-            assert guard()
+            assert not guard()  # Disabling Smart does not raise the physical ceiling.
         if blocked:
             _, lease = ownership.get_ev_ownership(rig.hass, rig.entry, physical)
             await actions._dynamic_ev_update_surplus(rig.hass, rig.entry, rig.entry.entry_id, physical)
             pending = rig.runtime['pending_stop']
             assert pending['selected_profile'] == profile
             assert pending['lease'] is lease
-            assert '70%' in pending['params']['stop_reason']
+            assert '100%' in pending['params']['stop_reason']
             assert not rig.push.await_count
 
     asyncio.run(scenario())

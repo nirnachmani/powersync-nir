@@ -1828,7 +1828,9 @@ async def _ev_session_soc(hass, config_entry, vehicle_id: str, params: dict) -> 
 
 
 def _solar_surplus_target_soc(hass, config_entry, vehicle_id, params) -> int | None:
-    """Only standalone Solar on supported EVSEs inherits the enabled Smart target."""
+    """Return standalone Solar's ceiling; shared EVs do not inherit Smart's target."""
+    from .shared_loadpoint import binding_for_entry
+
     mode = params.get("owner_mode") or params.get("dynamic_mode")
     charger = params.get("charger_type")
     if mode != "solar_surplus" or charger not in ("generic", "sigenergy"):
@@ -1839,6 +1841,12 @@ def _solar_surplus_target_soc(hass, config_entry, vehicle_id, params) -> int | N
         )
     ) != "evac":
         return None
+    if binding_for_entry(config_entry) is not None:
+        return FULL_EV_SOC
+    return _enabled_smart_target_soc(hass, config_entry, vehicle_id)
+
+
+def _enabled_smart_target_soc(hass, config_entry, vehicle_id) -> int | None:
     executor = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {}).get("auto_schedule_executor")
     read_target = getattr(executor, "enabled_target_soc", None)
     return read_target(vehicle_id) if read_target is not None else None
@@ -1861,6 +1869,10 @@ def _shared_solar_target_reason(hass, config_entry, profile, target) -> str | No
     if target is None or resolve_active_shared_profile(hass, config_entry) != profile:
         return None  # The command/ownership fence handles absent or changed selection.
     sample = resolve_shared_profile_soc(hass, config_entry, profile)
+    # Preserve the existing missing-SoC behavior: the guard was required when
+    # Smart was configured, but Solar without Smart allowed reactive control.
+    if sample is None and _enabled_smart_target_soc(hass, config_entry, profile) is None:
+        return None
     return _solar_target_reason_for_soc(sample.value if sample else None, target)
 
 
