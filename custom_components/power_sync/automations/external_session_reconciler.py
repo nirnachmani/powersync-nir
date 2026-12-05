@@ -681,7 +681,7 @@ async def reconcile_selected_shared_loadpoint_cycle(
     else:
         return None
 
-    from .shared_start_receipt import current_receipt, observe as observe_start_dispatch, waiting_start_expired
+    from .shared_start_receipt import current_receipt, expired_start_for_stop, observe as observe_start_dispatch
 
     receipt = None
     waiting = runtime.get("_shared_start_waiting") if runtime is not None else None
@@ -725,22 +725,25 @@ async def reconcile_selected_shared_loadpoint_cycle(
 
     if runtime is not None and waiting and isinstance(entry_data, dict) and not runtime.get("pending_stop"):
         exact_receipt = current_receipt(hass, config_entry, entry_data, loadpoint_id, active_profile_id)
-        if exact_receipt is not None and id(exact_receipt) == waiting:
-            if receipt is exact_receipt and managed_active:
-                exact_receipt.update(confirmed=True, waiting_for_power=False)
-                runtime.pop("_shared_start_waiting", None)
-                runtime["charging_started"] = True
-                from .actions import _optimized_recovery_rate_scope
+        if exact_receipt is not None and id(exact_receipt) == waiting and receipt is exact_receipt and managed_active:
+            exact_receipt.update(confirmed=True, waiting_for_power=False)
+            runtime.pop("_shared_start_waiting", None)
+            runtime["charging_started"] = True
+            from .actions import _optimized_recovery_rate_scope
 
-                _optimized_recovery_rate_scope(hass, config_entry, loadpoint_id, runtime, runtime["params"])
-            elif waiting_start_expired(exact_receipt, datetime.now(timezone.utc)):
-                # Retain the lease until post-Stop observation. A short idle or
-                # unknown startup report is not a reason to resend Start.
+            _optimized_recovery_rate_scope(hass, config_entry, loadpoint_id, runtime, runtime["params"])
+        else:
+            expired = expired_start_for_stop(
+                hass, config_entry, entry_data, loadpoint_id, active_profile_id, datetime.now(timezone.utc),
+            )
+            if expired is not None and expired["runtime"] is runtime:
+                # An interrupted selector episode cannot confirm Start. It
+                # need not prevent stopping the exact attempt after A returns.
                 from .actions import _action_stop_ev_charging_dynamic
 
                 await _action_stop_ev_charging_dynamic(hass, config_entry, {
                     **runtime["params"], "vehicle_id": loadpoint_id, "_expected_state": runtime,
-                    "_expected_shared_start_receipt": exact_receipt, "stop_reason": "EVAC Start was not observed",
+                    "_expected_shared_start_receipt": expired, "stop_reason": "EVAC Start was not observed",
                 })
 
     if (runtime is not None and isinstance(entry_data, dict)

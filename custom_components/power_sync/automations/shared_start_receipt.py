@@ -7,7 +7,7 @@ _RECEIPTS = "_shared_start_receipts"
 _START_WINDOW = timedelta(seconds=90)
 
 
-def record_dispatch(hass, entry, physical, params, runtime):
+def record_dispatch(hass, entry, physical, params, runtime, *, physical_config=None):
     """Record the Start write boundary, not an acknowledgement or a rate write."""
     from .ev_ownership import get_ev_ownership, owner_family
     from .shared_loadpoint import binding_for_entry, resolve_active_shared_profile
@@ -33,6 +33,7 @@ def record_dispatch(hass, entry, physical, params, runtime):
     if (physical == "sigenergy_charger" and not params.get("_evac_smart_boost_start_ready")
             and not params.get("_shared_solar_load_trial") and owner_family(lease.get("owner_mode")) != "manual"):
         receipt["waiting_for_power"] = True
+        receipt["physical_config"] = physical_config
         if runtime is not None:
             runtime["_shared_start_waiting"] = id(receipt)
             runtime["charging_started"] = False
@@ -79,6 +80,41 @@ def current_receipt(hass, entry, entry_data, physical, profile):
 
 def waiting_start_expired(receipt, now):
     return bool(receipt and receipt.get("waiting_for_power") and now - receipt["at"] >= _START_WINDOW)
+
+
+def expired_start_for_stop(hass, entry, entry_data, physical, profile, now):
+    """Authorize teardown only, without reviving a previous selector episode."""
+    from .actions import _sigenergy_charger_config
+    from .ev_ownership import get_ev_ownership
+    from .shared_loadpoint import (
+        binding_for_entry, canonical_shared_loadpoint_id, resolve_active_shared_profile, shared_physical_charger_fields,
+    )
+
+    if physical != "sigenergy_charger":
+        return None
+    receipt = entry_data.get(_RECEIPTS, {}).get(physical)
+    if (not receipt or not waiting_start_expired(receipt, now) or receipt["profile"] != profile
+            or receipt["binding"] != binding_for_entry(entry)
+            or resolve_active_shared_profile(hass, entry) != profile
+            or canonical_shared_loadpoint_id(entry, profile) != physical):
+        return None
+    try:
+        if receipt["physical_config"] != _sigenergy_charger_config(entry, shared_physical_charger_fields(entry)):
+            return None
+    except (TypeError, ValueError):
+        return None
+    runtime = entry_data.get("dynamic_ev_state", {}).get(physical)
+    lease_id, lease = get_ev_ownership(hass, entry, physical)
+    if (not runtime or runtime is not receipt["runtime"] or not runtime.get("active")
+            or runtime.get("pending_stop") or runtime.get("external_manual_override")
+            or runtime.get("_shared_start_waiting") != id(receipt)
+            or runtime.get("session_id") != receipt["session_id"] or runtime.get("active_profile_id") != profile
+            or lease_id != physical or lease is None or lease is not receipt["lease"]
+            or lease.get("owner") != "powersync" or lease.get("active_profile_id") != profile
+            or lease.get("session_id") != receipt["session_id"]
+            or lease.get("owner_mode") != runtime["params"].get("owner_mode")):
+        return None
+    return receipt
 
 
 def waiting_profile_for_mode(hass, entry, mode):

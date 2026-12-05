@@ -18,6 +18,9 @@ from test_shared_stop_storage import Store
       for outcome in ('charging', 'idle', 'different_profile', 'notifications_disabled')),
     ('sigenergy', 'delayed'), ('sigenergy', 'idle_expired'), ('sigenergy', 'ack_lost'),
     ('sigenergy', 'rejected_before_start'), ('sigenergy', 'smart_status'),
+    ('sigenergy', 'idle_expired_bounce'), ('sigenergy', 'late_power_expired_bounce'),
+    ('sigenergy', 'idle_expired_replaced_lease'), ('sigenergy', 'idle_expired_selector_unresolved'),
+    ('sigenergy', 'idle_expired_reconfigured_charger'), ('sigenergy', 'idle_expired_endpoint_changed_during_start'),
 ])
 def test_confirmed_managed_start_notifies_exact_profile_once(monkeypatch, tmp_path, backend, outcome):
     async def scenario():
@@ -59,6 +62,11 @@ def test_confirmed_managed_start_notifies_exact_profile_once(monkeypatch, tmp_pa
         elif outcome == 'rejected_before_start':
             controller.start_charging.side_effect = None  # Connection failed before invoking the write guard.
             controller.start_charging.return_value = False
+        elif outcome == 'idle_expired_endpoint_changed_during_start':
+            async def start_with_changed_entry(amps=None):
+                entry.options['sigenergy_charger_host'] = 'replacement.invalid'
+                return await controller.start(amps)
+            controller.start_charging.side_effect = start_with_changed_entry
         monkeypatch.setattr(actions, '_new_sigenergy_charger', lambda *_: controller)
         monkeypatch.setattr(actions, '_get_tesla_live_status', AsyncMock(return_value={
             'battery_soc': 80, 'solar_power': 0, 'grid_power': 500, 'battery_power': 0}))
@@ -107,26 +115,79 @@ def test_confirmed_managed_start_notifies_exact_profile_once(monkeypatch, tmp_pa
         native = SimpleNamespace(charger_type='evac', raw_state=4, is_connected=True,
                                  is_charging=True, power_kw=1.38)
         read_native = AsyncMock(return_value=native)
-        if outcome in {'idle', 'idle_expired'}:
+        if outcome == 'idle' or outcome.startswith('idle_expired'):
             native.raw_state, native.is_charging, native.power_kw = 2, False, 0.0
             meter.state, meter.last_reported = '0', datetime.now(timezone.utc)
         if outcome == 'different_profile':
             selector.state, selector.last_changed = 'tesla', datetime.now(timezone.utc)
         # Generic's existing report can be newer than dispatch but just
         # before history session creation; it belongs to this exact attempt.
-        if outcome == 'idle_expired':
-            data['_shared_start_receipts'][physical]['at'] -= timedelta(seconds=91)
-            await reconciler.reconcile_selected_shared_loadpoint_cycle(hass, entry, read_evac_state=read_native)
-            assert runtime.get('pending_stop'), 'expired idle Start needs exact post-Stop verification'
+        if '_expired' in outcome:
+            start_receipt = data['_shared_start_receipts'][physical]
+            original_lease = ownership.get_ev_ownership(hass, entry, physical)[1]
+            async def reconcile():
+                return await reconciler.reconcile_selected_shared_loadpoint_cycle(hass, entry, read_evac_state=read_native)
+
+            if outcome in {'idle_expired_bounce', 'late_power_expired_bounce',
+                           'idle_expired_selector_unresolved', 'idle_expired_replaced_lease'}:
+                selector.state, selector.last_changed = 'unknown', datetime.now(timezone.utc)
+                assert await reconcile() is None
+                controller.stop_charging.assert_not_awaited()
+                if outcome != 'idle_expired_selector_unresolved':
+                    selector.state, selector.last_changed = 'tank', datetime.now(timezone.utc)
+                    assert receipts.current_receipt(hass, entry, data, physical, profile) is None
+                    await reconcile()
+                    assert session.pending and runtime['_shared_start_waiting'] == id(start_receipt)
+                    controller.stop_charging.assert_not_awaited()
+                    push.assert_not_awaited()
+
+            start_receipt['at'] -= timedelta(seconds=91)
+            if outcome == 'idle_expired_reconfigured_charger':
+                entry.options['sigenergy_charger_host'] = 'replacement.invalid'
+            if outcome == 'idle_expired_replaced_lease':
+                lock = data['_shared_physical_io_locks'][physical]
+                async with lock:
+                    queued = asyncio.create_task(reconcile())
+                    for _ in range(20):
+                        if lock._waiters:
+                            break
+                        await asyncio.sleep(0)
+                    assert lock._waiters, 'expired Start cleanup must recheck its lease at physical I/O'
+                    replacement = ownership.claim_ev_ownership(
+                        hass, entry, physical, owner_mode='scheduled', session_id=session.id,
+                        extra={'active_profile_id': profile},
+                    )
+                    assert replacement is not original_lease
+                await asyncio.wait_for(queued, 2)
+                assert ownership.get_ev_ownership(hass, entry, physical)[1] is replacement
+            else:
+                await reconcile()
+            if outcome in {'idle_expired_selector_unresolved', 'idle_expired_replaced_lease',
+                           'idle_expired_reconfigured_charger', 'idle_expired_endpoint_changed_during_start'}:
+                await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
+                controller.stop_charging.assert_not_awaited()
+                controller.start_charging.assert_awaited_once()
+                controller.set_charging_amps.assert_awaited_once()
+                assert session.pending and not runtime.get('pending_stop')
+                push.assert_not_awaited()
+                return
+
+            await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
+            await actions.async_reconcile_pending_shared_stops(hass, entry)
+            assert runtime.get('pending_stop'), 'expired Start needs exact post-Stop verification'
+            assert runtime['pending_stop']['lease'] is original_lease
             controller.stop_charging.assert_awaited_once_with()
             assert manager.active_sessions[physical] is session and session.pending
+            if outcome == 'late_power_expired_bounce':
+                controller._read_input_registers.return_value = [4, 0, 0, 0, 1380] + [0] * 7
             await actions.async_reconcile_pending_shared_stops(hass, entry)
-            assert runtime.get('pending_stop')  # Unknown evidence does not release a Stop fence.
+            assert runtime.get('pending_stop')  # Unknown/active evidence does not release a Stop fence.
             controller._read_input_registers.return_value = [2] + [0] * 11
             await actions.async_reconcile_pending_shared_stops(hass, entry)
             assert physical not in actions._dynamic_ev_state.get(entry.entry_id, {})
             assert physical not in manager.active_sessions
             controller.start_charging.assert_awaited_once()
+            controller.set_charging_amps.assert_awaited_once()
             push.assert_not_awaited()
             return
         if outcome in {'delayed', 'ack_lost'}:

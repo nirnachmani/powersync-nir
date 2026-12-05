@@ -3780,7 +3780,7 @@ async def _start_sigenergy_charger(
             if not shared_guard():
                 return False
             dispatched = True
-            record_dispatch(hass, config_entry, physical, params, runtime)
+            record_dispatch(hass, config_entry, physical, params, runtime, physical_config=config)
             if diagnostic_link:
                 _record_shared_start_evidence(hass, config_entry, params, 'sigenergy', 'shared_start_dispatched')
             return True
@@ -9815,6 +9815,7 @@ async def _set_vehicle_amps(
                 **params, "vehicle_id": physical, "_expected_state": state,
                 "_shared_runtime_pause": True,
                 "_headroom_abort_id": headroom_abort_id,
+                "_expected_pause_lease": expected_pause_lease,
                 "stop_reason": (params.get("stop_reason")
                                 or (state.get("stop_outcome") or {}).get("cause")
                                 or "Charging rate set to 0 A"),
@@ -13677,6 +13678,86 @@ async def _shared_zero_export_idle_trial(
         await headroom.expire(probe)
 
 
+def _active_solar_retest_grant_params(params, request):
+    if (isinstance(request, dict) and request.get("generation")
+            and request.get("profile") == params.get("active_logical_vehicle_id")
+            and (request.get("mode") == "solar_surplus" or request.get("economic_solar") is not None)):
+        return {**params, "_opportunity_generation": request["generation"]}
+    return None
+
+
+def _active_solar_retest_rate_verifiable(hass, params, state):
+    if not _active_shared_sigen_limit(hass, params, state):
+        return False
+    switch = params.get("charger_switch_entity") if params.get("charger_type") == "generic" else None
+    return not switch or (getattr(hass.states.get(switch), "state", None) == "on"
+                          and not _generic_switch_needs_reset(hass, switch))
+
+
+async def _expire_active_solar_retest_without_site_status(hass, entry, physical, state, params):
+    """Close an expired experimental step even without a new site snapshot."""
+    retest = state.get("_zero_export_active_retest")
+    if not retest or time.monotonic() < retest["deadline"]:
+        return
+
+    from .ev_ownership import get_ev_ownership, manual_stop_hold_reason, update_ev_ownership_details
+
+    lease, session, baseline = retest["lease"], retest["session"], retest["amps"]
+    profile = params.get("active_logical_vehicle_id")
+
+    def still_owns_trial():
+        lease_id, current_lease = get_ev_ownership(hass, entry, physical)
+        return (lease_id == physical and current_lease is lease and lease.get("owner") == "powersync"
+                and lease.get("owner_mode") == "solar_surplus" and lease.get("session_id") == session
+                and lease.get("active_profile_id") == profile == state.get("active_profile_id")
+                and _dynamic_ev_state.get(entry.entry_id, {}).get(physical) is state
+                and state.get("active") and state.get("params") is params and state.get("session_id") == session
+                and state.get("_zero_export_active_retest") is retest and not state.get("external_manual_override")
+                and not state.get("pending_stop") and not is_shared_stop_fenced(hass, entry, physical))
+
+    if not still_owns_trial():
+        return
+    if state.get("current_amps", 0) <= baseline and not _has_pending_sigen_limit(state):
+        state.pop("_zero_export_active_retest", None)
+        return
+
+    data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+    request = data.get("_shared_opportunity_request")
+    granted = _active_solar_retest_grant_params(params, request)
+    cap = _shared_opportunity_ceiling_amps(hass, entry, physical, granted) if granted else None
+    amps = min(baseline, cap) if cap is not None else 0
+
+    def rollback_ready():
+        # Without plant telemetry, only give back the test increment under an
+        # existing grant. Never treat the outage as new charging authority.
+        wake = _pre_charge_wake_entity(params) if params.get("charger_type") == "generic" else None
+        return (still_owns_trial() and not manual_stop_hold_reason(hass, entry, physical)
+                and (not wake or params.get(PRE_CHARGE_WAKE_DONE_KEY) == wake)
+                and _active_solar_retest_rate_verifiable(hass, params, state)
+                and data.get("_shared_opportunity_request") is request
+                and _shared_opportunity_handover_adopted(hass, entry, physical, granted)
+                and (_shared_opportunity_ceiling_amps(hass, entry, physical, granted) or 0) >= amps)
+
+    if granted is not None and amps >= params.get("min_charge_amps", 6) and rollback_ready():
+        rollback = {**granted, "_exact_runtime_rate_params": params, "_unmodeled_solar_write_ready": rollback_ready}
+        try:
+            verified = await _set_vehicle_amps(hass, entry, physical, amps, rollback)
+        except Exception:
+            _LOGGER.debug("Active Solar test rollback failed during site telemetry loss", exc_info=True)
+        else:
+            applied = rollback.get("_phase_load_management_applied_amps")
+            if verified and applied is not None and 0 < applied <= amps and still_owns_trial():
+                state["current_amps"] = state["target_amps"] = applied
+                state.pop("_zero_export_active_retest", None)
+                state["reason"] = "Active Solar test restored its rate without site telemetry"
+                state["ownership"] = update_ev_ownership_details(hass, entry, physical, last_commanded_amps=applied)
+                return
+
+    if still_owns_trial():
+        state["reason"] = "Active Solar test expired without a verified rate restore"
+        await _set_vehicle_amps(hass, entry, physical, 0, params, expected_pause_lease=lease)
+
+
 async def _dynamic_ev_update_surplus_impl(
     hass: HomeAssistant,
     config_entry: ConfigEntry,
@@ -13823,6 +13904,7 @@ async def _dynamic_ev_update_surplus_impl(
         return
     if not live_status:
         _LOGGER.debug("Solar surplus EV: Could not get live status")
+        await _expire_active_solar_retest_without_site_status(hass, config_entry, vehicle_id, state, params)
         return
 
     # Re-resolve the VIN-scoped EVSE capability every cycle. This follows the
@@ -14922,11 +15004,7 @@ async def _dynamic_ev_update_surplus_impl(
     retest = state.get("_zero_export_active_retest")
 
     def trial_rate_can_be_verified():
-        if not _active_shared_sigen_limit(hass, params, state):
-            return False
-        switch = params.get("charger_switch_entity") if params.get("charger_type") == "generic" else None
-        return not switch or (getattr(hass.states.get(switch), "state", None) == "on"
-                              and not _generic_switch_needs_reset(hass, switch))
+        return _active_solar_retest_rate_verifiable(hass, params, state)
 
     if active_native_test or retest:
         from .ev_ownership import get_ev_ownership, manual_stop_hold_reason
@@ -14949,10 +15027,7 @@ async def _dynamic_ev_update_surplus_impl(
         lease = get_ev_ownership(hass, config_entry, vehicle_id)[1]
         request = entry_data.get("_shared_opportunity_request")
         profile = params.get("active_logical_vehicle_id")
-        retest_params = {**params, "_opportunity_generation": request.get("generation")} if (
-            isinstance(request, dict) and request.get("generation") and request.get("profile") == profile
-            and (request.get("mode") == "solar_surplus" or request.get("economic_solar") is not None)
-        ) else None
+        retest_params = _active_solar_retest_grant_params(params, request)
         cap = _shared_opportunity_ceiling_amps(hass, config_entry, vehicle_id, retest_params) if retest_params else None
         price = get_automation_import_price(entry_data)
         allowed = bool(active_native_test and token and lease and lease.get("session_id") == token
@@ -20649,14 +20724,25 @@ async def _action_stop_ev_charging_dynamic_locked(
             for candidate_id in vehicle_ids_to_stop
             if vehicles.get(candidate_id) is expected_state
         ]
+    if (expected_pause_lease := params.get("_expected_pause_lease")) is not None:
+        from .ev_ownership import get_ev_ownership, owner_family
+
+        if len(vehicle_ids_to_stop) != 1 or expected_state is None or expected_state.get("pending_stop"):
+            return False
+        vid = vehicle_ids_to_stop[0]
+        lease_id, lease = get_ev_ownership(hass, config_entry, vid)
+        if (lease_id != vid or lease is None or lease is not expected_pause_lease or lease.get("owner") != "powersync"
+                or lease.get("session_id") != expected_state.get("session_id")
+                or lease.get("active_profile_id") != params.get("active_logical_vehicle_id")
+                or owner_family(lease.get("owner_mode")) != owner_family(params.get("owner_mode"))):
+            return False
     if (start_receipt := params.get("_expected_shared_start_receipt")) is not None:
-        from .shared_start_receipt import current_receipt, waiting_start_expired
+        from .shared_start_receipt import expired_start_for_stop
 
         data = hass.data.get(DOMAIN, {}).get(entry_id, {})
-        if (len(vehicle_ids_to_stop) != 1 or expected_state is None or expected_state.get("pending_stop")
-                or expected_state.get("_shared_start_waiting") != id(start_receipt)
-                or current_receipt(hass, config_entry, data, vehicle_ids_to_stop[0], start_receipt["profile"]) is not start_receipt
-                or not waiting_start_expired(start_receipt, datetime.now(dt_timezone.utc))):
+        if (len(vehicle_ids_to_stop) != 1 or expected_state is not start_receipt["runtime"]
+                or expired_start_for_stop(hass, config_entry, data, vehicle_ids_to_stop[0],
+                                          start_receipt["profile"], datetime.now(dt_timezone.utc)) is not start_receipt):
             return False
     if "_expected_solar_stop_lease" in params:
         from .ev_ownership import get_ev_ownership

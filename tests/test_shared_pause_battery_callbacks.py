@@ -34,13 +34,15 @@ def rig(monkeypatch):
     ownership.claim_ev_ownership(hass, entry, 'generic_ev', owner_mode='solar_surplus',
                                  extra={'active_profile_id': 'shared_ev_profile_a'})
     live = {'battery_soc': 20, 'battery_power': 0, 'grid_power': 0, 'solar_power': 5000}
+    site_reader = actions._get_tesla_live_status
     monkeypatch.setattr(actions, '_get_tesla_live_status', AsyncMock(return_value=live))
     monkeypatch.setattr(actions, '_get_current_ev_export_price', lambda *_: 0)
     push = AsyncMock()
     monkeypatch.setattr(actions, '_send_expo_push', push)
     async def tick():
         await asyncio.wait_for(actions._dynamic_ev_update_surplus(hass, entry, entry.entry_id, 'generic_ev'), 2)
-    yield SimpleNamespace(hass=hass, entry=entry, power=power, runtime=runtime, live=live, push=push, tick=tick)
+    yield SimpleNamespace(hass=hass, entry=entry, power=power, runtime=runtime, live=live,
+                          push=push, tick=tick, site_reader=site_reader)
     actions._dynamic_ev_state.clear()
 
 
@@ -91,7 +93,9 @@ def test_active_shared_zero_export_uses_net_error_not_nominal_ev_power(rig, monk
 @pytest.mark.parametrize('backend,outcome', [
     *((backend, outcome) for backend in ('generic', 'sigenergy')
       for outcome in ('solar', 'grid_deficit', 'no_uptake', 'stale_sample',
-                      'grant_expired', 'rollback_unconfirmed')),
+                      'grant_expired', 'rollback_unconfirmed', 'site_outage_no_grant',
+                      'site_outage_with_grant', 'site_outage_replaced_lease',
+                      'site_outage_replaced_while_stop_waits')),
     ('generic', 'unverified_actuator'),
 ])
 def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch, backend, outcome):
@@ -132,9 +136,10 @@ def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch
     rig.hass.states.get('switch.shared_ev').state = 'on'
     if backend == 'generic':
         limit = rig.hass.states.get('number.shared_ev_amps')
-        if outcome != 'unverified_actuator':
-            monkeypatch.setattr(actions, '_is_sigen_evac_current_entity',
-                                lambda _hass, entity: entity == 'number.shared_ev_amps')
+        from homeassistant.helpers import entity_registry
+        registration = SimpleNamespace(platform='sigen', unique_id='offline_ac_charger_output_current')
+        entities = {} if outcome == 'unverified_actuator' else {'number.shared_ev_amps': registration}
+        monkeypatch.setattr(entity_registry, 'async_get', lambda _hass: SimpleNamespace(async_get=entities.get))
         async def report_current(domain, service, payload, **_):
             if (domain, service) == ('number', 'set_value'):
                 limit.state, limit.last_reported = str(payload['value']), datetime.now(timezone.utc)
@@ -175,10 +180,53 @@ def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch
         data['solar_ev_headroom'].request.assert_not_awaited()
         await tick()  # Cached pre-command evidence cannot settle or stack a test.
         assert rate.await_count == 1
-        if outcome in {'grant_expired', 'rollback_unconfirmed'}:
+        if outcome.startswith('site_outage_'):
+            data['sigenergy_coordinator'].last_update_success = False
+            monkeypatch.setattr(actions, '_get_tesla_live_status', rig.site_reader)
+            assert await rig.site_reader(rig.hass, rig.entry) is None
+            # Unknown telemetry is neither evidence to keep the step nor an
+            # excuse to repeat it. Exercise the existing deadline, not a new timer.
+            await tick()
+            assert rate.await_count == 1
+            if outcome.startswith('site_outage_replaced_'):
+                trial_lease = rig.runtime['_zero_export_active_retest']['lease']
+                def replace_lease():
+                    lease = ownership.claim_ev_ownership(
+                        rig.hass, rig.entry, physical, owner_mode='solar_surplus',
+                        session_id='observed-session', extra={'active_profile_id': 'shared_ev_profile_a'},
+                    )
+                    assert lease is not trial_lease
+                    return lease
+
+                monkeypatch.setattr(actions, '_shared_opportunity_ceiling_amps', lambda *a: None)
+                monotonic += 70
+                if outcome == 'site_outage_replaced_while_stop_waits':
+                    lock = data['_shared_physical_io_locks'][physical]
+                    async with lock:
+                        queued = asyncio.create_task(tick())
+                        for _ in range(20):
+                            if lock._waiters:
+                                break
+                            await asyncio.sleep(0)
+                        assert lock._waiters, 'trial Stop must be waiting for physical I/O'
+                        replacement = replace_lease()
+                    await asyncio.wait_for(queued, 2)
+                else:
+                    replacement = replace_lease()
+                    await tick()
+                    assert rate.await_count == 1
+                if backend == 'sigenergy':
+                    controller.stop_charging.assert_not_awaited()
+                else:
+                    assert all(call.args[:2] == ('number', 'set_value')
+                               for call in rig.hass.services.async_call.await_args_list)
+                assert not rig.runtime.get('pending_stop')
+                assert ownership.get_ev_ownership(rig.hass, rig.entry, physical)[1] is replacement
+                return
+        if outcome in {'grant_expired', 'rollback_unconfirmed', 'site_outage_no_grant'}:
             rig.runtime['params']['_opportunity_generation'] = 'current-slot-1'
             monotonic += 70
-            if outcome == 'grant_expired':
+            if outcome in {'grant_expired', 'site_outage_no_grant'}:
                 monkeypatch.setattr(actions, '_shared_opportunity_ceiling_amps', lambda *a: None)
                 monkeypatch.setattr(actions, '_shared_opportunity_handover_adopted', lambda *a, **k: False)
             elif backend == 'generic':
@@ -193,6 +241,10 @@ def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch
             pending = rig.runtime['pending_stop']
             assert pending['session_id'] == 'observed-session'
             assert rig.runtime['current_amps'] == 7  # Stop has not been observed yet.
+            if outcome == 'site_outage_no_grant':
+                monotonic += 30
+                await tick()
+                assert rig.runtime['pending_stop'] is pending  # No second stop during the fence.
             if backend == 'generic':
                 assert rig.hass.services.async_call.await_args.args[:2] == ('switch', 'turn_off')
                 rig.power.state, rig.power.last_reported = '0', datetime.now(timezone.utc)
@@ -203,7 +255,7 @@ def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch
             assert not rig.runtime.get('pending_stop') and rig.runtime['current_amps'] == 0
             assert not rig.runtime.get('_zero_export_active_retest')
             return
-        if outcome == 'stale_sample':
+        if outcome in {'stale_sample', 'site_outage_with_grant'}:
             monotonic += 70
             await tick()
             assert [call.args[3] for call in rate.await_args_list] == [7, 6]
