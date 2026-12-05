@@ -1254,6 +1254,38 @@ def _stored_normalized_price_to_cents(value: Any) -> float:
     return max(0.0, amount) * 100.0
 
 
+def _suggest_generic_charger_power_entity(
+    hass, saved_power_entity: str | None, amps_entity: str | None,
+) -> str | None:
+    """Suggest only the measured AC power sensor of the configured Sigen EVAC."""
+    if saved_power_entity or not amps_entity:
+        return saved_power_entity
+
+    from homeassistant.helpers import entity_registry as er
+
+    registry = er.async_get(hass)
+    current = registry.async_get(amps_entity)
+    current_suffix = "_ac_charger_output_current"
+    if (
+        current is None
+        or current.platform != "sigen"
+        or not current.device_id
+        or not current.unique_id.endswith(current_suffix)
+    ):
+        return None
+    power_unique_id = current.unique_id.removesuffix(current_suffix) + "_ac_charger_charging_power"
+    matches = [
+        entry.entity_id
+        for entry in registry.entities.values()
+        if entry.platform == "sigen"
+        and entry.device_id == current.device_id
+        and entry.unique_id == power_unique_id
+        and entry.entity_id.startswith("sensor.")
+        and entry.disabled_by is None
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
 def _normalize_optional_entity(value: Any) -> str | None:
     """Return a usable entity id, or None for unset optional entity fields."""
     if not isinstance(value, str):
@@ -16325,8 +16357,10 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
         current_generic_status_entity = _normalize_optional_entity(
             self._get_option(CONF_GENERIC_CHARGER_STATUS_ENTITY)
         )
-        current_generic_power_entity = _normalize_optional_entity(
-            self._get_option(CONF_GENERIC_CHARGER_POWER_ENTITY)
+        current_generic_power_entity = _suggest_generic_charger_power_entity(
+            self.hass,
+            _normalize_optional_entity(self._get_option(CONF_GENERIC_CHARGER_POWER_ENTITY)),
+            current_generic_amps_entity,
         )
         current_generic_soc_entity = _normalize_optional_entity(
             self._get_option(CONF_GENERIC_CHARGER_SOC_ENTITY)

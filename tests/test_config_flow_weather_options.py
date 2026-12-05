@@ -938,6 +938,42 @@ def test_ev_charging_generic_entity_fields_are_clearable_in_form_schema():
         assert '"suggested_value"' in marker_source, key
 
 
+@pytest.mark.parametrize("case, expected", [
+    ("sigenergy", "sensor.renamed_ev_charging_power"),
+    ("saved", "sensor.custom_meter"),
+    ("unrelated_current", None),
+    ("another_charger", None),
+    ("disabled_meter", None),
+    ("ambiguous", None),
+])
+def test_generic_power_suggestion_matches_the_configured_sigenergy_charger(monkeypatch, case, expected):
+    current = SimpleNamespace(entity_id="number.ev_current", platform="sigen", device_id="evac-a",
+                              unique_id="test_evac_a_ac_charger_output_current")
+    meter = SimpleNamespace(entity_id="sensor.renamed_ev_charging_power", platform="sigen",
+                            device_id="evac-a", unique_id="test_evac_a_ac_charger_charging_power",
+                            disabled_by=None)
+    if case == "unrelated_current":
+        current.platform = "generic"
+    if case == "another_charger":
+        meter.device_id = "evac-b"
+    if case == "disabled_meter":
+        meter.disabled_by = "user"
+    entries = [current, meter]
+    if case == "ambiguous":
+        entries.append(SimpleNamespace(**{**vars(meter), "entity_id": "sensor.duplicate"}))
+    registry = SimpleNamespace(entities={e.entity_id: e for e in entries})
+    registry.async_get = registry.entities.get
+    monkeypatch.setitem(sys.modules, "homeassistant.helpers", SimpleNamespace(
+        entity_registry=SimpleNamespace(async_get=lambda hass: registry),
+    ))
+    func = _top_level_function("_suggest_generic_charger_power_entity")
+    ns: dict = {}
+    exec(compile(ast.Module(body=[func], type_ignores=[]), str(CONFIG_FLOW_PATH), "exec"), ns)
+    assert ns["_suggest_generic_charger_power_entity"](
+        object(), "sensor.custom_meter" if case == "saved" else None, current.entity_id,
+    ) == expected
+
+
 def test_ev_charging_fallback_generic_soc_sensor_is_translated():
     for path in (STRINGS_PATH, TRANSLATIONS_PATH):
         data = json.loads(path.read_text())
