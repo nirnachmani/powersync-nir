@@ -505,6 +505,8 @@ def test_discretionary_export_counterfactual_keeps_matching_ev_plan(optimizer_mo
     coordinator._commit_external_energy_plan = no_external_commit
     coordinator._commit_price_forecast_cache = lambda *args: None
     coordinator._record_solar_forecast_availability = lambda _: None
+    observed_results = []
+    coordinator._record_export_buyback = lambda result, *_: observed_results.append(result)
     coordinator._adopt_solved_ev_series = lambda result, **kwargs: coordinator_methods['_adopt_solved_ev_series'](
         coordinator, result, **kwargs,
     )
@@ -518,6 +520,7 @@ def test_discretionary_export_counterfactual_keeps_matching_ev_plan(optimizer_mo
     asyncio.run(publish(coordinator, chosen, unexpected_rerun, None))
 
     published = coordinator._last_optimizer_result
+    assert observed_results == [published]
     assert coordinator._current_schedule is published.schedule
     assert published.schedule is not held.schedule
     assert published.grid_import_w[2] == pytest.approx(0, abs=1)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import copy
 from datetime import datetime, timedelta, timezone
 import importlib
@@ -1187,8 +1188,7 @@ def test_changed_files_are_discovered_without_manual_coverage_flags(tmp_path):
     assert source_coverage(paths) == {"custom_components/power_sync/optimization/coordinator.py": "not-covered"}
 
 
-@pytest.mark.asyncio
-async def test_real_coordinator_closure_records_override_and_restores_on_error(api):
+def test_real_coordinator_closure_records_override_and_restores_on_error(api):
     module, capture, _ = api
     tree = ast.parse((COMPONENT / "optimization/coordinator.py").read_text())
     method = next(n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == "_run_optimizer_once")
@@ -1221,15 +1221,20 @@ async def test_real_coordinator_closure_records_override_and_restores_on_error(a
     exec(compile(wrapper, "coordinator-closure", "exec"), namespace)
     run_optimizer_once = namespace["make_solver"]()
     rec = capture.CaptureRecorder(source_binding(COMPONENT, module), currency="AUD")
-    with capture.record_cycle(optimizer, rec):
-        await run_optimizer_once(reserve_floor=0.35)
-        assert optimizer.backup_reserve == 0.2
-        original = optimizer._align_forecasts
-        optimizer._align_forecasts = lambda *args: (_ for _ in ()).throw(RuntimeError("synthetic"))
-        with pytest.raises(RuntimeError):
-            await run_optimizer_once(reserve_floor=0.4)
-        optimizer._align_forecasts = original
-        assert optimizer.backup_reserve == 0.2
+    async def run():
+        with capture.record_cycle(optimizer, rec):
+            await run_optimizer_once(reserve_floor=0.35)
+            assert optimizer.backup_reserve == 0.2
+            original = optimizer._align_forecasts
+            optimizer._align_forecasts = lambda *args: (_ for _ in ()).throw(RuntimeError("synthetic"))
+            try:
+                with pytest.raises(RuntimeError, match="synthetic"):
+                    await run_optimizer_once(reserve_floor=0.4)
+            finally:
+                optimizer._align_forecasts = original
+            assert optimizer.backup_reserve == 0.2
+
+    asyncio.run(run())
     attempts = rec.export()["cycles"][0]["attempts"]
     assert [item["state"]["backup_reserve"] for item in attempts] == [0.35, 0.4]
     assert attempts[1]["outcome"] == "exception"

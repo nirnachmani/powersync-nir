@@ -179,6 +179,8 @@ _REVIEWED_MAINTENANCE_DELTAS = {
 
 
 def _reviewed_maintenance_diff_is_allowlisted(actual: str, path: Path) -> bool:
+    if path == OPTIMIZATION / "battery_efficiency.py":
+        actual = _before_efficiency_midpoint(actual)
     previous = _git_show(_REVIEWED_MAINTENANCE_BASE, path)
     diff = "\n".join(difflib.unified_diff(
         previous.splitlines(), actual.splitlines(), fromfile="published_" + path.name,
@@ -2119,7 +2121,7 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
         elif relative_path == OPTIMIZATION / "battery_efficiency.py":
             assert _git_show(_REVIEWED_CYCLE_BASE, relative_path) == expected
             assert _reviewed_cycle_diff_is_allowlisted(_git_show(_REVIEWED_MAINTENANCE_BASE, relative_path), relative_path)
-            assert _reviewed_maintenance_diff_is_allowlisted(_before_efficiency_midpoint(actual), relative_path)
+            assert _reviewed_maintenance_diff_is_allowlisted(actual, relative_path)
         elif relative_path in _HISTORICAL_EV_DELTAS:
             assert _git_show(_HISTORICAL_EV_PREDECESSOR, relative_path) == expected
             if relative_path in _UNIFIED_EV_DELTAS:
