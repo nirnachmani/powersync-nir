@@ -183,15 +183,20 @@ class SolarEVHeadroom:
             except Exception:
                 pass
 
-    def permits(self):
+    def trial_is_current(self):
         return bool(self.current() and self.lease and self.phase in {"discovery", "trial"}
                     and self.clock() < self.lease["deadline"])
+
+    def permits(self):
+        """Only the legacy native-limit trial may temporarily permit export."""
+        return self.trial_is_current() and not (self.lease or {}).get("load_only", False)
 
     @property
     def candidate(self):
         return self.lease["candidate"] if self.permits() else None
 
-    async def request(self, candidate, status, *, sustained_seconds=0, baseline_amps=0, baseline_power_kw=0):
+    async def request(self, candidate, status, *, sustained_seconds=0, baseline_amps=0, baseline_power_kw=0,
+                      load_only=False):
         """Only the EV decision loop may request a lease; price polling cannot."""
         async with self.lock:
             if not self.current() or self.lease or self.saved.get("pending"):
@@ -221,7 +226,8 @@ class SolarEVHeadroom:
             # the existing read/command window. This is a software permission
             # deadline, not a hardware settling guarantee.
             try:
-                duration = max(180.0, float(sustained_seconds) + 150.0) if baseline_amps <= 0 else 120.0
+                duration = (90.0 if load_only else max(180.0, float(sustained_seconds) + 150.0)
+                            if baseline_amps <= 0 else 120.0)
             except (TypeError, ValueError, OverflowError):
                 return False
             if not math.isfinite(duration) or not 0 < duration <= 3600:
@@ -232,6 +238,8 @@ class SolarEVHeadroom:
                 "discovery_id": uuid4().hex,
                 "not_before": (self.utcnow() + timedelta(seconds=max(900, duration * 6))).isoformat(),
             }
+            if load_only:
+                record["load_only"] = True
             try:
                 await self.persist(record)
             except Exception:
@@ -250,10 +258,14 @@ class SolarEVHeadroom:
                 "baseline_power_kw": baseline_power_kw,
                 "ev_commanded": False,
                 "last_sample": None, "last_power": None, "stable": 0,
+                "load_only": load_only,
             }
             self.phase = "discovery"
             admitted_lease = self.lease
             self.cancel = self.schedule(duration, lambda: self.expire(admitted_lease))
+            if load_only:
+                self.lease["released_at"] = self.utcnow()
+                return True  # The inverter export cap is never released.
             try:
                 opened = await self.reconcile(opening=True)
             except Exception:
@@ -286,7 +298,8 @@ class SolarEVHeadroom:
     async def command_started(self, candidate, target_power_kw=None):
         """Persist trial cleanup before the existing EV executor may submit."""
         async with self.lock:
-            if not self.permits() or self.lease["candidate"] is not candidate or not await self.eligible(candidate):
+            lease = self.lease
+            if lease is None or not self.trial_is_current() or lease["candidate"] is not candidate or not await self.eligible(candidate):
                 return False
             record = {**self.saved, "ev_abort_pending": True,
                       "ev_abort_id": self.saved.get("ev_abort_id") or uuid4().hex}
@@ -296,13 +309,23 @@ class SolarEVHeadroom:
                 self.error = "could not persist EV trial cleanup"
                 return False
             self.saved = record
-            if not self.permits() or not await self.eligible(candidate):
+            if not self.trial_is_current() or not await self.eligible(candidate):
                 return False
-            self.lease["ev_commanded"] = True
+            lease["ev_commanded"] = True
             self._diagnostic('headroom_commanded')
-            self.lease["commanded_at"] = self.utcnow()
-            self.lease["target_power_kw"] = target_power_kw
+            lease["commanded_at"] = self.utcnow()
+            lease["target_power_kw"] = target_power_kw
             return True
+
+    async def accept_load_trial(self, lease, authorized):
+        """Close without a stop only for this exact and separately authorized load."""
+        async with self.lock:
+            if (self.lease is not lease or not lease.get("load_only") or not self.trial_is_current()
+                    or not authorized()):
+                return False
+            self._diagnostic('headroom_accepted')
+            await self._close_locked(abort=False)
+            return not self.saved.get("pending")
 
     async def observe(self, candidate, status, *, power_kw, power_available, safe_amps):
         """Close on acceptance or unsafe/expired trials, using fresh site reads."""
@@ -380,12 +403,14 @@ class SolarEVHeadroom:
         if not self.current() or self.saved.get("identity") != self.identity:
             self.error = "headroom restoration remains pending for its original source"
             return
-        # Reapply the native limit before waiting on a slow EV command/stop.
-        # A pending EV transaction must not extend the export exception.
-        try:
-            closed = await self.reconcile(opening=False)
-        except Exception:
-            closed = False
+        # Reapply the native limit before waiting on an EV stop, but only
+        # when this trial actually acquired authority to mutate that limit.
+        closed = True
+        if not self.saved.get("load_only"):
+            try:
+                closed = await self.reconcile(opening=False)
+            except Exception:
+                closed = False
         abort_ok = True
         receipt_verified = bool(abort and self.receipt(self.saved))
         if receipt_verified:

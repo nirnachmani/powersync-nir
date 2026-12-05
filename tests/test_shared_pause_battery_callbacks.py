@@ -178,6 +178,143 @@ def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize('outcome', ['settled_solar', 'no_uptake', 'production_block', 'tariff_changed'])
+@pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
+def test_idle_zero_export_discovery_applies_full_allowed_test_load_not_export_opening(rig, monkeypatch, outcome, backend):
+    from test_solar_ev_headroom import Site
+    from test_ev_load_profile_bucketing import _extract_coordinator_method
+    from test_shared_pause_evac_behavior import FakeEvac
+    data = rig.hass.data['power_sync'][rig.entry.entry_id]
+    now = datetime.now(timezone.utc)
+    controller = FakeEvac()
+    physical = 'generic_ev'
+    if backend == 'sigenergy':
+        physical = 'sigenergy_charger'
+        rig.entry.options = {**rig.entry.options, 'generic_charger_enabled': False,
+            'sigenergy_charger_enabled': True, 'sigenergy_charger_type': 'evac',
+            'sigenergy_charger_host': 'charger.invalid'}
+        actions._dynamic_ev_state[rig.entry.entry_id] = {physical: rig.runtime}
+        rig.runtime['params'].update(charger_type=backend, sigenergy_charger_type='evac', vehicle_id=physical)
+        ownership.claim_ev_ownership(rig.hass, rig.entry, physical, owner_mode='solar_surplus',
+                                     extra={'active_profile_id': 'shared_ev_profile_a'})
+        async def read_kw(*_):
+            return float(rig.power.state) / 1000
+        monkeypatch.setattr(actions, '_read_sigenergy_charger_power_kw', read_kw)
+        monkeypatch.setattr(actions, '_new_sigenergy_charger', lambda _: controller)
+    data['dynamic_ev_state'] = actions._dynamic_ev_state[rig.entry.entry_id]
+    rig.runtime.update(current_amps=0, target_amps=0, charging_started=False, session_id='idle-session')
+    lease = ownership.get_ev_ownership(rig.hass, rig.entry, physical)[1]
+    lease['session_id'] = 'idle-session'
+    rig.runtime['params'].update(voltage=240, max_charge_amps=32, sustained_surplus_minutes=0)
+    rig.hass.states.get('switch.shared_ev').state = 'off'
+    selector = rig.hass.states.get('sensor.connected_vehicle')
+    selector.last_changed = now - timedelta(minutes=1)
+    rig.power.state, rig.power.last_reported = '0', now
+    rig.live.update(battery_soc=100, solar_power=500, load_power=500, grid_power=0, battery_power=0,
+                    native_zero_export=True, is_curtailed=True, site_observed_at=now, evac_plant_observed_at=now,
+                    evac_site_observed_at=now, evac_power_at_site_sample=0)
+    data['sigenergy_coordinator'] = SimpleNamespace(last_update_success=True, data={
+        'solar_power': .5, 'load_power': .5, 'grid_power': 0, 'battery_power': 0,
+        'last_update': now, 'evac_plant_observed_at': now, 'battery_level': 100, 'export_limit_kw': 0.,
+    })
+    data['amber_prices'] = {'import_cents': 16}
+    if outcome == 'production_block':
+        data['solar_production_stop'] = {'restore_required': True}
+    data['automation_store']._data['solar_surplus_config'] = {'enabled': True}
+    # No current Solar allocation: the EV is not consuming the hidden PV yet.
+    monkeypatch.setattr(actions, '_optimizer_planned_ev_charge_kw', lambda *_: 0.)
+    monkeypatch.setattr(actions, '_resolve_max_grid_import_kw', AsyncMock(return_value=10))
+    monkeypatch.setattr(actions, '_is_vehicle_charge_complete', AsyncMock(return_value=False))
+    site = Site()
+    site.base = now
+    monkeypatch.setattr(site, 'eligible', AsyncMock(return_value=True))
+    data['solar_ev_headroom'] = headroom = site.make_runtime()
+    # Exercise the production command router and adapter on the successful
+    # path. No-uptake cases inject a transport acknowledgement without flow.
+    writes = AsyncMock(wraps=actions._set_vehicle_amps) if outcome == 'settled_solar' else AsyncMock(return_value=True)
+    monkeypatch.setattr(actions, '_set_vehicle_amps', writes)
+    async def service(domain, service, *_, **__):
+        if (domain, service) == ('switch', 'turn_on'):
+            rig.hass.states.get('switch.shared_ev').state = 'on'
+            rig.power.state, rig.power.last_reported = '7680', datetime.now(timezone.utc)
+    rig.hass.services.async_call.side_effect = service
+
+    async def tick():
+        await actions._dynamic_ev_update_surplus(rig.hass, rig.entry, rig.entry.entry_id, physical)
+
+    def observe(*, power_w, pv_w, settled_key):
+        measured = datetime.now(timezone.utc)
+        headroom.lease[settled_key] = measured - timedelta(seconds=20)
+        rig.live.update(site_observed_at=measured, evac_plant_observed_at=measured,
+                        evac_site_observed_at=measured, evac_power_at_site_sample=power_w,
+                        load_power=power_w + 500, solar_power=pv_w, grid_power=power_w + 500 - pv_w)
+        rig.power.state, rig.power.last_reported = str(power_w), measured
+        data['sigenergy_coordinator'].data.update(
+            evac_plant_observed_at=measured, last_update=measured,
+            load_power=rig.live['load_power'] / 1000, grid_power=rig.live['grid_power'] / 1000,
+            solar_power=pv_w / 1000)
+
+    async def scenario():
+        await tick()
+        assert not headroom.permits()
+        assert 'release' not in site.calls
+        if outcome == 'production_block':
+            writes.assert_not_awaited()
+            assert headroom.lease is None
+            return
+        assert [call.args[3] for call in writes.await_args_list] == [32]
+        assert not rig.runtime['charging_started']  # A transport return is not uptake.
+        if outcome == 'tariff_changed':
+            data['amber_prices']['import_cents'] = -5
+            await tick()
+            assert 'trial-cleanup' in site.calls
+        elif outcome == 'no_uptake':
+            site.seconds = 90
+            await site.timers[0]['callback']()
+            assert 'trial-cleanup' in site.calls
+        else:
+            from power_sync.optimization.battery_optimizer import BatteryOptimizer
+            coordinator = SimpleNamespace(hass=rig.hass, config_entry=rig.entry, _enabled=True,
+                _config=SimpleNamespace(interval_minutes=60), _schedule_settings_reoptimization=Mock(),
+                _last_planned_ev_load_forecast_w=None, _last_effective_ev_load_forecast_w=None)
+            data['optimization_coordinator'] = coordinator
+            observe(power_w=7680, pv_w=5320, settled_key='commanded_at')
+            await tick()
+            assert [call.args[3] for call in writes.await_args_list] == [32, 18]
+            assert headroom.lease is not None
+            request = data['_shared_opportunity_request']
+            assert request['mode'] == 'solar_surplus' and not request['allow_grid'] and not request['allow_battery']
+            stamped = request['decided_at']
+            timestamps = [stamped - timedelta(seconds=1) + timedelta(hours=i) for i in range(8)]
+            plans = _extract_coordinator_method('_merge_shared_opportunity')(coordinator, None, timestamps)
+            coordinator._pending_ev_charge_plan = plans
+            solver = BatteryOptimizer(capacity_wh=40000, max_charge_w=10000, max_discharge_w=10000,
+                max_grid_import_w=10000, backup_reserve=.05, interval_minutes=60, horizon_hours=8)
+            result = solver.optimize(import_prices=[.16]*8, export_prices=[.03]*8,
+                solar_forecast=[6.]+[0.]*7, load_forecast=[.5]*8, current_soc=1.,
+                schedule_timestamps=timestamps, allow_grid_charge=False, ev_plan=plans)
+            coordinator._current_schedule = result.schedule
+            coordinator._get_current_action = lambda: result.schedule.actions[0]
+            _extract_coordinator_method('_adopt_solved_ev_series')(coordinator, result)
+            assert coordinator._adopted_shared_opportunity['request'] is request
+            observe(power_w=4100, pv_w=5100, settled_key='reduced_at')
+            await tick()
+            assert rig.runtime['params'].get('_opportunity_generation') == request['generation']
+            assert rig.runtime['charging_started']
+            assert writes.await_count == 2
+            if backend == 'sigenergy':
+                assert [call.args[0] for call in controller.set_charging_amps.await_args_list] == [32, 18]
+                controller.start_charging.assert_awaited_once()
+                controller.stop_charging.assert_not_awaited()
+            else:
+                assert [call.args[:2] for call in rig.hass.services.async_call.await_args_list] == [
+                    ('number', 'set_value'), ('switch', 'turn_on'), ('number', 'set_value')]
+            assert 'trial-cleanup' not in site.calls
+        assert headroom.lease is None
+        assert 'reapply-and-readback' not in site.calls
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize('next_target, reported', [(6, '6'), (6, '32'), (8, '6'), (32, '6'), (None, '6')])
 @pytest.mark.parametrize('service_timeout', [False, True])
 def test_sigenergy_ess_active_rate_only_advances_on_device_report(rig, monkeypatch, next_target, reported, service_timeout):
@@ -421,7 +558,8 @@ def test_solar_continuation_gap_never_dispatches_positive_and_expires(rig, monke
 @pytest.mark.parametrize('restart', [False, True])
 @pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
 @pytest.mark.parametrize('teardown', [False, True])
-def test_headroom_shared_stop_records_receipt_and_releases_after_observation(rig, monkeypatch, backend, restart, teardown):
+@pytest.mark.parametrize('load_only', [False, True])
+def test_headroom_shared_stop_records_receipt_and_releases_after_observation(rig, monkeypatch, backend, restart, teardown, load_only):
     from power_sync.solar_ev_headroom import SolarEVHeadroom, candidate_token
     physical = 'generic_ev' if backend == 'generic' else 'sigenergy_charger'
     if backend == 'sigenergy':
@@ -459,7 +597,7 @@ def test_headroom_shared_stop_records_receipt_and_releases_after_observation(rig
         exec(compile(ast.Module(body=[callback], type_ignores=[]), '<headroom-callback>', 'exec'), scope)
         async def abort(lease):
             return await scope['_abort_headroom_trial'](lease)
-        async def reconcile(*, opening): return True
+        reconcile = AsyncMock(return_value=True)
         async def eligible(c): return c is candidate
         runtime = SolarEVHeadroom(identity=['site'], saved=None, persist=persist,
             eligible=eligible, reconcile=reconcile, abort=abort,
@@ -470,7 +608,8 @@ def test_headroom_shared_stop_records_receipt_and_releases_after_observation(rig
         status = {'battery_soc':100, 'solar_power':1000, 'grid_power':0,
                   'battery_power':0, 'native_zero_export':True, 'site_observed_at':clock}
         rig.hass.data['power_sync'][rig.entry.entry_id]['solar_ev_headroom'] = runtime
-        assert await runtime.request(candidate, status)
+        assert await runtime.request(candidate, status, load_only=load_only)
+        assert runtime.permits() != load_only
         assert await runtime.command_started(candidate)
         if teardown:
             assert await actions._action_stop_ev_charging_dynamic(rig.hass, rig.entry, {
@@ -518,6 +657,8 @@ def test_headroom_shared_stop_records_receipt_and_releases_after_observation(rig
         assert store.saved['solar_ev_headroom_recovery'][rig.entry.entry_id]['ev_abort_verified'] == runtime.saved['ev_abort_id']
         await runtime.recover()
         assert not runtime.saved['pending']
+        if load_only:
+            reconcile.assert_not_awaited()
     asyncio.run(scenario())
 
 

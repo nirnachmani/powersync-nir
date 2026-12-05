@@ -9870,7 +9870,11 @@ async def _set_vehicle_amps_io(
     reuse_runtime_lease = False
     if amps > 0 and config_entry is not None:
         runtime = _dynamic_ev_state.get(config_entry.entry_id, {}).get(vehicle_id)
-        if runtime and runtime.get("params") is params and params.get("shared_loadpoint_binding"):
+        original = runtime.get("params") if runtime else None
+        # Scoped discovery copies carry the original runtime capability so
+        # adding a temporary write proof never replaces the exact lease.
+        if (original is not None and (original is params or original is params.get("_exact_runtime_rate_params"))
+                and params.get("shared_loadpoint_binding")):
             from .ev_ownership import get_ev_ownership
             reuse_runtime_lease = get_ev_ownership(hass, config_entry, vehicle_id)[1] is not None
     resolved_command = await _resolve_shared_loadpoint_direct_command(
@@ -13497,6 +13501,171 @@ def _running_charger_confirms_availability(
             and (selection is None or _datetime_is_after(observed_at, selection[1])))
 
 
+async def _shared_zero_export_idle_trial(
+    hass, entry, physical, state, params, live, headroom, *, minimum, maximum,
+    watts_per_amp, owned_power_kw, owned_power_available, reserve_kw,
+):
+    """Use the existing finite headroom lease, but never open the export limit."""
+    from .ev_ownership import get_ev_ownership, manual_stop_hold_reason
+    from .ev_pricing import get_automation_import_price
+    from .live_status import _native_zero_export
+    from .shared_loadpoint import binding_for_entry, resolve_active_shared_profile
+    from ..solar_ev_headroom import candidate_token, usable_discovery_sample
+    from ..solar_surplus_config import get_stored_solar_surplus_config
+
+    data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+    lease = get_ev_ownership(hass, entry, physical)[1]
+    profile = params.get("active_logical_vehicle_id")
+    binding = binding_for_entry(entry)
+    if binding is None or lease is None or not state.get("session_id"):
+        return
+    selector = getattr(hass.states.get(binding.connected_vehicle_entity), "last_changed", None)
+    site = data.get("sigenergy_coordinator")
+    if not selector or site is None:
+        return
+    price = get_automation_import_price(data)
+    settings = dict(get_stored_solar_surplus_config(data))
+    charger_binding = _shared_stop_binding_snapshot(entry)
+    signature = candidate_token(state)
+    own = (physical, state, signature)
+    probe = headroom.lease
+
+    def current_policy():
+        latest_site = getattr(site, "data", {}) or {}
+        decision = data.get("_shared_opportunity_request") or {}
+        decision_mode = str(decision.get("mode") or "")
+        production = data.get("solar_production_stop") or {}
+        return bool(hass.data.get(DOMAIN, {}).get(entry.entry_id) is data
+            and _dynamic_ev_state.get(entry.entry_id, {}).get(physical) is state
+            and state.get("params") is params and state.get("active") and not state.get("paused")
+            and candidate_token(state) == signature and get_ev_ownership(hass, entry, physical)[1] is lease
+            and lease.get("owner") == "powersync" and lease.get("owner_mode") == "solar_surplus"
+            and lease.get("session_id") == state.get("session_id") and lease.get("active_profile_id") == profile
+            and not state.get("external_manual_override") and not state.get("transport_recovery_pending")
+            and _shared_stop_binding_snapshot(entry) == charger_binding
+            and resolve_active_shared_profile(hass, entry) == profile
+            and getattr(hass.states.get(binding.connected_vehicle_entity), "last_changed", None) == selector
+            and settings.get("enabled", False) and get_stored_solar_surplus_config(data) == settings
+            and isinstance(price, (int, float)) and not isinstance(price, bool) and math.isfinite(price) and price > 0
+            and get_automation_import_price(data) == price and not production.get("restore_required")
+            and production.get("state", "normal") not in {"stop_pending", "limit_confirmed", "external_control", "control_error"}
+            and not params.get("no_grid_import") and not params.get("no_battery_discharge")
+            and getattr(site, "last_update_success", False) and _native_zero_export(latest_site)
+            and is_current_ev_power_observation(latest_site.get("evac_plant_observed_at"), max_age=timedelta(seconds=30))
+            and not manual_stop_hold_reason(hass, entry, physical) and not is_shared_stop_fenced(hass, entry, physical)
+            and _shared_smart_intent(hass, entry, physical, params) is not True
+            and _shared_solar_discovery_allowed_at_zero(hass, entry, physical, params)
+            and not decision_mode.startswith("price_level") and not data.get("_shared_solar_rollover"))
+
+    if probe and probe.get("load_only"):
+        if probe["candidate"][0] != physical or probe["candidate"][1] is not state:
+            return
+        if (not headroom.trial_is_current() or not probe.get("policy", lambda: False)()
+                or not current_policy() or live.get("native_zero_export") is not True):
+            await headroom.expire(probe)
+            return
+        if not probe.get("attempt_finished"):
+            return
+        settled = probe.get("commanded_at")
+        last_write = probe.get("reduced_at") or settled
+        at = live.get("evac_plant_observed_at")
+        if (not isinstance(last_write, datetime) or not isinstance(at, datetime)
+                or at < last_write + timedelta(seconds=15) or not owned_power_available):
+            return
+        if params.get("charger_type") == "generic":
+            paired = _generic_evac_boost_observation(hass, entry, params, after=last_write)
+            paired_w = paired[1] * 1000 if paired is not None and paired[0].get("evac_plant_observed_at") == at else None
+        else:
+            paired_w = live.get("evac_power_at_site_sample") if at == live.get("evac_site_observed_at") else None
+        from ..solar_ev_headroom import active_load_retest_sample
+        sample = active_load_retest_sample(live, at, datetime.now(dt_timezone.utc), paired_w, owned_power_kw)
+        if sample is None:
+            return  # Unknown/no uptake is not proof of hidden PV; timer bounds the trial.
+        _, draw_w, pv_w, home_w = sample
+        buffer_w = 1000 * params.get("household_buffer_kw", 0.5)
+        sustainable_w = pv_w - home_w - buffer_w - reserve_kw * 1000
+        # The initial trial credits no more solar than was actually exposed.
+        # After a verified reduction, a measured sustainable operating point
+        # does not need to be divided by nominal voltage again (#6 ratchet).
+        if probe.get("reduced_at") and sustainable_w >= draw_w:
+            safe_amps = state["current_amps"]
+        else:
+            safe_amps = min(state["current_amps"], math.floor(max(0, min(draw_w, sustainable_w)) / watts_per_amp))
+        if safe_amps < minimum:
+            await headroom.expire(probe)
+            return
+        state["charging_started"] = True  # Only the paired, advancing physical observation.
+        request = data.get("_shared_opportunity_request") or {}
+        bound_params = {**params, "_opportunity_generation": request.get("generation")}
+        granted = _shared_opportunity_ceiling_amps(hass, entry, physical, bound_params) if request else None
+        if granted is not None and granted >= minimum:
+            safe_amps = min(safe_amps, granted)
+        if safe_amps < state["current_amps"]:
+            after = {**params, "_exact_runtime_rate_params": params,
+                     "_unmodeled_solar_write_ready": lambda: current_policy() and headroom.trial_is_current()}
+            after.pop("_opportunity_generation", None)
+            if await _set_vehicle_amps(hass, entry, physical, safe_amps, after) and current_policy():
+                state["current_amps"] = state["target_amps"] = _phase_applied_amps(after, safe_amps)
+                probe["reduced_at"] = datetime.now(dt_timezone.utc)
+            return  # Verify the new operating point before turning a trial into normal charging.
+
+        def ordinary_solar_ready():
+            grant = _shared_opportunity_ceiling_amps(hass, entry, physical, bound_params) if request else None
+            return (current_policy() and grant is not None and minimum <= state["current_amps"] <= min(grant, safe_amps))
+        if await headroom.accept_load_trial(probe, ordinary_solar_ready):
+            if ordinary_solar_ready():
+                state["params"] = bound_params
+                state["_shared_pause_generation"] = state.get("_shared_pause_generation", 0) + 1
+            elif get_ev_ownership(hass, entry, physical)[1] is lease:
+                await _set_vehicle_amps(hass, entry, physical, 0, params)
+        return
+
+    if probe is not None or not current_policy() or not owned_power_available or owned_power_kw > 0.05:
+        return
+    # Require the exact bound meter and a paired, at-rest site sample. For
+    # Generic, a switch and a controllable limit are required for this test.
+    if params.get("charger_type") == "generic":
+        paired = _generic_evac_boost_observation(hass, entry, params)
+        if paired is None or paired[1] > 0.05 or not _generic_start_feedback_configured(params):
+            return
+    elif (live.get("evac_site_observed_at") != live.get("evac_plant_observed_at")
+          or type(live.get("evac_power_at_site_sample")) not in (int, float)
+          or not 0 <= live["evac_power_at_site_sample"] <= 50):
+        return
+    if not usable_discovery_sample({**live, "site_observed_at": live.get("evac_plant_observed_at")}):
+        return
+    if await _is_vehicle_charge_complete(hass, physical, params.get("tesla_charging_state_entity")):
+        return
+    import_kw = await _resolve_max_grid_import_kw(hass, entry, params)
+    if not current_policy() or import_kw is None or not math.isfinite(import_kw):
+        return
+    amps = min(maximum, math.floor(max(0, import_kw * 1000 - max(0, live["grid_power"])) / watts_per_amp))
+    if amps < minimum or not await headroom.request(own, live, load_only=True):
+        return
+    probe = headroom.lease
+    if probe is None or not current_policy():
+        await headroom.expire(probe)
+        return
+    probe["policy"] = current_policy
+    if not await headroom.command_started(own, amps * watts_per_amp / 1000):
+        await headroom.expire(probe)
+        return
+
+    def authorize():
+        return current_policy() and headroom.lease is probe and headroom.trial_is_current()
+
+    experimental = {**params, "_exact_runtime_rate_params": params, "_unmodeled_solar_write_ready": authorize}
+    experimental.pop("_opportunity_generation", None)  # No ordinary plan authority for the pulse.
+    try:
+        success = authorize() and await _set_vehicle_amps(hass, entry, physical, amps, experimental)
+    finally:
+        probe["attempt_finished"] = True
+    if success and authorize():
+        state["current_amps"] = state["target_amps"] = _phase_applied_amps(experimental, amps)
+    else:
+        await headroom.expire(probe)
+
+
 async def _dynamic_ev_update_surplus_impl(
     hass: HomeAssistant,
     config_entry: ConfigEntry,
@@ -14801,6 +14970,20 @@ async def _dynamic_ev_update_surplus_impl(
             retest_offer = (cap, lease, request, sample, retest_params)
     if headroom is not None:
         lease = headroom.lease
+        load_first = (params.get("shared_loadpoint_binding") and params.get("owner_mode") == "solar_surplus"
+                      and (params.get("charger_type") == "generic" or params.get("sigenergy_charger_type") == "evac")
+                      and entry_data.get("sigenergy_coordinator") is not None)
+        if ((lease and lease.get("load_only")) or (load_first and not lease and effective_current_amps == 0
+              and live_status.get("native_zero_export") is True and gap_reason is None
+              and battery_soc is not None and (executable_available_amps < min_amps))):
+            await _shared_zero_export_idle_trial(
+                hass, config_entry, vehicle_id, state, params, live_status, headroom,
+                minimum=min_amps, maximum=max_amps, watts_per_amp=voltage * phases,
+                owned_power_kw=observed_current_power_kw, owned_power_available=current_vehicle_power_available,
+                reserve_kw=_parallel_battery_reserve_kw(live_status, params, params.get("surplus_calculation", "grid_based"),
+                                                        battery_charge_kw, site_data=entry_data),
+            )
+            return  # Never fall back to opening export for this shared controller.
         if lease and lease["candidate"][0] == vehicle_id and lease["candidate"][1] is state:
             await headroom.observe(
                 lease["candidate"], live_status, power_kw=observed_current_power_kw,
@@ -15203,7 +15386,8 @@ async def _dynamic_ev_update_surplus_impl(
                       "sample": probe_sample, "deadline": time.monotonic() + 60,
                       "settled_after": datetime.now(dt_timezone.utc) + timedelta(seconds=15)}
             state["_zero_export_active_retest"] = retest
-            command_params = {**probe_params, "_unmodeled_solar_write_ready": probe_ready}
+            command_params = {**probe_params, "_exact_runtime_rate_params": params,
+                              "_unmodeled_solar_write_ready": probe_ready}
         success = started_at_target or await _set_vehicle_amps(hass, config_entry, vehicle_id, new_amps, command_params)
         if retest_offer is not None and retest is not None:
             retest["dispatched"] = True
