@@ -10496,7 +10496,9 @@ async def _set_vehicle_amps_unchecked(
                             )
                         if confirmed and (
                             not _generic_shared_start_still_authorized(hass, config_entry, vehicle_id, params)
-                            or (automatic_start and (not shared_guard()
+                            # Boost's physical settlement revalidates against a new
+                            # site sample; its pre-dispatch sample guard has expired.
+                            or (automatic_start and ((not boost_pilot and not shared_guard())
                                 or _generic_start_lease_identity(shared_lease) != automatic_start_identity))
                             or ("_price_preserve_ready" in params and not shared_guard())
                             or ("_opportunity_generation" in params and not

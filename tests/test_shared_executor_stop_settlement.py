@@ -609,6 +609,8 @@ def test_opportunity_rechecks_after_solar_soc_await(monkeypatch):
 
 
 def test_smart_taking_price_session_settles_outgoing_executor(monkeypatch):
+    # This test exercises policy/ownership, not the actuator's Start readback.
+    monkeypatch.setattr(actions, '_wait_for_generic_physical_start', AsyncMock(return_value=(True, 'meter')))
     from test_shared_loadpoint_action_guard import _generic_params
 
     async def scenario():
@@ -655,6 +657,8 @@ def test_smart_taking_price_session_settles_outgoing_executor(monkeypatch):
     ('solar_surplus', 'smart_schedule_solar_surplus'),
 ])
 def test_smart_takeover_waits_when_enabled_optimizer_has_no_matching_adoption(monkeypatch, incoming_mode, incoming_owner):
+    # This test exercises policy/ownership, not the actuator's Start readback.
+    monkeypatch.setattr(actions, '_wait_for_generic_physical_start', AsyncMock(return_value=(True, 'meter')))
     from test_shared_loadpoint_action_guard import _generic_params
 
     async def scenario():
@@ -684,6 +688,8 @@ def test_smart_takeover_waits_when_enabled_optimizer_has_no_matching_adoption(mo
 
 
 def test_real_solar_policy_optimizer_and_fenced_price_handover(monkeypatch, tmp_path):
+    # This test exercises policy/ownership, not the actuator's Start readback.
+    monkeypatch.setattr(actions, '_wait_for_generic_physical_start', AsyncMock(return_value=(True, 'meter')))
     import json
     import importlib
     from test_ev_load_profile_bucketing import _extract_coordinator_method
@@ -1969,6 +1975,8 @@ def test_idle_solar_monitor_yields_without_gratuitous_stop(monkeypatch, outgoing
 
 
 def test_adopted_solar_can_fence_price_runtime(monkeypatch):
+    # This test exercises policy/ownership, not the actuator's Start readback.
+    monkeypatch.setattr(actions, '_wait_for_generic_physical_start', AsyncMock(return_value=(True, 'meter')))
     from test_shared_loadpoint_action_guard import _generic_params
     async def scenario():
         hass, entry = _Hass(profile_a_soc='14'), _Entry()
@@ -2006,6 +2014,8 @@ def test_adopted_solar_can_fence_price_runtime(monkeypatch):
 def test_time_critical_adopted_above_cap_still_obeys_live_limits(
     monkeypatch, backend, live_gate, expected_amps,
 ):
+    # This test exercises policy/ownership, not the actuator's Start readback.
+    monkeypatch.setattr(actions, '_wait_for_generic_physical_start', AsyncMock(return_value=(True, 'meter')))
     import importlib
     from test_ev_load_profile_bucketing import _extract_coordinator_method
     from test_shared_pause_evac_behavior import FakeEvac
@@ -2540,6 +2550,8 @@ def test_shared_generic_smart_does_not_report_start_on_subminimum_adopted_slot(m
     ('price_level_opportunity', False), ('solar_surplus', False), ('solar_surplus', True),
 ])
 def test_smart_takeover_uses_matching_adopted_plan(monkeypatch, outgoing_mode, unverified_boost):
+    # This test exercises policy/ownership, not the actuator's Start readback.
+    monkeypatch.setattr(actions, '_wait_for_generic_physical_start', AsyncMock(return_value=(True, 'meter')))
     from test_shared_loadpoint_action_guard import _generic_params
 
     async def scenario():
@@ -2733,6 +2745,8 @@ def test_smart_taking_evac_fences_stop(monkeypatch, outgoing_mode, blocked):
 
 
 def test_incoming_scheduled_handover_cleans_smart_solar_executor(monkeypatch):
+    # This test exercises policy/ownership, not the actuator's Start readback.
+    monkeypatch.setattr(actions, '_wait_for_generic_physical_start', AsyncMock(return_value=(True, 'meter')))
     from test_shared_loadpoint_action_guard import _generic_params
 
     async def scenario():
@@ -2830,6 +2844,8 @@ def test_fresh_idle_profile_handoff_cleans_old_executor(monkeypatch, mode):
 @pytest.mark.parametrize('mode', ['smart_schedule', 'scheduled', 'price_level'])
 @pytest.mark.parametrize('newer_generation', [False, True])
 def test_incoming_teardown_uses_outgoing_runtime_identity(monkeypatch, mode, newer_generation):
+    # This test exercises policy/ownership, not the actuator's Start readback.
+    monkeypatch.setattr(actions, '_wait_for_generic_physical_start', AsyncMock(return_value=(True, 'meter')))
     from test_shared_loadpoint_action_guard import _generic_params
 
     async def scenario():
