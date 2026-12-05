@@ -25,8 +25,8 @@ def test_now_card_shows_measured_load_when_ev_adjustment_is_withheld():
       card._api = () => null;
       card._render();
       const html = card.innerHTML;
-      const tile = html.slice(html.indexOf('<span class="k">Home</span>'));
-      return tile.slice(0, tile.indexOf('</div>'));
+      const tile = html.slice(html.indexOf('data-detail="home"'));
+      return tile.slice(0, tile.indexOf('</button>'));
     };
     console.log(JSON.stringify({
       incomplete: render(st('unknown', {normalization_quality:'incomplete', raw_home_load_kw:1.731})),
@@ -40,7 +40,7 @@ def test_now_card_shows_measured_load_when_ev_adjustment_is_withheld():
       ],
     }));
     """)
-    assert "1.7" in out["incomplete"] and "Using" in out["incomplete"]
+    assert "1.7" in out["incomplete"] and "May include car charging" in out["incomplete"]
     assert "1.2" in out["complete"] and "Using" in out["complete"]
     for key in ("unknownNoRaw", "unavailable"):
         assert "—" in out[key], key

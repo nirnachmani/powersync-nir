@@ -698,6 +698,127 @@ def test_available_solar_chart_restores_planned_curtailment():
     assert out == {"restored": [8, 3], "fallback": [5, 4]}
 
 
+def test_right_now_details_read_local_history_and_preserve_units():
+    out = _run_board(r"""
+  (async () => {
+    const now = new T.PsNowCard();
+    now._hass = { states: {} };
+    now._config = {weather:false, entities:{solar:'sensor.solar', home:'sensor.home', grid:'sensor.grid', battery:'sensor.batt'}};
+    now._api = () => null;
+    now._render();
+    if (!now.innerHTML.includes('data-detail="grid"')) {
+      console.log(JSON.stringify({buttons:false})); return;
+    }
+    const dialog = new (context.customElements.get('ps-detail-dialog'))();
+    const calls = [];
+    dialog._config = now._config;
+    dialog._metric = 'grid';
+    dialog._hass = {config:{time_zone:'Australia/Adelaide'}, states:{'sensor.grid':{state:'1200',attributes:{unit_of_measurement:'W'}}},
+      callService: () => { throw Error('history is read only'); },
+      callApi: async (method, path) => {
+        calls.push([method,path]);
+        if (path.startsWith('history/period/')) return [[
+          {entity_id:'sensor.grid', state:'1200', last_changed:'2026-10-03T14:30:00Z'},
+          {s:'-800', lu: Date.parse('2026-10-03T14:35:00Z') / 1000},
+          {s:'unavailable', lu: Date.parse('2026-10-03T14:40:00Z') / 1000},
+        ]];
+        const d = new URL('https://example.invalid/' + path).searchParams.get('end_date');
+        return {success:true, time_series:[{timestamp:d + 'T08:00:00+10:30',grid_import:2400,grid_export:600}]};
+      }};
+    const day = await dialog._fetch('day', '2026-10-04');
+    const week = await dialog._fetch('week', '2026-10-05');
+    console.log(JSON.stringify({
+      buttons: ['solar','home','grid','battery'].every(m => now.innerHTML.includes(`data-detail="${m}"`)),
+      day, week, calls,
+    }));
+  })().catch(e => {console.error(e); process.exitCode=1;});
+""")
+    assert out["buttons"]
+    assert out["day"]["points"] == [[0, 1.2], [pytest.approx(1 / 12), -0.8]]
+    assert out["day"]["hours"] == 23
+    assert out["day"]["totals"] == {"up": 2.4, "down": 0.6}
+    assert out["week"]["totals"] == {"up": 4.8, "down": 1.2}
+    assert all(method == "GET" for method, _ in out["calls"])
+    assert out["calls"][0][1] == (
+        "history/period/2026-10-03T14:30:00.000Z?end_time=2026-10-04T13:30:00.000Z"
+        "&filter_entity_id=sensor.grid&minimal_response&no_attributes"
+    )
+    assert {path for _, path in out["calls"][2:]} == {
+        "power_sync/calendar_history?period=week&end_date=2026-10-04",
+        "power_sync/calendar_history?period=week&end_date=2026-10-05",
+    }
+
+
+def test_right_now_ev_tiles_only_show_selected_shared_profile_and_measured_power():
+    out = _run_board(r"""
+  const now = new T.PsNowCard();
+  const home = {state:'3', attributes:{unit_of_measurement:'kW'}};
+  now._hass = {states:{'sensor.house':home}};
+  now._config = {weather:false, entities:{home:'sensor.house'}};
+  const physical = {loadpoint_id:'generic_ev',connected:true, shared_loadpoint:true, vehicle_id:'shared_ev_profile_b',
+    vehicle_name:'Owner <B>',current_power_kw:2,confidence:'measured',soc:73};
+  const snapshot = {shared_loadpoint_active:true,shared_loadpoint_id:'generic_ev',selected_vehicle_id:'shared_ev_profile_b',
+    loadpoints:[{...physical, vehicle_id:'shared_ev_profile_a',vehicle_name:'Other A',current_power_kw:8}, physical]};
+  now._api = path => path === 'power_sync/ev/loadpoints/status' ? snapshot : null;
+  const render = () => {now._render(); return now.innerHTML;};
+  const measured = render();
+  home.state = 'unknown'; home.attributes = {normalization_quality:'incomplete',raw_home_load_kw:5};
+  const raw = render();
+  home.state = '3'; physical.confidence = 'commanded';
+  const commanded = render();
+  snapshot.selected_vehicle_id = null;
+  const unknown = render();
+  console.log(JSON.stringify({measured,raw,commanded,unknown}));
+""")
+    assert 'data-goto="ev"' in out["measured"]
+    assert "Owner &lt;B&gt;" in out["measured"] and "Other A" not in out["measured"]
+    assert 'var(--ev);flex:2.00' in out["measured"]
+    assert 'var(--ev);flex:' not in out["raw"] and "Owner &lt;B&gt;" in out["raw"]
+    assert 'var(--ev);flex:' not in out["commanded"] and "power not reported" in out["commanded"]
+    assert 'data-goto="ev"' not in out["unknown"]
+
+
+def test_right_now_modal_opens_once_and_restores_focus_or_jumps():
+    out = _run_board(r"""
+  const board = new T.PowerSyncBoard(), events = {};
+  board._config = {cards: [{key:'now'}, {key:'tariff',title:'Tariff today'}, {key:'prices',title:'Hidden prices'}]};
+  board._hass = {states:{}};
+  board._bindTools = board._buildCards = board._observe = () => {};
+  board._isShown = key => key !== 'prices';
+  board.shadowRoot.addEventListener = (name, fn) => events[name] = fn;
+  let mounted, opened = 0, removed = 0, focused = 0, destination = null;
+  board.shadowRoot.querySelector = () => mounted;
+  board.shadowRoot.appendChild = modal => mounted = modal;
+  board._goto = key => destination = key;
+  context.document.createElement = tag => {
+    const el = new (context.customElements.get(tag))(), handlers = {};
+    el.querySelector = () => ({
+      addEventListener: (name, fn) => handlers[name] = fn,
+      showModal: () => opened++, close: () => handlers.close(),
+    });
+    el.dispatchEvent = e => events[e.type](e);
+    el.remove = () => {mounted = null; removed++;};
+    el.handlers = handlers;
+    return el;
+  };
+  board._build();
+  const event = {detail:{metric:'grid',entities:{grid:'sensor.grid'},opener:{
+    isConnected:false, closest: () => ({querySelector: () => ({focus: () => focused++})})
+  }}};
+  let links = '';
+  if (events['ps-detail-open']) {
+    events['ps-detail-open'](event);
+    events['ps-detail-open'](event);
+    links = mounted.innerHTML;
+    mounted.handlers.close();
+    events['ps-detail-open'](event);
+    mounted.handlers.click({target:{closest: () => ({hasAttribute: () => false,dataset:{link:'tariff'}})}});
+  }
+  console.log(JSON.stringify({opened,removed,focused,destination,visible:links.includes('Tariff today'),hidden:links.includes('Hidden prices')}));
+""")
+    assert out == {"opened": 2, "removed": 2, "focused": 1, "destination": "tariff", "visible": True, "hidden": False}
+
+
 def test_planned_charge_heading_follows_measured_battery_flow():
     out = _run_board(r"""
   const st = (state, attributes = {unit_of_measurement: 'kW'}) => ({state: String(state), attributes});
