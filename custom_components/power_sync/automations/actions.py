@@ -445,6 +445,65 @@ async def _set_generic_charger_amps_entity(
         return False
 
 
+def _is_sigen_evac_current_entity(hass: HomeAssistant, entity_id: str) -> bool:
+    """Match the device-backed Sigenergy ESS control, not an optimistic helper."""
+    if not entity_id.startswith("number."):
+        return False
+    from homeassistant.helpers import entity_registry as er
+
+    registry = er.async_get(hass)
+    entry = registry.async_get(entity_id) if registry is not None else None
+    return bool(entry and entry.platform == "sigen"
+                and entry.unique_id.endswith("_ac_charger_output_current"))
+
+
+async def _set_active_sigen_generic_limit(hass, runtime, entity_id, amps, authorized, identity):
+    """Use post-dispatch reports without holding the physical lock while polling."""
+    if not authorized():
+        return False
+
+    def read_limit_after(barrier):
+        sample = hass.states.get(entity_id)
+        if not _datetime_is_after(getattr(sample, "last_reported", None), barrier):
+            return None
+        try:
+            value = float(sample.state)
+        except (AttributeError, TypeError, ValueError):
+            return None
+        return value if math.isfinite(value) and value > 0 else None
+
+    key = "_pending_generic_current_write"
+    pending = runtime.get(key)
+    if pending and (pending["entity_id"] != entity_id or pending["identity"] != identity):
+        runtime.pop(key, None)
+        pending = None
+    if pending:
+        reported = read_limit_after(pending["dispatched_at"])
+        if reported is None:
+            return False
+        # The current policy still allows this exact target. Consume the
+        # existing report instead of issuing a duplicate write.
+        if reported == amps:
+            runtime.pop(key, None)
+            return True
+
+    def mark_dispatch():
+        runtime[key] = {
+            "entity_id": entity_id, "identity": identity, "requested_amps": amps,
+            "dispatched_at": datetime.now(dt_timezone.utc),
+        }
+
+    # A backend error can arrive after the write; keep a dispatched receipt in
+    # that case too. The ordinary policy tick retries only after valid readback.
+    await _set_generic_charger_amps_entity(hass, entity_id, amps, on_dispatch=mark_dispatch)
+    receipt = runtime.get(key)
+    if (authorized() and receipt is not None and receipt is not pending
+            and read_limit_after(receipt["dispatched_at"]) == amps):
+        runtime.pop(key, None)
+        return True
+    return False
+
+
 def _record_manual_generic_failure(
     manual_failure: dict | None,
     stage: str,
@@ -9720,6 +9779,8 @@ async def _set_vehicle_amps_io(
     params: dict,
 ) -> Any:
     """Apply the final per-phase clamp to an owned rate command."""
+    caller_params = params
+    confirmed_rate: list[int] = []
     # A fenced stop must use the existing lease without refreshing or
     # reacquiring it. The runtime's own params object is the capability.
     retained_stop = False
@@ -9775,10 +9836,19 @@ async def _set_vehicle_amps_io(
     vehicle_id, params = resolved_command
     if amps > 0 and params.get("shared_loadpoint_binding") and not _shared_callback_authorized(config_entry, vehicle_id):
         return False
+    confirm_generic = (
+        amps > 0 and _shared_generic_automatic_start(params)
+        and _is_sigen_evac_current_entity(hass, params.get("charger_amps_entity") or "")
+    )
     if not _phase_load_management_applies(hass, config_entry, params):
-        return await _set_vehicle_amps_unchecked(
-            hass, config_entry, vehicle_id, amps, params
+        if not confirm_generic:
+            return await _set_vehicle_amps_unchecked(hass, config_entry, vehicle_id, amps, params)
+        success = await _set_vehicle_amps_unchecked(
+            hass, config_entry, vehicle_id, amps, params, confirmed_rate=confirmed_rate,
         )
+        if success and confirmed_rate:
+            caller_params["_phase_load_management_applied_amps"] = confirmed_rate[0]
+        return success
 
     entry_id = config_entry.entry_id
     lock = _phase_load_management_locks.setdefault(entry_id, asyncio.Lock())
@@ -9812,9 +9882,13 @@ async def _set_vehicle_amps_io(
             )
             return False
         success = await _set_vehicle_amps_unchecked(
-            hass, config_entry, vehicle_id, applied_amps, params
+            hass, config_entry, vehicle_id, applied_amps, params,
+            **({"confirmed_rate": confirmed_rate} if confirm_generic else {}),
         )
         if success:
+            if confirmed_rate:
+                applied_amps = confirmed_rate[0]
+                caller_params["_phase_load_management_applied_amps"] = applied_amps
             entry_targets = _phase_load_management_targets.setdefault(entry_id, {})
             if applied_amps > 0:
                 target_params = dict(params)
@@ -9882,7 +9956,9 @@ async def _set_vehicle_amps_unchecked(
     config_entry: ConfigEntry | None,
     vehicle_id: str,
     amps: int,
-    params: dict
+    params: dict,
+    *,
+    confirmed_rate: list[int] | None = None,
 ) -> bool:
     """
     Set charging amps for any charger type (Tesla, OCPP, generic HA entities, Zaptec).
@@ -10202,6 +10278,42 @@ async def _set_vehicle_amps_unchecked(
                                 hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {}), config_entry, params)))):
                         return False
                     applied_amps = normalized_amps
+                    if (automatic and not automatic_start and start_runtime is not None and shared_lease is not None
+                            and _is_sigen_evac_current_entity(hass, amps_entity)):
+                        from .shared_loadpoint import binding_for_entry
+
+                        def selector_stamp():
+                            binding = binding_for_entry(config_entry)
+                            selected = hass.states.get(binding.connected_vehicle_entity) if binding else None
+                            return (binding, getattr(selected, "last_changed", None))
+
+                        selector_identity = selector_stamp()
+                        pause_generation = start_runtime.get("_shared_pause_generation", 0)
+                        session_id = start_runtime.get("session_id")
+
+                        def current_write_authorized():
+                            return (
+                                _dynamic_ev_state.get(config_entry.entry_id, {}).get(vehicle_id) is start_runtime
+                                and start_runtime.get("_shared_pause_generation", 0) == pause_generation
+                                and start_runtime.get("session_id") == session_id
+                                and selector_stamp() == selector_identity
+                                and get_ev_ownership(hass, config_entry, vehicle_id)[1] is shared_lease
+                                and _generic_start_lease_identity(shared_lease) == automatic_start_identity
+                                and shared_guard()
+                                and _generic_shared_start_still_authorized(hass, config_entry, vehicle_id, params)
+                            )
+
+                        identity = (
+                            id(shared_lease), session_id, pause_generation, selector_identity,
+                            tuple(automatic_start_identity.items()),
+                        )
+                        if not await _set_active_sigen_generic_limit(
+                            hass, start_runtime, amps_entity, applied_amps, current_write_authorized, identity,
+                        ):
+                            return False
+                        if confirmed_rate is not None:
+                            confirmed_rate.append(applied_amps)
+                        return True
                     # The current write itself may start an amps-only charger.
                     if automatic_start and not switch_entity and not shared_guard():
                         return False
@@ -14680,7 +14792,8 @@ async def _dynamic_ev_update_surplus_impl(
             return
 
     # Only update if change is significant (>= 1 amp)
-    if abs(new_amps - effective_current_amps) >= 1 or load_probe_amps == 0:
+    if (abs(new_amps - effective_current_amps) >= 1 or load_probe_amps == 0
+            or (new_amps > 0 and state.get("_pending_generic_current_write"))):
         if not started_at_target and new_amps > 0 and headroom is not None and headroom.lease:
             trial = headroom.lease["candidate"]
             if trial[0] == vehicle_id and trial[1] is state:
@@ -16322,8 +16435,11 @@ async def _dynamic_ev_update(
         fixed_amps = max(min_amps, min(max_amps, fixed_charge_amps))
         if state.get("_policy_input_gaps"):
             fixed_amps = current_amps if fixed_amps >= current_amps else 0
-        state["target_amps"] = fixed_amps
-        if abs(fixed_amps - current_amps) >= 1:
+        if (params.get("charger_type") != "generic" or not params.get("shared_loadpoint_binding")
+                or not _is_sigen_evac_current_entity(hass, params.get("charger_amps_entity") or "")):
+            state["target_amps"] = fixed_amps
+        if (abs(fixed_amps - current_amps) >= 1
+                or (fixed_amps > 0 and state.get("_pending_generic_current_write"))):
             if (
                 physical_restart_required
                 and not _tesla_dynamic_restart_due(state)
@@ -16711,7 +16827,8 @@ async def _dynamic_ev_update(
     )
 
     # Only update if change is >= 1 amp (avoid constant micro-adjustments)
-    if abs(new_amps - current_amps) >= 1:
+    if (abs(new_amps - current_amps) >= 1
+            or (new_amps > 0 and state.get("_pending_generic_current_write"))):
         _LOGGER.info(
             f"⚡ Dynamic EV: Adjusting from {current_amps}A to {new_amps}A "
             f"(battery={battery_power_kw:.1f}kW, grid={grid_power_kw:.1f}kW, "
@@ -16746,7 +16863,10 @@ async def _dynamic_ev_update(
         if not _session_is_current():
             return
         if (amps_set is False and share is not None and 0 < new_amps < current_amps
-                and _session_still_owns_vehicle()):
+                and _session_still_owns_vehicle()
+                and not (params.get("shared_loadpoint_binding") and state.get("charging_started")
+                         and params.get("charger_type") == "generic"
+                         and _is_sigen_evac_current_entity(hass, params.get("charger_amps_entity") or ""))):
             # If the charger rejected a mandatory reduction, pause via its
             # ordinary ownership/settlement path instead of retaining the rate.
             new_amps = 0
@@ -19725,6 +19845,7 @@ async def _action_stop_ev_charging_dynamic_locked(
         # Invalidate all callbacks that began before this stop, including those
         # that wake only after a fast settlement removed pending_stop.
         state["_shared_pause_generation"] = state.get("_shared_pause_generation", 0) + 1
+        state.pop("_pending_generic_current_write", None)
         state["pending_stop"] = {
             "diagnostic_trace_id": _current_decision_trace(),
             "diagnostic_opportunity_link": dict(_opportunity_diagnostic_link(hass, config_entry)),

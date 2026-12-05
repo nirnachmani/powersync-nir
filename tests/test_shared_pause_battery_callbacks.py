@@ -44,6 +44,59 @@ def rig(monkeypatch):
     actions._dynamic_ev_state.clear()
 
 
+@pytest.mark.parametrize('next_target, reported', [(6, '6'), (6, '32'), (8, '6'), (32, '6'), (None, '6')])
+@pytest.mark.parametrize('service_timeout', [False, True])
+def test_sigenergy_ess_active_rate_only_advances_on_device_report(rig, monkeypatch, next_target, reported, service_timeout):
+    current_id = 'number.shared_ev_amps'
+    current = SimpleNamespace(state='unavailable', attributes={'min': 6, 'max': 32, 'step': 1},
+                              last_reported=datetime.now(timezone.utc) - timedelta(seconds=30))
+    get = rig.hass.states.get
+    rig.hass.states.get = lambda key: current if key == current_id else get(key)
+    import homeassistant.helpers as helpers
+    register = SimpleNamespace(platform='sigen', unique_id='fixture_ac_charger_output_current')
+    monkeypatch.setattr(helpers, 'entity_registry', SimpleNamespace(async_get=lambda hass:
+        SimpleNamespace(async_get=lambda entity_id: register if entity_id == current_id else None)), raising=False)
+    rig.runtime.update(current_amps=32, target_amps=32)
+    rig.power.state = '6800'
+    rig.live.update(battery_soc=85, battery_power=0, grid_power=-2000, solar_power=8800, load_power=6800)
+    ceiling = SimpleNamespace(amps=6)
+    monkeypatch.setattr(actions, '_optimizer_planned_ev_charge_kw', lambda *_: ceiling.amps * 0.240)
+    if service_timeout:
+        rig.hass.services.async_call.side_effect = TimeoutError('no acknowledgement')
+
+    async def scenario():
+        await rig.tick()
+        assert rig.hass.services.async_call.await_count == 0
+        assert rig.runtime['current_amps'] == 32
+        current.state = '32'
+        current.last_reported = datetime.now(timezone.utc)
+        await rig.tick()
+        assert rig.runtime['current_amps'] == 32
+        # A cached value or attribute refresh is not current-limit confirmation.
+        current.state = '6'
+        current.last_updated = datetime.now(timezone.utc)
+        await rig.tick()
+        assert rig.runtime['current_amps'] == 32
+        assert rig.runtime['target_amps'] == 32
+        assert rig.hass.services.async_call.await_count == 1
+        current.state = reported
+        current.last_reported = datetime.now(timezone.utc)
+        if next_target is None:
+            rig.hass.states.get('sensor.connected_vehicle').state = 'tesla'
+        else:
+            ceiling.amps = next_target
+        await rig.tick()
+        confirmed = next_target == 6 and reported == '6'
+        assert rig.runtime['current_amps'] == (6 if confirmed else 32)
+        calls = [call.args for call in rig.hass.services.async_call.await_args_list]
+        assert calls == [('number', 'set_value', {'entity_id': current_id, 'value': 6})] + (
+            [('number', 'set_value', {'entity_id': current_id, 'value': next_target})]
+            if next_target is not None and not confirmed else []
+        )
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
 @pytest.mark.parametrize('running, soc, export_price', [
     (True, None, 0), (False, None, 0), (True, 0, 0), (True, None, 50),
