@@ -8696,6 +8696,15 @@ def _curtailed_full_battery_idle_ev_probe_kw(
     return max(0.0, (min_amps * voltage * phases) / 1000)
 
 
+def _site_sample_predates_ev_rate_change(live_status: dict, state: dict) -> bool:
+    """Whether this site's measurement cannot include the latest EV rate command."""
+    changed_at = state.get("_ev_rate_changed_at")
+    measured_at = live_status.get("site_measured_at") or live_status.get("site_observed_at")
+    return (isinstance(changed_at, datetime) and changed_at.tzinfo is not None
+            and isinstance(measured_at, datetime) and measured_at.tzinfo is not None
+            and measured_at < changed_at + timedelta(seconds=15))
+
+
 def _ev_power_drift_since_site_sample_kw(live_status: dict) -> float:
     """Return how far the EV draw has moved since the site aggregate was measured.
 
@@ -16481,6 +16490,12 @@ async def _dynamic_ev_update(
     if state.get("_policy_input_gaps"):
         new_amps = current_amps if new_amps >= current_amps else 0
 
+    if (new_amps > current_amps and not rate_control_unsupported
+            and params.get("charger_type") in {"generic", "sigenergy"}
+            and _site_sample_predates_ev_rate_change(live_status or {}, state)):
+        # Do not spend the cached headroom again. Reductions are never delayed.
+        new_amps = current_amps
+
     try:
         observer = hass.data.get('power_sync', {}).get(entry_id, {}).get('decision_diagnostics')
         if observer is not None:
@@ -16515,7 +16530,10 @@ async def _dynamic_ev_update(
             if not _session_is_current():
                 return
             if success:
-                state["current_amps"] = _phase_applied_amps(params, new_amps)
+                applied = _phase_applied_amps(params, new_amps)
+                if applied != current_amps:
+                    state["_ev_rate_changed_at"] = datetime.now(dt_timezone.utc)
+                state["current_amps"] = applied
             return
 
     _LOGGER.debug(
@@ -16608,6 +16626,8 @@ async def _dynamic_ev_update(
                     applied_amps,
                 )
         if success:
+            if applied_amps != current_amps:
+                state["_ev_rate_changed_at"] = datetime.now(dt_timezone.utc)
             state["current_amps"] = applied_amps
             state["target_amps"] = applied_amps
             if tesla_restart_required:
@@ -18574,6 +18594,8 @@ async def _action_start_ev_charging_dynamic_locked(
         "params": full_params,
         "current_amps": initial_current_amps,
         "target_amps": initial_current_amps,
+        "_ev_rate_changed_at": (datetime.now(dt_timezone.utc)
+                                if initial_current_amps and dynamic_mode == "battery_target" else None),
         "cancel_timer": cancel_timer,
         "priority": priority,
         "paused": False,

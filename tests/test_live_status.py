@@ -8,7 +8,7 @@ import ast
 import asyncio
 import importlib
 import pytest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from pathlib import Path
 
@@ -56,7 +56,17 @@ def test_coordinator_data_to_ev_live_status_converts_kw_to_watts():
         "native_zero_export": False,
         "ac_production_curtailed": False,
         "site_observed_at": None,
+        "site_measured_at": None,
     }
+
+
+def test_site_measurement_takes_priority_over_receipt_timestamp():
+    received = datetime.now(timezone.utc)
+    measured = received - timedelta(seconds=40)
+    status = coordinator_data_to_ev_live_status({"last_update": received, "site_measured_at": measured})
+    assert status["site_observed_at"] == received
+    assert status["site_measured_at"] == measured
+    assert coordinator_data_to_ev_live_status({"last_update": received})["site_measured_at"] == received
 
 
 def test_ev_power_at_site_sample_is_passed_through_when_published():

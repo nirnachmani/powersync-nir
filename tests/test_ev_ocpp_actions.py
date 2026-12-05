@@ -4818,6 +4818,39 @@ def test_dynamic_battery_target_uses_solar_and_home_load_to_preserve_grid_charge
     assert actions._dynamic_ev_state["entry-1"]["VIN123"]["current_amps"] == 5
 
 
+def test_generic_grid_rate_does_not_spend_the_same_site_sample_twice(monkeypatch):
+    now = datetime.now(timezone.utc)
+    sample = {"site_observed_at": now, "grid_power": 5700, "battery_power": -5000,
+              "solar_power": 0, "load_power": 700, "ev_power": 0, "battery_soc": 60}
+    state = {"active": True, "charging_started": True, "current_amps": 0, "target_amps": 0, "params": {
+        "vehicle_id": "generic_ev", "owner_mode": "price_level", "dynamic_mode": "battery_target",
+        "charger_type": "generic", "charger_amps_entity": "number.ev_amps",
+        "min_charge_amps": 6, "max_charge_amps": 32, "voltage": 230, "phases": 1,
+        "target_battery_charge_kw": 0, "reserve_battery_charge": False,
+    }}
+    writes = AsyncMock(return_value=True)
+    monkeypatch.setattr(actions, "_dynamic_ev_state", {"entry-1": {"generic_ev": state}})
+    monkeypatch.setattr(actions, "_clear_ble_dynamic_session_if_unplugged", AsyncMock(return_value=False))
+    monkeypatch.setattr(actions, "_get_tesla_live_status", AsyncMock(return_value=sample))
+    monkeypatch.setattr(actions, "_resolve_max_grid_import_kw", AsyncMock(return_value=8.74))
+    monkeypatch.setattr(actions, "_set_vehicle_amps", writes)
+    monkeypatch.setattr(actions, "_optimizer_planned_battery_charge_kw", lambda *args: None)
+    monkeypatch.setattr(actions, "_optimizer_planned_ev_charge_kw", lambda *args: None)
+    hass, entry = _Hass([]), _Entry()
+
+    def tick():
+        asyncio.run(actions._dynamic_ev_update(hass, entry, "entry-1", "generic_ev"))
+        return [call.args[3] for call in writes.await_args_list]
+
+    assert tick() == [13]
+    assert tick() == [13]
+    sample["grid_power"] = 12800
+    assert tick() == [13, 0]  # A stale sample can still require shedding load.
+    state["_ev_rate_changed_at"] = now - timedelta(seconds=20)
+    sample.update(grid_power=5700, site_observed_at=now)
+    assert tick() == [13, 0, 13]
+
+
 def test_non_ev_home_load_uses_site_balance_when_load_power_is_already_adjusted():
     live_status = {
         "solar_power": 3000,
