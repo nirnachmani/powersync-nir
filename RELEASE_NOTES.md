@@ -1,3 +1,12 @@
+<!-- release: v2.12.1984-nir.4 -->
+
+## Shared EV charging fixes
+
+- Shared Generic and Sigenergy EVAC charging now distinguish a requested start from observed charging. Charging status, history and notifications use fresh evidence for the selected vehicle. Automatic shared Generic starts require configured charger feedback; setup can suggest a matching Sigenergy EVAC power sensor.
+- Eligible free or negative Price-Level charging uses the current site allocation. Refresh Solar and Price decisions at tariff rollover, avoid continuing an expired EV solve, and keep compatible Price/Solar handovers in the same session without restarting the charger.
+- Improve Solar Surplus at zero export: test usable solar with the EV load without opening export, and verify active rate changes. Standalone Solar no longer stops at Smart Schedule's departure target. Count native EVAC load once when it also appears on a Generic meter.
+- Existing battery-before-EV priorities, the `power_sync` integration domain and Android API contract are unchanged. Verified offline on both supported charger paths; not installed or tested on live hardware.
+
 <!-- release: v2.12.1984-nir.3 -->
 
 ## v2.12.1984-nir.3 — restore optimizer publication
