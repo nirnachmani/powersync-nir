@@ -910,6 +910,32 @@ def test_planned_charge_heading_follows_measured_battery_flow():
     assert out[4] == {"headline": "Charge requested.", "disagreement": False}
 
 
+def test_planned_export_heading_requires_measured_battery_discharge_and_grid_export():
+    out = _run_board(r"""
+  const st = state => ({state: String(state), attributes: {unit_of_measurement: 'kW'}});
+  const output = [];
+  for (const [action, battery, grid] of [['export', -2, -4], ['discharge', 2, 1],
+                                         ['export', 2, 'unavailable'], ['discharge', 2, -4],
+                                         ['no_discharge', 0, -4]]) {
+    const card = new T.PsNowCard();
+    card._config = {weather: false, entities: {battery: 'b', solar: 's', home: 'h', grid: 'g', mode: 'm'}};
+    card._hass = {config: {}, locale: {}, states: {b: st(battery), s: st(5), h: st(2), g: st(grid), m: st('normal')}};
+    card._api = () => ({enabled: true, current_action: action});
+    card._render();
+    output.push({headline: card.innerHTML.split('<h1>')[1].split('</h1>')[0],
+      disagreement: card.innerHTML.includes('The plan is to export now, but the battery is not exporting.')});
+  }
+  console.log(JSON.stringify(output));
+""")
+    assert out == [
+        {"headline": "The battery is charging.", "disagreement": True},
+        {"headline": "The battery is powering the home.", "disagreement": True},
+        {"headline": "Export is planned; live battery export is unavailable.", "disagreement": False},
+        {"headline": "Exporting to the grid.", "disagreement": False},
+        {"headline": "The battery is idle.", "disagreement": False},
+    ]
+
+
 def test_right_now_in_monitoring_describes_battery_and_planned_action():
     """In monitoring mode nothing executes, so effective_current_action is the
     safe default (self_consumption). Observed 2026-11-01: the board said "The

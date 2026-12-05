@@ -869,6 +869,7 @@ const PS_ACT = {
 };
 function psActionKey(action) {
   const a = String(action || '').toLowerCase();
+  if (a === 'discharge') return 'export';
   if (a.includes('charge') && !a.includes('discharge')) return 'charge';
   if (a.includes('export')) return 'export';
   if (a === 'idle' || a.includes('hold')) return 'hold';
@@ -2248,12 +2249,15 @@ class PsNowCard extends PsCardBase {
       : solarHome ? 'Solar is powering the home.' : 'The battery is idle.';
     const chargeNotFollowed = actKey === 'charge' && !PS_MODE_TEXT[mode]
       && Number.isFinite(battery) && battery >= -0.1;
+    const exportNotFollowed = actKey === 'export' && !PS_MODE_TEXT[mode]
+      && Number.isFinite(battery) && (battery <= 0.1 || (Number.isFinite(grid) && !gridExporting));
     let headline;
     if (mode === 'force_charge' || mode === 'force_discharge') headline = control.message;
     else if (mode === 'hold_soc') headline = `Holding the battery at ${psFix(soc, 0)}%.`;
-    else if (mode === 'self_consumption' || chargeNotFollowed) headline = selfHeadline;
+    else if (mode === 'self_consumption' || chargeNotFollowed || exportNotFollowed) headline = selfHeadline;
     else if (actKey === 'charge') headline = `Charging${imp <= 0.05 ? ' on free power' : solar > Math.max(0.2, -battery) ? ' from solar' : ''}.`;
-    else if (actKey === 'export') headline = 'Exporting to the grid.';
+    else if (actKey === 'export') headline = Number.isFinite(battery) && gridExporting
+      ? 'Exporting to the grid.' : 'Export is planned; live battery export is unavailable.';
     else if (actKey === 'hold') headline = `Holding the battery at ${psFix(soc, 0)}%.`;
     else if (actKey === 'self') headline = selfHeadline;
     else headline = Number.isFinite(battery) ? selfHeadline : 'Live battery power is unavailable.';
@@ -2261,6 +2265,7 @@ class PsNowCard extends PsCardBase {
     // Lead: next step and the plan's low point in the next 24 hours.
     const parts = [];
     if (chargeNotFollowed) parts.push('The plan is to charge now, but the battery is not charging.');
+    else if (exportNotFollowed) parts.push('The plan is to export now, but the battery is not exporting.');
     else if (!PS_MODE_TEXT[mode] && runEnd && runEnd - now >= 20 * 60_000) {
       parts.push(`The plan keeps ${actKey === 'self' ? 'self-consumption' : 'this going'} until <span class="num">${psEsc(psWhen(hass, runEnd))}</span>.`);
     }
