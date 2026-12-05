@@ -2403,6 +2403,17 @@ function psDetailRange(period, date) {
 class PsDetailDialog extends PsCardBase {
   constructor() { super(); this._wantsResize = true; this._revision = 0; }
 
+  disconnectedCallback() {
+    super.disconnectedCallback();
+    this._request = null;
+    this._clearRefresh();
+  }
+
+  _clearRefresh() {
+    if (this._refreshTimer !== undefined) clearTimeout(this._refreshTimer);
+    this._refreshTimer = undefined;
+  }
+
   open(hass, metric, entities, opener, cards) {
     this._metric = metric;
     this._config = { entities };
@@ -2494,7 +2505,8 @@ class PsDetailDialog extends PsCardBase {
         : day && !hist.points.length ? '<p class="hint">No recorded power for this day.</p>'
           : `<h3>${title}</h3><svg class="chart" role="img" aria-label="${title}"></svg>${cfg.fields.length > 1 ? `<p class="hint">${cfg.labels[0]} above zero; ${cfg.labels[1].toLowerCase()} below zero.</p>` : ''}`}
       ${hist?.partial ? '<p class="hint" role="status">Some history could not be loaded. PowerSync will retry.</p>' : ''}
-      ${rows.length ? `<h3>Totals${hist?.partial ? ' (incomplete)' : ''}</h3><dl class="kv">${rows.map(([label, value]) => `<dt>${label}</dt><dd>${value}</dd>`).join('')}</dl>` : ''}`;
+      ${hist?.limited ? `<p class="hint" role="status">${psEsc(hist.limited)} These totals may be incomplete.</p>` : ''}
+      ${rows.length ? `<h3>Totals${hist?.partial || hist?.limited ? ' (incomplete)' : ''}</h3><dl class="kv">${rows.map(([label, value]) => `<dt>${label}</dt><dd>${value}</dd>`).join('')}</dl>` : ''}`;
     if (restore) {
       const target = section.querySelector(restore);
       (target?.disabled ? section.querySelector('[data-step="-1"]') : target)?.focus();
@@ -2502,6 +2514,7 @@ class PsDetailDialog extends PsCardBase {
   }
 
   async _load(key, force = false) {
+    this._clearRefresh();
     const request = { key };
     this._request = request;
     const [period, date] = key.split('|');
@@ -2514,6 +2527,10 @@ class PsDetailDialog extends PsCardBase {
     const refreshIn = result.retry || result.partial ? PS_DETAIL_RETRY_MS
       : date === psWxDay(this._hass, Date.now()) ? PS_HISTORY_TTL_MS : 0;
     this._hist = { key, ...result, revision: ++this._revision, refreshAt: refreshIn ? Date.now() + refreshIn : 0 };
+    if (refreshIn) this._refreshTimer = setTimeout(() => {
+      this._refreshTimer = undefined;
+      this._invalidate();
+    }, refreshIn);
     this._invalidate();
   }
 
@@ -2524,7 +2541,9 @@ class PsDetailDialog extends PsCardBase {
       await new Promise(resolve => setTimeout(resolve, 2500));
       if (this.isConnected) result = await psApi(this._hass, path, ttl, true);
     }
-    return result?.success !== false && Array.isArray(result?.time_series) ? result.time_series : null;
+    if (result?.success === false || !Array.isArray(result?.time_series)) return null;
+    return { rows: result.time_series, limited: result.history_limited === true
+      ? result.history_message || 'Home Assistant has no long-term statistics for some of this period.' : '' };
   }
 
   async _dayPower(date, ttl, force) {
@@ -2569,7 +2588,7 @@ class PsDetailDialog extends PsCardBase {
     const parts = await Promise.all(ends.map(end => this._calendar(period, end, ttl, force)));
     const groups = new Map(), [up, down] = PS_DETAIL[this._metric].fields;
     const missing = parts.some(p => !p);
-    for (const row of parts.flatMap(p => p || [])) {
+    for (const row of parts.flatMap(p => p?.rows || [])) {
       const t = Date.parse(row?.timestamp), label = Number.isFinite(t) ? psWxDay(hass, t) : null;
       if (!label || label < start || label > date) continue;
       const key = period === 'year' ? `${label.slice(0, 7)}-01` : label;
@@ -2580,10 +2599,14 @@ class PsDetailDialog extends PsCardBase {
     }
     const buckets = [...groups.values()].sort((a, b) => a.date.localeCompare(b.date));
     const measured = await power;
-    const totals = buckets.length ? buckets.reduce((a, b) => ({ up: a.up + b.up, down: a.down + b.down }), { up: 0, down: 0 }) : measured?.fallbackTotals || null;
+    const limitedText = parts.find(p => p?.limited)?.limited || '';
+    const useRecorder = measured?.fallbackTotals && (!buckets.length || limitedText);
+    const totals = useRecorder ? measured.fallbackTotals : buckets.length
+      ? buckets.reduce((a, b) => ({ up: a.up + b.up, down: a.down + b.down }), { up: 0, down: 0 }) : null;
+    const limited = useRecorder ? '' : limitedText;
     const partial = missing || !!measured?.failed;
-    if (!totals && !measured?.points.length) return { error: partial ? 'History is unavailable right now.' : 'No history for this period.', retry: partial };
-    return { ...measured, buckets, totals, partial };
+    if (!totals && !measured?.points.length) return { error: partial ? 'History is unavailable right now.' : limited || 'No history for this period.', retry: partial };
+    return { ...measured, buckets, totals, partial, limited };
   }
 
   _draw() {

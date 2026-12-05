@@ -804,6 +804,46 @@ def test_right_now_history_weights_recorder_duration_and_exposes_partial_week():
     assert out["partial"] is True and out["week"] == {"up": 9, "down": 0}
 
 
+def test_right_now_history_marks_limited_totals_and_refreshes_without_live_updates():
+    out = _run_board(r"""
+  (async () => {
+    const dialog = new (context.customElements.get('ps-detail-dialog'))();
+    dialog._metric = 'grid'; dialog._period = 'year'; dialog._date = '2026-11-30';
+    dialog._config = {entities:{grid:'sensor.grid'}};
+    const base = Date.parse('2026-11-30T00:00:00Z');
+    context.Date = class extends Date { static now() { return base + 7200_000; } };
+    dialog._hass = {states:{'sensor.grid':{attributes:{unit_of_measurement:'kW'}}}, callApi: async (_,path) => {
+      if (path.startsWith('history/')) return [[
+        {entity_id:'sensor.grid',s:'1',lu:base/1000}, {s:'0',lu:base/1000+3600},
+      ]];
+      return {success:true, history_limited:true, history_message:'No statistics <yet>',
+        time_series:[{timestamp:'2026-11-30T00:00:00Z',grid_import:9000}]};
+    }};
+    const day = await dialog._fetch('day','2026-11-30');
+    let timer, invalidated = 0, cleared = [];
+    context.setTimeout = (fn, ms) => {timer = {fn,ms}; return 7;};
+    context.clearTimeout = id => {if (id !== undefined) cleared.push(id);};
+    dialog._invalidate = () => invalidated++;
+    await dialog._load('year|2026-11-30');
+    const section = {contains: () => false};
+    dialog.querySelector = selector => selector === '[data-history]' ? section : {};
+    dialog.getRootNode = () => ({});
+    dialog._render();
+    const year = dialog._hist, scheduled = timer?.ms || 0;
+    timer?.fn();
+    await dialog._load('year|2026-11-30', true);
+    dialog.disconnectedCallback();
+    console.log(JSON.stringify({day:day.totals, year:year.totals, limited:year.limited, scheduled, invalidated, cleared,
+      warning:section.innerHTML.includes('Totals (incomplete)') && section.innerHTML.includes('No statistics &lt;yet&gt;')}));
+  })().catch(e => {console.error(e);process.exitCode=1;});
+""")
+    assert out == {
+        "day": {"up": 1, "down": 0}, "year": {"up": 9, "down": 0},
+        "limited": "No statistics <yet>", "warning": True, "scheduled": 300_000,
+        "invalidated": 3, "cleared": [7],
+    }
+
+
 def test_right_now_modal_opens_once_and_restores_focus_or_jumps():
     out = _run_board(r"""
   const board = new T.PowerSyncBoard(), events = {};
