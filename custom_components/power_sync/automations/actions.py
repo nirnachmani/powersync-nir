@@ -407,6 +407,14 @@ async def _set_generic_charger_amps_entity(
         )
         return False
 
+    # HA may skip a missing or unavailable target without raising. A returned
+    # service call in that case must not advance the controller's current.
+    state = hass.states.get(entity_id)
+    if state is None or str(state.state).lower() == "unavailable":
+        _LOGGER.warning("Generic charger amps entity %s is missing or unavailable", entity_id)
+        _record_manual_generic_failure(manual_failure, "amps_unavailable", entity_id)
+        return False
+
     # A generic number entity is the authoritative last-mile contract. Keep
     # zero as the explicit pause/stop value, but clamp every nonzero command
     # before Home Assistant validates it.

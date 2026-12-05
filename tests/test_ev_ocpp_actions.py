@@ -5659,15 +5659,18 @@ def test_delayed_shared_generic_ack_with_invalidated_pending_start_never_cleans_
         "shared_loadpoint_profile_a_state": "tank",
         "shared_loadpoint_profile_b_name": "Tesla",
         "shared_loadpoint_profile_b_state": "tesla",
+        "generic_charger_switch_entity": "switch.garage_ev",
+        "generic_charger_amps_entity": "number.garage_ev_current",
+        "generic_charger_status_entity": status.entity_id,
     }
     replacement = {"cancelled": False}
 
     async def delayed_ack(*_args, **_kwargs):
         pending = hass.data["power_sync"][entry.entry_id]["_pending_generic_ev_starts"]
         if pending_change == "cancel":
-            await actions._action_stop_ev_charging_dynamic(
-                hass, entry, {"vehicle_id": "shared_ev_profile_a", "charger_type": "generic"}
-            )
+            # Model an already invalidated receipt. Do not call the public
+            # stop from inside its own start's locked readback callback.
+            pending["generic_ev"]["cancelled"] = True
         else:
             pending["generic_ev"] = replacement
         status.state = "Charging"
@@ -5877,6 +5880,20 @@ def test_generic_set_vehicle_amps_uses_input_number_and_skips_duplicate_start():
             {"entity_id": "input_number.smart_charge_set_amps", "value": 12},
         )
     ]
+
+
+@pytest.mark.parametrize("state", [None, "unavailable"])
+def test_generic_current_without_available_control_does_not_report_success(state):
+    entity = "number.charger_output_current"
+    hass = _Hass([] if state is None else [_State(entity, state)])
+
+    result = asyncio.run(actions._set_vehicle_amps(
+        hass, _Entry(), "generic_ev", 6,
+        {"charger_type": "generic", "charger_amps_entity": entity},
+    ))
+
+    assert result is False
+    assert hass.services.calls == []
 
 
 def test_generic_direct_set_amps_uses_configured_entity_domain():
