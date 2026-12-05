@@ -687,6 +687,17 @@ def test_self_consumption_heading_follows_measured_battery_flow():
         assert sample["headline"] == expected, sample
 
 
+def test_available_solar_chart_restores_planned_curtailment():
+    out = _run_board(r"""
+  const forecast = vm.runInContext('psForecastSeries', context);
+  const common = {timestamps: ['2026-11-30T10:00:00Z','2026-11-30T10:30:00Z']};
+  const a = forecast({forecast_series: {...common, planned_forecast_values_kw: [2, 3], curtailment_values_kw: [6, 0]}});
+  const b = forecast({forecast_series: {...common, solar_forecast_values_kw: [5, 4]}});
+  console.log(JSON.stringify({restored:a.solar, fallback:b.solar}));
+""")
+    assert out == {"restored": [8, 3], "fallback": [5, 4]}
+
+
 def test_planned_charge_heading_follows_measured_battery_flow():
     out = _run_board(r"""
   const st = (state, attributes = {unit_of_measurement: 'kW'}) => ({state: String(state), attributes});

@@ -3320,11 +3320,17 @@ function psForecastSeries(data) {
   const fs = data?.forecast_series;
   if (!fs || !Array.isArray(fs.timestamps)) return null;
   const t = fs.timestamps.map(ts => Date.parse(ts));
+  const planned = fs.planned_forecast_values_kw;
+  const curtailed = fs.curtailment_values_kw;
+  // The chart shows what the panels could produce, not just what the plan uses.
+  const solar = Array.isArray(planned) ? planned.map((value, i) => {
+    const used = Number(value), spare = Number(curtailed?.[i]);
+    return Number.isFinite(used) && Number.isFinite(spare) && spare > 0 ? used + spare : used;
+  }) : (Array.isArray(fs.solar_forecast_values_kw) ? fs.solar_forecast_values_kw.map(Number) : []);
   return {
     t,
     interval: Number(fs.interval_minutes) || 30,
-    solar: Array.isArray(fs.planned_forecast_values_kw) ? fs.planned_forecast_values_kw.map(Number)
-      : (Array.isArray(fs.solar_forecast_values_kw) ? fs.solar_forecast_values_kw.map(Number) : []),
+    solar,
     load: Array.isArray(fs.load_forecast_values_kw) ? fs.load_forecast_values_kw.map(Number) : [],
   };
 }
