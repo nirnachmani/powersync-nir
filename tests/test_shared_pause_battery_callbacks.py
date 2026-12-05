@@ -336,6 +336,7 @@ def test_timed_solar_uses_live_surplus_with_a_future_smart_allocation(
 def test_solar_without_smart_adopts_real_solver_before_charger_start(rig, monkeypatch):
     import importlib
     from test_ev_load_profile_bucketing import _extract_coordinator_method
+    _report_generic_on_positive_service(rig)
     selector = rig.hass.states.get('sensor.connected_vehicle')
     selector.last_changed = datetime.now(timezone.utc) - timedelta(minutes=1)
     rig.live.update(battery_soc=90, battery_power=0, grid_power=-5000, load_power=1000)
@@ -484,6 +485,7 @@ def test_idle_solar_does_not_use_a_price_successor_directive(rig, monkeypatch):
 
 
 def test_solar_successor_reuses_sustained_surplus_evidence(rig, monkeypatch):
+    _report_generic_on_positive_service(rig)
     from power_sync.automations.shared_opportunity import update_opportunity_request
     import time
     selector = rig.hass.states.get('sensor.connected_vehicle')
@@ -542,6 +544,8 @@ def test_real_solar_policy_to_solver_and_guarded_rate(rig, monkeypatch):
     assert coordinator._adopted_shared_opportunity['request'] is request
     coordinator._current_schedule = result.schedule
     coordinator._get_current_action = lambda: result.schedule.actions[0]
+
+    _report_generic_on_positive_service(rig)
     asyncio.run(rig.tick())
     asyncio.run(rig.tick())
     start.assert_awaited_once()
@@ -679,12 +683,30 @@ def test_solar_zero_rate_persisted(rig, monkeypatch, tmp_path):
     assert event['optimizer_ceiling_amps'] == 0
 
 
+def _report_generic_on_positive_service(rig):
+    async def report(domain, service, data, **kwargs):
+        if service == "turn_on" or (service == "set_value" and data["value"] > 0):
+            rig.power.state = "1400"
+            rig.power.last_reported = datetime.now(timezone.utc)
+
+    rig.hass.services.async_call.side_effect = report
+
+
 def test_floor_pause_pending_repeated_ticks_stale_and_fresh_idle(rig):
     events = []
     class Observer:
         def emit(self, stream, event):
             events.append(event)
     rig.hass.data['power_sync'][rig.entry.entry_id]['decision_diagnostics'] = Observer()
+
+    async def charger_service(domain, service, data, **kwargs):
+        if domain == "switch":
+            rig.hass.states.get(data["entity_id"]).state = "on" if service == "turn_on" else "off"
+        if service == "turn_on" or (service == "set_value" and data["value"] > 0):
+            rig.power.state = "1400"
+            rig.power.last_reported = datetime.now(timezone.utc)
+
+    rig.hass.services.async_call.side_effect = charger_service
     async def scenario():
         await rig.tick()
         assert rig.hass.services.async_call.await_count == 1
@@ -1050,6 +1072,7 @@ def test_solar_dip_resets_start_delay_for_shared_vehicle(rig):
 
 
 def test_solar_start_queued_before_pause_settles_is_rejected(rig, monkeypatch):
+    _report_generic_on_positive_service(rig)
     async def scenario():
         rig.live.update(battery_soc=80, grid_power=-5000)
         rig.runtime.update(current_amps=0, target_amps=0, charging_started=False,
@@ -1210,6 +1233,9 @@ def test_generic_reset_rechecks_shared_guard_after_turn_off(rig, monkeypatch, in
                 elif invalidate == "lease":
                     leases = ownership.get_ev_ownerships(rig.hass, rig.entry)
                     leases["generic_ev"] = dict(leases["generic_ev"])
+            elif service == "turn_on":
+                rig.power.state = "1400"
+                rig.power.last_reported = datetime.now(timezone.utc)
         rig.hass.services.async_call.side_effect = service
         monkeypatch.setattr(actions.asyncio, "sleep", AsyncMock())
         token = actions._shared_callback_capability.set(

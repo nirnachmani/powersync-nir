@@ -5597,6 +5597,9 @@ def test_delayed_shared_generic_ack_after_authority_transfer_never_cleans_up(
         "shared_loadpoint_profile_a_state": "tank",
         "shared_loadpoint_profile_b_name": "Tesla",
         "shared_loadpoint_profile_b_state": "tesla",
+        "generic_charger_switch_entity": "switch.garage_ev",
+        "generic_charger_amps_entity": "number.garage_ev_current",
+        "generic_charger_status_entity": status.entity_id,
     }
 
     async def delayed_ack(*_args, **_kwargs):
@@ -5691,7 +5694,6 @@ def test_delayed_shared_generic_ack_with_invalidated_pending_start_never_cleans_
             "charger_switch_entity": "switch.garage_ev",
             "charger_amps_entity": "number.garage_ev_current",
             "charger_status_entity": status.entity_id,
-            "require_physical_start_confirmation": True,
         },
     )) is False
 
@@ -5702,6 +5704,87 @@ def test_delayed_shared_generic_ack_with_invalidated_pending_start_never_cleans_
         assert pending == {}
     else:
         assert pending == {"generic_ev": replacement}
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_automatic_shared_generic_start_with_only_a_switch_does_not_dispatch(dynamic):
+    switch = _State("switch.garage_ev", "off")
+    hass = _Hass([_State("sensor.connected_vehicle", "tank"), switch])
+    entry = _Entry()
+    entry.options = {
+        "generic_charger_enabled": True,
+        "generic_charger_switch_entity": switch.entity_id,
+        "shared_loadpoint_connected_vehicle_entity": "sensor.connected_vehicle",
+        "shared_loadpoint_profile_a_name": "Tank",
+        "shared_loadpoint_profile_a_state": "tank",
+        "shared_loadpoint_profile_b_name": "Tesla",
+        "shared_loadpoint_profile_b_state": "tesla",
+    }
+    action = (actions._action_start_ev_charging_dynamic if dynamic
+              else actions._action_start_ev_charging)
+    assert asyncio.run(action(hass, entry, {
+        "vehicle_id": "shared_ev_profile_a", "owner_mode": "scheduled",
+        "dynamic_mode": "battery_target", "charger_type": "generic",
+    })) is False
+    assert not hass.services.calls
+    assert not actions._dynamic_ev_state.get(entry.entry_id, {}).get("generic_ev")
+
+
+@pytest.mark.parametrize("actuator", ["direct_switch", "dynamic_switch", "dynamic_amps"])
+@pytest.mark.parametrize("readback", ["fresh", "cached", "attribute_only", "missing"])
+def test_automatic_shared_generic_start_requires_post_dispatch_power(actuator, readback):
+    now = datetime.now(timezone.utc) - timedelta(minutes=1)
+    switch = _State("switch.garage_ev", "off")
+    current = _State("number.garage_ev_current", "8", {"min": 0, "max": 32})
+    meter = _State("sensor.garage_ev_power", "1.5" if readback in {"cached", "attribute_only"} else "unavailable",
+                   {"unit_of_measurement": "kW"}, last_updated=now)
+    meter.last_reported = None if readback == "attribute_only" else now
+    hass = _Hass([_State("sensor.connected_vehicle", "tank"), switch, current, meter])
+    entry = _Entry()
+    entry.options = {
+        "generic_charger_enabled": True,
+        "generic_charger_power_entity": meter.entity_id,
+        "shared_loadpoint_connected_vehicle_entity": "sensor.connected_vehicle",
+        "shared_loadpoint_profile_a_name": "Tank",
+        "shared_loadpoint_profile_a_state": "tank",
+        "shared_loadpoint_profile_b_name": "Tesla",
+        "shared_loadpoint_profile_b_state": "tesla",
+    }
+    if actuator == "dynamic_amps":
+        entry.options["generic_charger_amps_entity"] = current.entity_id
+    else:
+        entry.options["generic_charger_switch_entity"] = switch.entity_id
+
+    async def dispatch(domain, service, data, blocking=True):
+        hass.services.calls.append((domain, service, data))
+        positive = service == "turn_on" or (service == "set_value" and data["value"] > 0)
+        if positive and readback == "fresh":
+            meter.state = "1.5"
+            meter.last_reported = datetime.now(timezone.utc)
+        elif positive and readback in {"cached", "attribute_only"}:
+            meter.last_updated = datetime.now(timezone.utc)
+
+    hass.services.async_call = dispatch
+    action = (actions._action_start_ev_charging if actuator == "direct_switch"
+              else actions._action_start_ev_charging_dynamic)
+    result = asyncio.run(action(hass, entry, {
+        "vehicle_id": "shared_ev_profile_a", "owner_mode": "scheduled",
+        "dynamic_mode": "battery_target", "charger_type": "generic",
+        "_generic_start_confirmation_timeout_seconds": 0,
+    }))
+    assert result is (readback == "fresh")
+    if actuator == "dynamic_amps":
+        assert [call[2]["value"] > 0 for call in hass.services.calls] == (
+            [True] if readback == "fresh" else [True, False]
+        )
+    else:
+        assert [call[1] for call in hass.services.calls] == (
+            ["turn_on"] if readback == "fresh" else ["turn_on", "turn_off"]
+        )
+    if readback != "fresh":
+        runtime = actions._dynamic_ev_state[entry.entry_id]["generic_ev"]
+        assert not runtime.get("charging_started")
+        assert runtime["pending_stop"]
 
 
 def test_generic_setup_telemetry_cannot_confirm_later_switch_start():

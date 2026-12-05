@@ -1126,6 +1126,7 @@ def test_physical_generic_id_cannot_bypass_selected_profile_for_direct_start():
 
 def test_selected_logical_generic_id_reaches_canonical_direct_start_command(monkeypatch):
     hass = _Hass()
+    monkeypatch.setattr(actions, "_wait_for_generic_physical_start", AsyncMock(return_value=(True, "meter")))
     seen = []
 
     def ready(_hass, params):
@@ -1137,7 +1138,7 @@ def test_selected_logical_generic_id_reaches_canonical_direct_start_command(monk
 
     result = asyncio.run(
         actions._action_start_ev_charging(
-            hass, _Entry(), {**_generic_params(), "vehicle_id": "shared_ev_profile_a"}
+            hass, _Entry(), {**_generic_params(), "vehicle_id": "shared_ev_profile_a", "owner_mode": "scheduled"}
         )
     )
 
@@ -1149,6 +1150,7 @@ def test_selected_logical_generic_id_reaches_canonical_direct_start_command(monk
 def test_direct_shared_start_claims_physical_lease_before_competing_profile_can_start(monkeypatch):
     """Sequential selector changes cannot let lease-free profiles race the shared switch."""
     hass = _Hass()
+    monkeypatch.setattr(actions, "_wait_for_generic_physical_start", AsyncMock(return_value=(True, "meter")))
     start = AsyncMock(return_value=True)
     monkeypatch.setattr(actions, "_start_generic_charger_switch", start)
 
@@ -1156,7 +1158,7 @@ def test_direct_shared_start_claims_physical_lease_before_competing_profile_can_
         actions._action_start_ev_charging(
             hass,
             _Entry(),
-            {**_generic_params(), "vehicle_id": "shared_ev_profile_a"},
+            {**_generic_params(), "vehicle_id": "shared_ev_profile_a", "owner_mode": "scheduled"},
         )
     ) is True
 
@@ -1207,6 +1209,7 @@ def test_fresh_idle_direct_lease_transfers_to_newly_selected_profile_without_dyn
     hass = _Hass()
     start = AsyncMock(side_effect=[False, True])
     monkeypatch.setattr(actions, "_start_generic_charger_switch", start)
+    monkeypatch.setattr(actions, "_wait_for_generic_physical_start", AsyncMock(return_value=(True, "meter")))
     idle_power = _State("0")
     idle_power.attributes = {"unit_of_measurement": "W"}
     idle_power.last_updated = datetime.now(timezone.utc)
@@ -1219,6 +1222,7 @@ def test_fresh_idle_direct_lease_transfers_to_newly_selected_profile_without_dyn
                 **_generic_params(),
                 "vehicle_id": "shared_ev_profile_a",
                 "charger_power_entity": "sensor.shared_ev_power",
+                "owner_mode": "scheduled",
             },
         )
     ) is False
@@ -1238,6 +1242,7 @@ def test_fresh_idle_direct_lease_transfers_to_newly_selected_profile_without_dyn
                 **_generic_params(),
                 "vehicle_id": "shared_ev_profile_b",
                 "charger_power_entity": "sensor.shared_ev_power",
+                "owner_mode": "scheduled",
             },
         )
     ) is True
@@ -1403,6 +1408,7 @@ def test_physical_generic_id_cannot_bypass_selected_profile_for_direct_current_w
 
 def test_selected_logical_generic_id_reaches_canonical_current_command(monkeypatch):
     hass = _Hass()
+    monkeypatch.setattr(actions, "_wait_for_generic_physical_start", AsyncMock(return_value=(True, "meter")))
     seen = []
 
     def ready(_hass, params):
@@ -1413,7 +1419,8 @@ def test_selected_logical_generic_id_reaches_canonical_current_command(monkeypat
     monkeypatch.setattr(actions, "_start_generic_charger_switch", AsyncMock(return_value=True))
 
     result = asyncio.run(
-        actions._set_vehicle_amps(hass, _Entry(), "shared_ev_profile_a", 8, _generic_params())
+        actions._set_vehicle_amps(hass, _Entry(), "shared_ev_profile_a", 8,
+                                  {**_generic_params(), "owner_mode": "scheduled"})
     )
 
     assert result is True
@@ -1450,7 +1457,7 @@ def test_set_vehicle_amps_claims_shared_lease_before_competing_profile_can_write
     set_amps = AsyncMock(return_value=True)
     monkeypatch.setattr(actions, "_set_generic_charger_amps_entity", set_amps)
 
-    params = {**_generic_params(), "charger_amps_entity": "number.shared_ev_amps"}
+    params = {**_generic_params(), "charger_amps_entity": "number.shared_ev_amps", "owner_mode": "manual"}
 
     assert asyncio.run(
         actions._set_vehicle_amps(

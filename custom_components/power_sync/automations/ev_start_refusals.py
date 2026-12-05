@@ -23,6 +23,7 @@ _LOG_REPEAT_SECONDS = 900
 _PHYSICAL_IDS = {"generic": "generic_ev", "sigenergy": "sigenergy_charger"}
 _REASONS = {
     "unconfirmed": "Start was refused or not confirmed; no specific reason was recorded.",
+    "charger_feedback_not_configured": "Configure a measured EV charging power sensor or a charger status sensor that reports charging.",
     "profile_not_selected": "The requested logical EV is not the selected shared charger profile.",
     "plan_superseded": "The current site plan does not authorize this start.",
     "owner_busy": "Another PowerSync mode currently owns this loadpoint.",

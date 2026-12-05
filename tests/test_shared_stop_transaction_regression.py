@@ -2,7 +2,7 @@
 import asyncio
 
 import pytest
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 from test_shared_loadpoint_action_guard import _Entry, _Hass, _generic_params, actions, ownership
 from test_shared_stop_storage import Store
@@ -10,6 +10,9 @@ from test_shared_stop_storage import Store
 
 @pytest.fixture(autouse=True)
 def shared_store(monkeypatch, request):
+    # Start confirmation itself is covered by the dedicated Generic tests.
+    # Provide it here so the physical Stop and concurrency assertions can run.
+    monkeypatch.setattr(actions, "_wait_for_generic_physical_start", AsyncMock(return_value=(True, "meter")))
     if request.node.name == "test_missing_store_attempts_stop_and_retains_fence":
         return
     original = _Hass.__init__

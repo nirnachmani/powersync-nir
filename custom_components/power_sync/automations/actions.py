@@ -393,6 +393,8 @@ async def _set_generic_charger_amps_entity(
     entity_id: str,
     amps: int,
     manual_failure: dict | None = None,
+    *,
+    on_dispatch: Callable[[], None] | None = None,
 ) -> bool:
     """Set a generic charger's current through its configured HA entity domain."""
     entity_id = str(entity_id or "").strip()
@@ -428,6 +430,8 @@ async def _set_generic_charger_amps_entity(
     try:
         if amps == 0:
             _mark_shared_stop_dispatch()
+        if on_dispatch is not None:
+            on_dispatch()
         await hass.services.async_call(
             domain,
             "set_value",
@@ -466,6 +470,14 @@ def _generic_charger_switch_domain(entity_id: str) -> str | None:
     return None
 
 
+def _generic_switch_needs_reset(hass: HomeAssistant, entity_id: str) -> bool:
+    if not (entity_id.startswith("switch.") and entity_id.endswith("_charge_control")):
+        return False
+    charger_id = entity_id.removeprefix("switch.").removesuffix("_charge_control")
+    connector = hass.states.get(f"sensor.{charger_id}_status_connector")
+    return connector is not None and str(connector.state).lower() == "finishing"
+
+
 async def _start_generic_charger_switch(
     hass: HomeAssistant,
     entity_id: str,
@@ -498,14 +510,7 @@ async def _start_generic_charger_switch(
             manual_failure, "switch_unavailable", entity_id
         )
         return False
-    connector_state = None
-    if domain == "switch" and entity_id.endswith("_charge_control"):
-        charger_id = entity_id.removeprefix("switch.").removesuffix("_charge_control")
-        connector_state = hass.states.get(f"sensor.{charger_id}_status_connector")
-    needs_reset = (
-        connector_state is not None
-        and str(connector_state.state).lower() == "finishing"
-    )
+    needs_reset = _generic_switch_needs_reset(hass, entity_id)
 
     if (
         switch_state is not None
@@ -555,6 +560,21 @@ _GENERIC_START_CONFIRMATION_POLL_SECONDS = 1
 _GENERIC_ACTIVE_POWER_EPSILON_KW = 0.05
 
 
+def _shared_generic_automatic_start(params: Mapping[str, Any]) -> bool:
+    from .ev_ownership import owner_family
+
+    return bool(
+        params.get("charger_type") == "generic"
+        and params.get("shared_loadpoint_binding")
+        and owner_family(params.get("owner_mode") or params.get("dynamic_mode")) != "manual"
+    )
+
+
+def _generic_start_feedback_configured(params: Mapping[str, Any]) -> bool:
+    return any(str(params.get(key) or "").strip().startswith("sensor.")
+               for key in ("charger_power_entity", "charger_status_entity"))
+
+
 def _generic_start_confirmation_evidence(
     hass: HomeAssistant,
     params: Dict[str, Any],
@@ -562,15 +582,19 @@ def _generic_start_confirmation_evidence(
 ) -> list[str]:
     """Return fresh Generic charger state/power evidence after a start."""
     evidence: list[str] = []
+    strict = _shared_generic_automatic_start(params)
+
+    def report_at(state):
+        reported = getattr(state, "last_reported", None)
+        if strict:
+            return reported
+        return reported or getattr(state, "last_updated", None) or getattr(state, "last_changed", None)
+
     status_entity = str(params.get("charger_status_entity") or "").strip()
     if status_entity:
         status = hass.states.get(status_entity)
         status_value = str(getattr(status, "state", "") or "").strip().lower()
-        status_updated_at = (
-            getattr(status, "last_reported", None)
-            or getattr(status, "last_updated", None)
-            or getattr(status, "last_changed", None)
-        )
+        status_updated_at = report_at(status)
         if (
             status_value == "charging"
             and _datetime_is_after(status_updated_at, command_started_at)
@@ -581,11 +605,7 @@ def _generic_start_confirmation_evidence(
     if power_entity:
         power_state = hass.states.get(power_entity)
         power_kw, available = _power_state_kw_reading(power_state)
-        power_updated_at = (
-            getattr(power_state, "last_reported", None)
-            or getattr(power_state, "last_updated", None)
-            or getattr(power_state, "last_changed", None)
-        )
+        power_updated_at = report_at(power_state)
         if (
             available
             and power_kw > _GENERIC_ACTIVE_POWER_EPSILON_KW
@@ -5793,6 +5813,7 @@ async def _action_start_ev_charging(
             params,
             acquire_shared_lease=True,
             require_live_shared_profile_soc=True,
+            require_start_feedback=True,
         )
         if resolved_command is None:
             return False
@@ -5948,7 +5969,35 @@ async def _action_start_ev_charging(
                 return bool(shared_guard()
                             and get_ev_ownership(hass, config_entry, physical_id)[1] is start_lease
                             and _generic_shared_start_still_authorized(hass, config_entry, physical_id, params))
-            started = await _start_generic_charger_switch(hass, switch_entity, authorize_write=authorize_shared_write)
+            if _shared_generic_automatic_start(params):
+                runtime = _dynamic_ev_state.get(config_entry.entry_id, {}).get(physical_id)
+                identity = _generic_start_lease_identity(start_lease)
+                command_started_at = datetime.now(dt_timezone.utc)
+                dispatched = False
+
+                def mark_start_dispatch():
+                    nonlocal command_started_at, dispatched
+                    command_started_at = datetime.now(dt_timezone.utc)
+                    dispatched = True
+
+                confirmed = False
+                try:
+                    started = await _start_generic_charger_switch(
+                        hass, switch_entity, authorize_write=authorize_shared_write,
+                        on_start_dispatch=mark_start_dispatch,
+                    )
+                    if started:
+                        observed, _ = await _wait_for_generic_physical_start(hass, params, command_started_at)
+                        confirmed = bool(observed and authorize_shared_write()
+                                         and _generic_start_lease_identity(start_lease) == identity)
+                    started = confirmed
+                finally:
+                    if dispatched and not confirmed:
+                        await _stop_unconfirmed_shared_generic_start(
+                            hass, config_entry, physical_id, params, start_lease, identity, runtime,
+                        )
+            else:
+                started = await _start_generic_charger_switch(hass, switch_entity, authorize_write=authorize_shared_write)
         else:
             started = await _start_generic_charger_switch(hass, switch_entity)
         if started:
@@ -6256,7 +6305,8 @@ async def _action_stop_ev_charging_locked_impl(
             from .ev_ownership import get_ev_ownership
             lease_id, current_lease = get_ev_ownership(hass, config_entry, physical)
             identity = params.get("_expected_shared_stop_identity")
-            if (lease_id != physical or current_lease is None or current_lease is not expected_lease or tracked is not None
+            if (lease_id != physical or current_lease is None or current_lease is not expected_lease
+                    or tracked is not params.get("_expected_shared_stop_runtime")
                     or not isinstance(identity, dict)
                     or any(current_lease.get(key) != value for key, value in identity.items())):
                 return False
@@ -7718,6 +7768,29 @@ def _reserve_automated_shared_loadpoint_sequence(
     return True
 
 
+def _generic_start_lease_identity(lease):
+    return {key: (lease or {}).get(key) for key in (
+        "owner", "owner_mode", "session_id", "active_profile_id",
+        "started_at", "resolver_stop_lease_token",
+    )}
+
+
+async def _stop_unconfirmed_shared_generic_start(
+    hass, config_entry, vehicle_id, params, lease, identity, runtime,
+):
+    """Compensate only this attempt, using the normal durable Stop fence."""
+    if lease is None or not _generic_shared_start_still_authorized(hass, config_entry, vehicle_id, params):
+        return False
+    await _action_stop_ev_charging_locked_impl(hass, config_entry, {
+        **params,
+        "_expected_shared_stop_lease": lease,
+        "_expected_shared_stop_identity": identity,
+        "_expected_shared_stop_runtime": runtime,
+        "stop_reason": "Generic charger Start was dispatched but not confirmed",
+    })
+    return True
+
+
 def _generic_shared_start_still_authorized(
     hass: HomeAssistant,
     config_entry: ConfigEntry | None,
@@ -7752,6 +7825,9 @@ def _generic_shared_start_still_authorized(
         resolved is None
         or str(resolved.get("vehicle_id") or "") != str(vehicle_id)
         or str(resolved.get("active_logical_vehicle_id") or "") != profile_id
+        or any(resolved.get(field) != params.get(field) for field in (
+            "charger_switch_entity", "charger_amps_entity", "charger_status_entity", "charger_power_entity",
+        ))
     ):
         return False
 
@@ -9314,6 +9390,7 @@ async def _resolve_shared_loadpoint_direct_command(
     allow_external_session_stop: bool = False,
     acquire_shared_lease: bool = False,
     require_live_shared_profile_soc: bool = False,
+    require_start_feedback: bool = False,
 ) -> tuple[str, dict[str, Any]] | None:
     """Authorise direct Generic/EVAC writes through the logical profile gate."""
     charger_type = str(params.get("charger_type") or "tesla").strip().lower()
@@ -9430,6 +9507,10 @@ async def _resolve_shared_loadpoint_direct_command(
         _LOGGER.info(
             "Shared loadpoint command blocked: no selected shared logical EV profile"
         )
+        return None
+    if (require_start_feedback and _shared_generic_automatic_start(resolved_params)
+            and not _generic_start_feedback_configured(resolved_params)):
+        _LOGGER.warning("Shared Generic charger Start blocked: configure charger power or charging status feedback")
         return None
 
     if not resolved_params.get("shared_loadpoint_binding"):
@@ -9995,11 +10076,25 @@ async def _set_vehicle_amps_unchecked(
         manual_failure = params.get("_manual_command_failure")
         boost_pilot = params.get("_generic_evac_boost_pilot") if amps > 0 else None
         boost_stop_identity = None
+        start_runtime = (_dynamic_ev_state.get(config_entry.entry_id, {}).get(vehicle_id)
+                         if config_entry is not None else None)
+        automatic = amps > 0 and _shared_generic_automatic_start(params)
+        automatic_start = automatic and not (
+            start_runtime and start_runtime.get("active") and start_runtime.get("charging_started")
+            and not start_runtime.get("paused") and (start_runtime.get("current_amps") or 0) > 0
+            and (not switch_entity or getattr(hass.states.get(switch_entity), "state", None) == "on")
+            and not _generic_switch_needs_reset(hass, switch_entity)
+        )
+        if automatic_start and not _generic_start_feedback_configured(params):
+            _LOGGER.warning("Shared Generic charger Start blocked: configure charger power or charging status feedback")
+            return False
+        automatic_start_identity = _generic_start_lease_identity(shared_lease) if automatic else None
         confirmation_started_at = (
             datetime.now(dt_timezone.utc)
-            if amps > 0 and params.get("require_physical_start_confirmation")
+            if amps > 0 and (automatic_start or params.get("require_physical_start_confirmation"))
             else None
         )
+        start_dispatched = False
 
         if not switch_entity and not amps_entity:
             _LOGGER.error(
@@ -10013,6 +10108,12 @@ async def _set_vehicle_amps_unchecked(
             return False
 
         async def compensate_guarded_start():
+            if automatic_start and not boost_pilot:
+                if not start_dispatched:
+                    return False
+                return await _stop_unconfirmed_shared_generic_start(
+                    hass, config_entry, vehicle_id, params, shared_lease, automatic_start_identity, start_runtime,
+                )
             if (("_opportunity_generation" not in params and "_price_preserve_ready" not in params
                     and not boost_pilot)
                     or _dynamic_start_lock_task.get() is not asyncio.current_task()
@@ -10087,7 +10188,7 @@ async def _set_vehicle_amps_unchecked(
                 local_guarded = "_price_preserve_ready" in params or "_unmodeled_solar_write_ready" in params
                 if local_guarded and not shared_guard():
                     return False
-                if confirmation_started_at is not None and not switch_entity:
+                if confirmation_started_at is not None:
                     confirmation_started_at = datetime.now(dt_timezone.utc)
                 if amps_entity:
                     normalized_amps = _normalize_generic_charger_amps(
@@ -10101,12 +10202,27 @@ async def _set_vehicle_amps_unchecked(
                                 hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {}), config_entry, params)))):
                         return False
                     applied_amps = normalized_amps
-                    if not await _set_generic_charger_amps_entity(
-                        hass,
-                        amps_entity,
-                        applied_amps,
-                        manual_failure,
-                    ):
+                    # The current write itself may start an amps-only charger.
+                    if automatic_start and not switch_entity and not shared_guard():
+                        return False
+
+                    def mark_amps_only_start():
+                        nonlocal start_dispatched, confirmation_started_at
+                        start_dispatched = True
+                        confirmation_started_at = datetime.now(dt_timezone.utc)
+
+                    try:
+                        dispatch_kw = {"on_dispatch": mark_amps_only_start} if automatic_start and not switch_entity else {}
+                        rate_set = await _set_generic_charger_amps_entity(
+                            hass, amps_entity, applied_amps, manual_failure, **dispatch_kw,
+                        )
+                    except asyncio.CancelledError:
+                        if automatic_start and start_dispatched:
+                            await compensate_guarded_start()
+                        raise
+                    if not rate_set:
+                        if automatic_start and start_dispatched:
+                            await compensate_guarded_start()
                         return False
                 if shared_lease is not None:
                     validated = await _resolve_shared_loadpoint_direct_command(
@@ -10122,11 +10238,6 @@ async def _set_vehicle_amps_unchecked(
                         _shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, params)):
                     await compensate_guarded_start()
                     return False
-                if confirmation_started_at is not None and switch_entity:
-                    # Setup/wake/current writes can take time. Their telemetry
-                    # must not confirm the later switch start.
-                    confirmation_started_at = datetime.now(dt_timezone.utc)
-                start_dispatched = False
                 diagnostic_link = False
                 if switch_entity:
                     switch_kwargs = {}
@@ -10157,10 +10268,13 @@ async def _set_vehicle_amps_unchecked(
                             )
 
                         switch_kwargs["before_turn_on"] = admit_switch_start
-                    if priority_switch or diagnostic_link or boost_pilot:
+                    if confirmation_started_at is not None or automatic or priority_switch or diagnostic_link or boost_pilot:
                         def on_start_dispatch():
-                            nonlocal confirmation_started_at, start_dispatched, boost_stop_identity
-                            if priority_switch and confirmation_started_at is not None:
+                            nonlocal automatic_start, confirmation_started_at, start_dispatched, boost_stop_identity
+                            # Even a rate update can energize a switch that went
+                            # off during setup. Only post-switch reports count.
+                            automatic_start |= automatic
+                            if automatic_start or confirmation_started_at is not None:
                                 confirmation_started_at = datetime.now(dt_timezone.utc)
                             if boost_pilot:
                                 observation = _generic_evac_boost_observation(hass, config_entry, params)
@@ -10180,6 +10294,7 @@ async def _set_vehicle_amps_unchecked(
                     if guarded:
                         def authorize_write():
                             return bool(shared_guard()
+                                        and (not automatic or _generic_start_feedback_configured(params))
                                         and get_ev_ownership(hass, config_entry, vehicle_id)[1] is shared_lease
                                         and _generic_shared_start_still_authorized(hass, config_entry, vehicle_id, params)
                                         and ("_opportunity_generation" not in params or
@@ -10192,7 +10307,7 @@ async def _set_vehicle_amps_unchecked(
                         # A service timeout does not prove the switch stayed off.
                         started = False
                     except asyncio.CancelledError:
-                        if boost_pilot and start_dispatched:
+                        if (boost_pilot or automatic_start) and start_dispatched:
                             await compensate_guarded_start()
                         raise
                     if not started:
@@ -10218,6 +10333,8 @@ async def _set_vehicle_amps_unchecked(
                             )
                         if confirmed and (
                             not _generic_shared_start_still_authorized(hass, config_entry, vehicle_id, params)
+                            or (automatic_start and (not shared_guard()
+                                or _generic_start_lease_identity(shared_lease) != automatic_start_identity))
                             or ("_price_preserve_ready" in params and not shared_guard())
                             or ("_opportunity_generation" in params and not
                                 _shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, params))
@@ -10235,7 +10352,7 @@ async def _set_vehicle_amps_unchecked(
                         # only while this start still owns the selected physical
                         # lease. A late acknowledgement cannot stop a handoff,
                         # external owner, or newer automated cycle.
-                        if not confirmed and boost_pilot:
+                        if not confirmed and (boost_pilot or automatic_start):
                             await compensate_guarded_start()
                         elif not confirmed and _generic_shared_start_still_authorized(
                             hass, config_entry, vehicle_id, params
@@ -16982,6 +17099,10 @@ async def _action_start_ev_charging_dynamic_locked(
                 return False
             params = resolved_params
             vehicle_id = params["vehicle_id"]
+            if _shared_generic_automatic_start(params) and not _generic_start_feedback_configured(params):
+                _explain_start_refusal("charger_feedback_not_configured")
+                _LOGGER.warning("Shared Generic charger Start blocked: configure charger power or charging status feedback")
+                return False
 
     if params.get("charger_type", "tesla") == "tesla":
         canonical_vehicle_id = _canonical_dynamic_tesla_vehicle_id(
@@ -18262,7 +18383,9 @@ async def _action_start_ev_charging_dynamic_locked(
             if charger_type == "sigenergy":
                 start_params["_sigenergy_start_after_rate_limit"] = True
             pending_starts = None
-            if charger_type == "generic" and start_params.get("require_physical_start_confirmation"):
+            if charger_type == "generic" and (
+                _shared_generic_automatic_start(start_params) or start_params.get("require_physical_start_confirmation")
+            ):
                 pending_starts = hass.data.setdefault(DOMAIN, {}).setdefault(
                     entry_id, {}
                 ).setdefault("_pending_generic_ev_starts", {})
