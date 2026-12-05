@@ -9837,6 +9837,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "economic_zero": profile in stats.get("ev_joint_economic_zero_vehicles", ()),
                     "winning_mode": winning_mode,
                 }
+                if request.get('price_level_timing') == 'optimize_timing':
+                    # Retain the first-slot decision, not the forecast power
+                    # at whichever row happens to be current later.
+                    solved = getattr(schedule, 'actions', ()) or ()
+                    if len(solved) >= 2:
+                        directive = self._adopted_shared_opportunity
+                        directive['first_slot'] = (solved[0].timestamp, solved[1].timestamp)
+                        directive['first_slot_kw'] = float(series[0]) / 1000
+
                 bridge = getattr(self, '_pending_shared_price_continuation', None)
                 if (bridge and bridge['request'] is request
                         and profile in stats.get('ev_price_continuations', ())):

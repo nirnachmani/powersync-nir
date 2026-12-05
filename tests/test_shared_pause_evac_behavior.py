@@ -47,6 +47,7 @@ class FakeEvac:
         self.stop_charging = AsyncMock(side_effect=self.stop)
         self.set_charging_amps = AsyncMock(side_effect=self.set_amps)
         self.start_charging = AsyncMock(side_effect=self.start)
+        self.set_verified_evac_charging_amps = AsyncMock(side_effect=self.set_verified_amps)
 
     async def stop(self):
         assert self._shared_write_authorized()
@@ -55,6 +56,9 @@ class FakeEvac:
     async def set_amps(self, amps):
         assert self._shared_write_authorized()
         return True
+
+    async def set_verified_amps(self, amps):
+        return amps if await self.set_charging_amps(amps) else None
 
     async def start(self, amps=None):
         assert self._shared_write_authorized()

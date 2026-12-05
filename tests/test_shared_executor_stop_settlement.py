@@ -276,6 +276,7 @@ def test_late_stop_return_does_not_clear_new_generation(monkeypatch, mode):
 
 def test_opportunity_start_waits_for_its_adopted_directive(monkeypatch):
     from test_shared_loadpoint_action_guard import _generic_params
+    monkeypatch.setattr(actions, '_wait_for_generic_physical_start', AsyncMock(return_value=(True, 'meter')))
     async def scenario():
         hass, entry = _Hass(profile_a_soc='14'), _Entry()
         entry.options = {**entry.options, 'shared_loadpoint_profile_a_soc_entity': 'sensor.tank_soc'}
@@ -1363,6 +1364,73 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
                 assert command_count('start') == 1
             now = timestamps[1]
             assert not gate(hass, entry, physical, price_runtime['params'])
+            # A future forecast row with zero EV power is not a live decision
+            # to pause a still-eligible, already-running recovery session.
+            series = coordinator._last_ev_charge_by_vehicle_w
+            assert series is not None
+            old_series = series['shared_ev_profile_a']
+            with monkeypatch.context() as capture:
+                rate = AsyncMock(return_value=False)
+                capture.setattr(actions, '_set_vehicle_amps', rate)
+                for forecast_w in (0, 7360):
+                    series['shared_ev_profile_a'] = [old_series[0], forecast_w, *old_series[2:]]
+                    await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
+                    rate.assert_not_awaited()  # Neither pause nor increase on a forecast.
+                assert 'awaiting the next recovery plan' in price_runtime['reason']
+                assert command_count('start') == command_count('stop') == 1
+                # A fresh request may already be staged while the optimizer is busy.
+                old_request = data['_shared_opportunity_request']
+                from power_sync.automations.shared_opportunity import update_opportunity_request
+                _, changed = update_opportunity_request(data, {
+                    key: val for key, val in old_request.items() if key not in ('generation', 'decided_at')
+                }, now)
+                assert changed
+                await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
+                rate.assert_not_awaited()
+                assert price_runtime['params']['_opportunity_generation'] == old_request['generation']
+                data['amber_prices']['import_cents'] = 31
+                await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
+                assert rate.await_args is not None
+                assert rate.await_args.args[3] == 0
+                rate.reset_mock()
+                data['amber_prices']['import_cents'] = import_price
+                # At the end of that one slot, even positive forecast power
+                # cannot extend the grace without a newly adopted live grant.
+                now = timestamps[1] + timedelta(minutes=coordinator._config.interval_minutes)
+                await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
+                assert rate.await_args is not None
+                assert rate.await_args.args[3] == 0
+                # Commit real fresh solves at the boundary. The next positive
+                # grant rebinds this session; a subsequent live zero overrides
+                # the hold without waiting for its deadline.
+                from dataclasses import replace
+                previous_timestamps = timestamps[:]
+                previous_coordinator = vars(coordinator).copy()
+                previous_runtime = price_runtime.copy()
+                now = timestamps[1]
+                timestamps[:] = [now + interval * i for i in range(slots)]
+                positive = solve(projection, .50)
+                assert positive.ev_charge_by_vehicle_w['shared_ev_profile_a'][0] > 0
+                assert actions._optimized_recovery_rate_scope(
+                    hass, entry, physical, price_runtime, price_runtime['params']
+                )[0] == 'live'
+                assert price_runtime['params']['_opportunity_generation'] == data['_shared_opportunity_request']['generation']
+                assert command_count('start') == command_count('stop') == 1
+                current_pv_kw = .0
+                assert projection is not None
+                zero = solve([replace(projection[0], optional_value_per_ac_kwh=.01)], .50)
+                assert zero.ev_charge_by_vehicle_w['shared_ev_profile_a'][0] == 0
+                rate.reset_mock()
+                await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
+                assert rate.await_args is not None and rate.await_args.args[3] == 0
+                current_pv_kw = 3.0
+                timestamps[:] = previous_timestamps
+                vars(coordinator).clear()
+                vars(coordinator).update(previous_coordinator)
+                price_runtime.clear()
+                price_runtime.update(previous_runtime)
+                data['_shared_opportunity_request'] = old_request
+            series['shared_ev_profile_a'] = old_series
             now = timestamps[0]
             selector = hass.states.get('sensor.connected_vehicle')
             old_generation = selector.last_changed

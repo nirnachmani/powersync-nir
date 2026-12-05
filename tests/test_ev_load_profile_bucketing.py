@@ -1587,7 +1587,7 @@ def test_solar_only_uses_full_soc_headroom_and_never_buys_cheap_grid(monkeypatch
 
 
 @pytest.mark.parametrize('price_change_phase', [
-    'none', 'number', 'confirm', 'slot_rollover', 'five_min_rollover', 'dst_fold_rollover',
+    'none', 'number', 'confirm', 'slot_rollover', 'five_min_rollover', 'dst_fold_rollover', 'optimize_recovery',
 ])
 def test_real_price_policy_to_solver_adoption_and_controller(monkeypatch, price_change_phase):
     from unittest.mock import AsyncMock, Mock
@@ -1601,7 +1601,8 @@ def test_real_price_policy_to_solver_adoption_and_controller(monkeypatch, price_
     now = datetime(2026, 8, 21, 0, 5, tzinfo=timezone.utc)
     folded = price_change_phase == 'dst_fold_rollover'
     rollover = price_change_phase in ('slot_rollover', 'five_min_rollover') or folded
-    interval_minutes = 5 if price_change_phase == 'five_min_rollover' or folded else 60
+    optimize_recovery = price_change_phase == 'optimize_recovery'
+    interval_minutes = 5 if price_change_phase == 'five_min_rollover' or folded or optimize_recovery else 60
     step = timedelta(minutes=interval_minutes)
     slots = 12 if interval_minutes == 5 else 8
     if folded:
@@ -1610,6 +1611,8 @@ def test_real_price_policy_to_solver_adoption_and_controller(monkeypatch, price_
         now = now.replace(minute=0) + step - timedelta(seconds=10)
     monkeypatch.setattr(_ha_dt, 'now', lambda: now)
     hass, entry = _Hass(), _Entry()
+    if optimize_recovery:
+        entry.options = {**entry.options, 'price_level_timing': 'optimize_timing'}
     hass.states.get('switch.shared_ev').state = 'off'
     hass.states.async_all = lambda: []
     hass.states.get('sensor.connected_vehicle').last_changed = now - timedelta(minutes=1)
@@ -1624,7 +1627,7 @@ def test_real_price_policy_to_solver_adoption_and_controller(monkeypatch, price_
     data['optimization_coordinator'] = coordinator
     executor = ev_planner.PriceLevelChargingExecutor(hass, entry)
     executor._get_home_battery_soc = AsyncMock(return_value=60)
-    executor._get_ev_soc = AsyncMock(return_value=50)
+    executor._get_ev_soc = AsyncMock(return_value=14 if optimize_recovery else 50)
     monkeypatch.setattr(ev_planner, 'get_price_level_executor', lambda: executor)
     monkeypatch.setattr(ev_planner, 'get_ev_location', AsyncMock(return_value='home'))
     monkeypatch.setattr(ev_planner, 'is_ev_plugged_in', AsyncMock(return_value=True))
@@ -1656,6 +1659,10 @@ def test_real_price_policy_to_solver_adoption_and_controller(monkeypatch, price_
                          energy_needed_kwh=5 if interval_minutes == 60 else .5,
                          deadline_requirements=() if interval_minutes == 60 else ((1, .5),),
                          allow_grid=(False,) * slots)
+    if optimize_recovery:
+        smart = EVChargePlan(vehicle_id='shared_ev_profile_a', max_power_kw=(6.05,) * slots,
+                             energy_needed_kwh=0., optional_capacity_kwh=5.,
+                             optional_value_per_ac_kwh=.40, allow_grid=(True,) * slots)
     plans = merge(coordinator, [smart], timestamps)
     assert plans[0].max_power_kw[0] == 0.0
     assert plans[0].max_power_kw[1] == 6.05
@@ -1712,6 +1719,19 @@ def test_real_price_policy_to_solver_adoption_and_controller(monkeypatch, price_
         actions._dynamic_ev_state.clear()
         return
     asyncio.run(executor.evaluate_all_vehicles(8))
+    if optimize_recovery:
+        runtime = actions._dynamic_ev_state[entry.entry_id]['generic_ev']
+        assert request['mode'] == 'price_level_recovery' and 'economic_solar' not in request
+        assert runtime['params']['_opportunity_generation'] == request['generation']
+        assert runtime.get('_optimized_recovery_hold')
+        now = timestamps[1]
+        pending = AsyncMock(return_value=False)
+        monkeypatch.setattr(actions, '_set_vehicle_amps', pending)
+        asyncio.run(actions._dynamic_ev_update(hass, entry, entry.entry_id, 'generic_ev'))
+        pending.assert_not_awaited()
+        assert 'awaiting the next recovery plan' in runtime['reason']
+        actions._dynamic_ev_state.clear()
+        return
     if price_change_phase != 'none':
         runtime = actions._dynamic_ev_state[entry.entry_id]['generic_ev']
         assert not runtime['active'] and runtime.get('pending_stop')
