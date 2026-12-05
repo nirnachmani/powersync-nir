@@ -11704,12 +11704,13 @@ def _publish_price_only_shared_opportunity(executor, selected, should_charge, mo
             if withdraw_opportunity_request(entry) and coordinator and getattr(coordinator, "_enabled", False):
                 coordinator._schedule_settings_reoptimization()
     try:
-        valid_positive_price = price is not None and math.isfinite(float(price)) and float(price) > 0
+        valid_price = price is not None and not isinstance(price, bool) and math.isfinite(float(price))
+        nonpositive = valid_price and float(price) <= 0
     except (TypeError, ValueError, OverflowError):
-        valid_positive_price = False
+        valid_price = nonpositive = False
     requires_coordination = bool(coordinator and getattr(coordinator, "_enabled", False)
-        and binding and selected and should_charge and valid_positive_price
-        and (solar_arbitrated or not get_stored_solar_surplus_config(entry).get("enabled", False)))
+        and binding and selected and should_charge and valid_price
+        and (nonpositive or solar_arbitrated or not get_stored_solar_surplus_config(entry).get("enabled", False)))
     if (not requires_coordination
             or resolve_active_shared_profile(hass, config_entry) != selected
             or changed_at is None or mode not in {"price_level_recovery", "price_level_opportunity"}):
@@ -11974,10 +11975,10 @@ async def _select_shared_price_opportunity(executor, selected, decision, price):
         positive = price is not None and math.isfinite(float(price)) and float(price) > 0
     except (TypeError, ValueError, OverflowError):
         positive = False
-    if not positive and price is not None and decision[0]:
-        # Existing grid-capable Price charging returns to its pre-opportunity
-        # path at free/negative prices. Replace (don't mutate) the runtime
-        # parameters so an in-flight positive-price command retains its fence.
+    if (not positive and price is not None and decision[0]
+            and not getattr(data.get('optimization_coordinator'), '_enabled', False)):
+        # Legacy, optimizer-disabled Price charging does not have an adopted
+        # request. Replace parameters rather than weakening an in-flight write.
         from .actions import _dynamic_ev_state
         from .shared_loadpoint import canonical_shared_loadpoint_id
         try:
@@ -12059,7 +12060,7 @@ async def _select_shared_price_opportunity(executor, selected, decision, price):
 
 def _refresh_running_economic_price(executor, selected, request):
     """Roll an active same-mode session onto freshly adopted authority only."""
-    if not isinstance(request, dict) or request.get('price_level_timing') != 'optimize_timing':
+    if not isinstance(request, dict):
         return
     from .actions import _dynamic_ev_state, _shared_opportunity_handover_adopted
     from .shared_loadpoint import canonical_shared_loadpoint_id
@@ -12070,12 +12071,20 @@ def _refresh_running_economic_price(executor, selected, request):
         return
     runtime = _dynamic_ev_state.get(entry.entry_id, {}).get(physical, {})
     params = runtime.get('params') or {}
+    nonpositive = request.get('price_cents', math.inf) <= 0
+    if (not nonpositive and not params.get('_shared_nonpositive_price_grant')
+            and request.get('price_level_timing') != 'optimize_timing'):
+        return
     generation = request['generation']
     if (runtime.get('active') and not runtime.get('pending_stop')
             and runtime.get('active_profile_id') == selected and params.get('owner_mode') == request['mode']
             and params.get('_opportunity_generation') != generation):
-        updated = {**params, '_opportunity_generation': generation}
-        if _shared_opportunity_handover_adopted(executor.hass, entry, physical, updated):
+        updated = {**params, '_opportunity_generation': generation, '_shared_nonpositive_price_grant': nonpositive}
+        if nonpositive:
+            adopted = _shared_opportunity_handover_adopted(executor.hass, entry, physical, updated, allow_zero=True)
+        else:
+            adopted = _shared_opportunity_handover_adopted(executor.hass, entry, physical, updated)
+        if adopted:
             runtime['params'] = updated
 
 

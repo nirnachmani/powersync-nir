@@ -1,0 +1,184 @@
+"""Shared Price-Level at nonpositive tariffs, from live policy to charger I/O."""
+import asyncio
+from datetime import datetime, timedelta, timezone
+from importlib import import_module
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+from test_ev_load_profile_bucketing import _extract_coordinator_method
+from test_ev_price_level_ownership import ev_planner
+from test_shared_loadpoint_action_guard import _Entry, _Hass, actions
+from test_shared_pause_evac_behavior import FakeEvac
+from test_shared_stop_storage import Store
+
+
+@pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
+@pytest.mark.parametrize('tariff,timing', [(0, 'charge_now'), (-5, 'optimize_timing')])
+@pytest.mark.parametrize('limit_kw,no_grid', [(1.0, False), (4.0, True), (4.0, False)])
+def test_nonpositive_price_requires_usable_site_grant(monkeypatch, backend, tariff, timing, limit_kw, no_grid):
+    async def scenario():
+        hass, entry = _Hass(profile_a_soc='60'), _Entry()
+        physical = 'generic_ev' if backend == 'generic' else 'sigenergy_charger'
+        profile = 'shared_ev_profile_a'
+        entry.options = {**entry.options, 'price_level_timing': timing,
+                         'shared_loadpoint_profile_a_soc_entity': 'sensor.tank_soc'}
+        if backend == 'sigenergy':
+            entry.options.update(generic_charger_enabled=False, sigenergy_charger_enabled=True,
+                                 sigenergy_charger_type='evac', sigenergy_charger_host='charger.invalid')
+        start = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+        now = start + timedelta(minutes=1)
+        monkeypatch.setattr(ev_planner.dt_util, 'now', lambda: now)
+        hass.states.async_all = lambda: []
+        hass.states.get('sensor.connected_vehicle').last_changed = start - timedelta(minutes=1)
+        power = SimpleNamespace(state='0', attributes={'unit_of_measurement': 'W'},
+                                last_reported=datetime.now(timezone.utc) - timedelta(seconds=10))
+        original_get = hass.states.get
+        switch = original_get('switch.shared_ev')
+        switch.state = 'off'
+        hass.states.get = lambda entity_id: power if entity_id == 'sensor.shared_ev_power' else original_get(entity_id)
+        live = {'battery_soc': 85, 'battery_power': 0, 'solar_power': 0, 'grid_power': 500,
+                'load_power': 500, 'ev_power': 0}
+        monkeypatch.setattr(actions, '_get_tesla_live_status', AsyncMock(return_value=live))
+        monkeypatch.setattr(ev_planner, 'discover_all_tesla_vehicles', AsyncMock(return_value=[]))
+        monkeypatch.setattr(ev_planner, 'is_ev_plugged_in', AsyncMock(return_value=True))
+        monkeypatch.setattr(ev_planner, 'get_ev_location', AsyncMock(return_value='home'))
+        monkeypatch.setattr(actions, '_is_vehicle_charge_complete', AsyncMock(return_value=False))
+        monkeypatch.setattr(actions, '_send_expo_push', AsyncMock())
+        controller = FakeEvac()
+        observe = SimpleNamespace(fresh=True, charging=False, power_kw=0.)
+        monkeypatch.setattr(actions, '_new_sigenergy_charger', lambda *_: controller)
+        monkeypatch.setattr(actions, '_observe_shared_loadpoint_for_direct_lease', AsyncMock(return_value=observe))
+        amperage = 0
+        async def ha_call(domain, service, data, **kwargs):
+            nonlocal amperage
+            if domain == 'number':
+                amperage = data['value']
+            elif (domain, service) == ('switch', 'turn_on'):
+                switch.state = 'on'
+                power.state = str(amperage * 230)
+                power.last_reported = datetime.now(timezone.utc)
+        hass.services.async_call.side_effect = ha_call
+
+        store = Store()
+        store._data.update(solar_surplus_config={'enabled': True}, price_level_charging={
+            'enabled': True, 'recovery_soc': 50, 'recovery_price_cents': 10, 'opportunity_price_cents': 5,
+            'no_grid_import': no_grid,
+        }, vehicle_charging_configs=[{'vehicle_id': profile, 'charger_type': backend,
+                                        'max_amps': 32, 'min_amps': 6, 'voltage': 230, 'phases': 1}])
+        coordinator = SimpleNamespace(hass=hass, config_entry=entry, _enabled=True,
+            _schedule_settings_reoptimization=Mock(), _config=SimpleNamespace(interval_minutes=60),
+            _last_planned_ev_load_forecast_w=None, _last_effective_ev_load_forecast_w=None,
+            _current_schedule=None, _get_current_action=lambda: None)
+        data = hass.data['power_sync'][entry.entry_id]
+        data.update(automation_store=store, amber_prices={'import_cents': tariff}, optimization_coordinator=coordinator)
+        executor = ev_planner.PriceLevelChargingExecutor(hass, entry)
+        executor._get_home_battery_soc = AsyncMock(return_value=85)
+        executor._get_ev_soc = AsyncMock(return_value=60)
+        monkeypatch.setattr(ev_planner, 'get_price_level_executor', lambda: executor)
+
+        def begin(active):
+            actions._begin_automated_shared_loadpoint_cycle(hass, entry)
+            data['_shared_loadpoint_cycle_context'] = {'binding_id': physical,
+                'active_profile_id': profile, 'physical_active': active}
+
+        begin(False)
+        # Trap any attempted pre-grant start without waiting on a transport
+        # confirmation. The post-adoption evaluation uses the real start.
+        with monkeypatch.context() as pre_grant:
+            start_attempt = AsyncMock(return_value=False)
+            pre_grant.setattr(ev_planner, '_start_coordinated_charging', start_attempt)
+            assert (await executor.evaluate_all_vehicles(tariff))[profile][0]
+            assert data.get('_shared_opportunity_request'), 'eligible nonpositive Price-Level was not queued for the site solve'
+            start_attempt.assert_not_awaited()
+        request = data['_shared_opportunity_request']
+        assert request['mode'] == 'price_level_opportunity'
+        coordinator._schedule_settings_reoptimization.assert_called_once()
+        hass.services.async_call.assert_not_awaited()
+        controller.start_charging.assert_not_awaited()
+        timestamps = [start + timedelta(hours=i) for i in range(8)]
+        optimizer = import_module('power_sync.optimization.battery_optimizer').BatteryOptimizer(
+            capacity_wh=40000, max_charge_w=0, max_discharge_w=0,
+            max_grid_import_w=limit_kw * 1000, backup_reserve=.05, interval_minutes=60, horizon_hours=8)
+
+        def publish(first_price, *, constrained=False):
+            plans = _extract_coordinator_method('_merge_shared_opportunity')(coordinator, None, timestamps)
+            assert len(plans) == 1 and plans[0].vehicle_id == profile
+            assert plans[0].allow_grid[0] is not no_grid
+            coordinator._pending_ev_charge_plan = plans
+            result = optimizer.optimize(import_prices=[first_price / 100] + [.30] * 7, export_prices=[0.] * 8,
+                solar_forecast=[0.] * 8, load_forecast=[3.5 if constrained else .5] + [.5] * 7, current_soc=.85,
+                schedule_timestamps=timestamps, allow_grid_charge=False, ev_plan=plans)
+            assert result.feasible and not result.degraded
+            allocated = result.ev_charge_by_vehicle_w[profile][0]
+            assert allocated == pytest.approx(3500 if limit_kw == 4.0 and not no_grid and not constrained else 0, abs=1)
+            coordinator._current_schedule = result.schedule
+            coordinator._get_current_action = lambda: result.schedule.actions[0]
+            _extract_coordinator_method('_adopt_solved_ev_series')(coordinator, result)
+            return coordinator._adopted_shared_opportunity
+
+        assert publish(tariff)['request'] is request
+        begin(False)
+        await executor.evaluate_all_vehicles(tariff)
+        if limit_kw == 1.0 or no_grid:
+            hass.services.async_call.assert_not_awaited()
+            controller.start_charging.assert_not_awaited()
+            assert physical not in actions._dynamic_ev_state.get(entry.entry_id, {})
+            return
+        runtime = actions._dynamic_ev_state[entry.entry_id][physical]
+        assert runtime['current_amps'] == 15
+        assert runtime['params']['_opportunity_generation'] == request['generation']
+        begin(True)
+        live.update(ev_power=3450, grid_power=3950, load_power=3950)
+        if backend == 'sigenergy':
+            controller.start_charging.assert_awaited_once()
+            live.update(evac_power_at_site_sample=3450, evac_site_observed_at=datetime.now(timezone.utc))
+            live['evac_plant_observed_at'] = live['evac_site_observed_at']
+        else:
+            assert any(item.args[:2] == ('switch', 'turn_on') for item in hass.services.async_call.await_args_list)
+        await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
+        assert runtime['current_amps'] == 15 and not runtime.get('pending_stop')
+        before = (hass.services.async_call.await_count, controller.set_charging_amps.await_count)
+        assert not await actions._set_vehicle_amps(hass, entry, physical, 16, runtime['params'])
+        assert (hass.services.async_call.await_count, controller.set_charging_amps.await_count) == before
+
+        # A new tariff requires a new exact grant; an advisory zero from a
+        # different result must not be interpreted as the new decision.
+        transport_calls = (hass.services.async_call.await_count, controller.set_charging_amps.await_count)
+        data['amber_prices']['import_cents'] = -2
+        begin(True)
+        await executor.evaluate_all_vehicles(-2)
+        next_request = data['_shared_opportunity_request']
+        assert next_request is not request
+        old_series = coordinator._last_ev_charge_by_vehicle_w
+        coordinator._last_ev_charge_by_vehicle_w = {profile: (0.,) * 8}
+        await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
+        assert runtime['current_amps'] == 15 and not runtime.get('pending_stop')
+        assert (hass.services.async_call.await_count, controller.set_charging_amps.await_count) == transport_calls
+        coordinator._last_ev_charge_by_vehicle_w = old_series
+        assert publish(-2)['request'] is next_request
+        begin(True)
+        await executor.evaluate_all_vehicles(-2)
+        assert actions._dynamic_ev_state[entry.entry_id][physical] is runtime
+        assert runtime['params']['_opportunity_generation'] == next_request['generation']
+        data['amber_prices']['import_cents'] = -3
+        await executor.evaluate_all_vehicles(-3)
+        constrained_request = data['_shared_opportunity_request']
+        assert publish(-3, constrained=True)['request'] is constrained_request
+        begin(True)
+        await executor.evaluate_all_vehicles(-3)
+        await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
+        assert runtime.get('pending_stop'), 'an adopted, constrained zero must still pause an active EV'
+        data['amber_prices']['import_cents'] = 26
+        begin(True)
+        assert not (await executor.evaluate_all_vehicles(26))[profile][0]
+        assert data.get('_shared_opportunity_request') is None
+        assert runtime.get('pending_stop')
+        assert not actions._shared_opportunity_handover_adopted(hass, entry, physical, runtime['params'])
+
+    actions._dynamic_ev_state.clear()
+    try:
+        asyncio.run(scenario())
+    finally:
+        actions._dynamic_ev_state.clear()

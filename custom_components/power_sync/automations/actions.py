@@ -3704,7 +3704,8 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None):
     entry = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {})
     paired = _shared_economic_request_for(entry, config_entry, params)
     coordinator = entry.get('optimization_coordinator')
-    adopted_pair = getattr(coordinator, '_adopted_shared_opportunity', None) if paired else None
+    nonpositive_price = _nonpositive_shared_price_requires_grant(entry, params)
+    adopted_pair = getattr(coordinator, '_adopted_shared_opportunity', None) if paired or nonpositive_price else None
     def checked():
         # SoC is required only for Smart Schedule positive commands.
         resolved = resolve_shared_loadpoint_command(hass, config_entry, profile, params)
@@ -3721,9 +3722,13 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None):
                     and ("_opportunity_generation" not in params or
                          _shared_opportunity_handover_adopted(hass, config_entry, physical, params))
                     and _shared_economic_request_for(entry, config_entry, params) is paired
-                    and (paired is None or getattr(coordinator, '_adopted_shared_opportunity', None) is adopted_pair)
-                    and (paired is None or amps is None or amps <= (
+                    and _nonpositive_shared_price_requires_grant(entry, params) == nonpositive_price
+                    and (not (paired or nonpositive_price)
+                         or getattr(coordinator, '_adopted_shared_opportunity', None) is adopted_pair)
+                    and (not (paired or nonpositive_price) or amps is None or amps <= (
                         _shared_opportunity_ceiling_amps(hass, config_entry, physical, params) or 0))
+                    and (not nonpositive_price or (params.get('_opportunity_generation')
+                         and _shared_opportunity_handover_adopted(hass, config_entry, physical, params)))
                     and _shared_economic_write_allowed(hass, config_entry, physical, params)
                     and not _shared_solar_target_reason(
                         hass, config_entry, profile,
@@ -10340,10 +10345,15 @@ async def _set_vehicle_amps_unchecked(
                         amps_entity,
                         amps,
                     )
-                    if normalized_amps is None or (boost_pilot and normalized_amps != amps) or (normalized_amps > amps and (
-                            "_unmodeled_solar_write_ready" in params or (config_entry is not None
-                            and params.get('shared_loadpoint_binding') and _shared_economic_request_for(
-                                hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {}), config_entry, params)))):
+                    power_request_limited = "_unmodeled_solar_write_ready" in params
+                    if config_entry is not None and params.get('shared_loadpoint_binding'):
+                        charger_entry_data = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {})
+                        power_request_limited = power_request_limited or bool(
+                            _shared_economic_request_for(charger_entry_data, config_entry, params)
+                            or _nonpositive_shared_price_requires_grant(charger_entry_data, params)
+                        )
+                    if (normalized_amps is None or (boost_pilot and normalized_amps != amps)
+                            or (power_request_limited and normalized_amps > amps)):
                         return False
                     applied_amps = normalized_amps
                     if (automatic and not automatic_start and start_runtime is not None and shared_lease is not None
@@ -11947,6 +11957,17 @@ def _shared_economic_opportunity_mode(entry, request):
     return None
 
 
+def _nonpositive_shared_price_requires_grant(entry, params):
+    """Free tariff is policy eligibility, not permission to bypass the site solve."""
+    if (not str(params.get('owner_mode') or '').startswith('price_level_')
+            or not getattr(entry.get('optimization_coordinator'), '_enabled', False)):
+        return False
+    from .ev_pricing import get_automation_import_price
+
+    price = get_automation_import_price(entry)
+    return price is not None and price <= 0
+
+
 def _shared_economic_request_for(entry, config_entry, params):
     """Return the command-governing pair, if any, for this mode."""
     mode = params.get('owner_mode') or ''
@@ -11976,7 +11997,7 @@ def _shared_economic_write_allowed(hass, config_entry, physical, params):
         hass, config_entry, physical, {**params, '_opportunity_generation': request.get('generation')})
 
 
-def _shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, params):
+def _shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, params, *, allow_zero=False):
     """Require the selected opportunity's own fresh adopted optimizer result."""
     from .shared_loadpoint import binding_for_entry, canonical_shared_loadpoint_id, resolve_active_shared_profile
     from .shared_opportunity import opportunity_is_in_first_slot, opportunity_is_recent
@@ -12031,7 +12052,7 @@ def _shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, params)
         solar_config = stored_data.get('solar_surplus_config') or {}
         if solar_config != request.get('solar_config', {}):
             return False
-        if (get_stored_solar_surplus_config(entry).get("enabled", False)
+        if (price > 0 and get_stored_solar_surplus_config(entry).get("enabled", False)
                 and not request.get('solar_arbitrated')):
             return False
     if request.get('mode') == 'solar_surplus' and 'solar_opportunistic_policy' in request:
@@ -12064,10 +12085,11 @@ def _shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, params)
             or adopted.get("schedule_updated") != getattr(schedule, "last_updated", None)):
         return False
     ceiling = _shared_opportunity_ceiling_amps(hass, config_entry, vehicle_id, params)
-    if (paired and params.get('charger_type') == 'generic' and params.get('charger_switch_entity')
+    if (not allow_zero and (paired or _nonpositive_shared_price_requires_grant(entry, params))
+            and params.get('charger_type') == 'generic' and params.get('charger_switch_entity')
             and not params.get('charger_amps_entity') and ceiling != params.get('max_charge_amps', 32)):
         return False  # A switch cannot enforce a fractional allocation.
-    return ceiling not in (None, 0)
+    return ceiling is not None and (allow_zero or ceiling > 0)
 
 
 def _shared_opportunity_ceiling_amps(hass, config_entry, vehicle_id, params):
@@ -16961,7 +16983,16 @@ async def _dynamic_ev_update(
     # and not a setpoint: reactive control may still cut below it for live
     # conditions, and a stale or absent plan can never strand a plugged-in car
     # at zero. Start/stop stays with the EV planner.
-    if recovery is None:
+    nonpositive_waiting = False
+    if params.get('shared_loadpoint_binding') and _nonpositive_shared_price_requires_grant(entry_data, params):
+        if _shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, params, allow_zero=True):
+            planned_ev_charge_kw = _optimizer_ev_slot(hass, config_entry, vehicle_id, params)[3]
+        else:
+            # No adopted answer to this live request. Don't raise the rate or
+            # mistake a later forecast/old tariff's zero for a new verdict.
+            planned_ev_charge_kw = None
+            nonpositive_waiting = True
+    elif recovery is None:
         planned_ev_charge_kw = _optimizer_planned_ev_charge_kw(hass, config_entry, vehicle_id, params)
     else:
         planned_ev_charge_kw = recovery[1] if recovery[0] == 'live' else 0.0
@@ -17050,7 +17081,7 @@ async def _dynamic_ev_update(
         new_amps = (current_amps if bridge_ok and planned_ev_charge_kw is not None
                     and planned_ev_charge_kw >= continuation['kw'] - 1e-6
                     and new_amps >= current_amps else 0)
-    if missing_site_status:
+    if missing_site_status or nonpositive_waiting:
         new_amps = min(new_amps, current_amps)
     if rate_control_unsupported:
         # One-shot EVDC sessions must pause instead of issuing a down-rate.
@@ -18818,9 +18849,10 @@ async def _action_start_ev_charging_dynamic_locked(
             if priority_switch:
                 start_amps = max_charge_amps
                 start_params["max_charge_amps"] = max_charge_amps
-            if shared_binding is not None and _shared_economic_request_for(
-                hass.data.get(DOMAIN, {}).get(entry_id, {}), config_entry, params,
-            ) is not None:
+            if shared_binding is not None and (
+                _shared_economic_request_for(hass.data.get(DOMAIN, {}).get(entry_id, {}), config_entry, params)
+                or _nonpositive_shared_price_requires_grant(hass.data.get(DOMAIN, {}).get(entry_id, {}), params)
+            ):
                 ceiling = _shared_opportunity_ceiling_amps(hass, config_entry, vehicle_id, params)
                 if ceiling in (None, 0) or (priority_switch and ceiling < start_amps):
                     return False  # No executable rate, not a stop request.
@@ -19133,12 +19165,15 @@ async def _action_start_ev_charging_dynamic_locked(
         "phase_requested_amps": params.get("phase_requested_amps"),
     }
     if shared_binding is not None and '_opportunity_generation' in params:
-        opportunity = (hass.data.get(DOMAIN, {}).get(entry_id, {})
-                       .get('_shared_opportunity_request') or {})
-        if ((opportunity.get('economic_solar') is not None
+        opportunity_entry = hass.data.get(DOMAIN, {}).get(entry_id, {})
+        opportunity = opportunity_entry.get('_shared_opportunity_request') or {}
+        nonpositive = _nonpositive_shared_price_requires_grant(opportunity_entry, params)
+        if ((opportunity.get('economic_solar') is not None or nonpositive
              or (owner_mode == 'price_level_recovery' and opportunity.get('price_level_timing') == 'optimize_timing'))
                 and opportunity.get('generation') == params['_opportunity_generation']):
             full_params['_opportunity_generation'] = params['_opportunity_generation']
+            if nonpositive:
+                full_params['_shared_nonpositive_price_grant'] = True
     full_params = _with_sigenergy_charger_capabilities(config_entry, full_params, hass)
 
     # Initialize entry-level state dict if needed

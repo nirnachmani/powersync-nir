@@ -10238,7 +10238,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return plans
             if price_request and request.get("price_level_timing", "charge_now") != timing:
                 return plans
-            optimize_timing = timing == "optimize_timing"
+            # Free/negative Price has already passed its live policy. Do
+            # not require the paid optional-value forecast to admit it.
+            optimize_timing = timing == "optimize_timing" and not (
+                price_request and float(request.get("price_cents", math.inf)) <= 0
+            )
             economic_solar = request.get('economic_solar')
             if economic_solar is not None:
                 from ..automations.ev_pricing import get_automation_import_price

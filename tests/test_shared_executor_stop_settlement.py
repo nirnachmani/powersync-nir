@@ -920,16 +920,18 @@ def test_real_price_policy_optimizer_and_fenced_solar_handover(monkeypatch):
         assert price['params']['owner_mode'] == 'price_level_recovery'
         price['params']['_opportunity_generation'] = request['generation']
         prior_params = price['params']
-        # Existing grid-capable charging must not be torn down when the
-        # tariff turns negative; PV/grid sourcing remains with other controls.
+        # A tariff transition keeps the active session, but writes must wait
+        # for the new nonpositive site allocation, not reuse the paid grant.
         data['amber_prices']['import_cents'] = -5
         begin(True)
         await executor.evaluate_all_vehicles(-5)
         assert actions._dynamic_ev_state[entry.entry_id]['generic_ev'] is price
         assert price['active'] and not price.get('pending_stop')
-        assert '_opportunity_generation' not in price['params']
+        assert data['_shared_opportunity_request']['price_cents'] == -5
+        assert data['_shared_opportunity_request']['generation'] != request['generation']
         assert prior_params['_opportunity_generation'] == request['generation']
-        assert price['params'] is not prior_params
+        assert price['params'] is prior_params
+        assert not actions._shared_opportunity_handover_adopted(hass, entry, 'generic_ev', prior_params)
     try:
         asyncio.run(scenario())
     finally:
@@ -1703,9 +1705,11 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
         await executor.evaluate_all_vehicles(-5)
         assert price_runtime['active'] and not price_runtime.get('pending_stop')
         monkeypatch.setattr(actions, '_shared_callback_authorized', lambda *args: True)
-        assert actions._shared_positive_write_guard(hass, entry, {**price_runtime['params'], 'vehicle_id': physical})()
-        assert await actions._set_vehicle_amps(hass, entry, physical, 8, price_runtime['params'])
-        controller.set_charging_amps.assert_awaited()
+        assert data['_shared_opportunity_request']['price_cents'] == -5
+        assert not actions._shared_positive_write_guard(hass, entry, {**price_runtime['params'], 'vehicle_id': physical})()
+        rate_writes = controller.set_charging_amps.await_count
+        assert not await actions._set_vehicle_amps(hass, entry, physical, 8, price_runtime['params'])
+        assert controller.set_charging_amps.await_count == rate_writes
         controller.stop_charging.assert_awaited_once()
     try:
         asyncio.run(scenario())
