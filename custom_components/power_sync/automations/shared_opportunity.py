@@ -60,6 +60,16 @@ def update_opportunity_request(entry: dict, facts: dict, now):
         return old, False
     request = {**facts, 'generation': uuid4().hex, 'decided_at': now}
     entry['_shared_opportunity_request'] = request
+    observer = entry.get('decision_diagnostics')
+    if observer is not None:
+        try:
+            observer.emit('ev', {
+                'event': 'shared_opportunity_timing', 'phase': 'decision_requested',
+                'profile': request.get('profile'), 'source': request.get('mode'),
+                'opportunity_generation': request['generation'], 'decision_at': now.isoformat(),
+            })
+        except Exception:
+            pass  # Observability cannot change the request or prevent a replan.
     return request, True
 
 

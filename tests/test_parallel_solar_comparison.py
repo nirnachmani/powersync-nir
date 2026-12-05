@@ -10,10 +10,12 @@ from test_optimizer_ev_cooptimization import optimizer_module  # noqa: F401
 
 
 @pytest.mark.parametrize('live_ev,expired_at_start', [(True, True), (True, False), (False, False)])
-def test_expired_shared_first_slot_does_not_launch_another_solve(optimizer_module, live_ev, expired_at_start):
+def test_expired_shared_first_slot_does_not_launch_another_solve(optimizer_module, tmp_path, live_ev, expired_at_start):
     import ast
     import importlib
     import logging
+    import json
+    from test_decision_diagnostics_writer import load_writer
     from datetime import datetime, timedelta, timezone
     from pathlib import Path
 
@@ -25,7 +27,7 @@ def test_expired_shared_first_slot_does_not_launch_another_solve(optimizer_modul
     namespace = {}
     module = ast.parse('''
 from __future__ import annotations
-def bind(self, planning_run, solve_arguments, schedule_timestamps, dt_util, request_started):
+def bind(self, planning_run, solve_arguments, schedule_timestamps, dt_util, request_started, diagnostic_observer, lock_wait_seconds):
     parallel_solar = None
     parallel_solar_used = False
     rollover_prepared = None
@@ -51,28 +53,46 @@ def bind(self, planning_run, solve_arguments, schedule_timestamps, dt_util, requ
         return fn(*args)
 
     replan = []
-    subject = SimpleNamespace(_pending_shared_opportunity={'mode': 'price_level_recovery'} if live_ev else None,
+    subject = SimpleNamespace(_pending_shared_opportunity={
+                                  'mode': 'price_level_recovery', 'generation': 'c' * 32,
+                                  'profile': 'shared_ev_profile_a', 'decided_at': start,
+                              } if live_ev else None, _decision_diagnostic_trace_id='d' * 32,
                               _optimizer=SimpleNamespace(optimize=optimize),
                               _schedule_settings_reoptimization=lambda: replan.append(now),
                               hass=SimpleNamespace(async_add_executor_job=job))
     namespace['OptimizerPlanSuperseded'] = planning_run.OptimizerPlanSuperseded
-    namespace['monotonic'] = lambda: 0.
+    namespace['monotonic'] = lambda: 302.
     namespace['_LOGGER'] = logging.getLogger(__name__)
-    solve = namespace['bind'](subject, planning_run.OptimizationRun(), lambda *a: (), [start, end],
-                              SimpleNamespace(now=lambda: now), 0.)
 
     async def run():
-        if not live_ev:
-            await solve()
-            await solve()
-            return
-        with pytest.raises(planning_run.OptimizerPlanSuperseded, match='first slot expired'):
-            await solve()
-            await solve()  # Simulate a normally required second comparison.
+        writer = load_writer().AsyncDecisionWriter(tmp_path)
+        writer.start()
+        solve = namespace['bind'](subject, planning_run.OptimizationRun(), lambda *a: (), [start, end],
+                                  SimpleNamespace(now=lambda: now), 0., writer, 25.)
+        try:
+            if not live_ev:
+                await solve()
+                await solve()
+                return
+            with pytest.raises(planning_run.OptimizerPlanSuperseded, match='first slot expired'):
+                await solve()
+                await solve()  # Simulate a normally required second comparison.
+        finally:
+            await writer.close()
 
     asyncio.run(run())
     assert calls == ([] if expired_at_start else [start] if live_ev else [start, end])
     assert replan == ([end] if live_ev else [])
+    records = [json.loads(line) for path in tmp_path.glob('ev-*.jsonl') for line in path.read_text().splitlines()]
+    assert len(records) == int(live_ev)
+    if live_ev:
+        item = records[0]
+        assert item['opportunity_generation'] == 'c' * 32
+        assert item['trace_id'] == 'd' * 32
+        assert item['phase'] == 'first_slot_expired'
+        assert item['slot_end'] == end.isoformat()
+        assert item['lock_wait_seconds'] == 25
+        assert item['run_elapsed_seconds'] == 302
 
 
 @pytest.mark.parametrize('change', [None, 'inputs', 'configuration', 'recovery', 'unproven'])

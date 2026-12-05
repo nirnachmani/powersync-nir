@@ -2134,7 +2134,24 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
         self._settings_reoptimize_requested = True
         settings_task = getattr(self, "_settings_reoptimize_task", None)
-        if settings_task and not settings_task.done():
+        coalesced = bool(settings_task and not settings_task.done())
+        try:
+            entry = getattr(self, 'config_entry', None)
+            data = self.hass.data.get('power_sync', {}).get(getattr(entry, 'entry_id', None), {})
+            observer = data.get('decision_diagnostics')
+            request = data.get('_shared_solar_rollover') or data.get('_shared_opportunity_request')
+            if observer is not None and isinstance(request, dict):
+                generation = request.get('generation')
+                if generation and getattr(self, '_last_logged_replan_generation', None) != generation:
+                    self._last_logged_replan_generation = generation
+                    observer.emit('ev', {
+                        'event': 'shared_opportunity_timing', 'phase': 'replan_queued',
+                        'opportunity_generation': generation, 'profile': request.get('profile'),
+                        'source': request.get('mode'), 'coalesced': coalesced,
+                    })
+        except Exception:
+            _LOGGER.debug('Could not record shared EV replan queue', exc_info=True)
+        if coalesced:
             return
         self._settings_reoptimize_task = self.hass.async_create_background_task(
             self._run_settings_reoptimization(),
@@ -7606,6 +7623,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         request_started = monotonic()
         await self._optimization_lock.acquire()
+        lock_wait_seconds = monotonic() - request_started
         planning_run = OptimizationRun()
         parallel_solar = None
         parallel_solar_used = False
@@ -8424,6 +8442,21 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     if dt_util.now().timestamp() >= end.timestamp():
                         planning_run.superseded.set()
                         self._schedule_settings_reoptimization()
+                        if diagnostic_observer is not None:
+                            try:
+                                request = (rollover_prepared[0] if rollover_prepared is not None else
+                                           getattr(self, '_pending_shared_opportunity', None)) or {}
+                                diagnostic_observer.emit('ev', {
+                                    'event': 'shared_opportunity_timing', 'phase': 'first_slot_expired',
+                                    'trace_id': getattr(self, '_decision_diagnostic_trace_id', None),
+                                    'opportunity_generation': request.get('generation'),
+                                    'profile': request.get('profile'), 'source': request.get('mode'),
+                                    'slot_start': schedule_timestamps[0].isoformat(), 'slot_end': end.isoformat(),
+                                    'lock_wait_seconds': lock_wait_seconds,
+                                    'run_elapsed_seconds': monotonic() - request_started,
+                                })
+                            except Exception:
+                                _LOGGER.exception('Could not record expired shared EV slot')
                         _LOGGER.debug(
                             "Abandoning EV optimization trace=%s: first slot expired at %s (%.2fs since request)",
                             getattr(self, '_decision_diagnostic_trace_id', None), end, monotonic() - request_started,
@@ -9027,6 +9060,33 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._last_price_level_expected_ev_load_w = price_level_expected_ev_load_w
             self._last_price_level_projection = price_level_projection_payload
             self._adopt_solved_ev_series(result, fixed_ev_load_w=fixed_ev_load_w)
+            timing_request = getattr(self, '_pending_shared_opportunity', None)
+            if diagnostic_observer is not None and isinstance(timing_request, dict) and len(schedule_timestamps) >= 2:
+                try:
+                    from ..automations.shared_opportunity import opportunity_is_in_first_slot, opportunity_is_recent
+
+                    adoption = self._adopted_shared_opportunity or {}
+                    profile = timing_request.get('profile')
+                    series = (self._last_ev_charge_by_vehicle_w or {}).get(profile) or ()
+                    minimum_w = float(timing_request.get('min_power_kw', 0)) * 1000
+                    output = float(series[0]) if series else 0.0
+                    decided_at, checked_at = timing_request.get('decided_at'), dt_util.now()
+                    diagnostic_observer.emit('ev', {
+                        'event': 'shared_opportunity_timing', 'phase': 'adoption_checked',
+                        'trace_id': getattr(self, '_decision_diagnostic_trace_id', None),
+                        'opportunity_generation': timing_request.get('generation'), 'profile': profile,
+                        'source': adoption.get('winning_mode') or timing_request.get('mode'),
+                        'slot_start': schedule_timestamps[0].isoformat(),
+                        'slot_end': schedule_timestamps[1].isoformat(),
+                        'lock_wait_seconds': lock_wait_seconds,
+                        'run_elapsed_seconds': monotonic() - request_started,
+                        'usable_grant': (adoption.get('request') is timing_request and output > 0
+                            and minimum_w > 0 and output + 1e-6 >= minimum_w
+                            and opportunity_is_recent(checked_at, decided_at) and opportunity_is_in_first_slot(
+                                schedule_timestamps, now=checked_at, decided_at=decided_at)),
+                    })
+                except Exception:
+                    _LOGGER.exception('Could not record shared EV adoption timing')
             self._commit_price_forecast_cache(import_prices, export_prices)
             self._last_update_time = dt_util.now()
             self._record_export_buyback(

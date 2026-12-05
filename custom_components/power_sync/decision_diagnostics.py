@@ -144,7 +144,7 @@ class AsyncDecisionWriter:
         if self._closing or self._task is None:
             self.dropped += 1
             return False
-        if stream not in {'ev', 'optimizer'} or event.get('event') not in {'solar_headroom', 'shared_opportunity_adoption', 'shared_opportunity_decision', 'shared_opportunity_execution', 'shared_stop_dispatched', 'shared_start_dispatched', 'shared_start_observation', 'smart_schedule_plan', 'pause', 'solve', 'first', 'lost', 'shared_pause_requested', 'battery_target_decision', 'solar_export_slot', 'solar_export_budget', 'solar_battery_floor', 'solar_rate_decision', 'dynamic_stop_requested', 'dynamic_stop_result', 'stop_observation', 'price_level_decision', 'smart_schedule_decision', 'ownership_claimed', 'ownership_released', 'ev_command', 'ownership_blocked', 'shared_policy_decision', 'shared_observation', 'optimizer_action', 'optimizer_action_result', 'optimizer_dispatch_hold', 'command_handler_requested', 'command_handler_result', 'price_level_result', 'smart_schedule_policy', 'solar_production_state', 'sigenergy_curtailment_decision', 'sigenergy_curtailment_result', 'scheduled_policy', 'scheduled_price', 'solar_export_summary', 'smart_schedule_window', 'ownership_stop_blocked'}:
+        if stream not in {'ev', 'optimizer'} or event.get('event') not in {'shared_opportunity_timing', 'solar_headroom', 'shared_opportunity_adoption', 'shared_opportunity_decision', 'shared_opportunity_execution', 'shared_stop_dispatched', 'shared_start_dispatched', 'shared_start_observation', 'smart_schedule_plan', 'pause', 'solve', 'first', 'lost', 'shared_pause_requested', 'battery_target_decision', 'solar_export_slot', 'solar_export_budget', 'solar_battery_floor', 'solar_rate_decision', 'dynamic_stop_requested', 'dynamic_stop_result', 'stop_observation', 'price_level_decision', 'smart_schedule_decision', 'ownership_claimed', 'ownership_released', 'ev_command', 'ownership_blocked', 'shared_policy_decision', 'shared_observation', 'optimizer_action', 'optimizer_action_result', 'optimizer_dispatch_hold', 'command_handler_requested', 'command_handler_result', 'price_level_result', 'smart_schedule_policy', 'solar_production_state', 'sigenergy_curtailment_decision', 'sigenergy_curtailment_result', 'scheduled_policy', 'scheduled_price', 'solar_export_summary', 'smart_schedule_window', 'ownership_stop_blocked'}:
             self.dropped += 1
             self._warn_health()
             return False
@@ -225,8 +225,18 @@ class AsyncDecisionWriter:
             if type(event.get('can_meet_target')) is bool:
                 snapshot['can_meet_target'] = event['can_meet_target']
         generation = event.get('opportunity_generation')
-        if isinstance(generation, str) and re.fullmatch(r'[0-9a-f]{32}', generation):
+        if isinstance(generation, str) and re.fullmatch(r'[0-9a-f]{32}(?:-solar|-price)?', generation):
             snapshot['opportunity_generation'] = generation
+        if event['event'] == 'shared_opportunity_timing':
+            if event.get('phase') in {'decision_requested', 'replan_queued', 'first_slot_expired', 'adoption_checked'}:
+                snapshot['phase'] = event['phase']
+            for key in ('lock_wait_seconds', 'run_elapsed_seconds'):
+                value = event.get(key)
+                if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0:
+                    snapshot[key] = value
+            for key in ('coalesced', 'usable_grant'):
+                if type(event.get(key)) is bool:
+                    snapshot[key] = event[key]
         for key in ('solar_eligible', 'price_eligible', 'solar_full'):
             if type(event.get(key)) is bool:
                 snapshot[key] = event[key]
@@ -260,6 +270,8 @@ class AsyncDecisionWriter:
                 else:
                     snapshot[key] = value
         date_fields = ('window_start', 'window_end', 'target_time', 'stop_dispatched_at')
+        if event['event'] == 'shared_opportunity_timing':
+            date_fields += ('slot_start', 'slot_end', 'decision_at')
         if event['event'] == 'optimizer_dispatch_hold':
             date_fields += ('slot_start', 'hardware_expires_at')
             if event.get('reason') == 'force_discharge_anti_cycling':
