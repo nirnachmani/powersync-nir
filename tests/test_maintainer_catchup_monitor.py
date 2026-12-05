@@ -69,18 +69,24 @@ def test_only_live_evidenced_blocker_stops_retry():
     assert decide(data, 'v2.12.1895') == 'blocked'
     assert decide({**data, 'report': {**r, 'candidate_head': TARGET}}, 'v2.12.1895') == 'retry'
     assert decide({**data, 'busy': True}, 'v2.12.1895') == 'wait'
+    assert decide({**data, 'supervision': {'status': 'stalled'}}, 'v2.12.1895') == 'retry'
+    review = {'status': 'needs_decision', 'active_cycle_id': 'current',
+              'request': {'cycle_id': 'current', 'checkpoint': SHA, 'head': SHA}}
+    assert decide({**data, 'report': {}, 'supervision': review}, 'v2.12.1895') == 'blocked'
+    assert decide({**data, 'head': TARGET, 'supervision': review}, 'v2.12.1895') == 'retry'
+    assert decide({**data, 'supervision': {**review, 'active_cycle_id': 'other'}}, 'v2.12.1895') == 'retry'
 
 
 def test_locked_admission_rejects_snapshot_drift_without_creating_job(tmp_path, monkeypatch):
     p = tmp_path / 'profile'
     (p / 'state').mkdir(parents=True)
-    for path in (p / 'scripts/maintainer_progress.py', p / 'scripts/maintainer_completion.py', p / 'skills/powersync-private-updates/SKILL.md'):
+    for path in (p / 'scripts/maintainer_progress.py', p / 'scripts/maintainer_completion.py', p / 'scripts/maintainer_supervisor.py', p / 'skills/powersync-private-updates/SKILL.md'):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b'installed')
     remote_main = policy('remote_main')
     g = remote_main.__globals__
     digest = g['digest']
-    cfg = {'progress_sha256': digest(b'installed'), 'completion_sha256': digest(b'installed'), 'skill_sha256': digest(b'installed'),
+    cfg = {'progress_sha256': digest(b'installed'), 'completion_sha256': digest(b'installed'), 'supervisor_sha256': digest(b'installed'), 'skill_sha256': digest(b'installed'),
            'monitor_sha256': digest(SCRIPT.read_bytes()), 'name': 'test', 'version': 'v2.12.1895'}
     d = {'busy': False, 'restart_used': False, 'attempts': 0, 'progress_bucket': 1,
          'run': {'finished_at': 'now'}, 'head': SHA, 'report': {},

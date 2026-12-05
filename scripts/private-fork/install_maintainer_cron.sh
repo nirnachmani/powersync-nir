@@ -81,6 +81,7 @@ case "$reports_dir" in "$profile_home"/*) ;; *) die "--reports-dir is outside th
 case "$ledger_state" in "$reports_dir"|"$reports_dir"/*) die "--ledger-state must be outside --reports-dir to prevent report collisions" ;; esac
 [[ -f "$profile_home/skills/$SKILL_NAME/SKILL.md" ]] || die "installed $SKILL_NAME skill is missing from --profile-home"
 [[ -f "$profile_home/scripts/maintainer_completion.py" ]] || die "install the maintainer completion guard first"
+[[ -f "$profile_home/scripts/maintainer_supervisor.py" ]] || die "install the maintainer supervisor first"
 
 origin_url=$(git -C "$repo" remote get-url origin 2>/dev/null) || die "origin remote is missing"
 case "$origin_url" in

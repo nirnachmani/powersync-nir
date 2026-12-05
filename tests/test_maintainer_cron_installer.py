@@ -35,6 +35,7 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path, Path, dict[str, str]]:
     (skill / "SKILL.md").write_text("# installed fixture skill\n", encoding="utf-8")
     (profile / "scripts").mkdir()
     shutil.copyfile(INSTALLER.parent / "maintainer_completion.py", profile / "scripts/maintainer_completion.py")
+    shutil.copyfile(INSTALLER.parent / "maintainer_supervisor.py", profile / "scripts/maintainer_supervisor.py")
     reports = profile / "reports"
     reports.mkdir()
     state = profile / "state" / "review.json"
