@@ -5582,6 +5582,12 @@ class BatteryOptimizer:
             # at the better of avoided import or export value so the LP only
             # uses it after available charge/export outlets are exhausted.
             c[curtail_var(t)] = max(0.01, p_import[t], p_export[t]) * p_dt[t]
+            if p_export[t] <= 0 and c[grid_export_var(t)] == c[curtail_var(t)]:
+                # Break only equal disposal costs. Match the default runtime
+                # policy: use available export at zero and curtail when paid
+                # export is negative. Positive/bonus tariffs stay unchanged.
+                alternative = grid_export_var(t) if p_export[t] < 0 else curtail_var(t)
+                c[alternative] += 1e-4 * p_dt[t]
             if grid_charge_cap_active:
                 # Keep the grid-charge accounting variable at its minimum
                 # feasible value so the cap constrains real grid-to-battery

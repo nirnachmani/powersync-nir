@@ -384,7 +384,34 @@ def _before_smart_start_and_handover(actual: str, path: Path) -> str:
     return previous if hashlib.sha256(delta.encode()).hexdigest() == _SMART_START_AND_HANDOVER_DELTA else actual
 
 
+def _before_solar_disposal_tie(actual: str, path: Path) -> str:
+    # Upstream aa6fbc11: prefer export at zero and curtailment below zero
+    # only when these two disposal costs tie. Do not admit other LP changes.
+    if path != BATTERY_OPTIMIZER:
+        return actual
+    previous = _git_show("712e7a5c283babc93e207fd71cc51a9d4c6a08b9", path)
+    delta = "\n".join(difflib.unified_diff(
+        previous.splitlines(), actual.splitlines(), fromfile="pre_solar_disposal_tie",
+        tofile="solar_disposal_tie", lineterm="",
+    ))
+    expected = "1292f3daef38724e1178251b5884a7327a6ba7ea011d42f03f7f7aec53eee94a"
+    return previous if hashlib.sha256(delta.encode()).hexdigest() == expected else actual
+
+
+def test_solar_disposal_tie_continuity_rejects_tariff_and_cap_mutations():
+    actual = (ROOT / BATTERY_OPTIMIZER).read_text(encoding="utf-8")
+    assert _before_solar_disposal_tie(actual, BATTERY_OPTIMIZER) != actual
+    for before, after in (
+        ("if p_export[t] <= 0 and c[grid_export_var(t)] == c[curtail_var(t)]:", "if True:"),
+        ("A_ub[len(b_ub), grid_export_var(t)] = 1.0", "A_ub[len(b_ub), grid_export_var(t)] = 0.0"),
+    ):
+        edited = actual.replace(before, after, 1)
+        assert edited != actual
+        assert _before_solar_disposal_tie(edited, BATTERY_OPTIMIZER) == edited
+
+
 def _before_early_held_retry(actual: str, path: Path) -> str:
+    actual = _before_solar_disposal_tie(actual, path)
     actual = _before_smart_start_and_handover(actual, path)
     if path not in _EARLY_HELD_RETRY_DELTAS:
         return actual

@@ -5926,3 +5926,24 @@ def test_below_reserve_recovery_uses_only_backed_import_credit(
     if joint:
         assert sum(result.ev_charge_by_vehicle_w["shared_ev_profile_a"]) * optimizer.dt_hours / 1000 == pytest.approx(1.0)
     assert all(not (imp > 1 and exp > 1) for imp, exp in zip(result.grid_import_w, result.grid_export_w))
+
+
+@pytest.mark.parametrize("fit, export_limit, curtailed_w", [(0.0, 10, 0), (0.0, 3, 5000), (-0.05, 10, 8000)])
+def test_solar_disposal_tie_respects_tariff_and_export_limit(battery_optimizer_module, fit, export_limit, curtailed_w):
+    module = battery_optimizer_module
+    optimizer = module.BatteryOptimizer(
+        capacity_wh=54_000, max_charge_w=15_700, max_discharge_w=12_000,
+        backup_reserve=0.05, hardware_reserve=0.0, max_grid_export_w=export_limit * 1000,
+        interval_minutes=5, horizon_hours=6,
+    )
+    n = 72
+    result = optimizer.optimize(
+        import_prices=[0 if 12 <= i < 60 else 0.31 for i in range(n)],
+        export_prices=[fit] * n, solar_forecast=[12.0] * n, load_forecast=[4.0] * n,
+        current_soc=1.0, allow_grid_charge=True,
+    )
+    assert result.solver_used == "highs"
+    # A full battery has no sink for the 8 kW surplus except grid and curtailment.
+    assert result.solar_curtailment_w == pytest.approx([curtailed_w] * n, abs=1)
+    assert max(result.grid_export_w) <= export_limit * 1000 + 1
+    assert max(result.battery_to_grid_w) <= 1
