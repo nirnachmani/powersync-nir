@@ -4453,8 +4453,8 @@ class ChargingPlanner:
                 window.reason = "target_deadline_free_grid"
             return cost_plan
 
-        # Calculate minimum hours needed (0.85 efficiency: AC-DC losses, ramp-up, thermal)
-        hours_needed = energy_needed_kwh / (charger_power_kw * 0.85)
+        # The EV's requested energy already includes charging losses.
+        hours_needed = energy_needed_kwh / charger_power_kw
         planning_now = _planning_now_utc(available_from)
 
         # Convert target_time to naive local time for comparison

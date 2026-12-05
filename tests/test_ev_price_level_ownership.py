@@ -2529,6 +2529,22 @@ def test_time_critical_impossible_plan_only_charges_in_permitted_current_window(
     assert source == ("grid_offpeak" if expected_should_charge else "waiting")
 
 
+def test_time_critical_deadline_does_not_apply_charging_efficiency_twice(monkeypatch):
+    now = datetime(2026, 7, 24, 4, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(ev_planner.dt_util, "now", lambda: now)
+    planner = ev_planner.ChargingPlanner(_FakeHass(), _FakeConfigEntry())
+    plan = asyncio.run(planner._plan_time_critical(
+        vehicle_id="generic_ev", current_soc=60, target_soc=70,
+        target_time=now + timedelta(hours=1), energy_needed_kwh=7.0,
+        charger_power_kw=7.36, surplus_forecast=[], price_forecast=[
+            ev_planner.PriceForecast(now.isoformat(), 30, 0, "offpeak"),
+        ],
+    ))
+    assert plan.can_meet_target
+    assert plan.estimated_grid_kwh == pytest.approx(7.0)
+    assert plan.warning is None
+
+
 def test_time_critical_keeps_final_minutes_before_deadline(monkeypatch):
     brisbane_tz = timezone(timedelta(hours=10))
     now = datetime(2026, 8, 18, 5, 55, tzinfo=brisbane_tz)
