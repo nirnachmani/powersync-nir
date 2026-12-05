@@ -25347,6 +25347,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if entry_data is None:
             return
         mode = control_mode if control_mode in INVERTER_CONTROL_MODES else INVERTER_CONTROL_MODE_CURTAILED
+        # A newly confirmed command supersedes the previous restore intent.
+        entry_data.pop("inverter_restore_pending", None)
         entry_data["inverter_control_mode"] = mode
         entry_data["inverter_last_state"] = (
             "normal" if mode == INVERTER_CONTROL_MODE_NORMAL else "curtailed"
@@ -25845,6 +25847,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     inverter_last_state = entry_data.get("inverter_last_state")
                     if inverter_last_state == "curtailed":
                         _LOGGER.info(f"⚡ AC-COUPLED: Battery absorbing solar - RESTORING previously curtailed inverter")
+                        entry_data["inverter_restore_pending"] = True
                         success = await controller.restore()
                         if _aemo_dispatch_entry_data() is not entry_data:
                             return False
@@ -26010,6 +26013,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 restore_sig = inspect.signature(controller.restore)
                 if _aemo_dispatch_entry_data() is not entry_data:
                     return False
+                # Keep the old state for restore retries, not fast re-limiting.
+                entry_data["inverter_restore_pending"] = True
                 if "verify" in restore_sig.parameters:
                     success = await controller.restore(verify=False)
                 else:
@@ -43664,6 +43669,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             if inverter_brand != "enphase" and getattr(now, "second", None) not in (0, 30):
                 return
 
+            if entry_data.get("inverter_restore_pending"):
+                return
             control_mode = entry_data.get("inverter_control_mode")
             inverter_last_state = entry_data.get("inverter_last_state")
             commanded_modes = (INVERTER_CONTROL_MODE_LOAD_FOLLOWING, INVERTER_CONTROL_MODE_SHUTDOWN)
@@ -43723,6 +43730,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         _aemo_dispatch_entry_data() is not entry_data
                         or entry_data.get("inverter_controller") is not controller
                         or current_control_mode != control_mode
+                        or entry_data.get("inverter_restore_pending")
                     ):
                         return None
                     if kwargs:
@@ -43768,7 +43776,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
             # Get current home load from Tesla API
             live_status = await get_live_status()
-            if _aemo_dispatch_entry_data() is not entry_data:
+            if _aemo_dispatch_entry_data() is not entry_data or entry_data.get("inverter_restore_pending"):
                 return
             if not _monitoring_mode_allows_curtailment(
                 bool(inverter_curtailment_enabled)

@@ -249,6 +249,9 @@ def _stale_ac_curtailment_case(
     should_curtail_result: bool | None = None,
     capture_limit: bool = False,
     brand: str = "sungrow",
+    curtail_request: bool = True,
+    restore_confirmed: bool = True,
+    initially_curtailed: bool = False,
 ):
     """Execute AC curtailment with a setup generation that is no longer live."""
     entry_id = "entry-id"
@@ -274,6 +277,9 @@ def _stale_ac_curtailment_case(
 
     if replace_during is not None:
         live_entry_data = {"aemo_dispatch_generation": old_generation}
+    if initially_curtailed:
+        assert live_entry_data is not None
+        live_entry_data.update(inverter_last_state="curtailed", inverter_control_mode="load_following")
 
     domain_data = {} if live_entry_data is None else {entry_id: live_entry_data}
     replacement_entry_data = {
@@ -311,7 +317,7 @@ def _stale_ac_curtailment_case(
 
         async def _restore(**_kwargs):
             calls["commands"].append("restore")
-            return True
+            return restore_confirmed
 
         return SimpleNamespace(curtail=_curtail, restore=_restore)
 
@@ -397,7 +403,7 @@ def _stale_ac_curtailment_case(
     )
     namespace["ac_inverter_is_same_hybrid"] = lambda: False
     exec(_function_source("apply_inverter_curtailment"), namespace)
-    result = asyncio.run(namespace["apply_inverter_curtailment"](True, -1.0, 0.0))
+    result = asyncio.run(namespace["apply_inverter_curtailment"](curtail_request, -1.0, 0.0))
     return result, calls, domain_data, initial_domain_data, replacement_entry_data
 
 
@@ -515,6 +521,7 @@ def _run_fast_load_following_case(
     monitoring_mode: bool = False,
     allow_monitoring_curtailment: bool = False,
     control_mode: str | None = "load_following",
+    restore_pending: bool = False,
 ):
     """Run the extracted timer callback against one generation lifecycle."""
     entry_id = "entry-id"
@@ -544,6 +551,8 @@ def _run_fast_load_following_case(
     }
     if kind == "stopping":
         live_entry_data["aemo_dispatch_stopping"] = True
+    if restore_pending:
+        live_entry_data["inverter_restore_pending"] = True
     replacement_entry_data = {
         "aemo_dispatch_generation": replacement_generation,
         "replacement_state": "untouched",
@@ -571,6 +580,8 @@ def _run_fast_load_following_case(
             domain_data[entry_id] = replacement_entry_data
         elif kind == "mode_cleared":
             live_entry_data.pop("inverter_control_mode")
+        elif kind == "restore_during_read":
+            live_entry_data["inverter_restore_pending"] = True
         status = {
             "load_power": load_power,
             "battery_power": battery_power,
@@ -700,6 +711,27 @@ def test_fast_ac_refresh_rechecks_commanded_mode_before_write():
         "mode_cleared", brand="sigenergy",
     )
     assert status_calls == [True]
+    assert commands == updates == []
+
+
+@pytest.mark.parametrize("curtail_request", [False, True])
+def test_automatic_ac_restore_failure_keeps_obligation_without_authorizing_a_limit(curtail_request):
+    result, calls, data, _, _ = _stale_ac_curtailment_case(
+        "live", brand="sigenergy", initially_curtailed=True, curtail_request=curtail_request,
+        restore_confirmed=False, should_curtail_result=False,
+    )
+    assert result is False and calls["commands"] == ["restore"]
+    (runtime,) = data.values()
+    assert runtime["inverter_control_mode"] == "load_following"
+    assert runtime["inverter_restore_pending"] is True
+
+
+@pytest.mark.parametrize("kind,initial", [("live", True), ("restore_during_read", False)])
+def test_fast_ac_refresh_does_not_overwrite_an_unconfirmed_restore(kind, initial):
+    _, status_calls, commands, updates, _ = _run_fast_load_following_case(
+        kind, brand="sigenergy", restore_pending=initial,
+    )
+    assert status_calls == ([] if initial else [True])
     assert commands == updates == []
 
 
