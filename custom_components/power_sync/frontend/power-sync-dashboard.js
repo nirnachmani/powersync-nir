@@ -137,6 +137,7 @@ h1, h2, h3, p, dl { margin: 0; }
 .legend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12.5px; color: var(--fg-2); }
 .legend span { display: inline-flex; align-items: center; gap: 6px; }
 .legend i { width: 14px; height: 8px; border-radius: 2px; background: var(--c); display: inline-block; }
+.legend i.outline { background: none; border: 1px solid var(--c); box-sizing: border-box; }
 .legend i.line { height: 2px; border-radius: 1px; }
 .legend i.dash { height: 0; border-top: 2px dashed var(--c); background: none; }
 svg.chart { display: block; width: 100%; height: 170px; }
@@ -3039,6 +3040,9 @@ function psBatteryEfficiencySummary(value) {
 // ─── Optimizer plan ──────────────────────────────────────────────
 // Last 12 hours measured (history), next 24 hours planned (optimizer).
 
+// Ignore charger idle/standby power, as in PowerSync's observed EV load.
+const PS_CAR_CHARGING_KW = 0.05;
+
 class PsPlanCard extends PsCardBase {
   constructor() {
     super();
@@ -3060,16 +3064,18 @@ class PsPlanCard extends PsCardBase {
   _signature() {
     const data = psApiPeek('power_sync/optimization');
     const mode = psState(this._hass, this.ents.mode);
+    const car = psState(this._hass, this.ents.evPower);
     const failure = data?.command_failure;
     const live = ['optimizer', 'monitoring', 'profitMax', 'costNeutral'].map(key => psSwitchOn(this._hass, this.ents[key])).join('|');
-    return `${live}|${data?.last_optimization || ''}|${data?.monitoring_mode}|${data?.enabled}|${data?.current_action || ''}|${data?.effective_current_action || ''}|${failure?.command}:${failure?.reason}|${psBatteryEfficiencySummary(data?.battery_efficiency_learning)}|${this._histAt}|${psState(this._hass, this.ents.soc)?.state}|${mode?.state}|${mode?.attributes?.command_status}|${mode?.attributes?.remaining_minutes}|${mode?.attributes?.control_source}`;
+    const carClock = (car || this._model?.hasCar) ? Math.floor(Date.now() / 60_000) : '';
+    return `${live}|${data?.last_optimization || ''}|${data?.monitoring_mode}|${data?.enabled}|${data?.current_action || ''}|${data?.effective_current_action || ''}|${failure?.command}:${failure?.reason}|${psBatteryEfficiencySummary(data?.battery_efficiency_learning)}|${this._histAt}|${psState(this._hass, this.ents.soc)?.state}|${mode?.state}|${mode?.attributes?.command_status}|${mode?.attributes?.remaining_minutes}|${mode?.attributes?.control_source}|${car?.state}|${car?.last_changed}|${carClock}`;
   }
 
   _loadHistory() {
     const en = this.ents;
     if (Date.now() - this._histAt < PS_HISTORY_TTL_MS) return;
     this._histAt = Date.now();
-    psHistory(this._hass, [en.soc, en.battery, en.grid, en.solar, en.importPrice, en.exportPrice], new Date(Date.now() - 12.5 * 3_600_000))
+    psHistory(this._hass, [en.soc, en.battery, en.grid, en.solar, en.importPrice, en.exportPrice, en.evPower], new Date(Date.now() - 12.5 * 3_600_000))
       .then(hist => { this._hist = hist; this._histAt = Date.now(); this._invalidate(); });
   }
 
@@ -3082,6 +3088,13 @@ class PsPlanCard extends PsCardBase {
     const toH = ms => psHoursFromMidnight(new Date(ms), now);
     const fromH = h => new Date(new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() + h * 3_600_000).getTime();
     const plan = rows.map(r => ({ ...r, h: toH(r.t) }));
+    const configuredMinutes = Number(data?.config?.interval_minutes);
+    const evInterval = (configuredMinutes > 0 ? configuredMinutes : interval) / 60;
+    const plannedCar = plan.flatMap((row, index) => {
+      const end = Math.min(row.h + evInterval, plan[index + 1]?.h ?? Infinity, nowH + 24);
+      const start = Math.max(row.h, nowH);
+      return end > start ? [{ start, end, kw: row.evKw }] : [];
+    });
     const planAt = h => {
       let row = null;
       for (const r of plan) { if (r.h <= h + 1e-6) row = r; else break; }
@@ -3096,6 +3109,29 @@ class PsPlanCard extends PsCardBase {
       return Number.isFinite(v) ? v * scale : NaN;
     };
     const kwScale = id => (String(psState(hass, id)?.attributes?.unit_of_measurement || '').toLowerCase() === 'w' ? 0.001 : 1);
+    const carScale = kwScale(en.evPower);
+    const carHistory = (H[en.evPower] || []).filter(([ts]) => ts <= +now)
+      .map(([ts, power]) => [toH(ts), power * carScale]);
+    // Recorder can lag a recent stop/start. Add the actual sensor state at
+    // its change time, never a simulated sample from a past optimiser row.
+    const carState = psState(hass, en.evPower);
+    const carStateAt = toH(Date.parse(carState?.last_changed || carState?.last_updated));
+    if (carStateAt <= nowH && carStateAt >= (carHistory.at(-1)?.[0] ?? -Infinity)) {
+      const v = psNum(hass, en.evPower) * carScale;
+      if (carHistory.at(-1)?.[0] === carStateAt) carHistory[carHistory.length - 1][1] = v;
+      else carHistory.push([carStateAt, v]);
+    }
+    const measuredCar = [];
+    for (let index = 0; index < carHistory.length; index++) {
+      const [at, kw] = carHistory[index];
+      if (!(kw > PS_CAR_CHARGING_KW)) continue; // includes unavailable gaps
+      const start = Math.max(nowH - 12, at);
+      const end = carHistory[index + 1]?.[0] ?? nowH;
+      if (end <= start) continue;
+      const previous = measuredCar.at(-1);
+      if (previous?.end === start) previous.end = end;
+      else measuredCar.push({ start, end });
+    }
     const socLive = psNum(hass, en.soc);
     const m = {
       nowH, interval, plan,
@@ -3126,9 +3162,13 @@ class PsPlanCard extends PsCardBase {
         }
         return planAt(h)?.act || '';
       },
-      car: h => (h < nowH ? 0 : planAt(h)?.evKw || 0),
+      measuredCar, plannedCar,
+      measuredCarKw: h => psAt(carHistory, h),
+      car: h => plannedCar.find(slot => slot.start <= h && h < slot.end)?.kw || 0,
     };
-    m.hasCar = plan.some(r => r.evKw > 0);
+    m.hasPlannedCar = plannedCar.some(slot => slot.kw > 0);
+    m.hasMeasuredCar = measuredCar.length > 0 || m.measuredCarKw(nowH) > PS_CAR_CHARGING_KW;
+    m.hasCar = m.hasPlannedCar || m.hasMeasuredCar;
     const prices = [];
     for (let h = m.start; h < m.end; h += 0.25) prices.push(m.imp(h), m.exp(h));
     const finite = prices.filter(Number.isFinite);
@@ -3140,19 +3180,18 @@ class PsPlanCard extends PsCardBase {
 
   _render() {
     const hass = this._hass;
-    const data = this._api('power_sync/optimization');
+    const response = this._api('power_sync/optimization');
+    const data = response || {};
     this._loadHistory();
-    if (!data) {
-      this.innerHTML = '<p class="empty">Loading the optimizer plan.</p>';
+    const m = this._buildModel(data);
+    const planNotice = !response ? 'Loading the optimizer plan.' : !m.plan.length
+      ? data.status_message || 'The optimizer has no plan yet. It plans again within a few minutes.' : '';
+    if (planNotice && !m.hasMeasuredCar) {
+      this.innerHTML = `<p class="empty">${psEsc(planNotice)}</p>`;
       this._model = null;
       return;
     }
-    if (!data.schedule?.timestamps?.length) {
-      this.innerHTML = `<p class="empty">${psEsc(data.status_message || 'The optimizer has no plan yet. It plans again within a few minutes.')}</p>`;
-      this._model = null;
-      return;
-    }
-    const m = this._model = this._buildModel(data);
+    this._model = m;
     const now = Date.now();
     const unit = psMinorUnit(hass);
     const en = this.ents;
@@ -3248,12 +3287,13 @@ class PsPlanCard extends PsCardBase {
       '<span><i style="--c:var(--purple)"></i>Power the home</span>',
       '<span><i style="--c:var(--hold)"></i>Hold</span>',
       '<span><i style="--c:var(--red)"></i>Export</span>',
-      m.hasCar ? '<span><i style="--c:var(--blue)"></i>Car charging</span>' : '',
+      m.hasMeasuredCar ? '<span><i style="--c:var(--blue)"></i>Car charging measured</span>' : '',
+      m.hasPlannedCar ? '<span><i class="outline" style="--c:var(--blue)"></i>Car charging planned</span>' : '',
     ].join('');
 
     const efficiencySummary = psBatteryEfficiencySummary(data.battery_efficiency_learning);
     this.innerHTML = `
-      <div class="chips">${chips}</div>
+      ${planNotice ? `<p class="hint">${psEsc(planNotice)}</p>` : `<div class="chips">${chips}</div>`}
       <div class="scrub" aria-live="polite">
         <div><span>Time</span><b data-sc="t"></b></div>
         <div><span>Import</span><b data-sc="i"></b></div>
@@ -3262,7 +3302,7 @@ class PsPlanCard extends PsCardBase {
         <div><span>Charge level</span><b data-sc="s"></b></div>
         ${m.hasCar ? '<div><span>Car</span><b data-sc="c"></b></div>' : ''}
       </div>
-      <svg class="dayline" role="img" tabindex="0" aria-label="Import and export prices with the battery's measured and planned charge level. Use the left and right arrow keys to step through the hours."></svg>
+      <svg class="dayline" role="img" tabindex="0" aria-label="Import and export prices with measured and planned battery charge level${m.hasCar ? ' and car charging' : ''}. Use the left and right arrow keys to step through time."></svg>
       <div class="legend" aria-hidden="true">${legend}</div>
       ${efficiencySummary ? `<p class="hint">${psEsc(efficiencySummary)}</p>` : ''}
       <div class="plan-foot">
@@ -3384,14 +3424,22 @@ class PsPlanCard extends PsCardBase {
       }
     }
 
-    // Action and car bands share the scrub readout's clock quarter-hours so
-    // live updates do not re-sample past telemetry at different times.
+    // Keep the battery band on clock quarter-hours so live updates do not
+    // re-sample past telemetry. The EV band uses its actual slot boundaries.
     for (let t = Math.floor(m.start * 4) / 4; t < m.end - 0.001; t += 0.25) {
       const a = m.act(t + 0.01);
       const x0 = x(Math.max(t, m.start));
       const w = Math.max(0, x(t + 0.25) - x0 - 0.6), op = t < m.nowH - 0.01 ? 0.45 : 1;
       if (a) psSvg('rect', { x: x0 + 0.3, y: actY, width: w, height: bandH, fill: css(PS_ACT[a][1]), opacity: op }, svg);
-      if (m.hasCar && m.car(t + 0.01) > 0) psSvg('rect', { x: x0 + 0.3, y: carY, width: w, height: bandH, fill: css('--blue'), opacity: op }, svg);
+    }
+    for (const run of m.measuredCar) {
+      psSvg('rect', { x: x(run.start), y: carY + 1, width: x(run.end) - x(run.start),
+        height: bandH - 2, fill: css('--blue') }, svg);
+    }
+    for (const slot of m.plannedCar) {
+      if (slot.kw <= 0) continue;
+      psSvg('rect', { x: x(slot.start), y: carY + 1, width: x(slot.end) - x(slot.start),
+        height: bandH - 2, fill: 'none', stroke: css('--blue') }, svg);
     }
     if (m.hasCar) psSvg('rect', { x: L, y: carY, width: W - L - R, height: bandH, fill: 'none', stroke: css('--border-subtle'), rx: 2 }, svg);
     if (!narrow) {
@@ -3428,7 +3476,7 @@ class PsPlanCard extends PsCardBase {
       if (color !== undefined) el.style.color = color;
     };
     const now = new Date();
-    set('t', isNow ? `${psTime(hass, now)} now` : psFmtHour(hass, q, now));
+    set('t', isNow ? `${psTime(hass, now)} now` : psFmtHour(hass, m.hasCar ? tt : q, now));
     const iv = m.imp(q), ev = m.exp(q);
     set('i', Number.isFinite(iv) ? `${iv.toFixed(1)} ${unit}` : '—');
     set('e', Number.isFinite(ev) ? `${ev.toFixed(1)} ${unit}` : '—');
@@ -3436,8 +3484,10 @@ class PsPlanCard extends PsCardBase {
     set('a', a ? PS_ACT[a][0] : '—', a && a !== 'hold' ? `var(${PS_ACT[a][1]})` : 'var(--fg)');
     const sv = m.soc(isNow ? m.nowH : q);
     set('s', Number.isFinite(sv) ? `${Math.round(sv)}%${q > m.nowH && !isNow ? ' planned' : ''}` : '—');
-    const c = m.car(q + 0.01);
-    set('c', c ? `${c.toFixed(1)} kW` : 'None');
+    const measured = tt < m.nowH || (isNow && this.ents.evPower);
+    const c = measured ? m.measuredCarKw(tt) : m.car(tt);
+    set('c', !Number.isFinite(c) ? 'No measurement'
+      : c > (measured ? PS_CAR_CHARGING_KW : 0) ? `${c.toFixed(1)} kW ${measured ? 'measured' : 'planned'}` : 'None');
     const g = this.querySelector('[data-scrub]'), geo = this._geo;
     if (!g || !geo) return;
     g.style.display = isNow ? 'none' : '';

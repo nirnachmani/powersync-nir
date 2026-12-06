@@ -9461,6 +9461,7 @@ function _boardCards(ctx) {
         optimizer: reg('switch', 'optimization_enabled'), profitMax: reg('switch', 'profit_max_mode'),
         costNeutral: reg('switch', 'cost_neutral'),
         importPrice: se('current_import_price'), exportPrice: se('current_export_price'),
+        evPower: se('ev_power') || reg('sensor', 'ev_power'),
       } },
     });
   }

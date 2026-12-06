@@ -57,12 +57,13 @@ def _run(script: str) -> dict:
     return json.loads(result.stdout.strip().splitlines()[-1])
 
 
-def _strategy_script(board_missing: bool, has_daily_ev: bool = False) -> str:
+def _strategy_script(board_missing: bool, has_daily_ev: bool = False, has_ev_power: bool = False) -> str:
     return (
         "const fs = require('fs'); const vm = require('vm');"
         + BROWSER_STUBS
         + f"context.__boardMissing = {'true' if board_missing else 'false'};"
         + f"const hasDailyEv = {str(has_daily_ev).lower()};"
+        + f"const hasEvPower = {str(has_ev_power).lower()};"
         + r"""
   vm.createContext(context);
   vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), context);
@@ -92,6 +93,7 @@ def _strategy_script(board_missing: bool, has_daily_ev: bool = False) -> str:
     'switch.power_sync_auto_update': s('off'),
   };
   if (hasDailyEv) states['sensor.power_sync_ev_energy_today'] = s(3.2, {unit_of_measurement: 'kWh'});
+  if (hasEvPower) states['sensor.power_sync_ev_power'] = s(1.5, {unit_of_measurement: 'kW'});
   const hass = {
     states,
     callWS: async ({ type }) => {
@@ -120,6 +122,7 @@ def _strategy_script(board_missing: bool, has_daily_ev: bool = False) -> str:
       evCard: cards.find(c => c.key === 'ev')?.card || null,
       controls: cards.find(c => c.key === 'controls')?.config.entities || null,
       today: cards.find(c => c.key === 'today')?.config.entities || null,
+      plan: cards.find(c => c.key === 'plan')?.config.entities || null,
       tariffMeta: cards.find(c => c.key === 'tariff')?.meta || null,
     }));
   }).catch(err => { console.error(err); process.exit(1); });
@@ -211,9 +214,9 @@ def test_board_mount_keeps_private_selected_ev_command_fence():
     ]
 
 
-def _run_strategy(board_missing: bool, has_daily_ev: bool = False) -> dict:
+def _run_strategy(board_missing: bool, has_daily_ev: bool = False, has_ev_power: bool = False) -> dict:
     result = subprocess.run(
-        ["node", "-e", _strategy_script(board_missing, has_daily_ev), str(STRATEGY_PATH)],
+        ["node", "-e", _strategy_script(board_missing, has_daily_ev, has_ev_power), str(STRATEGY_PATH)],
         check=True, capture_output=True, text=True,
     )
     return json.loads(result.stdout.strip().splitlines()[-1])
@@ -2868,3 +2871,104 @@ def test_plan_history_battery_cells_stay_fixed_as_now_advances():
     assert out["n"] >= 40
     assert out["fills"] == ["--hold", "--purple"]
     assert out["changed"] == 0
+
+
+PLAN_CAR_SVG = r"""
+  class El {
+    constructor(tag = '') { this.tag = tag; this.children = []; this.attrs = {}; this.style = {}; }
+    appendChild(el) { this.children.push(el); }
+    setAttribute(k, v) { this.attrs[k] = v; }
+    addEventListener() {}
+    set textContent(v) { this.text = v; this.children = []; }
+    get textContent() { return this.text || ''; }
+  }
+  context.document.createElementNS = (_, tag) => new El(tag);
+  context.getComputedStyle = () => ({getPropertyValue: name => name});
+  const RealDate = Date;
+  const epoch = new Date(2026, 11, 6, 15, 0, 0).getTime();
+  const time = min => new RealDate(epoch + min * 60_000);
+  let fake = +time(36.5);
+  context.Date = class extends RealDate {
+    constructor(...a) { if (a.length) super(...a); else super(fake); }
+    static now() { return fake; }
+  };
+  const card = new T.PsPlanCard(), svg = new El('svg'), readout = new El('b');
+  svg.clientWidth = 900; svg.clientHeight = 320;
+  card.querySelector = s => s === 'svg.dayline' ? svg : s === '[data-sc="c"]' ? readout : null;
+  card._config = {entities: {evPower: 'sensor.site_car_power'}};
+  card._hass = {config: {currency: 'AUD'}, states: {}};
+  const draw = data => { card._model = card._buildModel(data); card._draw(); };
+  const band = (kind) => {
+    const {x} = card._geo;
+    const x0 = x(15), pixelsPerMinute = (x(16) - x0) / 60;
+    const at = v => Math.round((v - x0) / pixelsPerMinute * 1000) / 1000;
+    return svg.children.filter(e => e.tag === 'rect' && e.attrs[kind] === '--blue')
+      .map(e => [at(Number(e.attrs.x)), at(Number(e.attrs.x) + Number(e.attrs.width))]);
+  };
+"""
+
+
+def test_plan_car_band_draws_exact_five_minute_slots_after_now():
+    out = _run_board(PLAN_CAR_SVG + r"""
+      const data = {schedule: {
+        timestamps: [25, 30, 35, 40, 45, 50, 55].map(n => time(n).toISOString()),
+        ev_charging_w: [5000, 4800, 4697.1, 0, 0, 1780, 0],
+      }};
+      draw(data);
+      const planned = band('stroke');
+      card._setScrub(15 + 52 / 60);
+      const inSlot = readout.textContent;
+      card._setScrub(15 + 49 / 60);
+      console.log(JSON.stringify({planned, inSlot, outside: readout.textContent}));
+    """)
+    assert out["planned"] == [[36.5, 40], [50, 55]]
+    assert out["inSlot"] == "1.8 kW planned"
+    assert out["outside"] == "None"
+
+
+def test_strategy_wires_site_ev_power_into_optimizer_history_when_available():
+    assert _run_strategy(board_missing=False, has_ev_power=True)["plan"]["evPower"] == "sensor.power_sync_ev_power"
+    assert _run_strategy(board_missing=False)["plan"]["evPower"] is None
+
+
+def test_plan_car_band_renders_recorded_charging_without_using_old_plan_as_history():
+    out = _run_board(PLAN_CAR_SVG + r"""
+      fake = +time(43);
+      const id = 'sensor.site_car_power';
+      card._hass.states[id] = {state: '0', attributes: {unit_of_measurement: 'W'},
+        last_updated: time(42.55).toISOString(), last_changed: time(42.55).toISOString()};
+      const raw = [[20, '0'], [27.15, '1540'], [34, '2900'], [35, 'unavailable'], [35.5, '2400']]
+        .map(([at, state]) => ({state, last_changed: time(at).toISOString()}));
+      raw[0].entity_id = id;
+      let request = '';
+      card._hass.callApi = async (_method, path) => { request = path; return [raw]; };
+      const data = {schedule: {
+        timestamps: [25, 30, 35, 40, 45, 50].map(n => time(n).toISOString()),
+        ev_charging_w: [5000, 4800, 4697.1, 4700, 0, 2200],
+      }};
+      card._loadHistory();
+      setImmediate(() => {
+        draw(data);
+        const measured = band('fill'), planned = band('stroke');
+        const read = minute => { card._setScrub(15 + minute / 60); return readout.textContent; };
+        console.log(JSON.stringify({request, measured, planned, readouts: [read(26), read(34.5), read(35.25), read(35.75), read(42.9), read(43.5)]}));
+      });
+    """)
+    assert "sensor.site_car_power" in out["request"]
+    assert out["measured"] == [[27.15, 35], [35.5, 42.55]]
+    assert out["planned"] == [[43, 45], [50, 55]]
+    assert out["readouts"] == ["None", "2.9 kW measured", "No measurement", "2.4 kW measured", "None", "4.7 kW planned"]
+
+
+def test_plan_card_keeps_measured_charging_visible_without_an_optimizer_plan():
+    out = _run_board(PLAN_CAR_SVG + r"""
+      card._hist = {'sensor.site_car_power': [[+time(27), 1.5], [+time(34), 0]]};
+      card._api = () => ({status_message: 'Optimizer plan queued'});
+      card._loadHistory = () => {};
+      card._render();
+      if (card._model) card._draw();
+      console.log(JSON.stringify({html: card.innerHTML, measured: card._model ? band('fill') : []}));
+    """)
+    assert "Optimizer plan queued" in out["html"]
+    assert 'data-sc="c"' in out["html"]
+    assert out["measured"] == [[27, 34]]
