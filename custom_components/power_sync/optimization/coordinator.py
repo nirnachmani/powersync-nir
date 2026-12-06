@@ -8005,6 +8005,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
             import_prices = prices[0] if prices else []
             export_prices = prices[1] if prices else []
+            schedule_timestamps = self._price_timestamps(len(import_prices))
+            demand = configured_demand_window(self._entry)
+            demand_slots = [
+                demand.overlaps(dt_util.as_local(stamp), self._config.interval_minutes)
+                for stamp in schedule_timestamps
+            ] if demand is not None else None
 
             # Convert forecasts from Watts (forecaster output) to kW (LP input)
             solar_forecast = [v / 1000.0 for v in solar] if solar else []
@@ -8041,12 +8047,6 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 else None
             )
             projected = bool(production and production.can_project())
-            schedule_timestamps = self._price_timestamps(len(import_prices))
-            demand = configured_demand_window(self._entry)
-            demand_slots = [
-                demand.overlaps(dt_util.as_local(stamp), self._config.interval_minutes)
-                for stamp in schedule_timestamps
-            ] if demand is not None else None
             limits_w = None
             if (
                 projected and production.can_stop()
@@ -8460,7 +8460,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     plan, self._last_optimizer_price_valid_slots,
                     bool(getattr(self, "_last_acquisition_cost_known_zero", False)),
                     self._battery_provenance_solar_kwh if self._battery_provenance_is_usable() else 0.0,
-                    [price < 0 for price in import_prices] if limits_w is not None else None,
+                    [price < 0 and (demand_slots is None or not demand_slots[i])
+                     for i, price in enumerate(import_prices)] if limits_w is not None else None,
                 )
 
             async def _run_optimizer_once(
