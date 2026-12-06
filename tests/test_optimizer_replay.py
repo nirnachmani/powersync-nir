@@ -1193,6 +1193,11 @@ def test_real_coordinator_closure_records_override_and_restores_on_error(api):
     tree = ast.parse((COMPONENT / "optimization/coordinator.py").read_text())
     method = next(n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == "_run_optimizer_once")
     arguments = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "solve_arguments")
+    solver_prices = next(
+        n for n in ast.walk(tree) if isinstance(n, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "solver_import_prices" for t in n.targets)
+    )
+    demand_config = importlib.import_module("power_sync.demand_charge_config")
     optimizer = module.BatteryOptimizer(interval_minutes=60, horizon_hours=8)
     async def executor(function, *arguments):
         return function(*arguments)
@@ -1215,9 +1220,12 @@ def test_real_coordinator_closure_records_override_and_restores_on_error(api):
         "cost_neutral_forecast_import_cost": 0.0, "cost_neutral_fixed_cost_allowance": None,
         "cost_neutral_plan": None, "profit_max_solar_export_slots": None,
         "manual_control_payload": None, "ev_charge_plan": None, "limits_w": None,
-        "rollover_prepared": None}
+        "rollover_prepared": None, "demand_slots": None,
+        "demand_import_objective_prices": demand_config.demand_import_objective_prices}
     wrapper = ast.parse("def make_solver():\n    parallel_solar = None\n    parallel_solar_used = False\n    return _run_optimizer_once\n")
-    wrapper.body[0].body[-1:-1] = [arguments, method]
+    factory = wrapper.body[0]
+    assert isinstance(factory, ast.FunctionDef)
+    factory.body[-1:-1] = [solver_prices, arguments, method]
     exec(compile(wrapper, "coordinator-closure", "exec"), namespace)
     run_optimizer_once = namespace["make_solver"]()
     rec = capture.CaptureRecorder(source_binding(COMPONENT, module), currency="AUD")

@@ -528,9 +528,45 @@ _NARROW_ADMISSION_DELTAS = {
 _EV_CONTROL_INCIDENT_BASE = "f776dc8d0b7c3fedd70540580aadde962d29f802"
 _EV_CONTROL_INCIDENT_DELTA = "fce85e62e663da8f37d03607b88ab20525a3339c046be0757db35798e81c0037"
 
+# The published nir.13 inputs already pass the older lineage gates. Admit only
+# these exact successor blobs, then keep running the existing mutation checks.
+_DECEMBER_UPSTREAM_BASE = "99d5d923ed608ac7db5f9418c9ec29f4a6a20303"
+_DECEMBER_UPSTREAM_SOURCES = {
+    # Joint-solve EV hold annotation; no changes to solver constraints.
+    BATTERY_OPTIMIZER: "8abd8e52c70aa95fa84b93a14f4ea9069c39dc90",
+    # EV hold/restoration, demand window and solver objective, shared Cheapest
+    # top-ups, confirmed AC zero export and the automatic battery export veto.
+    COORDINATOR: "ba153974b52230fdaff98e323609e316a6c43e48",
+}
+
+
+def _before_december_upstream(actual: str, path: Path) -> str:
+    reviewed = _DECEMBER_UPSTREAM_SOURCES.get(path)
+    if reviewed is not None and actual == _git_show(reviewed, path):
+        return _git_show(_DECEMBER_UPSTREAM_BASE, path)
+    return actual
+
+
+@pytest.mark.parametrize(("path", "old", "new"), [
+    (BATTERY_OPTIMIZER, "and not p_ev_limit_grid_import[vehicle][period_index]", "and True"),
+    (BATTERY_OPTIMIZER, "future_battery_value[t] > import_prices[t] + 0.001", "True"),
+    (COORDINATOR, "allowed and not protected", "allowed"),
+    (COORDINATOR, "and cents is not None and callable(demand_blocked) and not demand_blocked(comparison)", "and True"),
+    (COORDINATOR, 'and state.get("inverter_curtailment_physical_converged") is True', "and True"),
+    (COORDINATOR, "if self._user_blocks_battery_export():", "if False:"),
+    (COORDINATOR, "return (optimizer_dispatch_is_current(self)", "return (True"),
+])
+def test_december_upstream_lineage_rejects_changed_control_guards(path, old, new):
+    actual = (ROOT / path).read_text(encoding="utf-8")
+    assert _before_december_upstream(actual, path) == _git_show(_DECEMBER_UPSTREAM_BASE, path)
+    edited = actual.replace(old, new, 1)
+    assert edited != actual
+    assert _before_december_upstream(edited, path) == edited
+
 
 def _before_amber_tariff_corrections(actual: str) -> str:
     """Peel the reviewed Amber generation-key change, not the solve or writer."""
+    actual = _before_december_upstream(actual, COORDINATOR)
     previous = _git_show('4a9690e9d8ac126c1b61ce2b81a747c8e3e0a935', COORDINATOR)
     delta = '\n'.join(difflib.unified_diff(previous.splitlines(), actual.splitlines(),
         fromfile='before_amber_tariff_corrections', tofile='amber_tariff_corrections', lineterm=''))
@@ -656,6 +692,7 @@ def _before_solar_disposal_tie(actual: str, path: Path) -> str:
     # only when these two disposal costs tie. Do not admit other LP changes.
     if path != BATTERY_OPTIMIZER:
         return actual
+    actual = _before_december_upstream(actual, path)
     previous = _git_show("712e7a5c283babc93e207fd71cc51a9d4c6a08b9", path)
     delta = "\n".join(difflib.unified_diff(
         previous.splitlines(), actual.splitlines(), fromfile="pre_solar_disposal_tie",
