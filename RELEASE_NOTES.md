@@ -1,3 +1,13 @@
+<!-- release: v2.12.2001-nir.1 -->
+
+## Smart Schedule, demand windows and battery export
+
+- Cheapest Smart Schedule can top up a solar charging window with grid power when the retail price and site limits allow it. One site allocation still controls shared Generic and Sigenergy EVAC chargers. A current plan that cannot meet its target is shown separately from a stale plan.
+- In eligible cheap EV grid windows, the optimizer's Sigenergy hold can prevent battery discharge without blocking solar charging. Demand-window protection returns the battery to self-consumption ahead of the window when appropriate and accounts for battery losses in the solve without changing displayed retail prices.
+- The new **Block battery export** switch is off by default. When on, it stops automatic battery export, including AEMO spike discharge, without blocking solar export or changing manual controls. Profit Max defers solar-export holds during confirmed native AC zero export.
+- The dashboard combines solar and load forecasts. Amber plan explanations only call a price event an Amber spike when the tariff data supports that attribution. AEMO spot prices no longer use the retired JSON fallback.
+- The Home Assistant domain and Android API routes are unchanged. This release publishes code only; Home Assistant was not updated. Previous release: `v2.12.1984-nir.13`.
+
 <!-- release: v2.12.1984-nir.13 -->
 
 ## Stop unapproved plug-in charging on shared chargers
