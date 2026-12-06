@@ -46,6 +46,7 @@ focused_tests=(
     tests/test_private_shared_loadpoints.py
     tests/test_shared_loadpoint_binding.py
     tests/test_shared_loadpoint_action_guard.py
+    tests/test_active_solar_slot_boundary.py
     tests/test_shared_loadpoint_cycle_context.py
     tests/test_shared_loadpoint_diagnostics.py
     tests/test_shared_schedule_presentation.py
