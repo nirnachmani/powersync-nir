@@ -272,6 +272,7 @@ def _install_power_sync_stubs() -> None:
     battery_module.RTE_ECONOMIC_HOLD_REASON = "rte_economic_hold"
     battery_module.ACTION_THRESHOLD_W = 100.0
     battery_module.FUTURE_HOME_USE_HOLD_REASON = "future_home_use_hold"
+    setattr(battery_module, "EV_GRID_BATTERY_HOLD_REASON", "ev_grid_battery_hold")
     battery_module.BatteryOptimizer = type("BatteryOptimizer", (), {})
     battery_module.OptimizerResult = type("OptimizerResult", (), {})
     sys.modules["power_sync.optimization.battery_optimizer"] = battery_module
@@ -5646,7 +5647,9 @@ class _FakeEnergyCoordinator:
     async def restore_work_mode_from_idle(self):
         self.restore_work_mode_from_idle_calls += 1
 
-    async def set_no_discharge_mode(self):
+    async def set_no_discharge_mode(self, *, authorized=None):
+        if authorized is not None and not authorized():
+            return False
         self.no_discharge_calls += 1
         return True
 
@@ -11447,6 +11450,65 @@ def test_sigenergy_no_idle_overrides_residual_idle_without_discharge_hold(opt_mo
     assert energy_coordinator.restore_no_discharge_calls == 0
     assert energy_coordinator.restore_work_mode_from_idle_calls == 0
     assert coordinator._last_executed_action == "self_consumption"
+
+
+def test_sigenergy_grid_ev_hold_switches_from_and_back_to_plain_idle(opt_module):
+    battery = _FakeBattery(backup_reserve=20)
+    energy = _FakeEnergyCoordinator()
+    plain_holds = []
+
+    async def set_backup_mode():
+        plain_holds.append(True)
+        return True
+
+    energy.set_backup_mode = set_backup_mode
+    coordinator = _execution_coordinator(opt_module, battery, soc=.50)
+    coordinator._enabled = True
+    coordinator.battery_system = 'sigenergy'
+    coordinator.energy_coordinator = energy
+    coordinator._last_executed_action = 'idle'
+    action = SimpleNamespace(action='idle', power_w=0, reason='ev_grid_battery_hold')
+    coordinator._get_current_action = lambda: action
+
+    async def run():
+        await coordinator._execute_cached_current_action_if_changed()
+        await coordinator._execute_cached_current_action_if_changed()
+        assert energy.no_discharge_calls == 1
+        assert coordinator._last_executed_action == 'idle'
+        action.reason = None
+        await coordinator._execute_cached_current_action_if_changed()
+        assert energy.restore_no_discharge_calls == 1
+        assert plain_holds == [True]
+
+    asyncio.run(run())
+
+
+def test_sigenergy_failed_grid_ev_hold_restores_before_cached_self_use(opt_module):
+    coordinator = _execution_coordinator(opt_module, _FakeBattery(), soc=.5)
+    energy = _FakeEnergyCoordinator()
+    coordinator._enabled = True
+    coordinator.battery_system = 'sigenergy'
+    coordinator.energy_coordinator = energy
+    action = SimpleNamespace(action='idle', power_w=0, reason='ev_grid_battery_hold')
+    coordinator._get_current_action = lambda: action
+
+    async def partial_write(*, authorized=None):
+        assert authorized is not None and authorized()
+        return False
+
+    energy.set_no_discharge_mode = partial_write
+
+    async def run():
+        await coordinator._execute_cached_current_action_if_changed()
+        assert coordinator._last_executed_action == 'self_consumption'
+        assert coordinator._idle_no_discharge_active
+        action.action = 'self_consumption'
+        action.reason = None
+        await coordinator._execute_cached_current_action_if_changed()
+        assert energy.restore_no_discharge_calls == 1
+        assert not coordinator._idle_no_discharge_active
+
+    asyncio.run(run())
 
 
 def test_sigenergy_stale_no_idle_hold_retries_failed_restore(opt_module):

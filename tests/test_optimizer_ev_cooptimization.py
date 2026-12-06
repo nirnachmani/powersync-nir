@@ -78,6 +78,43 @@ def _optimizer(module, *, max_grid_import_w=16_100):
     )
 
 
+@pytest.mark.parametrize('peak,disable_idle,expect_hold', [
+    (True, False, True), (False, False, False), (True, True, False),
+])
+def test_grid_ev_window_only_holds_battery_for_higher_later_value(
+    optimizer_module, peak, disable_idle, expect_hold,
+):
+    module = optimizer_module
+    times = [datetime(2026, 12, 5, i, tzinfo=timezone.utc) for i in range(24)]
+    window = (True,) * 4 + (False,) * 20
+    car = module.EVChargePlan(
+        vehicle_id='shared_ev_profile_a', max_power_kw=(7.0,) * 4 + (0.0,) * 20,
+        energy_needed_kwh=20.0, charge_efficiency=1.0, allow_grid=window,
+        allow_solar=window, allow_battery=window,
+        window_source=('grid_cheapest',) * 4 + ('',) * 20,
+    )
+    optimizer = module.BatteryOptimizer(
+        capacity_wh=10_000, max_charge_w=5_000, max_discharge_w=5_000,
+        max_grid_import_w=7500, backup_reserve=.10, interval_minutes=60,
+        horizon_hours=24,
+    )
+    result = optimizer.optimize(
+        import_prices=[.05] * 4 + [.20] * 2 + [.40] * 6 + [.20] * 12 if peak else [.30] * 24,
+        export_prices=[0.] * 24, solar_forecast=[0.] * 24, load_forecast=[1.] * 24,
+        current_soc=.80, schedule_timestamps=times, ev_plan=car, disable_idle=disable_idle,
+    )
+    assert result.feasible
+    assert sum(result.ev_charge_by_vehicle_w[car.vehicle_id][:4]) == pytest.approx(20_000, abs=1)
+    assert max(result.grid_import_w) <= 7500 + 1
+    holds = [a for a in result.schedule.actions[:4] if a.reason == 'ev_grid_battery_hold']
+    assert bool(holds) is expect_hold
+    if expect_hold:
+        assert all(a.action == 'idle' and a.battery_discharge_w == 0 for a in holds)
+        assert sum(a.battery_discharge_w for a in result.schedule.actions[6:12]) > 4000
+    elif not peak:
+        assert sum(result.ev_source_by_vehicle_w[car.vehicle_id]['battery'][:4]) > 3000
+
+
 @pytest.mark.parametrize(('export_price', 'solar_w', 'grid_w'), [(.12, 4000, 0), (.1201, 0, 4000)])
 def test_economic_evs_prefer_solar_only_at_equal_cost(optimizer_module, export_price, solar_w, grid_w):
     module = optimizer_module

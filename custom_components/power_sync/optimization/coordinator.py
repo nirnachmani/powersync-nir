@@ -33,6 +33,7 @@ from .battery_efficiency import (
 )
 from .battery_optimizer import (
     ACTION_THRESHOLD_W,
+    EV_GRID_BATTERY_HOLD_REASON,
     FUTURE_HOME_USE_HOLD_REASON,
     RTE_ECONOMIC_HOLD_REASON,
     BatteryOptimizer,
@@ -1349,14 +1350,16 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         return True
 
-    async def _set_idle_hold_mode(self, battery, preserve_charge: bool = False) -> bool:
+    async def _set_idle_hold_mode(
+        self, battery, preserve_charge: bool = False, *, ev_grid_hold: bool = False,
+    ) -> bool:
         """Apply the existing optimiser hold semantics.
 
         ``preserve_charge`` means prefer no-discharge paths that still allow
         solar/grid charge. Backends without such a primitive fall back to their
         existing IDLE hold behavior.
         """
-        from .planning_run import require_current_dispatch
+        from .planning_run import optimizer_dispatch_is_current, require_current_dispatch
 
         soc, _ = await self._get_battery_state()
         require_current_dispatch(self)
@@ -1453,9 +1456,22 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             and self.energy_coordinator
             and hasattr(self.energy_coordinator, "set_no_discharge_mode")
         ):
-            if getattr(self, "_idle_no_discharge_active", False):
+            if (getattr(self, "_idle_no_discharge_active", False)
+                    and (not ev_grid_hold or getattr(self, "_idle_ev_grid_hold_applied", False))):
                 return True
-            if await self.energy_coordinator.set_no_discharge_mode() is False:
+            if ev_grid_hold and self.battery_system == "sigenergy":
+                # Own cleanup even if only the first of the two writes lands.
+                self._idle_no_discharge_active = True
+
+                def authorized() -> bool:
+                    return (optimizer_dispatch_is_current(self)
+                            and getattr(self, "_enabled", False)
+                            and not self._monitoring_mode_active()
+                            and not self._should_disable_idle_schedule())
+
+                if await self.energy_coordinator.set_no_discharge_mode(authorized=authorized) is not True:
+                    return False
+            elif await self.energy_coordinator.set_no_discharge_mode() is False:
                 return False
             self._idle_no_discharge_active = True
             self._idle_hold_reserve = None
@@ -6371,12 +6387,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         idle_work_mode_restore_failed = False
 
         # FoxESS/Sungrow: restore from IDLE hold mode to normal operation.
-        # Stays gated on _last_executed_action == "idle" only — the EV
-        # no-discharge path restores its own work mode via
-        # _release_scheduled_ev_no_discharge_mode below, and widening this
-        # gate would double-fire restore_work_mode_from_idle.
+        # An idle-cap write can fail after changing hardware, before IDLE is
+        # acknowledged. Scheduled EV preserve has its own restore path below.
         monitoring_mode = monitoring_mode or self._battery_restore_blocked()
-        if not monitoring_mode and self._last_executed_action == "idle":
+        if not monitoring_mode and (self._last_executed_action == "idle"
+                                    or getattr(self, "_idle_no_discharge_active", False)):
             if getattr(self, "_idle_no_discharge_active", False):
                 await self._restore_idle_no_discharge_mode("optimizer disable")
             elif (
@@ -6503,6 +6518,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _LOGGER.warning("%s: failed to release IDLE no-discharge mode", context)
             return False
         self._idle_no_discharge_active = False
+        self._idle_ev_grid_hold_applied = False
         _LOGGER.info("%s: released IDLE no-discharge mode", context)
         return True
 
@@ -9496,6 +9512,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 _LOGGER.error("Error in schedule polling: %s", e)
                 await asyncio.sleep(60)
 
+    def _idle_hold_kind_changed(self, action: Any, action_name: str | None) -> bool:
+        if action_name != "idle":
+            return bool(getattr(self, "_idle_no_discharge_active", False))
+        wanted = getattr(action, "reason", None) == EV_GRID_BATTERY_HOLD_REASON
+        applied = bool(getattr(self, "_idle_ev_grid_hold_applied", False))
+        return wanted != applied or (
+            not wanted and getattr(self, "_idle_no_discharge_active", False)
+        )
+
     async def _execute_cached_current_action_if_changed(self) -> None:
         """Apply the cached schedule action when coordinator refresh crosses a boundary."""
         if not getattr(self, "_enabled", False):
@@ -9530,6 +9555,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
         if (
             action_name == getattr(self, "_last_executed_action", None)
+            and not self._idle_hold_kind_changed(current_action, action_name)
             and not check_active_hold
             and not (action_name == "solar_export" and self._solar_export_blocked_by_current_export())
             and (
@@ -9560,6 +9586,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return
             if (
                 action_name == getattr(self, "_last_executed_action", None)
+                and not self._idle_hold_kind_changed(current_action, action_name)
                 and not (action_name == "solar_export" and getattr(getattr(self, "_solar_export_hold", None), "active", False))
                 and not (action_name == "solar_export" and self._solar_export_blocked_by_current_export())
                 and (
@@ -14036,7 +14063,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # the energy the planner deliberately preserved for later.
             economic_hold = (
                 getattr(action, "reason", None)
-                in (RTE_ECONOMIC_HOLD_REASON, FUTURE_HOME_USE_HOLD_REASON)
+                in (RTE_ECONOMIC_HOLD_REASON, FUTURE_HOME_USE_HOLD_REASON, EV_GRID_BATTERY_HOLD_REASON)
             )
             if effective_action == "idle" and not economic_hold:
                 try:
@@ -14107,22 +14134,23 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if not await self._release_scheduled_ev_no_discharge_mode("preserve inactive"):
                     return
 
+            ev_grid_hold = (
+                effective_action == "idle"
+                and getattr(action, "reason", None) == EV_GRID_BATTERY_HOLD_REASON
+            )
+            released_idle_cap = False
+            if not ev_grid_hold and getattr(self, "_idle_no_discharge_active", False):
+                if not await self._restore_idle_no_discharge_mode("optimizer action transition"):
+                    return
+                released_idle_cap = True
+
             # When transitioning from IDLE to another action, immediately undo
             # what IDLE did (restore work mode and backup_reserve) before
             # executing the new LP action.
             prev = self._last_executed_action
             if prev == "idle" and effective_action != "idle":
-                if getattr(self, "_idle_no_discharge_active", False):
-                    if not await self._restore_idle_no_discharge_mode(
-                        "optimizer action transition"
-                    ):
-                        _LOGGER.warning(
-                            "Optimizer: Failed to release IDLE no-discharge mode "
-                            "(will retry next cycle)"
-                        )
-                        return
-                elif (
-                    self.energy_coordinator
+                if (
+                    not released_idle_cap and self.energy_coordinator
                     and hasattr(self.energy_coordinator, "restore_work_mode_from_idle")
                 ):
                     work_mode_restored = (
@@ -14674,7 +14702,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             elif effective_action == "idle":
                 if await self._set_idle_hold_mode(
                     battery,
-                    preserve_charge=self._should_disable_idle_schedule(),
+                    preserve_charge=ev_grid_hold or self._should_disable_idle_schedule(),
+                    ev_grid_hold=ev_grid_hold,
                 ) is False:
                     _LOGGER.warning(
                         "Optimizer: IDLE command failed — keeping previous action "
@@ -15160,6 +15189,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
             self._last_executed_planned_action = planned_action
             self._last_executed_action = effective_action
+            self._idle_ev_grid_hold_applied = ev_grid_hold
 
         except Exception as e:
             decision = getattr(self, "_export_reserve_decision", None)

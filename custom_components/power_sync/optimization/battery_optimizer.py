@@ -62,6 +62,7 @@ RTE_ECONOMIC_HOLD_REASON = "rte_economic_hold"
 # Preserve usable energy for a later, higher-priced household import slot.
 # This hold also remains valuable within five SOC points of the reserve.
 FUTURE_HOME_USE_HOLD_REASON = "future_home_use_hold"
+EV_GRID_BATTERY_HOLD_REASON = "ev_grid_battery_hold"
 PRE_WINDOW_REACHABLE_TARGET_MARGIN_SOC = 0.005
 PRE_WINDOW_REACHABILITY_MARGIN_SOC = 1e-6
 # Most horizons stabilize in two passes. A realistic two-day provider window
@@ -8576,6 +8577,7 @@ class BatteryOptimizer:
         ev_battery_reallocation_floor: dict[str, list[float | None]] = {}
         ev_smart_overlap_slots: dict[str, list[bool]] = {}
         preserve_ev_slots = [False] * n
+        grid_ev_hold_slots = [False] * n if ev_charge_active and not disable_idle else None
         boost_source_limits: dict[str, dict[int, tuple[float, float, float]]] = {}
         boost_slot_grid_kw = [0.] * n if boost_source_slots else None
         if boost_slot_grid_kw is not None:
@@ -8605,6 +8607,15 @@ class BatteryOptimizer:
                             and (solar_col is None or x[solar_col] < .5)):
                         for t in range(period.start, period.end):
                             preserve_ev_slots[t] = True
+                    if (grid_ev_hold_slots is not None
+                            and power > ACTION_THRESHOLD_W / 1000.0
+                            and p_ev_allow_grid[vehicle][period_index]
+                            and p_ev_allow_battery[vehicle][period_index]
+                            and not preserve
+                            and not p_ev_limit_grid_import[vehicle][period_index]
+                            and p_ev_battery_floor_soc[vehicle][period_index] <= 0.0
+                            and x[ev_grid_source_var(vehicle, period_index)] > 1e-6):
+                        grid_ev_hold_slots[period.start:period.end] = [True] * period.slot_count
                 vehicle_id = str(ev_plans_lp[vehicle].vehicle_id)
                 if vehicle in overlap_branches:
                     ev_smart_overlap_slots[vehicle_id] = [power > 1e-6 for power in expanded]
@@ -8745,6 +8756,7 @@ class BatteryOptimizer:
             preserve_ev_slots=preserve_ev_slots,
             boost_slot_grid_kw=boost_slot_grid_kw,
             projection_discharge_w=projection_discharge_w,
+            grid_ev_hold_slots=grid_ev_hold_slots,
         )
 
         provisional_grid_import, _ = self._grid_flows_from_schedule(
@@ -11301,6 +11313,7 @@ class BatteryOptimizer:
         preserve_ev_slots: list[bool] | None = None,
         boost_slot_grid_kw: list[float] | None = None,
         projection_discharge_w: list[float] | None = None,
+        grid_ev_hold_slots: list[bool] | None = None,
     ) -> OptimizationSchedule:
         """
         Map LP solution to battery actions.
@@ -11384,6 +11397,16 @@ class BatteryOptimizer:
                     and grid_export[idx] <= 0.1
                 ):
                     best_home_use_price = max(best_home_use_price, import_prices[idx])
+
+        # The joint solve already values holding for household demand or export.
+        # Distinguish its economically justified EV hold from ordinary standby.
+        future_battery_value = future_home_use_price.copy() if grid_ev_hold_slots else []
+        if future_battery_value and export_prices is not None:
+            best_export_value = float("-inf")
+            for idx in range(n - 1, -1, -1):
+                future_battery_value[idx] = max(future_battery_value[idx], best_export_value)
+                if battery_discharge[idx] > threshold_kw and grid_export[idx] > threshold_kw:
+                    best_export_value = max(best_export_value, export_prices[idx])
 
         # When native PV makes an earlier deadline hold unnecessary, carry
         # that extra recharge into the emitted schedule as well as the check.
@@ -11845,6 +11868,10 @@ class BatteryOptimizer:
                 else:
                     power_w = 0.0
 
+            if (action == "idle" and grid_ev_hold_slots and grid_ev_hold_slots[t]
+                    and not disable_idle and manual_mode is None and import_prices is not None
+                    and future_battery_value[t] > import_prices[t] + 0.001):
+                action_reason = EV_GRID_BATTERY_HOLD_REASON
             if (preserve_ev_slots and preserve_ev_slots[t]
                     and manual_mode is None and action != "charge"):
                 # This EV hold still allows solar battery charge. Do not
