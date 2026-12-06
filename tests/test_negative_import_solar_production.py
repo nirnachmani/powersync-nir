@@ -760,6 +760,32 @@ def test_sigenergy_grid_status_allows_fresh_on_grid_and_restores_on_loss(runtime
     run(scenario())
 
 
+def test_sigenergy_native_grid_readback_only_when_no_explicit_sensor(runtime_rig):
+    runtime, _, states, _, _, data = runtime_rig
+    runtime.entry.options["battery_system"] = "sigenergy"
+    runtime.entry.options.pop("solar_production_grid_connected_entity")
+    native = SimpleNamespace(last_update_success=True, data={
+        "grid_status": "Active", "last_update": datetime.now(timezone.utc),
+    })
+    data["sigenergy_coordinator"] = native
+
+    async def scenario():
+        await runtime.tick()
+        assert states["switch.pv_enable"].state == "off"
+        native.data["last_update"] -= timedelta(seconds=91)
+        await runtime.tick()
+        assert states["switch.pv_enable"].state == "on"
+        native.data["last_update"] = datetime.now(timezone.utc)
+        native.last_update_success = False
+        assert not runtime.grid_connected()
+        native.last_update_success = True
+        runtime.entry.options["solar_production_grid_connected_entity"] = "binary_sensor.grid_connected"
+        states["binary_sensor.grid_connected"].state = "off"
+        assert not runtime.grid_connected()
+
+    run(scenario())
+
+
 def test_runtime_never_stops_without_fresh_grid_connection_proof(runtime_rig):
     runtime,_,states,calls,_,data=runtime_rig
     states["binary_sensor.grid_connected"].last_updated=datetime.now(timezone.utc)-timedelta(minutes=2)

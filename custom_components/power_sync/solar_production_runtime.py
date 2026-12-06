@@ -86,6 +86,18 @@ class SolarProductionRuntime:
             value = str(state.state).lower() if state else ""
             stamp = _datetime(getattr(state, "last_reported", None) or getattr(state, "last_updated", None))
             connected = value == "on" if str(entity).startswith("binary_sensor.") else value in ("active", "connected", "systemgridconnected", "on-grid", "on grid", "on_grid")
+        elif self.option("battery_system") == "sigenergy":
+            # A fresh native on/off-grid register can substitute for an
+            # unconfigured sensor, not contradict a configured one. Never
+            # infer grid connection from inverter power or a retained frame.
+            coordinator = self.data.get("sigenergy_coordinator")
+            if getattr(coordinator, "last_update_success", False) is not True:
+                return False
+            data = getattr(coordinator, "data", None)
+            if not isinstance(data, dict) or data.get("telemetry_ready") is False:
+                return False
+            stamp = _datetime(data.get("last_update"))
+            connected = str(data.get("grid_status", "")).lower() == "active"
         else:
             return False
         return bool(connected and stamp and timedelta(0) <= now - stamp <= timedelta(seconds=90))
