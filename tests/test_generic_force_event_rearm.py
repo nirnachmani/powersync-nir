@@ -102,6 +102,35 @@ def _force_discharge_calls(hass: _FakeHass):
     return [c for c in hass.services.calls if c[1] == SERVICE_FORCE_DISCHARGE]
 
 
+def test_generic_aemo_export_block_restores_even_without_price_and_prevents_reentry():
+    manager = object.__new__(_load_class("GenericAEMOSpikeManager"))
+    manager.hass = _FakeHass()
+    manager.entry = SimpleNamespace(options={}, data={})
+    manager.region = "QLD1"
+    manager.threshold = 300.0
+    manager._battery_type = "sigenergy"
+    manager._in_spike_mode = False
+    manager._spike_start_time = None
+    manager._last_price = None
+    manager._aemo_client = _FakeAemoClient(is_spike=True, price=500.0)
+
+    async def run():
+        await manager.check_and_handle_spike()
+        assert manager._in_spike_mode is True
+        manager.entry.options["optimization_block_battery_export"] = True
+        manager._aemo_client = _FakeAemoClient(is_spike=False, price=None)
+        await manager.check_and_handle_spike()
+        assert manager._in_spike_mode is False
+        manager._aemo_client = _FakeAemoClient(is_spike=True, price=500.0)
+        await manager.check_and_handle_spike()
+        assert manager._in_spike_mode is False
+
+    asyncio.run(run())
+    assert [call[1] for call in manager.hass.services.calls] == [
+        SERVICE_FORCE_DISCHARGE, SERVICE_RESTORE_NORMAL,
+    ]
+
+
 def test_generic_aemo_spike_re_arms_force_discharge_while_still_spiking():
     """OB-33: repeated ticks while a spike persists must keep re-issuing
     force_discharge, not just log "still in spike mode" (which lets the

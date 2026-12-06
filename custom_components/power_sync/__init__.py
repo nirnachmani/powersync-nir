@@ -3945,6 +3945,13 @@ class AEMOSpikeManager:
         if current_price is not None:
             self._last_price = current_price
 
+        if getattr(self.entry, "options", {}).get(
+            "optimization_block_battery_export",
+            getattr(self.entry, "data", {}).get("optimization_block_battery_export", False),
+        ) is True:
+            if self._in_spike_mode:
+                await self._exit_spike_mode(self._last_price or 0.0)
+            return
         if current_price is None:
             _LOGGER.warning("Could not fetch AEMO price - skipping spike check")
             return
@@ -4397,6 +4404,13 @@ class GenericAEMOSpikeManager:
         if current_price is not None:
             self._last_price = current_price
 
+        if getattr(self.entry, "options", {}).get(
+            "optimization_block_battery_export",
+            getattr(self.entry, "data", {}).get("optimization_block_battery_export", False),
+        ) is True:
+            if self._in_spike_mode:
+                await self._exit_spike_mode(self._last_price or 0.0)
+            return
         if current_price is None:
             _LOGGER.warning("%s: Could not fetch AEMO price - skipping spike check", self._battery_type)
             return
