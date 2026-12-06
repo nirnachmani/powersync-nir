@@ -44625,7 +44625,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     _action_start_ev_charging_dynamic,
                     _dynamic_ev_state,
                     _preflight_shared_solar_surplus_decision,
-                    _record_automated_shared_loadpoint_decision,
                     stop_solar_surplus_ev_charging,
                 )
                 from .solar_surplus_config import (
@@ -44777,18 +44776,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                                 )
                             )
                             if shared_candidate_matches_selected_loadpoint:
+                                # This only arms an idle monitor. Being plugged in
+                                # is not a Solar decision authorizing existing draw.
+                                # Leave an active external session to the cycle's
+                                # real mode decisions and guarded Stop resolver.
+                                cycle = entry_data.get("_shared_loadpoint_cycle_context")
+                                if (
+                                    not isinstance(cycle, Mapping)
+                                    or cycle.get("binding_id") != selected_shared_loadpoint_id
+                                    or cycle.get("active_profile_id") != selected_shared_profile_id
+                                    or cycle.get("physical_active") is not False
+                                ):
+                                    continue
                                 solar_decision = await _preflight_shared_solar_surplus_decision(
                                     hass, entry
                                 )
-                                if solar_decision is not None:
-                                    _record_automated_shared_loadpoint_decision(
-                                        hass,
-                                        entry,
-                                        allowed=solar_decision["allowed"],
-                                        responsible_mode="solar_surplus",
-                                        reason=solar_decision["reason"],
-                                        source=solar_decision["source"],
-                                    )
+                                if not solar_decision or not solar_decision["allowed"]:
+                                    continue
 
                             _LOGGER.info(
                                 f"☀️ Solar surplus charging enabled in app — starting dynamic solar surplus session "

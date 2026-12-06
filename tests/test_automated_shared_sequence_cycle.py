@@ -59,13 +59,12 @@ def test_auto_evaluation_serializes_and_cleans_shared_sequence_budget():
     assert "_begin_automated_shared_loadpoint_cycle(hass, entry)" in SOURCE.read_text()
 
 
-def test_solar_shared_admission_is_recorded_before_dynamic_start_only_for_selected_candidate():
-    """Solar's selected Generic/EVAC decision joins the live cycle ledger."""
+def test_solar_monitor_preflight_is_not_an_external_policy_grant():
+    """The idle Solar monitor only checks setup, not permission for existing draw."""
     source = ast.get_source_segment(SOURCE.read_text(), _unlocked_auto_evaluator()) or ""
 
     assert "_preflight_shared_solar_surplus_decision" in source
-    assert "_record_automated_shared_loadpoint_decision" in source
-    assert 'responsible_mode="solar_surplus"' in source
+    assert "_record_automated_shared_loadpoint_decision" not in source
     assert "selected_shared_profile_id" in source
     assert "selected_shared_loadpoint_id" in source
     assert "vc.get(\"vehicle_id\") == selected_shared_profile_id" in source
