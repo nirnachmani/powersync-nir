@@ -25697,6 +25697,26 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     f"- allowing inverter to run"
                 )
                 return False
+            cap_w = entry_data.get("inverter_power_limit_w")
+            control_mode = entry_data.get("inverter_control_mode")
+            controller = entry_data.get("inverter_controller")
+            if (control_mode is not None and control_mode == INVERTER_CONTROL_MODE_LOAD_FOLLOWING
+                    and getattr(controller, "last_curtail_mode", None) != "native_export"
+                    and battery_has_room
+                    and all(type(v) in (int, float) and math.isfinite(v) for v in (
+                        cap_w, import_price, grid_power, live_status.get("battery_power"), solar_power,
+                    ))
+                    and -50 <= battery_power <= 50 and import_price >= 0 and grid_power >= -100
+                    and cap_w > 0 and solar_power >= cap_w - max(200.0, 0.1 * cap_w)):
+                # A load-following cap based on the present idle battery can
+                # prevent it from accepting any PV. Let the existing guarded
+                # restore path try once, then recheck export normally.
+                now = time.monotonic()
+                last_probe = entry_data.get("ac_load_following_release_at")
+                if last_probe is None or now - last_probe >= 600:
+                    entry_data["ac_load_following_release_at"] = now
+                    _LOGGER.info("AC-COUPLED: releasing %.0fW load-following cap to allow battery charge", cap_w)
+                    return False
             _LOGGER.info(
                 f"🔌 AC-COUPLED: Existing curtailment is preventing export at "
                 f"uneconomic price ({export_earnings:.2f}c/kWh) - holding limit "

@@ -80,7 +80,7 @@ def _nested_function_source(name: str) -> str:
 
 
 def _build_should_curtail_ac_coupled(
-    get_live_status, with_hysteresis, entry_data=None
+    get_live_status, with_hysteresis, entry_data=None, monotonic=None,
 ):
     """Extract and exec should_curtail_ac_coupled with a stub closure."""
     entry_data = {} if entry_data is None else entry_data
@@ -88,6 +88,9 @@ def _build_should_curtail_ac_coupled(
     namespace = {
         "CONF_INVERTER_RESTORE_SOC": "inverter_restore_soc",
         "DEFAULT_INVERTER_RESTORE_SOC": 90,
+        "INVERTER_CONTROL_MODE_LOAD_FOLLOWING": "load_following",
+        "math": __import__("math"),
+        "time": SimpleNamespace(monotonic=monotonic),
         "_LOGGER": SimpleNamespace(
             debug=lambda *a, **k: None,
             info=lambda *a, **k: None,
@@ -225,6 +228,30 @@ def test_ac_curtail_no_flap_while_custom_export_earnings_hovers_at_boundary():
     assert results[4] is False, "flapped back to curtailing at 1.1c/kWh while still in the dead zone"
     # Clean re-entry at 0.99c.
     assert results[5] is True
+
+
+def test_load_following_cap_releases_for_idle_battery_only_with_fresh_evidence():
+    live = dict(solar_power=1990, battery_power=0, grid_power=0, load_power=2000, battery_soc=30)
+    runtime = dict(inverter_last_state="curtailed", inverter_control_mode="load_following",
+                   inverter_power_limit_w=2000)
+    time = [1000.]
+
+    async def get_live_status():
+        return dict(live)
+
+    decide = _build_should_curtail_ac_coupled(get_live_status, _load_tariff_utils().with_hysteresis,
+                                             runtime, lambda: time[0])
+    assert asyncio.run(decide(15., -1.)) is False
+    assert asyncio.run(decide(15., -1.)) is True
+    time[0] += 600
+    live["battery_power"] = None
+    assert asyncio.run(decide(15., -1.)) is True
+    live["battery_power"] = 0
+    runtime["inverter_controller"] = SimpleNamespace(last_curtail_mode="native_export")
+    assert asyncio.run(decide(15., -1.)) is True
+    runtime["inverter_controller"].last_curtail_mode = "production_limit"
+    assert asyncio.run(decide(-2., -1.)) is True
+    assert asyncio.run(decide(15., -1.)) is False
 
 
 def test_ac_curtailment_holds_existing_limit_when_it_prevents_uneconomic_export():
