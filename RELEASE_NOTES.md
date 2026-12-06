@@ -1,3 +1,11 @@
+<!-- release: v2.12.1984-nir.12 -->
+
+## See measured and planned car charging on the Optimiser chart
+
+- Solid blue shows measured charging over the last 12 hours, even while the Optimiser has no current plan.
+- Outlined blue shows planned charging at its actual slot boundaries over the next 24 hours, so short charging windows no longer disappear between quarter-hour samples.
+- This is a dashboard-only change; charging control and optimisation are unchanged.
+
 <!-- release: v2.12.1984-nir.11 -->
 
 ## See when the EV is discovering solar
