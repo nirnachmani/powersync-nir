@@ -1,3 +1,10 @@
+<!-- release: v2.12.1984-nir.11 -->
+
+## See when the EV is discovering solar
+
+- The **Right now** EV tile displays **Discovering Solar** during an active solar discovery test, alongside the battery percentage and measured charging power. It returns to the normal status when the test ends or hands off to ordinary charging.
+- Charging and export controls are unchanged.
+
 <!-- release: v2.12.1984-nir.10 -->
 
 ## Keep export and EV charging aligned when Amber prices change
