@@ -84,6 +84,26 @@ def _optimizer(module):
     )
 
 
+def test_demand_import_protection_covers_battery_round_trip_losses(battery_optimizer_module):
+    config = importlib.import_module("power_sync.demand_charge_config")
+    optimizer = battery_optimizer_module.BatteryOptimizer(
+        capacity_wh=10_000, max_charge_w=5000, max_discharge_w=5000,
+        backup_reserve=.15, efficiency=.92, interval_minutes=30, horizon_hours=1,
+    )
+    retail, export = [.40, -.15], [0., 0.]
+    kwargs = dict(export_prices=export, solar_forecast=[0., 0.], load_forecast=[0., 2.],
+                  current_soc=.15, allow_battery_export=False, allow_grid_charge=True,
+                  grid_charge_allowed=[True, False])
+    baseline = optimizer.optimize(import_prices=[.40, .40], **kwargs)
+    result = optimizer.optimize(import_prices=config.demand_import_objective_prices(
+        retail, export, [False, True], optimizer.economic_round_trip_efficiency), **kwargs)
+    assert baseline.feasible and baseline.grid_import_w[1] == pytest.approx(2000., abs=1)
+    assert result.feasible and result.solver_used == "highs"
+    assert result.schedule.actions[0].action == "charge"
+    assert result.grid_import_w[1] == pytest.approx(0., abs=1)
+    assert retail == [.40, -.15]
+
+
 def test_update_config_applies_horizon_hours(battery_optimizer_module):
     optimizer = _optimizer(battery_optimizer_module)
 

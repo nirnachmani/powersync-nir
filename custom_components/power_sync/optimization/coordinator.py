@@ -27,7 +27,7 @@ from homeassistant.util import dt as dt_util
 from homeassistant.exceptions import ConfigEntryNotReady
 
 from .battery_controller import TRUSTED_FOR_PERSIST
-from ..demand_charge_config import configured_demand_window
+from ..demand_charge_config import configured_demand_window, demand_import_objective_prices
 from .battery_efficiency import (
     BatteryEfficiencyLearner,
     ResolvedOptimizerParameters,
@@ -8441,10 +8441,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 except Exception:
                     regression_recorder = None
 
+            solver_import_prices = demand_import_objective_prices(
+                import_prices, export_prices, demand_slots,
+                getattr(self._optimizer, "economic_round_trip_efficiency", .8464),
+            )
+
             def solve_arguments(plan, export_reserve_floor=None, charge_blocked_slots=None,
                                 solar_export_slots=None, grid_charge_slots=None):
                 return (
-                    import_prices, export_prices, solar_forecast, load_forecast, soc,
+                    solver_import_prices, export_prices, solar_forecast, load_forecast, soc,
                     self._cost_function.value, acq_cost, battery_export_allowed,
                     charge_blocked_slots or battery_charge_blocked,
                     self._config.allow_grid_charge, grid_charge_slots or grid_charge_allowed,
