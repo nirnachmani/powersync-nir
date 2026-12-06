@@ -1,3 +1,10 @@
+<!-- release: v2.12.1984-nir.13 -->
+
+## Stop unapproved plug-in charging on shared chargers
+
+- Solar Surplus no longer claims an already-charging shared Generic or Sigenergy EVAC loadpoint just because the selected car is plugged in. If no charging mode authorizes the external session, PowerSync's override policy sends its guarded Stop and waits for measured confirmation.
+- The hands-off external policy, idle Solar Surplus monitoring, and existing authorized charging decisions are unchanged.
+
 <!-- release: v2.12.1984-nir.12 -->
 
 ## See measured and planned car charging on the Optimiser chart
