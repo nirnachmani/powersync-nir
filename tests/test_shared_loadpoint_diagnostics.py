@@ -85,6 +85,18 @@ def test_selected_schedule_presentation_is_additive_and_hides_sibling_data():
     }
 
 
+def test_only_selected_unmet_plan_gets_additive_advisory_flag():
+    result = module.project_shared_loadpoint_diagnostics(
+        _snapshot(schedule_presentations={
+            "shared_ev_profile_a": {"state": "no_plan", "target_unmet": True},
+            "shared_ev_profile_b": {"state": "active", "window_start": "must-not-appear"},
+        })
+    )
+    assert result["schedule_presentation"]["state"] == "no_plan"
+    assert result["schedule_presentation"]["target_unmet"] is True
+    assert result["schedule_presentation"]["window_start"] is None
+
+
 def test_evac_external_yield_projects_allow_without_control_side_effects():
     result = module.project_shared_loadpoint_diagnostics(
         _snapshot(binding_id="sigenergy_charger", external_control_policy="yield")

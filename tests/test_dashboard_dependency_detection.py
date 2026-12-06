@@ -359,6 +359,8 @@ def test_optimizer_logical_schedule_presentation_is_advisory_and_preserves_local
 
     helper_start = source.index("function _logicalSchedulePresentation")
     helper_end = source.index("\nclass PowerSyncOptimizationPlan", helper_start)
+    advisory_start = source.index("  _renderLogicalScheduleAdvisory(snapshot) {")
+    advisory_end = source.index("\n  _currentExportReserveDecision", advisory_start)
     runtime = r"""
       const identity = {
         config_entry_id: 'entry-a',
@@ -414,6 +416,13 @@ def test_optimizer_logical_schedule_presentation_is_advisory_and_preserves_local
       if (charging?.state !== 'charging' || _formatLogicalScheduleWindow(charging)) {
         throw new Error('measured Smart charging must replace the misleading next-window display');
       }
+      const unmetPlan = {state: 'no_plan', target_unmet: true};
+      const unmet = render({...exact, physical_active: false, schedule_presentation: unmetPlan});
+      if (!card._renderLogicalScheduleAdvisory(unmet).includes('Target cannot be met')
+        || card._renderLogicalScheduleAdvisory({state: 'stale'}).includes('Target cannot be met')
+        || render({...exact, schedule_presentation: unmetPlan})?.state !== 'charging') {
+        throw new Error('unmet advisory must be distinct from stale and yield to measured charging');
+      }
       for (const entry of [{...exact, physical_active: false}, {...exact, evidence: 'unknown'},
         {...exact, observed_at: new Date(now - 91000).toISOString()},
         {...exact, ownership: {...owned, active_profile_id: sibling.logical_profile_id}},
@@ -425,7 +434,8 @@ def test_optimizer_logical_schedule_presentation_is_advisory_and_preserves_local
         throw new Error('an advisory rendered without a complete target identity');
       }
     """
-    subprocess.run(["node", "-e", source[helper_start:helper_end] + runtime], check=True)
+    card = "const card = {_escHtml: x => x,\n" + source[advisory_start:advisory_end] + "};\n"
+    subprocess.run(["node", "-e", source[helper_start:helper_end] + card + runtime], check=True)
 
 
 def test_optimizer_uses_only_fail_closed_logical_planned_demand_series():

@@ -36,6 +36,7 @@ class Window:
 @dataclass
 class Plan:
     windows: list[Window]
+    can_meet_target: bool = True
 
 
 @dataclass
@@ -112,6 +113,15 @@ def test_selected_profile_without_plan_reports_no_plan():
         "plan_updated_at": None,
         "plan_snapshot_id": None,
     }
+
+
+def test_current_empty_plan_separates_unmet_target_from_no_charge_needed():
+    unmet = _snapshot(state=State(current_plan=Plan([], False), last_plan_update=NOW))
+    met = _snapshot(state=State(current_plan=Plan([], True), last_plan_update=NOW))
+    assert unmet["state"] == met["state"] == "no_plan"
+    assert unmet["target_unmet"] is True
+    assert "target_unmet" not in met
+    assert unmet["window_start"] is None
 
 
 def test_expired_or_malformed_selected_plan_reports_stale():

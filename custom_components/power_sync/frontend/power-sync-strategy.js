@@ -2936,12 +2936,15 @@ class PowerSyncOptimizationPlan extends HTMLElement {
       stale: 'Plan stale',
       unavailable: 'Schedule unavailable',
     };
-    const title = labels[snapshot.state];
+    const unmet = snapshot.state === 'no_plan' && snapshot.target_unmet === true;
+    const title = unmet ? 'Target cannot be met' : labels[snapshot.state];
     if (!title) return '';
     const window = _formatLogicalScheduleWindow(snapshot);
     const details = [snapshot.source, window].filter(Boolean).join(' · ');
     const explanatory = details || (snapshot.state === 'charging'
-      ? 'Charging was measured outside the planned window.' : 'No current logical Smart Schedule window.');
+      ? 'Charging was measured outside the planned window.' : unmet
+        ? 'No charging window fits the current target and settings. Check the departure time, target and maximum grid price.'
+        : 'No current logical Smart Schedule window.');
     return `<div class="logical-schedule" role="status">
       <div class="logical-schedule-title">Smart Schedule — ${this._escHtml(title)}</div>
       <div class="logical-schedule-detail">${this._escHtml(explanatory)}</div>

@@ -100,6 +100,15 @@ def logical_schedule_snapshot(
 
     windows = list(getattr(plan, "windows", ()) or ())
     snapshot_id = _snapshot_id(profile_id, plan_updated_at, windows)
+    if not windows and plan_updated_at:
+        result = dict(_EMPTY_SNAPSHOT) | {
+            "state": "no_plan",
+            "plan_updated_at": plan_updated_at,
+            "plan_snapshot_id": snapshot_id,
+        }
+        if getattr(plan, "can_meet_target", True) is False:
+            result["target_unmet"] = True
+        return result
     future: list[tuple[datetime, Any]] = []
     for window in windows:
         start_raw = getattr(window, "start_time", None)

@@ -132,7 +132,7 @@ def _compact_schedule_presentation(
     state = value.get("state")
     if state not in {"active", "next", "no_plan", "stale", "unavailable"}:
         return None
-    return {
+    presentation = {
         key: value.get(key) if isinstance(value.get(key), str) else None
         for key in (
             "window_start",
@@ -142,6 +142,9 @@ def _compact_schedule_presentation(
             "plan_snapshot_id",
         )
     } | {"state": state}
+    if state == "no_plan" and value.get("target_unmet") is True:
+        presentation["target_unmet"] = True
+    return presentation
 
 
 def project_shared_loadpoint_diagnostics(snapshot: Mapping[str, Any]) -> dict[str, Any]:
