@@ -19974,6 +19974,32 @@ class EVWidgetDataView(HomeAssistantView):
                 status=500,
             )
 
+class EVSolarDiscoveryView(HomeAssistantView):
+    """Lightweight, read-only status for the dashboard's short discovery pulses."""
+
+    url = "/api/power_sync/ev/solar_discovery"
+    name = "api:power_sync:ev:solar_discovery"
+    requires_auth = True
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+        self._hass = hass
+        self._entry = entry
+
+    async def get(self, request):
+        from .automations.actions import _dynamic_ev_state
+        from .automations.ev_ownership import get_ev_ownership
+        from .solar_ev_headroom import shared_candidate_current, solar_discovery_status
+
+        hass, entry = self._hass, self._entry
+        entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+        trials = solar_discovery_status(
+            entry_data, _dynamic_ev_state.get(entry.entry_id) or {},
+            lambda loadpoint_id, state: shared_candidate_current(hass, entry, loadpoint_id, state),
+            lambda loadpoint_id: get_ev_ownership(hass, entry, loadpoint_id)[1],
+        ) if entry_data and not entry_data.get("aemo_dispatch_stopping") else []
+        return web.json_response({"success": True, "trials": trials}, headers={"Cache-Control": "no-store"})
+
+
 class EVLoadpointStatusView(HomeAssistantView):
     """API endpoint for normalized EV/loadpoint status.
 
@@ -42778,6 +42804,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.http.register_view(ChargingBoostView(hass, entry))
     hass.http.register_view(EVWidgetDataView(hass, entry))
     hass.http.register_view(EVLoadpointStatusView(hass, entry))
+    hass.http.register_view(EVSolarDiscoveryView(hass, entry))
     hass.http.register_view(OCPPChargersView(hass, entry))
     hass.http.register_view(OCPPChargerStartView(hass, entry))
     hass.http.register_view(OCPPChargerStopView(hass, entry))

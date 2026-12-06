@@ -40,6 +40,42 @@ def shared_candidate_current(hass, entry, vehicle_id, state):
                     params.get("owner_mode") or params.get("dynamic_mode")))
 
 
+def solar_discovery_status(entry_data, states, is_current, ownership=None, *, clock=time.monotonic):
+    """Read live discovery deadlines without polling or changing a controller."""
+    now = clock()
+    trials = {}
+
+    def add(loadpoint_id, state, deadline):
+        remaining = deadline - now
+        if (remaining <= 0 or states.get(loadpoint_id) is not state
+                or not state.get("active") or state.get("pending_stop")
+                or state.get("stop_outcome") or not is_current(loadpoint_id, state)):
+            return
+        params = state.get("params") or {}
+        vehicle_id = (params.get("active_logical_vehicle_id")
+                      or params.get("logical_vehicle_id") or loadpoint_id)
+        trials.setdefault(loadpoint_id, {
+            "loadpoint_id": loadpoint_id, "vehicle_id": vehicle_id,
+            "remaining_seconds": remaining,
+        })
+
+    native = entry_data.get("solar_ev_headroom")
+    if native is not None and native.trial_is_current() and native.lease.get("released_at") is not None:
+        loadpoint_id, state, token = native.lease["candidate"]
+        if token == candidate_token(state):
+            add(loadpoint_id, state, native.lease["deadline"])
+    legacy = entry_data.get("solar_ev_load_probe")
+    if legacy and legacy["phase"] == "trial":
+        add(legacy["vehicle_id"], legacy["state"], legacy["deadline"])
+    if ownership is not None:
+        for loadpoint_id, state in states.items():
+            retest = state.get("_zero_export_active_retest")
+            if (retest and retest["session"] == state.get("session_id")
+                    and retest["lease"] is not None and retest["lease"] is ownership(loadpoint_id)):
+                add(loadpoint_id, state, retest["deadline"])
+    return list(trials.values())
+
+
 def usable_discovery_sample(status, *, now=None, min_soc=99):
     """Require an advancing-capable native sample, not cached control intent."""
     now = now or datetime.now(timezone.utc)

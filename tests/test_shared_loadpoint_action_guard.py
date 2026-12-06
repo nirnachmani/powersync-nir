@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import ast
 import importlib
 import inspect
 import sys
+import time
 import types
 from datetime import datetime, timezone
 from pathlib import Path
@@ -91,6 +93,36 @@ class _State:
         self.state = state
         self.attributes = {}
         self.last_updated = datetime.now(timezone.utc)
+
+
+def test_discovery_status_view_tracks_the_selected_ev_without_io(monkeypatch):
+    path = COMPONENT_ROOT / "__init__.py"
+    node, = (node for node in ast.parse(path.read_text()).body
+             if isinstance(node, ast.ClassDef) and node.name == "EVSolarDiscoveryView")
+    env = {"__name__": "power_sync", "__package__": "power_sync", "DOMAIN": "power_sync",
+           "HomeAssistantView": object, "HomeAssistant": object, "ConfigEntry": object,
+           "web": SimpleNamespace(json_response=lambda body, headers: (body, headers))}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), env)
+    hass, entry = _Hass(), _Entry()
+    data = hass.data["power_sync"][entry.entry_id]
+    profile = "shared_ev_profile_a"
+    state = {"active": True, "params": {"owner_mode": "solar_surplus", "charger_type": "generic",
+                                       "active_logical_vehicle_id": profile}}
+    data["ev_ownership"] = {"generic_ev": {"owner": "powersync", "owner_mode": "solar_surplus",
+                                          "active_profile_id": profile}}
+    data["solar_ev_load_probe"] = {"phase": "trial", "vehicle_id": "generic_ev", "state": state,
+                                  "deadline": time.monotonic() + 30}
+    runtime = importlib.import_module("power_sync.automations.actions")._dynamic_ev_state
+    monkeypatch.setitem(runtime, entry.entry_id, {"generic_ev": state})
+    view = env["EVSolarDiscoveryView"](hass, entry)
+    assert view.requires_auth and view.url == "/api/power_sync/ev/solar_discovery"
+    payload, headers = asyncio.run(view.get(None))
+    trial, = payload["trials"]
+    assert payload["success"] and headers == {"Cache-Control": "no-store"}
+    assert (trial["loadpoint_id"], trial["vehicle_id"]) == ("generic_ev", profile)
+    hass.states.get("sensor.connected_vehicle").state = "tesla"
+    assert asyncio.run(view.get(None))[0] == {"success": True, "trials": []}
+    hass.services.async_call.assert_not_called()
 
 
 class _Hass:

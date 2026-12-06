@@ -78,6 +78,78 @@ class Site:
         )
 
 
+def test_dashboard_discovery_follows_current_lease_through_handoff():
+    async def scenario():
+        site = Site()
+        site.state["params"]["active_logical_vehicle_id"] = "shared_ev_profile_a"
+        site.candidate = ("EV-A", site.state, module.candidate_token(site.state))
+        data = {"solar_ev_headroom": site.runtime}
+        states = {"EV-A": site.state}
+        status = lambda: module.solar_discovery_status(
+            data, states, lambda *_: site.valid, clock=lambda: site.seconds,
+        )
+        assert status() == []
+        assert await site.runtime.request(site.candidate, site.status(), load_only=True)
+        assert await site.runtime.command_started(site.candidate)
+        calls = site.calls[:]
+        expected = {"loadpoint_id": "EV-A", "vehicle_id": "shared_ev_profile_a"}
+        assert status() == [{**expected, "remaining_seconds": 90}]
+        assert site.calls == calls  # Reading status never touches the charger or store.
+        states["EV-A"] = dict(site.state)
+        assert status() == []
+        states["EV-A"] = site.state
+        site.valid = False
+        assert status() == []
+        site.valid = True
+        site.seconds = 80
+        lease = site.runtime.lease
+        assert await site.runtime.await_load_settlement(lease, lambda: True)
+        assert status() == [{**expected, "remaining_seconds": 60}]
+        await site.runtime.await_load_plan(lease, lambda: True)
+        assert status() == [{**expected, "remaining_seconds": 120}]
+        assert await site.runtime.accept_load_trial(lease, lambda: True)
+        assert status() == []
+        assert not any(call == "trial-cleanup" for call in site.calls)
+
+    asyncio.run(scenario())
+
+
+def test_dashboard_discovery_excludes_expired_or_closing_trials():
+    async def scenario():
+        site = Site()
+        trial = site.runtime
+        assert await trial.request(site.candidate, site.status(), load_only=True)
+        site.seconds = 90
+        status = lambda: module.solar_discovery_status(
+            {"solar_ev_headroom": trial}, {"EV-A": site.state}, lambda *_: True,
+            clock=lambda: site.seconds,
+        )
+        assert status() == []  # Timer callback has not run yet.
+        site.seconds = 30
+        trial.phase = "closing"
+        assert status() == []
+
+    asyncio.run(scenario())
+
+
+def test_dashboard_discovery_includes_only_current_legacy_or_active_test():
+    lease = {"owner": "powersync"}
+    state = {"session_id": "run", "active": True, "params": {},
+             "_zero_export_active_retest": {"session": "run", "lease": lease, "deadline": 40}}
+    legacy = {"phase": "trial", "vehicle_id": "legacy", "deadline": 30, "state": {"active": True}}
+    data = {"solar_ev_load_probe": legacy}
+    states = {"active": state, "legacy": legacy["state"]}
+    status = lambda owner: module.solar_discovery_status(
+        data, states, lambda *_: True, lambda _: owner, clock=lambda: 10,
+    )
+    assert status(lease) == [
+        {"loadpoint_id": "legacy", "vehicle_id": "legacy", "remaining_seconds": 20},
+        {"loadpoint_id": "active", "vehicle_id": "active", "remaining_seconds": 30},
+    ]
+    legacy["phase"] = "cooldown"
+    assert status(dict(lease)) == []  # Replacement owner, even with the same fields.
+
+
 def test_zero_export_reduction_gets_one_fresh_read_window():
     async def scenario():
         site = Site()

@@ -778,6 +778,80 @@ def test_right_now_ev_tiles_only_show_selected_shared_profile_and_measured_power
     assert 'data-goto="ev"' not in out["unknown"]
 
 
+def test_right_now_replaces_ev_status_only_during_matching_fresh_discovery():
+    out = _run_board(r"""
+  const card = new T.PsNowCard();
+  card._hass = {states:{}};
+  card._config = {weather:false};
+  const loadpoint = {loadpoint_id:'sigenergy_charger',connected:true,shared_loadpoint:true,
+    vehicle_id:'shared_ev_profile_a',vehicle_name:'Tank',current_power_kw:7,confidence:'measured',soc:64};
+  const snapshot = {shared_loadpoint_active:true,shared_loadpoint_id:loadpoint.loadpoint_id,
+    selected_vehicle_id:loadpoint.vehicle_id,loadpoints:[loadpoint]};
+  const path = 'power_sync/ev/solar_discovery';
+  const entry = {loadpoint_id:loadpoint.loadpoint_id, vehicle_id:loadpoint.vehicle_id,remaining_seconds:25};
+  const render = (trials, age = 0, success = true) => {
+    const data = {success, trials};
+    T.psApiCache.set(path,{data,receivedAt:Date.now()-age});
+    card._api = url => url === path ? data : url === 'power_sync/ev/loadpoints/status' ? snapshot : null;
+    card._render();
+    return card.innerHTML;
+  };
+  const active = render([entry]);
+  const wrongProfile = render([{...entry,vehicle_id:'shared_ev_profile_b'}]);
+  const wrongCharger = render([{...entry,loadpoint_id:'generic_ev'}]);
+  const stale = render([entry],17000);
+  const expired = render([{...entry,remaining_seconds:1}],2000);
+  const failed = render([entry],0,false);
+  const normal = render([]);
+  loadpoint.current_power_kw = 0;
+  const idle = render([]);
+  console.log(JSON.stringify({active,wrongProfile,wrongCharger,stale,expired,failed,normal,idle}));
+""")
+    assert "Discovering Solar · 64%" in out["active"]
+    assert "7.0<small>kW</small>" in out["active"]
+    for key in ("wrongProfile", "wrongCharger", "stale", "expired", "failed", "normal"):
+        assert "Charging · 64%" in out[key], key
+        assert "Discovering Solar" not in out[key], key
+    assert "Plugged in · 64%" in out["idle"]
+
+
+def test_right_now_refreshes_discovery_between_ordinary_ev_polls():
+    out = _run_board(r"""
+  (async () => {
+    let now = 20_000, tick, clears = 0, renders = 0, discover = false;
+    const calls = [];
+    context.Date.now = () => now;
+    context.window.setInterval = (fn, ms) => { if (ms !== 5_000) throw Error('wrong cadence'); tick = fn; return 7; };
+    context.window.clearInterval = id => { if (id !== 7) throw Error('wrong interval'); clears++; };
+    const card = new T.PsNowCard();
+    card.isConnected = true;
+    card._config = {weather:false};
+    card._hass = {states:{}, callApi: async (method, path) => {
+      if (method !== 'GET') throw Error('unexpected write');
+      calls.push(path);
+      if (path.endsWith('/loadpoints/status')) return {loadpoints:[{loadpoint_id:'ev',vehicle_id:'car',connected:true,current_power_kw:2}]};
+      if (path.endsWith('/solar_discovery')) return {success:true,trials:discover ? [{loadpoint_id:'ev',vehicle_id:'car',remaining_seconds:25}] : []};
+      return null;
+    }};
+    const render = card._render.bind(card);
+    card._render = () => { renders++; render(); };
+    const flush = () => new Promise(resolve => setImmediate(resolve));
+    card.connectedCallback(); await flush();
+    discover = true; now += 5_000; tick(); await flush();
+    const active = card.innerHTML.includes('Discovering Solar');
+    discover = false; now += 5_000; tick(); await flush();
+    const ended = !card.innerHTML.includes('Discovering Solar');
+    card.disconnectedCallback();
+    console.log(JSON.stringify({active,ended,clears,renders,evReads:calls.filter(x=>x.endsWith('/loadpoints/status')).length,
+      discoveryReads:calls.filter(x=>x.endsWith('/solar_discovery')).length}));
+  })().catch(err => {console.error(err); process.exitCode = 1;});
+""")
+    assert out["renders"] > 3
+    assert {key: val for key, val in out.items() if key != "renders"} == {
+        "active": True, "ended": True, "clears": 1, "evReads": 1, "discoveryReads": 3,
+    }
+
+
 def test_right_now_history_weights_recorder_duration_and_exposes_partial_week():
     out = _run_board(r"""
   (async () => {

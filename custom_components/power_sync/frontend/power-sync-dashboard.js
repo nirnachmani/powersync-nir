@@ -2115,7 +2115,9 @@ function psWeatherChip(hass, w, open, now = Date.now()) {
 const PS_NOW_EV_PATH = 'power_sync/ev/loadpoints/status';
 const PS_NOW_EV_TTL_MS = 30_000;
 const PS_NOW_EV_MAX_AGE_MS = 90_000;
-function psNowCars(snapshot) {
+const PS_NOW_DISCOVERY_PATH = 'power_sync/ev/solar_discovery';
+const PS_NOW_DISCOVERY_TTL_MS = 5_000;
+function psNowCars(snapshot, trials = [], age = Infinity) {
   if (snapshot?.success === false || !Array.isArray(snapshot?.loadpoints)) return [];
   const groups = new Map();
   const shared = snapshot.shared_loadpoint_active === true;
@@ -2140,7 +2142,10 @@ function psNowCars(snapshot) {
       .sort((a, b) => String(a.loadpoint_id || '').localeCompare(String(b.loadpoint_id || '')))[0];
     if (!row) return [];
     const kw = Number.isFinite(row.current_power_kw) && !['unknown', 'commanded'].includes(row.confidence) ? row.current_power_kw : NaN;
-    const state = !Number.isFinite(kw) ? 'Plugged in · power not reported'
+    const discovering = trials.some(trial => trial?.loadpoint_id === row.loadpoint_id
+      && trial.vehicle_id === (row.vehicle_id || row.loadpoint_id)
+      && age < trial.remaining_seconds * 1000);
+    const state = discovering ? 'Discovering Solar' : !Number.isFinite(kw) ? 'Plugged in · power not reported'
       : kw < -0.05 ? 'Powering the home' : kw > 0.05 || row.actual_charging === true ? 'Charging' : 'Plugged in';
     const soc = Number.isFinite(row.soc) && row.soc >= 0 && row.soc <= 100 ? ` · ${Math.round(row.soc)}%` : '';
     return [{ name: String(row.vehicle_name || 'EV').trim() || 'EV', kw, sub: state + soc }];
@@ -2172,12 +2177,15 @@ class PsNowCard extends PsCardBase {
     super.connectedCallback();
     window.addEventListener?.('click', this._wxOutside, true);
     window.addEventListener?.('keydown', this._wxKey);
+    this._discoveryTimer ??= window.setInterval?.(() => this._queue(), PS_NOW_DISCOVERY_TTL_MS);
   }
 
   disconnectedCallback() {
     super.disconnectedCallback();
     window.removeEventListener?.('click', this._wxOutside, true);
     window.removeEventListener?.('keydown', this._wxKey);
+    window.clearInterval?.(this._discoveryTimer);
+    this._discoveryTimer = null;
   }
 
   _onWxClick(e) {
@@ -2200,7 +2208,7 @@ class PsNowCard extends PsCardBase {
   _signature() {
     const data = psApiPeek('power_sync/optimization');
     const wx = psApiPeek(PS_WX_PATH);
-    return `${super._signature()}#${data?.last_optimization || ''}|${data?.current_action || ''}|${data?.planned_current_action || ''}|${data?.next_action_time || ''}|${this._hass?.config?.time_zone}|${Math.floor(Date.now() / PS_NOW_EV_TTL_MS)}|${wx?.fetched_at || ''}`;
+    return `${super._signature()}#${data?.last_optimization || ''}|${data?.current_action || ''}|${data?.planned_current_action || ''}|${data?.next_action_time || ''}|${this._hass?.config?.time_zone}|${Math.floor(Date.now() / PS_NOW_DISCOVERY_TTL_MS)}|${wx?.fetched_at || ''}`;
   }
 
   _render() {
@@ -2321,7 +2329,15 @@ class PsNowCard extends PsCardBase {
     const snapshot = this._api(PS_NOW_EV_PATH, PS_NOW_EV_TTL_MS);
     const cache = psApiCache.get(PS_NOW_EV_PATH);
     const age = now - cache?.receivedAt;
-    const cars = !cache || (age >= 0 && age <= PS_NOW_EV_MAX_AGE_MS) ? psNowCars(snapshot) : [];
+    let cars = !cache || (age >= 0 && age <= PS_NOW_EV_MAX_AGE_MS) ? psNowCars(snapshot) : [];
+    if (cars.length) {
+      const discovery = this._api(PS_NOW_DISCOVERY_PATH, PS_NOW_DISCOVERY_TTL_MS);
+      const discoveryAge = now - psApiCache.get(PS_NOW_DISCOVERY_PATH)?.receivedAt;
+      if (discovery?.success === true && Array.isArray(discovery.trials) && discovery.trials.length
+          && discoveryAge >= 0 && discoveryAge <= 2 * PS_NOW_DISCOVERY_TTL_MS) {
+        cars = psNowCars(snapshot, discovery.trials, discoveryAge);
+      }
+    }
     const carKw = homeLoad.mayIncludeEv ? 0 : cars.reduce((sum, car) => sum + Math.max(0, car.kw || 0), 0);
     const dailySolar = psKwh(hass, en.dailySolar);
     const solarSub = Number.isFinite(solar) && solar >= 0.05 ? 'Generating'
