@@ -1,3 +1,11 @@
+<!-- release: v2.12.1984-nir.10 -->
+
+## Keep export and EV charging aligned when Amber prices change
+
+- Same-interval Amber tariff corrections now queue the latest optimizer input instead of being discarded as duplicate updates. Sigenergy tightens its export limit on a current uneconomic price without waiting for the next scheduled check, and briefly retains an existing cap while a favourable tariff is settling.
+- Keep a shared Solar Surplus request available to the optimizer across repeated charger updates, including when Optimize economically is selected. Preserve measured charging and surplus qualification while waiting for a plan for the actual session. A confirmed decline, a different eligible mode, and grid, battery and charger limits still apply.
+- A zero-export discovery reduction now gets time for physical readback before the original trial timer can stop it. An already-charging EV can test the next amp on a new sample after a verified gain, without waiting through a failed-test cooldown or opening export.
+
 <!-- release: v2.12.1984-nir.9 -->
 
 ## Keep Solar Surplus charging during optimizer refreshes

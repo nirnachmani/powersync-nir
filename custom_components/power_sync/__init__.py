@@ -29003,6 +29003,22 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
             entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
             current_state = entry_data.get("sigenergy_curtailment_state", "normal")
+            amber_tariff = entry_data.get('_sigenergy_amber_tariff')
+            tariff_sample = None
+            if amber_tariff is not None:
+                tariff_sample = amber_tariff.current(time.time())
+                if tariff_sample is None:
+                    return  # No valid Amber interval; do not restore on a cached estimate.
+                feedin_price, import_price = tariff_sample.feedin, tariff_sample.retail
+
+            def current_tariff():
+                if entry_data.get('_sigenergy_amber_tariff_stopping'):
+                    return False
+                if amber_tariff is None:
+                    return True
+                latest = amber_tariff.current(time.time())
+                return (latest is not None and latest.interval_end == tariff_sample.interval_end
+                        and latest.feedin == tariff_sample.feedin and latest.retail == tariff_sample.retail)
 
             # Get prices from any available price coordinator if not provided
             if feedin_price is None:
@@ -29052,6 +29068,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 )
                 if hass.data.get(DOMAIN, {}).get(entry.entry_id) is not entry_data:
                     return
+                if not current_tariff():
+                    return
                 try:
                     observer = entry_data.get('decision_diagnostics')
                     if observer is not None:
@@ -29082,7 +29100,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     if not _direct_dc_curtailment_write_allowed():
                         return
                     actual = await controller._get_current_export_limit()
-                    if actual is None or entry_data.get("sigenergy_export_limit_owner") != "normal":
+                    if actual is None or entry_data.get("sigenergy_export_limit_owner") != "normal" or not current_tariff():
                         return
                     if actual != controller.EXPORT_LIMIT_ZERO:
                         entry_data.pop("sigenergy_dc_zero_write_pending", None)
@@ -29103,6 +29121,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         try:
                             success = await controller.restore(still_eligible=lambda: (
                                 entry_data.get("sigenergy_export_limit_owner") == "normal"
+                                and current_tariff()
                                 and not (force_discharge_state.get("active")
                                          and force_discharge_state.get("source") != "optimizer")
                                 and _direct_dc_curtailment_write_allowed()
@@ -29169,6 +29188,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         owner_before = entry_data.get("sigenergy_export_limit_owner", "normal")
                         success = await controller.curtail(still_eligible=lambda: (
                             entry_data.get("sigenergy_export_limit_owner", "normal") == owner_before
+                            and current_tariff()
                             and not (force_discharge_state.get("active")
                                      and force_discharge_state.get("source") != "optimizer")
                             and _direct_dc_curtailment_write_allowed()
@@ -29191,6 +29211,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 else:
                     # Positive export earnings → restore
                     if (current_state != "normal" or entry_data.get("sigenergy_dc_zero_write_pending")) and entry_data.get("sigenergy_export_limit_owner") in ("dc_zero", "normal"):
+                        if amber_tariff is not None:
+                            delay = amber_tariff.release_delay(time.time())
+                            if delay > 0:
+                                if math.isfinite(delay):
+                                    _arm_amber_export_release(delay)
+                                return
                         _LOGGER.info(
                             "Sigenergy curtailment RESTORED: export_earnings=%.2fc (at or above threshold) → normal export",
                             export_earnings,
@@ -29204,6 +29230,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         try:
                             success = await controller.restore(still_eligible=lambda: (
                                 entry_data.get("sigenergy_export_limit_owner") == "normal"
+                                and current_tariff()
                                 and not (force_discharge_state.get("active")
                                          and force_discharge_state.get("source") != "optimizer")
                                 and _direct_dc_curtailment_write_allowed()
@@ -30260,9 +30287,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         import_price=None,
         price_source: str | None = None,
         refresh_prices: bool = False,
+        *, native_queued: bool = False,
     ) -> None:
         """Run native Sigenergy and independent AC export control separately."""
-        await handle_sigenergy_curtailment(feedin_price=feedin_price, import_price=import_price)
+        if not native_queued:
+            await handle_sigenergy_curtailment(feedin_price=feedin_price, import_price=import_price)
 
         ac_enabled = entry.options.get(
             CONF_AC_INVERTER_CURTAILMENT_ENABLED,
@@ -30762,6 +30791,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 feedin_price=feedin_price,
                 import_price=import_price,
                 price_source="websocket",
+                native_queued=entry_data.get('_sigenergy_amber_tariff') is not None,
             )
             return
 
@@ -43024,6 +43054,57 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     _LOGGER.info("🔋 Battery health sync service registered")
 
+    amber_native_entry = hass.data[DOMAIN][entry.entry_id]
+    amber_native_tariff = None
+    if is_sigenergy and electricity_provider == 'amber' and amber_coordinator is not None:
+        from .amber_export_tariff import AmberExportTariff
+
+        amber_native_tariff = amber_native_entry['_sigenergy_amber_tariff'] = AmberExportTariff()
+
+    def _queue_amber_export_check():
+        if (hass.data.get(DOMAIN, {}).get(entry.entry_id) is not amber_native_entry
+                or amber_native_entry.get('_sigenergy_amber_tariff_stopping')
+                or amber_native_entry.get('ev_curtailment_override')
+                or not _direct_dc_curtailment_write_allowed()):
+            return
+        amber_native_entry['_sigenergy_amber_export_dirty'] = True
+        task = amber_native_entry.get('_sigenergy_amber_export_task')
+        if task is not None and not task.done():
+            return
+
+        async def drain():
+            while (not amber_native_entry.get('_sigenergy_amber_tariff_stopping')
+                   and amber_native_entry.pop('_sigenergy_amber_export_dirty', False)):
+                await handle_sigenergy_curtailment()
+
+        amber_native_entry['_sigenergy_amber_export_task'] = hass.async_create_task(drain())
+
+    def _arm_amber_export_release(delay):
+        if amber_native_entry.get('_sigenergy_amber_tariff_stopping'):
+            return
+        if timer := amber_native_entry.pop('_sigenergy_amber_export_timer', None):
+            timer.cancel()
+
+        def recheck():
+            amber_native_entry.pop('_sigenergy_amber_export_timer', None)
+            _queue_amber_export_check()
+
+        amber_native_entry['_sigenergy_amber_export_timer'] = hass.loop.call_later(delay, recheck)
+
+    def _observe_amber_export_tariff(rows, observed_at):
+        if (amber_native_tariff is None or not isinstance(observed_at, datetime)
+                or observed_at.utcoffset() is None or amber_native_entry.get('_sigenergy_amber_tariff_stopping')):
+            return
+        if amber_native_tariff.observe_rows(rows, observed_at=observed_at.timestamp(), now=time.time()):
+            if timer := amber_native_entry.pop('_sigenergy_amber_export_timer', None):
+                timer.cancel()
+            _queue_amber_export_check()
+
+    if amber_native_tariff is not None:
+        amber_coordinator.on_current_prices = _observe_amber_export_tariff
+        snapshot = amber_coordinator.data or {}
+        _observe_amber_export_tariff(snapshot.get('current', []), snapshot.get('current_observed_at'))
+
     # Wire up WebSocket data-feed callback. WebSocket no longer triggers a
     # TOU POST — the AEMO new-dispatch signal is the single source of truth
     # for "settled price published, sync now". WebSocket data still drives:
@@ -43036,8 +43117,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             Called from a background WebSocket thread, so async work is
             scheduled onto the HA event loop via call_soon_threadsafe.
             """
-            coordinator.notify_websocket_update(prices_data)
-
             async def trigger_curtailment_check():
                 solar_curtailment_enabled = _effective_solar_curtailment_enabled()
                 if not solar_curtailment_enabled:
@@ -43047,9 +43126,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 except Exception as e:
                     _LOGGER.error(f"❌ Error in WebSocket curtailment check: {e}", exc_info=True)
 
-            hass.loop.call_soon_threadsafe(
-                lambda: hass.async_create_task(trigger_curtailment_check())
-            )
+            received = dt_util.utcnow()
+
+            def deliver():
+                coordinator.notify_websocket_update(prices_data)
+                if amber_native_tariff is not None:
+                    _observe_amber_export_tariff([
+                        {**row, 'channelType': channel, 'type': 'CurrentInterval'}
+                        for channel, row in prices_data.items()
+                    ], received)
+                hass.async_create_task(trigger_curtailment_check())
+
+            hass.loop.call_soon_threadsafe(deliver)
 
         ws_client._sync_callback = websocket_sync_callback
         _LOGGER.info("🔗 WebSocket data-feed callback configured (live sensor + curtailment)")
@@ -47855,6 +47943,13 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # until the curtailment timer cleanup permits a late HA state event to
         # start a new zero write during other integrations' shutdown.
         entry_data["sigenergy_reassert_stopping"] = True
+        entry_data['_sigenergy_amber_tariff_stopping'] = True
+        if entry_data.get('_sigenergy_amber_tariff') is not None:
+            if amber := entry_data.get('amber_coordinator'):
+                amber.on_current_prices = None
+        if amber_timer := entry_data.pop('_sigenergy_amber_export_timer', None):
+            amber_timer.cancel()
+        amber_task = entry_data.pop('_sigenergy_amber_export_task', None)
         if reassert_unsub := entry_data.pop("sigenergy_export_limit_unsub", None):
             reassert_unsub()
         reassert_task = entry_data.pop("sigenergy_reassert_task", None)
@@ -47863,6 +47958,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await async_stop_monitoring_restore_retry(hass, entry)
         if reassert_task is not None:
             await asyncio.gather(reassert_task, return_exceptions=True)
+        if amber_task is not None:
+            await asyncio.gather(amber_task, return_exceptions=True)
     if headroom := entry_data.get("solar_ev_headroom"):
         await headroom.close()
         if headroom.error:

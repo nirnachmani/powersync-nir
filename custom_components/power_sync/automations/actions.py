@@ -13444,6 +13444,8 @@ async def _dynamic_ev_update_surplus(
 ) -> None:
     """Update Solar and invalidate its previous opportunity on early exits."""
     state = _dynamic_ev_state.get(entry_id, {}).get(vehicle_id)
+    original_entry = hass.data.get(DOMAIN, {}).get(entry_id, {})
+    original_request = original_entry.get('_shared_opportunity_request')
     token = object()
     if isinstance(state, dict):
         state['_solar_opportunity_cycle'] = token
@@ -13453,6 +13455,7 @@ async def _dynamic_ev_update_surplus(
         entry = hass.data.get(DOMAIN, {}).get(entry_id, {})
         request = entry.get('_shared_opportunity_request')
         if (isinstance(state, dict) and state.get('_solar_opportunity_cycle') is token
+                and entry is original_entry and request is original_request
                 and entry.get('_solar_opportunity_state') is state
                 and isinstance(request, dict) and request.get('mode') == 'solar_surplus'):
             from .shared_opportunity import withdraw_opportunity_request
@@ -13657,13 +13660,17 @@ async def _shared_zero_export_idle_trial(
         if granted is not None and granted >= minimum:
             safe_amps = min(safe_amps, granted)
         if safe_amps < state["current_amps"]:
+            # At this point the paired sample supports the lower target, not
+            # the initial pulse. Reserve time to measure it before the pulse
+            # timer can stop it. This cannot be renewed by further reductions.
+            await headroom.await_load_settlement(probe, current_policy)
             after = {**params, "_exact_runtime_rate_params": params, "_solar_reduction_only": True,
                      "_unmodeled_solar_write_ready": lambda: current_policy() and headroom.trial_is_current()}
             after.pop("_opportunity_generation", None)
             if await _set_vehicle_amps(hass, entry, physical, safe_amps, after) and current_policy():
                 state["current_amps"] = state["target_amps"] = _phase_applied_amps(after, safe_amps)
                 probe["reduced_at"] = datetime.now(dt_timezone.utc)
-            elif not current_policy():
+            else:
                 await headroom.expire(probe)
             return  # Verify the new operating point before turning a trial into normal charging.
 
@@ -14944,6 +14951,11 @@ async def _dynamic_ev_update_surplus_impl(
             and competing.get('solar_opportunistic_policy') == 'economic'
             and {**config_entry.data, **config_entry.options}.get('solar_opportunistic_policy') == 'economic'
         )
+        if own_arbitration_fresh:
+            # Valid telemetry confirmed the arbiter's request; leave the exact
+            # request available for an in-flight solve and later adoption.
+            entry_data['_solar_opportunity_state'] = state
+            state.pop('_solar_opportunity_cycle', None)
         if (coordinator and getattr(coordinator, "_enabled", False)
                 and not competing_fresh and not own_arbitration_fresh
                 and selected and selected == params.get("active_logical_vehicle_id")
@@ -14989,6 +15001,10 @@ async def _dynamic_ev_update_surplus_impl(
     def awaiting_solar_plan():
         request = entry_data.get('_shared_opportunity_request') or {}
         bound = {**params, '_opportunity_generation': request.get('generation')}
+        if request.get('economic_solar') is not None:
+            winner = _shared_economic_opportunity_mode(entry_data, request)
+            if winner is not None:
+                bound['owner_mode'] = winner
         considered = (request.get('solar_session') == solar_session
                       and _shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, bound, allow_zero=True))
         return (getattr(coordinator, '_enabled', False) and not considered
@@ -15003,7 +15019,6 @@ async def _dynamic_ev_update_surplus_impl(
         and all(type(v) in (int, float) and math.isfinite(v) for v in powers)
         and not getattr(headroom, 'lease', None) and not entry_data.get('solar_ev_load_probe')
         and not state.get('_zero_export_active_retest')
-        and {**config_entry.data, **config_entry.options}.get('solar_opportunistic_policy', 'surplus') == 'surplus'
         and awaiting_solar_plan()
     )
     if live_plan_bridge:
@@ -15075,12 +15090,15 @@ async def _dynamic_ev_update_surplus_impl(
             and not (solar_request.get('economic_solar') is not None
                      and _shared_economic_write_allowed(hass, config_entry, vehicle_id, params))):
         planned_ev_charge_kw = 0.0
+    adopted_solar_start = None
     if (effective_current_amps <= 0 and entry_data.get('_solar_opportunity_state') is state
             and isinstance(solar_request, dict) and solar_request.get('mode') == 'solar_surplus'):
         guarded_params = {**params, '_opportunity_generation': solar_request.get('generation')}
         if not _shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, guarded_params):
             # A positive Smart/Price result is not an adopted Solar opportunity.
             planned_ev_charge_kw = 0.0
+        else:
+            adopted_solar_start = guarded_params
     optimizer_ceiling_amps = _optimizer_ev_ceiling_amps(
         planned_ev_charge_kw,
         voltage=voltage,
@@ -15111,7 +15129,6 @@ async def _dynamic_ev_update_surplus_impl(
 
     if active_native_test or retest:
         from .ev_ownership import get_ev_ownership, manual_stop_hold_reason
-        from .ev_pricing import get_automation_import_price
         from ..solar_ev_headroom import active_load_retest_sample
 
         now = datetime.now(dt_timezone.utc)
@@ -15139,15 +15156,17 @@ async def _dynamic_ev_update_surplus_impl(
         request = entry_data.get("_shared_opportunity_request")
         profile = params.get("active_logical_vehicle_id")
         retest_params = _active_solar_retest_grant_params(params, request)
-        cap = _shared_opportunity_ceiling_amps(hass, config_entry, vehicle_id, retest_params) if retest_params else None
-        price = get_automation_import_price(entry_data)
+        cap = (_shared_opportunity_ceiling_amps(hass, config_entry, vehicle_id, retest_params)
+               if retest_params and _shared_opportunity_handover_adopted(
+                   hass, config_entry, vehicle_id, retest_params) else None)
+        production = entry_data.get('solar_production_stop') or {}
         allowed = bool(active_native_test and token and lease and lease.get("session_id") == token
             and lease.get("owner") == "powersync" and lease.get("active_profile_id") == profile
             and lease.get("owner_mode") == "solar_surplus" and not manual_stop_hold_reason(hass, config_entry, vehicle_id)
             and not is_shared_stop_fenced(hass, config_entry, vehicle_id) and not state.get("pending_stop")
             and not state.get("external_manual_override") and not state.get("stop_outcome")
             and not getattr(headroom, "lease", None) and not getattr(headroom, "saved", {}).get("pending")
-            and unmodeled_schedule is None and isinstance(price, (int, float)) and price > 0
+            and unmodeled_schedule is None and not production.get('restore_required')
             and not live_status.get("ac_production_curtailed")
             and site_at == live_status.get("evac_plant_observed_at") and trial_rate_can_be_verified())
         if retest and retest["session"] == token and retest["lease"] is lease:
@@ -15159,6 +15178,10 @@ async def _dynamic_ev_update_surplus_impl(
                 if sources_safe and active_load_retest_supported(retest["sample"], sample,
                                                                   deficit_kw=zero_export_deficit_kw):
                     state.pop("_zero_export_active_retest", None)
+                    # Usable PV actually rose with the last step. The next fresh
+                    # sample can keep climbing; back off only after a miss.
+                    state['_zero_export_last_retest_sample'] = sample[0]
+                    entry_data.pop("_active_solar_retest_after", None)
                 else:
                     retest_rollback = True
             if retest_rollback:
@@ -15179,6 +15202,8 @@ async def _dynamic_ev_update_surplus_impl(
               and max_amps > current_amps >= min_amps and sources_safe
               and not _site_sample_predates_ev_rate_change(live_status, state)
               and not _has_pending_sigen_limit(state) and sample and optimizer_ceiling_amps is not None
+              and (state.get('_zero_export_last_retest_sample') is None
+                   or sample[0] > state['_zero_export_last_retest_sample'])
               and optimizer_ceiling_amps >= current_amps + 1
               and time.monotonic() >= entry_data.get("_active_solar_retest_after", 0)):
             executable_available_amps = max(executable_available_amps, current_amps + 1)
@@ -15302,10 +15327,16 @@ async def _dynamic_ev_update_surplus_impl(
         # lease is waiting for adoption. A zero still forbids all EV writes.
         discovery = headroom.candidate if headroom is not None else None
         lease_sample = (headroom.lease or {}).get('last_sample') if headroom is not None else None
-        if (load_probe_amps is None and headroom is not None and discovery
+        waiting_on_solar_plan = (
+            params.get('owner_mode') == 'solar_surplus' and params.get('shared_loadpoint_binding')
+            and not _shared_smart_intent(hass, config_entry, vehicle_id, params)
+            and is_current_ev_power_observation(live_sample_at)
+        )
+        verified_discovery = (headroom is not None and discovery
                 and discovery[0] == vehicle_id and discovery[1] is state
                 and lease_sample == live_status.get('site_observed_at')
-                and is_current_ev_power_observation(lease_sample, at=headroom.utcnow())
+                and is_current_ev_power_observation(lease_sample, at=headroom.utcnow()))
+        if (load_probe_amps is None and (waiting_on_solar_plan or verified_discovery)
                 and current_vehicle_power_available and effective_current_amps == 0
                 and available_amps >= min_amps and gap_reason is None):
             if state.get("high_surplus_start") is None:
@@ -15428,6 +15459,13 @@ async def _dynamic_ev_update_surplus_impl(
                     if not solar_write_ready():
                         return
                     start_success = await _set_vehicle_amps(hass, config_entry, vehicle_id, new_amps, command_params)
+                    started_at_target = bool(start_success)
+                elif adopted_solar_start is not None:
+                    # Carry the exact authority across the awaited charge-
+                    # complete lookup and into the physical write guard.
+                    start_success = await _set_vehicle_amps(
+                        hass, config_entry, vehicle_id, new_amps, adopted_solar_start,
+                    )
                     started_at_target = bool(start_success)
                 elif (params.get("shared_loadpoint_binding") and params.get("sigenergy_charger_type") == "evac"
                       and owner_family(params.get("owner_mode")) != "manual"):
@@ -15621,7 +15659,7 @@ async def _dynamic_ev_update_surplus_impl(
                         and state.get("params") is params and state.get("current_amps") == effective_current_amps
                         and get_ev_ownership(hass, config_entry, vehicle_id)[1] is probe_lease
                         and entry_data.get("_shared_opportunity_request") is probe_request
-                        and get_automation_import_price(entry_data) == price
+                        and _shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, probe_params)
                         and not is_shared_stop_fenced(hass, config_entry, vehicle_id)
                         and not manual_stop_hold_reason(hass, config_entry, vehicle_id)
                         and entry_data.get("inverter_last_state") != "curtailed" and trial_rate_can_be_verified()

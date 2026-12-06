@@ -2120,6 +2120,7 @@ class AmberPriceCoordinator(DataUpdateCoordinator):
         self.site_id = site_id
         self.session = async_get_clientsession(hass)
         self.ws_client = ws_client  # WebSocket client for real-time prices
+        self.on_current_prices = None  # Optional live control consumer, independent of forecast I/O.
         self._forecast_5min_cache: list[dict[str, Any]] | None = None
         self._forecast_5min_fetched_at: datetime | None = None
         self._forecast_30min_cache: list[dict[str, Any]] | None = None
@@ -2204,6 +2205,7 @@ class AmberPriceCoordinator(DataUpdateCoordinator):
         try:
             # Try WebSocket first for current prices (real-time, low latency)
             current_prices = None
+            current_observed_at = None
             if self.ws_client:
                 # Retry logic: Try for 10 seconds with 2-second intervals (5 attempts)
                 max_age_seconds = 60  # Reduced from 360s to 60s for fresher data
@@ -2216,6 +2218,8 @@ class AmberPriceCoordinator(DataUpdateCoordinator):
                     if current_prices:
                         # Get health status to log data age
                         health = self.ws_client.get_health_status()
+                        if health.get('last_update'):
+                            current_observed_at = datetime.fromisoformat(health['last_update'])
                         age = health.get('age_seconds', 'unknown')
                         _LOGGER.info(f"✓ Using WebSocket prices (age: {age}s, attempt: {attempt + 1}/{retry_attempts})")
                         break
@@ -2232,6 +2236,9 @@ class AmberPriceCoordinator(DataUpdateCoordinator):
             # Fall back to REST API if WebSocket unavailable
             if not current_prices:
                 _LOGGER.info("⚠ Using REST API for current prices (WebSocket unavailable)")
+                # Stamp the current-price request, before forecast I/O. An
+                # in-flight request must not overrule a newer push on delivery.
+                current_observed_at = dt_util.utcnow()
                 current_prices = await _fetch_with_retry(
                     self.session,
                     f"{AMBER_API_BASE_URL}/sites/{self.site_id}/prices/current",
@@ -2239,6 +2246,9 @@ class AmberPriceCoordinator(DataUpdateCoordinator):
                     max_retries=2,  # Less retries for Amber (usually more reliable)
                     timeout_seconds=30,
                 )
+
+            if self.on_current_prices is not None and current_observed_at is not None:
+                self.on_current_prices(current_prices or [], current_observed_at)
 
             # Dual-resolution forecast approach to ensure complete data coverage:
             # 1. Fetch today's 5-min data for CurrentInterval spike detection
@@ -2271,6 +2281,7 @@ class AmberPriceCoordinator(DataUpdateCoordinator):
 
             result = {
                 "current": current_prices,
+                "current_observed_at": current_observed_at,
                 "forecast": _merge_amber_forecasts(forecast_5min, forecast_30min),
                 "forecast_5min": forecast_5min,  # Keep for TOU sync spike detection
                 "last_update": dt_util.utcnow(),

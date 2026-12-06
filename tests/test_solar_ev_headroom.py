@@ -78,6 +78,28 @@ class Site:
         )
 
 
+def test_zero_export_reduction_gets_one_fresh_read_window():
+    async def scenario():
+        site = Site()
+        trial = site.runtime
+        assert await trial.request(site.candidate, site.status(), load_only=True)
+        assert await trial.command_started(site.candidate)
+        lease = trial.lease
+        site.seconds = 80
+        assert await trial.await_load_settlement(lease, lambda: True)
+        assert lease['deadline'] == 140  # Allow up to two 30s ticks for readback.
+        site.seconds = 90
+        await site.timers[0]['callback']()
+        assert trial.lease is lease and not lease.get('load_verified')
+        assert not await trial.await_load_settlement(lease, lambda: True)
+        assert lease['deadline'] == 140
+        site.seconds = 140
+        await site.timers[-1]['callback']()
+        assert trial.lease is None and 'trial-cleanup' in site.calls
+
+    asyncio.run(scenario())
+
+
 def test_zero_export_discovery_backoff_is_outcome_based_and_survives_reload():
     async def scenario():
         site = Site()

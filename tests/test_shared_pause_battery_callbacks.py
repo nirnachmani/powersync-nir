@@ -97,10 +97,11 @@ def test_active_shared_zero_export_uses_net_error_not_nominal_ev_power(rig, monk
 
 
 @pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
+@pytest.mark.parametrize('policy', ['surplus', 'economic'])
 @pytest.mark.parametrize('deficit,adopted_session,expected', [
     (0, None, None), (2210, None, 11), (0, 'previous', None), (0, 'running', 0), (4424, None, 0),
 ])
-def test_established_solar_uses_live_rate_until_considered(rig, monkeypatch, backend, deficit, adopted_session, expected):
+def test_established_solar_uses_live_rate_until_considered(rig, monkeypatch, backend, policy, deficit, adopted_session, expected):
     from test_shared_pause_evac_behavior import FakeEvac
     controller = FakeEvac()
     physical = 'generic_ev'
@@ -118,6 +119,7 @@ def test_established_solar_uses_live_rate_until_considered(rig, monkeypatch, bac
     now = datetime.now(timezone.utc)
     rig.hass.states.get('sensor.connected_vehicle').last_changed = now
     rig.runtime.update(current_amps=20, target_amps=20, session_id='running')
+    rig.entry.options = {**rig.entry.options, 'solar_opportunistic_policy': policy}
     if deficit == 4424:
         rig.runtime['low_surplus_start'] = datetime.now() - timedelta(minutes=10)
     ownership.get_ev_ownership(rig.hass, rig.entry, physical)[1]['session_id'] = 'running'
@@ -151,6 +153,83 @@ def test_established_solar_uses_live_rate_until_considered(rig, monkeypatch, bac
         assert rig.runtime['current_amps'] == expected
         controller.start_charging.assert_not_awaited()
         assert all(c.args[:2] != ('switch', 'turn_on') for c in rig.hass.services.async_call.await_args_list)
+
+
+def test_economic_solar_arbiter_and_rate_keep_same_request(rig, monkeypatch):
+    from test_ev_load_profile_bucketing import ev_planner, _extract_coordinator_method
+    from power_sync.optimization.battery_optimizer import BatteryOptimizer, EVChargePlan
+
+    _request_solar_takeover = ev_planner._request_solar_takeover
+
+    now = datetime.now(timezone.utc)
+    rig.entry.options = {**rig.entry.options, 'solar_opportunistic_policy': 'economic'}
+    rig.hass.states.get('sensor.connected_vehicle').last_changed = now
+    rig.runtime.update(current_amps=0, target_amps=0, session_id='waiting', charging_started=False)
+    rig.power.state = '0'
+    rig.power.last_reported = now
+    rig.live.update(battery_soc=100, battery_power=0, grid_power=-2600, solar_power=3100,
+                    load_power=500, site_observed_at=now)
+    entry = rig.hass.data['power_sync'][rig.entry.entry_id]
+    entry['automation_store']._data['solar_surplus_config'] = {'enabled': True, 'household_buffer_kw': .3}
+    entry['amber_prices'] = {'import_cents': 18.15}
+    opt = entry['optimization_coordinator'] = SimpleNamespace(
+        hass=rig.hass, config_entry=rig.entry, _enabled=True, _schedule_settings_reoptimization=Mock(),
+        _config=SimpleNamespace(interval_minutes=5),
+    )
+    executor = SimpleNamespace(hass=rig.hass, config_entry=rig.entry, _domain='power_sync')
+    candidate = {'params': rig.runtime['params'], 'selection_changed': now, 'max_kw': 7.36,
+                 'min_kw': 1.38, 'floor_soc': .5, 'parallel': False}
+    rate = AsyncMock(return_value=True)
+    monkeypatch.setattr(actions, '_set_vehicle_amps', rate)
+    monkeypatch.setattr(actions, '_is_vehicle_charge_complete', AsyncMock(return_value=False))
+
+    async def cycle():
+        await _request_solar_takeover(executor, 'shared_ev_profile_a', candidate, 18.15)
+        request = entry['_shared_opportunity_request']
+        # The rate loop had previously published for this same physical runtime.
+        entry['_solar_opportunity_state'] = rig.runtime
+        for _ in range(2):
+            await rig.tick()
+            assert entry['_shared_opportunity_request'] is request
+            await _request_solar_takeover(executor, 'shared_ev_profile_a', candidate, 18.15)
+            assert entry['_shared_opportunity_request'] is request
+        assert request['solar_session'] == 'waiting'
+        opt._schedule_settings_reoptimization.assert_called_once()
+        rate.assert_not_awaited()
+        assert rig.runtime['high_surplus_start'] is not None
+
+        # Controlled equivalent to the incident: expensive grid, 5.5c feed-in,
+        # full house battery, enough PV for the EV now and none after this slot.
+        stamps = [now - timedelta(seconds=1) + timedelta(minutes=5 * i) for i in range(4)]
+        optional = EVChargePlan(vehicle_id='shared_ev_profile_a', max_power_kw=(0.,)*4,
+            energy_needed_kwh=0., optional_capacity_kwh=4., optional_value_per_ac_kwh=.20,
+            charge_efficiency=1., min_power_kw=1.38,
+            allow_grid=(False,)*4, allow_battery=(False,)*4, allow_solar=(True,)*4)
+        merge = _extract_coordinator_method('_merge_shared_opportunity')
+        opt._pending_ev_charge_plan = merge(opt, [optional], stamps)
+        assert opt._pending_shared_opportunity is request
+        result = BatteryOptimizer(interval_minutes=5, horizon_hours=1, max_charge_w=0,
+            max_discharge_w=0).optimize(import_prices=[.1815]*4, export_prices=[.0553]*4,
+            solar_forecast=[3.1, 0., 0., 0.], load_forecast=[.5]*4, current_soc=1.,
+            allow_grid_charge=False, allow_battery_export=False, ev_plan=opt._pending_ev_charge_plan,
+            schedule_timestamps=stamps)
+        assert result.feasible and not result.degraded
+        assert result.ev_source_by_vehicle_w['shared_ev_profile_a']['solar'][0] == pytest.approx(2300, abs=1)
+        result.schedule.last_updated = now
+        opt._current_schedule = result.schedule
+        opt._get_current_action = lambda: result.schedule.actions[0]
+        _extract_coordinator_method('_adopt_solved_ev_series')(opt, result)
+        assert opt._adopted_shared_opportunity['request'] is request
+        assert actions._shared_opportunity_handover_adopted(rig.hass, rig.entry, 'generic_ev',
+            {**rig.runtime['params'], '_opportunity_generation': request['generation']})
+        rig.runtime['high_surplus_start'] = datetime.now() - timedelta(minutes=2, seconds=1)
+        await rig.tick()
+        assert rate.await_count == 1, rig.runtime.get('reason')
+        call = rate.await_args
+        assert call is not None and call.args[3] >= 6
+        assert call.args[4]['_opportunity_generation'] == request['generation']
+
+    asyncio.run(cycle())
 
 
 @pytest.mark.parametrize('method', ['grid_based', 'direct'])
@@ -349,6 +428,13 @@ def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch
         assert rig.runtime['current_amps'] == (7 if outcome == 'solar' else 6)
         await tick()
         assert rate.await_count == (1 if outcome == 'solar' else 2)
+        if outcome == 'solar':
+            monotonic += 30
+            rig.live['evac_plant_observed_at'] = rig.live['site_observed_at'] = datetime.now(timezone.utc)
+            rig.power.last_reported = rig.live['site_observed_at']
+            refresh_site()
+            await tick()
+            assert [call.args[3] for call in rate.await_args_list] == [7, 8]
 
     asyncio.run(scenario())
 
@@ -526,9 +612,15 @@ def test_idle_zero_export_discovery_applies_full_allowed_test_load_not_export_op
                 _last_planned_ev_load_forecast_w=None, _last_effective_ev_load_forecast_w=None)
             data['optimization_coordinator'] = coordinator
             observe(power_w=7680, pv_w=5320, settled_key='commanded_at')
+            if outcome == 'settled_solar':
+                site.seconds = 80  # Reduced load can't settle before the 90s pulse timeout.
             await tick()
             assert [call.args[3] for call in writes.await_args_list] == [32, 18]
             assert headroom.lease is not None
+            if outcome == 'settled_solar':
+                site.seconds = 90
+                await site.timers[0]['callback']()
+                assert headroom.lease is not None and 'trial-cleanup' not in site.calls
             request = data['_shared_opportunity_request']
             assert request['mode'] == 'solar_surplus' and not request['allow_grid'] and not request['allow_battery']
             stamped = request['decided_at']
@@ -1021,7 +1113,15 @@ def test_timed_solar_uses_live_surplus_with_a_future_smart_allocation(
 def test_solar_without_smart_adopts_real_solver_before_charger_start(rig, monkeypatch):
     import importlib
     from test_ev_load_profile_bucketing import _extract_coordinator_method
-    _report_generic_on_positive_service(rig)
+    switch = rig.hass.states.get('switch.shared_ev')
+    switch.state = 'off'
+
+    async def hardware(domain, service, _payload, **_):
+        if (domain, service) == ('switch', 'turn_on'):
+            switch.state = 'on'
+            rig.power.state, rig.power.last_reported = '1400', datetime.now(timezone.utc)
+
+    rig.hass.services.async_call.side_effect = hardware
     selector = rig.hass.states.get('sensor.connected_vehicle')
     selector.last_changed = datetime.now(timezone.utc) - timedelta(minutes=1)
     rig.live.update(battery_soc=90, battery_power=0, grid_power=-5000, load_power=1000)
@@ -1039,8 +1139,8 @@ def test_solar_without_smart_adopts_real_solver_before_charger_start(rig, monkey
         _last_planned_ev_load_forecast_w=None, _last_effective_ev_load_forecast_w=None)
     data['optimization_coordinator'] = coordinator
     monkeypatch.setattr(actions.dt_util, 'now', lambda: datetime.now(timezone.utc), raising=False)
-    start = AsyncMock(return_value=True)
-    monkeypatch.setattr(actions, '_action_start_ev_charging', start)
+    start = AsyncMock(wraps=actions._set_vehicle_amps)
+    monkeypatch.setattr(actions, '_set_vehicle_amps', start)
     async def scenario():
         await rig.tick()
         request = data['_shared_opportunity_request']
@@ -1061,6 +1161,8 @@ def test_solar_without_smart_adopts_real_solver_before_charger_start(rig, monkey
         await rig.tick()
         await rig.tick()  # First eligible tick initializes the Solar sustain timer.
         start.assert_awaited_once()
+        calls = [call.args[:2] for call in rig.hass.services.async_call.await_args_list]
+        assert calls[:2] == [('number', 'set_value'), ('switch', 'turn_on')]
     asyncio.run(scenario())
 
 
@@ -1187,7 +1289,7 @@ def test_solar_successor_reuses_only_fresh_sustained_surplus_evidence(rig, monke
     monkeypatch.setattr(actions, '_optimizer_planned_ev_charge_kw', lambda *a, **k: 4.0)
     monkeypatch.setattr(actions, '_shared_opportunity_handover_adopted', lambda *a: True)
     start = AsyncMock(return_value=True)
-    monkeypatch.setattr(actions, '_action_start_ev_charging', start)
+    monkeypatch.setattr(actions, '_set_vehicle_amps', start)
     request, _ = update_opportunity_request(entry, {'mode': 'solar_surplus', 'profile': 'shared_ev_profile_a'}, datetime.now(timezone.utc))
     rig.runtime['params']['_opportunity_generation'] = request['generation']
     entry['_shared_solar_boundary'] = {'profile': 'shared_ev_profile_a', 'selection_changed': selector.last_changed,
@@ -1213,8 +1315,8 @@ def test_real_solar_policy_to_solver_and_guarded_rate(rig, monkeypatch):
         _last_planned_ev_load_forecast_w=None, _last_effective_ev_load_forecast_w=None)
     entry['optimization_coordinator'] = coordinator
     monkeypatch.setattr(actions.dt_util, 'now', lambda: now, raising=False)
-    start = AsyncMock(return_value=True)
-    monkeypatch.setattr(actions, '_action_start_ev_charging', start)
+    start = AsyncMock(wraps=actions._set_vehicle_amps)
+    monkeypatch.setattr(actions, '_set_vehicle_amps', start)
     asyncio.run(rig.tick())
     start.assert_not_awaited()
     request = entry['_shared_opportunity_request']

@@ -347,6 +347,25 @@ class SolarEVHeadroom:
             await self._close_locked(abort=False)
             return not self.saved.get("pending")
 
+    def _extend_trial_for(self, lease, seconds):
+        deadline = max(lease['deadline'], self.clock() + seconds)
+        if deadline > lease['deadline']:
+            if self.cancel:
+                self.cancel()
+            lease['deadline'] = deadline
+            # An old timer queued before cancellation cannot revoke this lease.
+            self.cancel = self.schedule(deadline - self.clock(), lambda: self.expire(lease, deadline=deadline))
+
+    async def await_load_settlement(self, lease, eligible):
+        """Allow one readback window for a reduction supported by measured PV."""
+        async with self.lock:
+            if (self.lease is not lease or not lease.get('load_only') or not self.trial_is_current()
+                    or lease.get('load_settling') or not eligible()):
+                return False
+            lease['load_settling'] = True
+            self._extend_trial_for(lease, 60)  # Two normal EV control ticks, not a second trial.
+            return True
+
     async def await_load_plan(self, lease, verified):
         """Once only, hold the measured Solar rate beyond the discovery timer."""
         async with self.lock:
@@ -354,14 +373,7 @@ class SolarEVHeadroom:
                     or lease.get("load_verified") or not verified()):
                 return
             lease["load_verified"] = True
-            deadline = max(lease["deadline"], self.clock() + 120)
-            if deadline > lease["deadline"]:
-                if self.cancel:
-                    self.cancel()
-                lease["deadline"] = deadline
-                # The old timer must not revoke an already verified hold if
-                # it fired concurrently with cancellation.
-                self.cancel = self.schedule(deadline - self.clock(), lambda: self.expire(lease, deadline=deadline))
+            self._extend_trial_for(lease, 120)
             self._diagnostic('headroom_waiting_for_solar_plan')
 
     async def observe(self, candidate, status, *, power_kw, power_available, safe_amps):

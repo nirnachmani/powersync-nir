@@ -529,8 +529,28 @@ _EV_CONTROL_INCIDENT_BASE = "f776dc8d0b7c3fedd70540580aadde962d29f802"
 _EV_CONTROL_INCIDENT_DELTA = "fce85e62e663da8f37d03607b88ab20525a3339c046be0757db35798e81c0037"
 
 
+def _before_amber_tariff_corrections(actual: str) -> str:
+    """Peel the reviewed Amber generation-key change, not the solve or writer."""
+    previous = _git_show('4a9690e9d8ac126c1b61ce2b81a747c8e3e0a935', COORDINATOR)
+    delta = '\n'.join(difflib.unified_diff(previous.splitlines(), actual.splitlines(),
+        fromfile='before_amber_tariff_corrections', tofile='amber_tariff_corrections', lineterm=''))
+    expected = '5a76cb63a5bf578161506a153677d7b7aec9625139945d3627c0a9cc67cb591b'
+    return previous if hashlib.sha256(delta.encode()).hexdigest() == expected else actual
+
+
+def test_amber_tariff_correction_allowlist_rejects_tariff_or_dispatch_mutations():
+    actual = (ROOT / COORDINATOR).read_text(encoding='utf-8')
+    assert _before_amber_tariff_corrections(actual) != actual
+    for needle in ("rates.add(f'{end}:{channel}:{price!r}')",
+                   'await self._run_optimization(force=True, execution_trigger="price_update")'):
+        assert needle in actual
+        edited = actual.replace(needle, 'pass', 1)
+        assert _before_amber_tariff_corrections(edited) == edited
+
+
 def _before_ev_control_incident(actual: str) -> str:
     """Peel only the reviewed shared-EV coordinator changes, not site policy."""
+    actual = _before_amber_tariff_corrections(actual)
     previous = _git_show(_EV_CONTROL_INCIDENT_BASE, COORDINATOR)
     delta = "\n".join(difflib.unified_diff(
         previous.splitlines(), actual.splitlines(), fromfile="pre_ev_control_incident",

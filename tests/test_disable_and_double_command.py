@@ -194,6 +194,47 @@ def test_settled_prices_during_busy_solve_reach_the_optimizer_once(opt_module, m
     asyncio.run(scenario())
 
 
+def test_amber_corrects_prices_inside_one_interval_without_duplicate_solves(opt_module, monkeypatch):
+    async def scenario():
+        end = '2026-09-04T09:50:00+00:00'
+        coordinator, _ = _price_update_coordinator(opt_module, current_interval_end=end, last_generation=None)
+        coord_data = coordinator.price_coordinator.data
+        amber_type = type('AmberPriceCoordinator', (SimpleNamespace,), {})
+        coordinator.price_coordinator = amber_type(data=coord_data)
+        monkeypatch.setattr(opt_module.dt_util, 'utcnow', lambda: datetime(2026, 9, 4, 9, 46, tzinfo=timezone.utc))
+        tasks, solved = [], []
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        def spawn(coro, name):
+            task = asyncio.create_task(coro, name=name)
+            tasks.append(task)
+            return task
+
+        async def solve(**_):
+            solved.append(tuple(row['perKwh'] for row in coord_data['current']))
+            entered.set()
+            await release.wait()
+
+        coordinator.hass = SimpleNamespace(async_create_background_task=spawn)
+        coordinator._run_optimization = solve
+        general, feedin = coord_data['current']
+        general['perKwh'], feedin['perKwh'] = -4., 12.
+        coordinator._on_price_update()
+        await entered.wait()
+        general['perKwh'], feedin['perKwh'] = 43.39, -28.47
+        coordinator._on_price_update()
+        general['perKwh'], feedin['perKwh'] = -2., 1.39
+        coordinator._on_price_update()
+        coordinator._on_price_update()  # Identical companion callback.
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*tasks), 1)
+        coordinator._on_price_update()
+        assert len(tasks) == 1
+        assert solved == [(-4., 12.), (-2., 1.39)]
+
+    asyncio.run(scenario())
+
+
 # ---------------------------------------------------------------------------
 # OB-10: price-triggered solve survives disable()
 # ---------------------------------------------------------------------------

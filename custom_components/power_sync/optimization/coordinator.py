@@ -5762,11 +5762,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _price_update_generation_key(self) -> tuple[str, ...] | None:
         """Return the current dynamic-price interval identity when available.
 
-        Amber-format providers expose their settled current rows in ``current``
-        with an interval end (normally ``nemTime``).  Do not use price values
-        in the key: an in-window correction should still coalesce to one solve,
-        while crossing into the next billing interval must not be discarded by
-        the elapsed-time duplicate guard.
+        Coalesce companion callbacks with unchanged prices. Amber can revise
+        an actual import/export offer within a billing interval, so an
+        interval-only key would hide that correction until the next boundary.
         """
         data = getattr(self.price_coordinator, "data", None)
         current = data.get("current") if isinstance(data, dict) else None
@@ -5780,6 +5778,23 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             and row.get("type", "CurrentInterval") == "CurrentInterval"
             and (end := row.get("nemTime") or row.get("valid_to") or row.get("end"))
         }
+        if type(self.price_coordinator).__name__ == 'AmberPriceCoordinator':
+            rates = set()
+            for row in current:
+                if not isinstance(row, dict) or row.get('type') != 'CurrentInterval':
+                    continue
+                channel = row.get('channelType')
+                end = row.get('nemTime') or row.get('endTime')
+                if channel not in ('general', 'feedIn') or not end:
+                    continue
+                try:
+                    price = float(row['perKwh'])
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    continue
+                if math.isfinite(price):
+                    rates.add(f'{end}:{channel}:{price!r}')
+            if rates:
+                return tuple(sorted(rates))
         return tuple(sorted(ends)) or None
 
     def _on_price_update(self) -> None:

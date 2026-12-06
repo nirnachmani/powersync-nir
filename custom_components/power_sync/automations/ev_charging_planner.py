@@ -11809,6 +11809,17 @@ def _economic_solar_terms(candidate):
             parallel, float(params.get('max_battery_charge_rate_kw', 5)) if parallel else 0.0)
 
 
+def _solar_opportunity_session(executor, selected, physical):
+    """Bind a Solar decision to the active Solar controller, not just the car."""
+    from .actions import _dynamic_ev_state
+
+    state = _dynamic_ev_state.get(executor.config_entry.entry_id, {}).get(physical, {})
+    if (state.get('active') and state.get('active_profile_id') == selected
+            and (state.get('params') or {}).get('owner_mode') == 'solar_surplus'):
+        return state.get('session_id')
+    return None
+
+
 async def _request_solar_takeover(executor, selected, candidate, price, *,
                                   prepare_only=False, economic_request=None):
     """Ask the optimizer before Solar displaces an existing Price controller."""
@@ -11873,6 +11884,9 @@ async def _request_solar_takeover(executor, selected, candidate, price, *,
         'battery_floor_soc': candidate['floor_soc'], 'min_start_soc': candidate['floor_soc'],
         'allow_min_start_solar_exception': candidate['parallel'],
         'solar_battery_reserve_kw': float(params.get('max_battery_charge_rate_kw', 5)) if candidate['parallel'] else 0.0}
+    session = _solar_opportunity_session(executor, selected, physical)
+    if session is not None:
+        facts['solar_session'] = session
     if prepare_only:
         return facts
     request, changed = update_opportunity_request(data, facts, dt_util.now())
@@ -12055,6 +12069,9 @@ async def _select_shared_price_opportunity(executor, selected, decision, price):
             if not isinstance(facts, dict) or facts['selection_changed'] != candidate['selection_changed']:
                 return False
             data.pop('_shared_solar_rollover', None)
+            session = _solar_opportunity_session(executor, selected, candidate['params'].get('vehicle_id'))
+            if session is not None:
+                facts['solar_session'] = session
             request, changed = update_opportunity_request(
                 data, {**facts, 'economic_solar': _economic_solar_terms(candidate)}, dt_util.now())
             if changed:
