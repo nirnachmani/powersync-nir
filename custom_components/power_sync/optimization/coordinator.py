@@ -27,6 +27,7 @@ from homeassistant.util import dt as dt_util
 from homeassistant.exceptions import ConfigEntryNotReady
 
 from .battery_controller import TRUSTED_FOR_PERSIST
+from ..demand_charge_config import configured_demand_window
 from .battery_efficiency import (
     BatteryEfficiencyLearner,
     ResolvedOptimizerParameters,
@@ -8040,6 +8041,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 else None
             )
             projected = bool(production and production.can_project())
+            schedule_timestamps = self._price_timestamps(len(import_prices))
+            demand = configured_demand_window(self._entry)
+            demand_slots = [
+                demand.overlaps(dt_util.as_local(stamp), self._config.interval_minutes)
+                for stamp in schedule_timestamps
+            ] if demand is not None else None
             limits_w = None
             if (
                 projected and production.can_stop()
@@ -8063,6 +8070,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
             solar_forecast = planned_solar(
                 solar_forecast, import_prices, enabled=projected, limits_w=limits_w,
+                demand_slots=demand_slots,
             )
 
             solver_solar_forecast = list(solar_forecast)
@@ -8163,13 +8171,17 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             grid_charge_cap_import_prices = self._grid_charge_cap_import_prices(
                 import_prices
             )
-            schedule_timestamps = self._price_timestamps(len(import_prices))
             grid_charge_allowed = self._grid_charge_allowed_slots(
                 grid_charge_cap_import_prices,
                 solar_forecast,
                 load_forecast,
                 soc,
             )
+            if demand_slots is not None:
+                grid_charge_allowed = [
+                    allowed and not protected
+                    for allowed, protected in zip(grid_charge_allowed, demand_slots, strict=True)
+                ]
             grid_charge_allowed = self._apply_custom_tariff_quota_grid_charge_limit(
                 grid_charge_allowed,
                 solar_forecast,
@@ -9541,6 +9553,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             planned_action,
             getattr(current_action, "timestamp", None),
         )
+        if action_name in ("charge", "idle") and self._demand_protection_active():
+            action_name = "self_consumption"
         check_active_hold = bool(
             action_name == "solar_export"
             and getattr(getattr(self, "_solar_export_hold", None), "active", False)
@@ -11141,6 +11155,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         result = getattr(self, "_last_optimizer_result", None)
         if action_name is not None and getattr(result, "degraded", False):
             return "self_consumption"
+        if action_name in ("charge", "idle") and timestamp is not None and self._is_in_demand_window_at(timestamp):
+            return "self_consumption"
         if action_name != "idle":
             return action_name
         # No Idle takes precedence over every optimizer hold, including Charge
@@ -11148,8 +11164,6 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # emitted trajectory is modeled the same way, so a stale schedule
         # cannot publish IDLE after the setting is enabled.
         if self._should_disable_idle_schedule():
-            return "self_consumption"
-        if timestamp is not None and self._is_in_demand_window_at(timestamp):
             return "self_consumption"
         return action_name
 
@@ -13021,6 +13035,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         runtime_action = self._effective_runtime_action(
             getattr(action, "action", None),
         )
+        demand_protected = self._demand_protection_active()
+        if demand_protected and runtime_action in ("charge", "idle"):
+            runtime_action = "self_consumption"
         if runtime_action == "no_discharge":
             # A planned EV envelope is not live actuator authorization. The
             # existing preserve-intent gate below alone can promote this action.
@@ -13193,6 +13210,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     not degraded
                     and _action_matches_force(action)
                     and not battery_export_price_blocked
+                    and not (force_type == "charge" and demand_protected)
                 )
                 bridged_export_gap = bool(
                     force_type == "discharge"
@@ -13487,6 +13505,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         allow_boundary_overrun=False,
                         minimum_minutes=self._config.interval_minutes + 5,
                     )
+                    if force_type == "charge":
+                        minutes_to_demand = self._minutes_to_demand_start()
+                        if minutes_to_demand is not None:
+                            extend_mins = min(extend_mins, max(1, minutes_to_demand - 1))
                     targetless_window_shortened = False
                     if (
                         force_type == "discharge"
@@ -13851,6 +13873,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     # LP changed its mind — cancel the optimizer's force mode.
                     if (
                         not degraded
+                        and not (force_type == "charge" and demand_protected)
                         and (
                             action.action in SELF_USE_ACTIONS
                             or action.action == "idle"
@@ -14046,9 +14069,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
                 effective_action = "self_consumption"
 
-            if effective_action == "idle" and self._is_in_demand_window():
+            if effective_action in ("charge", "idle") and (
+                self._is_in_demand_window() or self._demand_protection_active()
+            ):
                 _LOGGER.info(
-                    "Optimizer: Overriding IDLE → self_consumption during demand charge window"
+                    "Optimizer: returning to self-consumption for the demand charge window"
                 )
                 effective_action = "self_consumption"
 
@@ -17516,7 +17541,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 in_window = start_min <= current_min < end_min
 
             if in_window:
-                adjusted[t] += penalty
+                adjusted[t] = max(adjusted[t] + penalty, penalty)
                 penalised += 1
 
         if penalised:
@@ -17526,6 +17551,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
 
         return adjusted
+
+    def _demand_protection_active(self) -> bool:
+        demand = configured_demand_window(getattr(self, "_entry", None))
+        return demand is not None and demand.overlaps(dt_util.now(), 2)
 
     def _is_in_demand_window(self) -> bool:
         """Check if the current time is within a demand charge window."""
@@ -17748,57 +17777,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return self._is_in_demand_window()
 
     def _is_in_demand_window_at(self, ts: datetime) -> bool:
-        """Check if a given timestamp falls within a demand charge window."""
-        if not self._entry:
+        """Check a timestamp against the site's local demand window."""
+        demand = configured_demand_window(getattr(self, "_entry", None))
+        if demand is None:
             return False
-
-        from ..const import (
-            CONF_DEMAND_CHARGE_ENABLED,
-            CONF_DEMAND_CHARGE_START_TIME,
-            CONF_DEMAND_CHARGE_END_TIME,
-            CONF_DEMAND_CHARGE_DAYS,
-        )
-
-        enabled = self._entry.options.get(
-            CONF_DEMAND_CHARGE_ENABLED,
-            self._entry.data.get(CONF_DEMAND_CHARGE_ENABLED, False),
-        )
-        if not enabled:
-            return False
-
-        start_str = self._entry.options.get(
-            CONF_DEMAND_CHARGE_START_TIME,
-            self._entry.data.get(CONF_DEMAND_CHARGE_START_TIME, "14:00"),
-        )
-        end_str = self._entry.options.get(
-            CONF_DEMAND_CHARGE_END_TIME,
-            self._entry.data.get(CONF_DEMAND_CHARGE_END_TIME, "20:00"),
-        )
-        days = self._entry.options.get(
-            CONF_DEMAND_CHARGE_DAYS,
-            self._entry.data.get(CONF_DEMAND_CHARGE_DAYS, "All Days"),
-        )
-
-        try:
-            s_parts = start_str.split(":")
-            start_min = int(s_parts[0]) * 60 + int(s_parts[1])
-            e_parts = end_str.split(":")
-            end_min = int(e_parts[0]) * 60 + int(e_parts[1])
-        except (ValueError, IndexError):
-            return False
-
-        weekday = ts.weekday()
-
-        if days == "Weekdays Only" and weekday >= 5:
-            return False
-        if days == "Weekends Only" and weekday < 5:
-            return False
-
-        current_min = ts.hour * 60 + ts.minute
-
-        if end_min <= start_min:
-            return current_min >= start_min or current_min < end_min
-        return start_min <= current_min < end_min
+        localize = getattr(dt_util, "as_local", None)
+        return demand.contains(localize(ts) if callable(localize) else ts)
 
     def _get_demand_window_config(self) -> dict[str, Any] | None:
         """Get demand window configuration for API response, or None if disabled."""

@@ -10,6 +10,7 @@ import logging
 import asyncio
 
 from homeassistant.helpers.storage import Store
+from .demand_charge_config import configured_demand_window
 from .solar_production import (
     ENABLED, ENTITIES, ALL_PV, EntityProductionTarget, ProductionStopManager,
     current_import_price, finite_number, _datetime,
@@ -104,7 +105,17 @@ class SolarProductionRuntime:
 
     def wants_import(self):
         price = self.price()
-        return not self.paused and self.option(ENABLED, False) and price is not None and price < 0 and self._permission()
+        return (not self.paused and self.option(ENABLED, False) and price is not None
+                and price < 0 and self._permission() and not self.demand_protected())
+
+    def demand_protected(self):
+        demand = configured_demand_window(self.entry)
+        if demand is None:
+            return False
+        from homeassistant.util import dt as dt_util
+
+        # Start restoring during the minute before the protected window.
+        return demand.overlaps(dt_util.now(), 2)
 
     def can_project(self):
         return bool(
@@ -189,11 +200,14 @@ class SolarProductionRuntime:
                 power = power * 1000 if unit == "kW" else power if unit == "W" else None
             self.manager.observe_power(power, state.last_updated if state else None)
             was_owned = self.manager.owns_control
+            demand_protected = self.demand_protected()
             await self.manager.update(
                 self.price() if self.grid_connected() else None, self.identities(),
-                enabled=self.option(ENABLED, False),
+                enabled=self.option(ENABLED, False) and not demand_protected,
                 power_limit_w=self.useful_pv_limit_w() if self.can_stop() else None,
             )
+            if demand_protected and self.option(ENABLED, False) and not self.manager.owns_control:
+                self.manager.status = "demand_window"
             if self.wants_import() and not self.grid_connected() and not self.manager.owns_control:
                 self.manager.status = "grid_unavailable"
             if was_owned and not self.manager.owns_control and not self.manager.suspended and self.after_restore and self._permission() and self.grid_connected() and self.price() is not None and self.price() >= 0:

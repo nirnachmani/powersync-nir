@@ -90,15 +90,19 @@ def potential_pv_limits(load_kw, *, max_charge_w, max_grid_import_w, ev_max_kw=N
     return limits
 
 
-def planned_solar(solar: list[float], imports: list[float], *, enabled: bool, limits_w=None) -> list[float]:
+def planned_solar(
+    solar: list[float], imports: list[float], *, enabled: bool, limits_w=None, demand_slots=None,
+) -> list[float]:
     """Project controlled PV at its allowed ceiling during negative prices."""
-    return [
-        min(value, max(0.0, (finite_number(limits_w[index]) or 0) / 1000))
-        if enabled and index < len(imports) and (price := finite_number(imports[index])) is not None and price < 0 and limits_w is not None and index < len(limits_w)
-        else 0.0 if enabled and index < len(imports) and (price := finite_number(imports[index])) is not None and price < 0
-        else value
-        for index, value in enumerate(solar)
-    ]
+    result = list(solar)
+    if enabled:
+        for index, value in enumerate(imports[:len(solar)]):
+            price = finite_number(value)
+            if price is None or price >= 0 or (demand_slots and index < len(demand_slots) and demand_slots[index]):
+                continue
+            cap = finite_number(limits_w[index]) if limits_w is not None and index < len(limits_w) else None
+            result[index] = min(solar[index], max(0.0, (cap or 0.0) / 1000))
+    return result
 
 
 class EntityProductionTarget:

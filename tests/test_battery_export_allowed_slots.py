@@ -11452,6 +11452,31 @@ def test_sigenergy_no_idle_overrides_residual_idle_without_discharge_hold(opt_mo
     assert coordinator._last_executed_action == "self_consumption"
 
 
+@pytest.mark.parametrize('source,expected_restores', [('optimizer', 1), ('user', 0)])
+def test_demand_boundary_releases_only_optimizer_owned_charge(opt_module, monkeypatch, source, expected_restores):
+    battery = _FakeBattery()
+    coordinator = _execution_coordinator(opt_module, battery, soc=.5)
+    coordinator.battery_system = 'sigenergy'
+    coordinator._enabled = True
+    coordinator._last_executed_action = 'charge'
+    coordinator._entry.options.update({
+        'demand_charge_enabled': True, 'demand_charge_start_time': '14:00',
+        'demand_charge_end_time': '20:00', 'demand_charge_days': 'Weekdays Only',
+    })
+    now = datetime(2026, 12, 7, 13, 59, tzinfo=timezone.utc)
+    monkeypatch.setattr(opt_module.dt_util, 'now', lambda: now)
+    coordinator._force_state_getter = lambda: {
+        'active': True, 'type': 'charge', 'source': source, 'expires_at': now + timedelta(minutes=10),
+    }
+    action = SimpleNamespace(action='charge', power_w=2000, timestamp=now)
+    coordinator._get_current_action = lambda: action
+
+    asyncio.run(coordinator._execute_cached_current_action_if_changed())
+
+    assert battery.restore_normal_calls == expected_restores
+    assert not battery.force_charge_calls
+
+
 def test_sigenergy_grid_ev_hold_switches_from_and_back_to_plain_idle(opt_module):
     battery = _FakeBattery(backup_reserve=20)
     energy = _FakeEnergyCoordinator()

@@ -632,6 +632,36 @@ def test_sensor_reports_partial_limit_as_limited(monkeypatch):
     assert entity.native_value == "Limited"
 
 
+def test_demand_window_restores_owned_solar_before_start(runtime_rig, monkeypatch):
+    runtime, store, states, _, _, data = runtime_rig
+    clock = ModuleType("homeassistant.util")
+    clock.dt = SimpleNamespace(now=lambda: datetime(2026, 12, 7, 13, 58, tzinfo=timezone.utc))
+    monkeypatch.setitem(sys.modules, "homeassistant.util", clock)
+    runtime.entry.options.update({
+        "demand_charge_enabled": True, "demand_charge_start_time": "14:00",
+        "demand_charge_end_time": "20:00", "demand_charge_days": "Weekdays Only",
+    })
+
+    async def scenario():
+        await runtime.tick()
+        assert states["switch.pv_enable"].state == "off"
+        clock.dt.now = lambda: datetime(2026, 12, 7, 13, 59, tzinfo=timezone.utc)
+        await runtime.tick()
+        assert states["switch.pv_enable"].state == "on"
+        assert data["solar_production_stop"]["state"] == "demand_window"
+        assert not store.data["records"]
+        clock.dt.now = lambda: datetime(2026, 12, 7, 20, tzinfo=timezone.utc)
+        await runtime.tick()
+        assert states["switch.pv_enable"].state == "off"
+
+    run(scenario())
+
+
+def test_demand_window_keeps_pv_forecast_even_at_negative_prices():
+    assert pv.planned_solar([2., 2., 2.], [-.50] * 3, enabled=True,
+                            limits_w=[1000] * 3, demand_slots=[False, True, False]) == [1., 2., 1.]
+
+
 def test_native_runtime_projects_pv_control_when_negative_import_active(runtime_rig):
     runtime, _, _, _, _, _ = runtime_rig
     runtime.entry.options["battery_system"] = "sigenergy"
