@@ -291,7 +291,9 @@ def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize('outcome', ['settled_solar', 'no_uptake', 'production_block', 'tariff_changed',
+@pytest.mark.parametrize('outcome', ['settled_solar', 'no_uptake', 'production_block',
+                                     'positive_price_refresh', 'free_price_refresh', 'negative_price_refresh',
+                                     'unknown_price_refresh', 'unapproved_price_refresh',
                                      'production_curtails_during_trial', 'production_curtails_at_write',
                                      'eligible_at_floor', 'below_floor', 'battery_charge_diverted', 'battery_plan_reduced'])
 @pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
@@ -359,7 +361,8 @@ def test_idle_zero_export_discovery_applies_full_allowed_test_load_not_export_op
     data['solar_ev_headroom'] = headroom = site.make_runtime()
     # Exercise the production command router and adapter on the successful
     # path. No-uptake cases inject a transport acknowledgement without flow.
-    real_writes = partly_full or outcome in {'settled_solar', 'production_curtails_during_trial', 'production_curtails_at_write'}
+    real_writes = partly_full or outcome.endswith('_price_refresh') or outcome in {
+        'settled_solar', 'production_curtails_during_trial', 'production_curtails_at_write'}
     writes = AsyncMock(wraps=actions._set_vehicle_amps) if real_writes else AsyncMock(return_value=True)
     monkeypatch.setattr(actions, '_set_vehicle_amps', writes)
     async def service(domain, service, *_, **__):
@@ -435,10 +438,6 @@ def test_idle_zero_export_discovery_applies_full_allowed_test_load_not_export_op
             await tick()
             assert [call.args[3] for call in writes.await_args_list] == [32]
             assert 'trial-cleanup' in site.calls
-        elif outcome == 'tariff_changed':
-            data['amber_prices']['import_cents'] = -5
-            await tick()
-            assert 'trial-cleanup' in site.calls
         elif outcome == 'no_uptake':
             site.seconds = 90
             await site.timers[0]['callback']()
@@ -483,6 +482,29 @@ def test_idle_zero_export_discovery_applies_full_allowed_test_load_not_export_op
             coordinator._get_current_action = lambda: result.schedule.actions[0]
             _extract_coordinator_method('_adopt_solved_ev_series')(coordinator, result)
             assert coordinator._adopted_shared_opportunity['request'] is request
+            if outcome.endswith('_price_refresh'):
+                data['amber_prices']['import_cents'] = {
+                    'positive_price_refresh': 9.99, 'free_price_refresh': 0,
+                    'negative_price_refresh': -5, 'unknown_price_refresh': None,
+                    'unapproved_price_refresh': 9.99,
+                }[outcome]
+                # The physical trial may keep its bounded authority, but it
+                # cannot become ordinary charging without usable adoption.
+                adopted = coordinator._adopted_shared_opportunity
+                coordinator._adopted_shared_opportunity = None
+                observe(power_w=4100, pv_w=4600, settled_key='reduced_at')
+                await tick()
+                assert headroom.lease is not None
+                assert 'trial-cleanup' not in site.calls
+                assert writes.await_count == 2
+                assert '_opportunity_generation' not in rig.runtime['params']
+                if outcome == 'unapproved_price_refresh':
+                    site.seconds = 90
+                    await site.timers[0]['callback']()
+                    assert 'trial-cleanup' in site.calls
+                    assert headroom.lease is None and 'release' not in site.calls
+                    return
+                coordinator._adopted_shared_opportunity = adopted
             observe(power_w=4100, pv_w=5100, settled_key='reduced_at')
             await tick()
             assert rig.runtime['params'].get('_opportunity_generation') == request['generation']

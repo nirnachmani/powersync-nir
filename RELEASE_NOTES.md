@@ -1,3 +1,9 @@
+<!-- release: v2.12.1984-nir.8 -->
+
+## Solar discovery during tariff updates
+
+- A change or temporary gap in the import tariff no longer cancels the bounded zero-export Solar Surplus test. Continued charging still needs measured solar support and a valid Solar allocation. Export, production-stop and trial timeout safeguards are unchanged.
+
 <!-- release: v2.12.1984-nir.7 -->
 
 ## Native Sigenergy solar discovery

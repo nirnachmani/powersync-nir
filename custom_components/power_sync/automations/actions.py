@@ -13544,7 +13544,6 @@ async def _shared_zero_export_idle_trial(
 ):
     """Use the existing finite headroom lease, but never open the export limit."""
     from .ev_ownership import get_ev_ownership, manual_stop_hold_reason
-    from .ev_pricing import get_automation_import_price
     from .live_status import _native_zero_export
     from .shared_loadpoint import binding_for_entry, resolve_active_shared_profile
     from ..solar_ev_headroom import candidate_token, usable_discovery_sample
@@ -13560,7 +13559,6 @@ async def _shared_zero_export_idle_trial(
     site = data.get("sigenergy_coordinator")
     if not selector or site is None:
         return
-    price = get_automation_import_price(data)
     settings = dict(get_stored_solar_surplus_config(data))
     min_soc = get_solar_surplus_min_battery_soc(settings)
     charger_binding = _shared_stop_binding_snapshot(entry)
@@ -13569,6 +13567,8 @@ async def _shared_zero_export_idle_trial(
     probe = headroom.lease
 
     def current_policy():
+        # This is a bounded physical measurement, not a tariff-based grant.
+        # Revalidate ordinary charging separately once the sources settle.
         latest_site = getattr(site, "data", {}) or {}
         soc = latest_site.get("battery_level")
         decision = data.get("_shared_opportunity_request") or {}
@@ -13585,8 +13585,7 @@ async def _shared_zero_export_idle_trial(
             and resolve_active_shared_profile(hass, entry) == profile
             and getattr(hass.states.get(binding.connected_vehicle_entity), "last_changed", None) == selector
             and settings.get("enabled", False) and get_stored_solar_surplus_config(data) == settings
-            and isinstance(price, (int, float)) and not isinstance(price, bool) and math.isfinite(price) and price > 0
-            and get_automation_import_price(data) == price and not production.get("restore_required")
+            and not production.get("restore_required")
             and production.get("state", "normal") not in {"stop_pending", "limit_confirmed", "external_control", "control_error"}
             and data.get("inverter_last_state") != "curtailed" and not live.get("ac_production_curtailed")
             and not params.get("no_grid_import") and not params.get("no_battery_discharge")
@@ -13666,6 +13665,7 @@ async def _shared_zero_export_idle_trial(
         def ordinary_solar_ready():
             grant = _shared_opportunity_ceiling_amps(hass, entry, physical, bound_params) if request else None
             return (balanced and current_policy() and grant is not None
+                    and _shared_opportunity_handover_adopted(hass, entry, physical, bound_params)
                     and minimum <= state["current_amps"] <= min(grant, safe_amps))
         if not balanced:
             await headroom.expire(probe)
