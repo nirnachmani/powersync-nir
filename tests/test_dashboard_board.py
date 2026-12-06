@@ -136,8 +136,9 @@ def test_generate_hands_every_card_to_the_board():
     keys = out["keys"]
     assert len(keys) == len(set(keys)), "card keys must be unique"
     for key in ("now", "plan", "controls", "tariff", "today", "ev", "optset",
-                "prices", "energy", "forecast", "bp48", "sl48", "lifetime"):
+                "prices", "energy", "bp48", "sl48", "lifetime"):
         assert key in keys, key
+    assert "forecast" not in keys
     assert out["wide"] == ["now", "plan"]
     assert out["missingRender"] == []
     # Native cards used must all be defined by the board module.
@@ -229,7 +230,7 @@ def _board_script(body: str) -> str:
         + r"""
   vm.createContext(context);
   const src = fs.readFileSync(process.argv[1], 'utf8').replace(/^export \{[^}]*\};?\s*$/m, '');
-  vm.runInContext(src + '\n;globalThis.__t = { PowerSyncBoard, PsSettingsDialog, PS_SETTING_EDITORS, PsSettingsCard, PsTodayCard, PsNowCard, PsPlanCard, PsControlsCard, psUntilPreview, psSchedule, psWindows, psActionKey, PS_LAYOUT_KEY, PS_DEFAULT_LAYOUT, psChartValue, psChart, psBars, PsPricesCard, PsEnergyCard, PsLoadForecastCard, PsSolarLoadCard, PsBatteryPlanCard, PsTariffCard, PsInverterControlsCard, psApiCache, psPlannedRunEnd };', context);
+  vm.runInContext(src + '\n;globalThis.__t = { PowerSyncBoard, PsSettingsDialog, PS_SETTING_EDITORS, PsSettingsCard, PsTodayCard, PsNowCard, PsPlanCard, PsControlsCard, psUntilPreview, psSchedule, psWindows, psActionKey, PS_LAYOUT_KEY, PS_DEFAULT_LAYOUT, psChartValue, psChart, psBars, PsPricesCard, PsEnergyCard, PsSolarLoadCard, PsBatteryPlanCard, PsTariffCard, PsInverterControlsCard, psApiCache, psPlannedRunEnd };', context);
   const T = context.__t;
 """
         + body
@@ -399,17 +400,25 @@ def test_forecast_cards_show_greedy_inputs_without_claiming_planned_generation()
     forecast_series: { timestamps: ts, interval_minutes: 5,
       solar_forecast_values_kw: [4], load_forecast_values_kw: [2] },
   }});
-  const rendered = {};
-  for (const name of ['PsSolarLoadCard', 'PsLoadForecastCard']) {
-    const card = new T[name]();
-    card._hass = { states: {} }; card._config = { entities: {} };
-    card._render(); rendered[name] = card.innerHTML;
-  }
-  console.log(JSON.stringify(rendered));
+  const card = new T.PsSolarLoadCard();
+  card._hass = { states: {
+    'sensor.rest': { state: '18.6', attributes: { unit_of_measurement: 'kWh' } },
+    'switch.away': { state: 'on', attributes: {} },
+  } };
+  card._config = { entities: { todayRemaining: 'sensor.rest', away: 'switch.away' } };
+  card._render();
+  const merged = card.innerHTML;
+  T.psApiCache.delete('power_sync/optimization');
+  card._render();
+  console.log(JSON.stringify({ merged, waiting: card.innerHTML }));
 """)
-    assert 'aria-label="Solar and load forecast for 48 hours"' in out["PsSolarLoadCard"]
-    assert 'Solar, next 24 h' in out["PsLoadForecastCard"]
-    assert '0.3<small>kWh' in out["PsLoadForecastCard"]
+    assert 'aria-label="Solar and load forecast for 48 hours"' in out["merged"]
+    assert 'Solar, next 24 h' in out["merged"]
+    assert '0.3<small>kWh' in out["merged"]
+    assert 'Away mode is on' in out["merged"]
+    assert '18.6<small>kWh' in out["waiting"]
+    assert 'Waiting for the next forecast.' in out["waiting"]
+    assert '<svg' not in out["waiting"]
 
 
 def test_battery_plan_labels_fit_without_overlapping_near_midnight():
@@ -557,7 +566,7 @@ def test_every_small_chart_has_working_pointer_and_keyboard_tooltips():
     forecast_series: { timestamps: ts, load_forecast_values_kw: ts.map(() => 2), planned_forecast_values_kw: ts.map(() => 0) },
   }});
   const results = {};
-  for (const name of ['PsPricesCard', 'PsEnergyCard', 'PsLoadForecastCard', 'PsSolarLoadCard', 'PsBatteryPlanCard']) {
+  for (const name of ['PsPricesCard', 'PsEnergyCard', 'PsSolarLoadCard', 'PsBatteryPlanCard']) {
     const card = new T[name]();
     card._hass = { states: { 'sensor.x': { state: '1', attributes: { unit_of_measurement: 'kW' } } } };
     card._config = { entities: { importPrice: 'sensor.x', exportPrice: 'sensor.x', home: 'sensor.x', battery: 'sensor.x' } };

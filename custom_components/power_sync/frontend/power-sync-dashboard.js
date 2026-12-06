@@ -24,15 +24,15 @@ const PS_DEFAULT_LAYOUT = {
   wide: ['now', 'plan'],
   3: [
     ['controls', 'optset', 'curtail', 'hacs'],
-    ['scene', 'ai', 'ev', 'forecast', 'bp48', 'health', 'pv'],
+    ['scene', 'ai', 'ev', 'bp48', 'health', 'pv'],
     ['tariff', 'today', 'prices', 'fcacc', 'energy', 'sl48', 'lifetime', 'details'],
   ],
   2: [
-    ['controls', 'scene', 'ev', 'optset', 'forecast', 'health', 'hacs'],
+    ['controls', 'scene', 'ev', 'optset', 'health', 'hacs'],
     ['tariff', 'today', 'ai', 'prices', 'fcacc', 'energy', 'bp48', 'sl48', 'lifetime', 'curtail', 'pv', 'details'],
   ],
   1: [
-    ['controls', 'tariff', 'today', 'scene', 'ai', 'ev', 'optset', 'prices', 'fcacc', 'energy', 'forecast', 'bp48', 'sl48', 'health', 'lifetime', 'curtail', 'pv', 'details', 'hacs'],
+    ['controls', 'tariff', 'today', 'scene', 'ai', 'ev', 'optset', 'prices', 'fcacc', 'energy', 'bp48', 'sl48', 'health', 'lifetime', 'curtail', 'pv', 'details', 'hacs'],
   ],
 };
 
@@ -3778,45 +3778,6 @@ function psForecastSeries(data) {
   };
 }
 
-class PsLoadForecastCard extends PsCardBase {
-  constructor() { super(); this._wantsResize = true; }
-
-  _signature() { return `${super._signature()}#${psApiPeek('power_sync/optimization')?.last_optimization}`; }
-
-  _render() {
-    const hass = this._hass, en = this.ents;
-    const fs = psForecastSeries(this._api('power_sync/optimization'));
-    const now = Date.now();
-    const peak = fs ? Math.max(0, ...fs.load.filter((v, i) => fs.t[i] >= now - 3_600_000 && fs.t[i] <= now + 48 * 3_600_000 && Number.isFinite(v))) : NaN;
-    const solar24 = fs ? fs.solar.reduce((a, v, i) => (fs.t[i] >= now && fs.t[i] < now + 24 * 3_600_000 && Number.isFinite(v) ? a + v * fs.interval / 60 : a), 0) : NaN;
-    const stat = (k, v, u, color) => `<div class="stat"><span class="k">${psEsc(k)}</span><span class="v"${color ? ` style="color:${color}"` : ''}>${v}<small>${u}</small></span></div>`;
-    const stats = [
-      en.todayRemaining ? stat('Rest of today', psFix(psKwh(hass, en.todayRemaining)), 'kWh') : '',
-      en.tomorrow ? stat('Tomorrow', psFix(psKwh(hass, en.tomorrow)), 'kWh') : '',
-      fs && peak > 0 ? stat('Peak load', psFix(peak), 'kW') : '',
-      fs ? stat('Solar, next 24 h', psFix(solar24), 'kWh', solar24 < 0.05 ? 'var(--muted)' : 'var(--yellow)') : '',
-    ].join('');
-    this.innerHTML = `
-      ${stats ? `<div class="stat-grid">${stats}</div>` : ''}
-      ${fs ? '<svg class="chart" role="img" aria-label="Home load forecast for 48 hours"></svg>' : ''}
-      ${psState(hass, en.away)?.state === 'on' ? '<div class="callout amber"><b>Away mode is on</b><span>The forecast assumes a lower home load.</span></div>' : ''}`;
-  }
-
-  _draw() {
-    const svg = this.querySelector('svg.chart');
-    const fs = psForecastSeries(psApiPeek('power_sync/optimization'));
-    if (!svg || !fs) return;
-    const now = new Date(), nowH = psHoursFromMidnight(now, now);
-    const pts = fs.load.map((v, i) => [psHoursFromMidnight(new Date(fs.t[i]), now), v]).filter(p => p[0] >= nowH - 0.5 && p[0] <= nowH + 48);
-    const y1 = psNiceMax(pts.map(p => p[1]), 2);
-    psChart(svg, {
-      x0: nowH, x1: nowH + 48, y0: 0, y1, yTicks: psTicks(0, y1, 3), xFmt: h => psFmtHour(this._hass, h, now),
-      tooltipTime: h => psWhen(this._hass, new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, h * 60)),
-      series: [{ name: 'Home load', pts, c: '--purple', step: true, fill: '--purple', fillOp: 0.15 }],
-    });
-  }
-}
-
 class PsBatteryPlanCard extends PsCardBase {
   constructor() { super(); this._wantsResize = true; }
 
@@ -3871,20 +3832,28 @@ class PsBatteryPlanCard extends PsCardBase {
 class PsSolarLoadCard extends PsCardBase {
   constructor() { super(); this._wantsResize = true; }
 
-  _signature() { return `${psApiPeek('power_sync/optimization')?.last_optimization}|${psState(this._hass, this.ents.solar)?.state}`; }
+  _signature() { return `${super._signature()}#${psApiPeek('power_sync/optimization')?.last_optimization}`; }
 
   _render() {
+    const hass = this._hass, en = this.ents;
     const fs = psForecastSeries(this._api('power_sync/optimization'));
-    if (!fs) {
-      this.innerHTML = '<p class="empty">Waiting for the next forecast.</p>';
-      return;
-    }
     const now = Date.now();
-    const solarAhead = fs.solar.filter((v, i) => fs.t[i] >= now && Number.isFinite(v));
+    const peak = fs ? Math.max(0, ...fs.load.filter((v, i) => fs.t[i] >= now - 3_600_000 && fs.t[i] <= now + 48 * 3_600_000 && Number.isFinite(v))) : NaN;
+    const solar24 = fs ? fs.solar.reduce((a, v, i) => (fs.t[i] >= now && fs.t[i] < now + 24 * 3_600_000 && Number.isFinite(v) ? a + v * fs.interval / 60 : a), 0) : NaN;
+    const stat = (k, v, u, color) => `<div class="stat"><span class="k">${psEsc(k)}</span><span class="v"${color ? ` style="color:${color}"` : ''}>${v}<small>${u}</small></span></div>`;
+    const stats = [
+      en.todayRemaining ? stat('Home, rest of today', psFix(psKwh(hass, en.todayRemaining)), 'kWh') : '',
+      en.tomorrow ? stat('Home, tomorrow', psFix(psKwh(hass, en.tomorrow)), 'kWh') : '',
+      fs && peak > 0 ? stat('Peak home load', psFix(peak), 'kW') : '',
+      fs ? stat('Solar, next 24 h', psFix(solar24), 'kWh', solar24 < 0.05 ? 'var(--muted)' : 'var(--yellow)') : '',
+    ].join('');
+    const solarAhead = fs ? fs.solar.filter((v, i) => fs.t[i] >= now && Number.isFinite(v)) : [];
     const noSolar = solarAhead.length > 0 && Math.max(...solarAhead) < 0.05;
     this.innerHTML = `
-      <svg class="chart" style="height:180px" role="img" aria-label="Solar and load forecast for 48 hours"></svg>
-      <div class="legend"><span><i class="line" style="--c:var(--purple)"></i>Home load</span><span><i class="line" style="--c:var(--yellow)"></i>Solar</span></div>
+      ${stats ? `<div class="stat-grid">${stats}</div>` : ''}
+      ${fs ? `<svg class="chart" style="height:180px" role="img" aria-label="Solar and load forecast for 48 hours"></svg>
+      <div class="legend"><span><i class="line" style="--c:var(--purple)"></i>Home load</span><span><i class="line" style="--c:var(--yellow)"></i>Solar</span></div>` : '<p class="empty">Waiting for the next forecast.</p>'}
+      ${psState(hass, en.away)?.state === 'on' ? '<div class="callout amber"><b>Away mode is on</b><span>The forecast assumes a lower home load.</span></div>' : ''}
       ${noSolar ? '<div class="callout amber"><b>No solar in the forecast</b><span>Check the inverter and the solar forecast source if you expected generation.</span></div>' : ''}`;
   }
 
@@ -4017,7 +3986,6 @@ const PS_ELEMENTS = {
   'ps-prices-card': PsPricesCard,
   'ps-today-card': PsTodayCard,
   'ps-energy-card': PsEnergyCard,
-  'ps-load-forecast-card': PsLoadForecastCard,
   'ps-battery-plan-card': PsBatteryPlanCard,
   'ps-solar-load-card': PsSolarLoadCard,
   'ps-forecast-accuracy-card': PsForecastAccuracyCard,
