@@ -15018,7 +15018,6 @@ async def _dynamic_ev_update_surplus_impl(
         and effective_current_amps > 0 and is_current_ev_power_observation(live_sample_at)
         and all(type(v) in (int, float) and math.isfinite(v) for v in powers)
         and not getattr(headroom, 'lease', None) and not entry_data.get('solar_ev_load_probe')
-        and not state.get('_zero_export_active_retest')
         and awaiting_solar_plan()
     )
     if live_plan_bridge:
@@ -15170,13 +15169,26 @@ async def _dynamic_ev_update_surplus_impl(
             and not live_status.get("ac_production_curtailed")
             and site_at == live_status.get("evac_plant_observed_at") and trial_rate_can_be_verified())
         if retest and retest["session"] == token and retest["lease"] is lease:
+            from ..solar_ev_headroom import active_load_retest_supported
+
             baseline = retest["amps"]
-            if not allowed or cap is None or cap < baseline + 1 or time.monotonic() >= retest["deadline"]:
+            expired = time.monotonic() >= retest["deadline"]
+            settled = sample is not None and sample[0] >= retest["settled_after"]
+            supported = settled and sources_safe and active_load_retest_supported(
+                retest["sample"], sample, deficit_kw=zero_export_deficit_kw,
+            )
+            # A missing next-slot decision is not a refusal. Keep only the
+            # already-dispatched increment while its own proof window remains
+            # open. Returning here cannot write amps or start a second test.
+            waiting = live_plan_bridge and cap is None and allowed and sample is not None
+            if (waiting and not expired and sources_safe and retest.get("dispatched")
+                    and sample[0] > retest["sample"][0] and current_amps == baseline + 1
+                    and not _has_pending_sigen_limit(state) and (not settled or supported)):
+                return
+            if not allowed or cap is None or cap < baseline + 1 or expired:
                 retest_rollback = True
-            elif sample and sample[0] >= retest["settled_after"] and current_amps == baseline + 1:
-                from ..solar_ev_headroom import active_load_retest_supported
-                if sources_safe and active_load_retest_supported(retest["sample"], sample,
-                                                                  deficit_kw=zero_export_deficit_kw):
+            elif settled and current_amps == baseline + 1:
+                if supported:
                     state.pop("_zero_export_active_retest", None)
                     # Usable PV actually rose with the last step. The next fresh
                     # sample can keep climbing; back off only after a miss.
@@ -15192,7 +15204,8 @@ async def _dynamic_ev_update_surplus_impl(
                     # A probe's authority is finite. Use the normal authorized
                     # reduction, or fence a Stop of this lease if it cannot be verified.
                     executable_available_amps = min(executable_available_amps, baseline)
-                    if cap is None or cap < min_amps:
+                    if ((cap is None or cap < min_amps)
+                            and (not waiting or executable_available_amps + 1e-9 < min_amps)):
                         state["reason"] = "Active Solar test ended without authority to restore its rate"
                         await _set_vehicle_amps(hass, config_entry, vehicle_id, 0, params, expected_pause_lease=lease)
                         return
