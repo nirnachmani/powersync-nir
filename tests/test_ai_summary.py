@@ -203,7 +203,7 @@ def test_day_story_computes_aligned_plan_facts_without_live_soc():
     assert module.build_compact_context(snapshot)["day_story"]["status"] == "unavailable"
 
 
-@pytest.mark.parametrize("ungrounded", [None, "72c/kWh at 1:30 pm", "70c/kWh at 2:30 pm", "2026-08-01"])
+@pytest.mark.parametrize("ungrounded", [None, "72c/kWh at 1:30 pm", "70c/kWh at 2:30 pm", "2026-08-01", "70c/kWh at 1:30 pm (AMBER)"])
 def test_day_ahead_keeps_cited_story_or_falls_back_without_changing_legacy_fields(ungrounded):
     module = _load_module()
     context = module.build_compact_context(_snapshot())
@@ -229,12 +229,14 @@ def test_day_ahead_accepts_cited_range_dashes_but_preserves_negative_price_signs
     module = _load_module()
     story = {"status": "available", "price_events": [
         {"id": "e1", "price_text": "5c/kWh"},
-        {"id": "e2", "price_text": "-5c/kWh"},
+        {"id": "e2", "price_text": "-5c/kWh", "amber_label": "potential"},
     ], "milestones": [{"id": "m1", "grid_export_kwh": 10}, {"id": "m2", "grid_export_kwh": 12}]}
     assert module.day_ahead_grounded("The plan exports 10-12 kWh.", ["m1", "m2"], story)
     assert not module.day_ahead_grounded("The plan exports 10-14 kWh.", ["m1", "m2"], story)
     assert not module.day_ahead_grounded("Import is -5c/kWh.", ["e1"], story)
     assert module.day_ahead_grounded("Import is -5c/kWh.", ["e2"], story)
+    assert module.day_ahead_grounded("Amber flags a potential spike.", ["e2"], story)
+    assert not module.day_ahead_grounded("Amber flags a potential spike.", ["e1"], story)
 
 
 @pytest.mark.parametrize("savings,comparison", [(2.3, "$2.30 better than the baseline"),
@@ -428,7 +430,7 @@ def test_context_treats_configured_ev_without_active_plan_as_valid_empty_state()
 def test_prompt_is_provider_neutral_decision_first_and_descriptive_only():
     module = _load_module()
 
-    assert module.PROMPT_VERSION == "5"
+    assert module.PROMPT_VERSION == "6"
     assert module.SCHEMA_VERSION == "5"
     assert "day_ahead" in module.MODEL_OUTPUT_SCHEMA["required"]
     assert "fact_ids" in module.SYSTEM_PROMPT

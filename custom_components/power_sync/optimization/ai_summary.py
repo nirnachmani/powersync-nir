@@ -46,7 +46,7 @@ AI_SUMMARY_MODELS = {
     "local_openai_compatible": "",
 }
 EXPLAINER_CONTRACT_VERSION = "powersync.optimizer-explainer.v4"
-PROMPT_VERSION = "5"
+PROMPT_VERSION = "6"
 SCHEMA_VERSION = "5"
 MAX_CONTEXT_WINDOWS = 24
 MAX_ACTION_EXPLANATIONS = 3
@@ -168,7 +168,9 @@ day_story only. Cite the supplied IDs in fact_ids and use the exact supplied
 local time and range labels and currency units. Describe forecast prices and
 planned actions as estimates, not measured delivery. When amber_label is
 "potential", say Amber flags a potential spike; when it is "spike", say Amber
-flags a spike. Otherwise say prices are forecast to jump. A spike is never
+flags a spike. Otherwise say prices are forecast to jump. Name Amber only when
+the fact you cite has an amber_label; do not attribute ordinary price peaks to
+Amber or another retailer. A spike is never
 guaranteed. Use day_summary.today_vs_baseline_text for today's comparison,
 and do not say what an export is worth. If day_story.status is not
 "available", return empty text and fact_ids. Never write raw ISO dates.
@@ -1553,6 +1555,10 @@ def day_ahead_grounded(text: str, fact_ids: list[str], story: Mapping[str, Any])
     """Require known citations and check numeric claims against the cited values."""
     facts = _day_story_facts(story)
     if not text or not fact_ids or _ISO_DATE.search(text) or any(fact_id not in facts for fact_id in fact_ids):
+        return False
+    if re.search(r"\bamber\b", text, re.IGNORECASE) and not any(
+        facts[fact_id].get("amber_label") in ("potential", "spike") for fact_id in fact_ids
+    ):
         return False
     allowed_times: set[tuple[int, int, str, str]] = set()
     allowed_numbers: set[float] = set()
