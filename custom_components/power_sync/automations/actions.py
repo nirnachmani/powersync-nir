@@ -7233,9 +7233,17 @@ async def _preflight_shared_solar_surplus_decision(
     if str(selected_config.get("charger_type") or "").strip().lower() != expected_charger_type:
         return denied("selected shared profile backend does not match its physical loadpoint")
 
-    from .ev_charging_planner import is_ev_plugged_in
+    if loadpoint_id == "sigenergy_charger":
+        from .ev_charging_planner import _read_shared_solar_evac_connection
 
-    if not await is_ev_plugged_in(hass, config_entry, vehicle_vin=active_profile_id):
+        plugged = await _read_shared_solar_evac_connection(hass, config_entry, active_profile_id)
+        if plugged is None:
+            return denied("Sigenergy charger connection is unavailable")
+    else:
+        from .ev_charging_planner import is_ev_plugged_in
+
+        plugged = await is_ev_plugged_in(hass, config_entry, vehicle_vin=active_profile_id)
+    if not plugged:
         return denied("vehicle is not plugged in")
     return {"allowed": True, "reason": "", "source": "solar_surplus"}
 

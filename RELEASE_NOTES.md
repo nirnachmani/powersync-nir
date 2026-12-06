@@ -1,3 +1,9 @@
+<!-- release: v2.12.1984-nir.6 -->
+
+## Solar Surplus connection check
+
+- Check the bound Sigenergy EVAC when a shared logical EV is selected for Solar Surplus. A connected vehicle is no longer rejected because the logical profile ID is not a physical charger ID. An unplugged vehicle or unavailable charger read still blocks admission. Charging settings are unchanged.
+
 <!-- release: v2.12.1984-nir.5 -->
 
 ## Solar Surplus discovery at zero export

@@ -700,16 +700,74 @@ def test_solar_high_export_price_is_only_a_gate_without_a_usable_joint_plan(monk
     hass.services.async_call.assert_not_awaited()
 
 
-def test_shared_solar_preflight_allows_selected_evac_with_fresh_matched_context(monkeypatch):
+@pytest.mark.parametrize("connected,selector_change,allowed", [
+    (True, None, True),
+    (False, None, False),
+    (None, None, False),
+    (True, "other_profile", False),
+    (True, "new_episode", False),
+])
+def test_shared_solar_preflight_checks_bound_native_evac(monkeypatch, connected, selector_change, allowed):
     hass, entry = _shared_solar_preflight_setup(
         charger_type="sigenergy", physical_id="sigenergy_charger"
     )
-    plugged = _install_preflight_plug_probe(monkeypatch)
+    context = hass.data["power_sync"][entry.entry_id]["_shared_loadpoint_cycle_context"]
+    context.update(physical_active=False, evidence="fresh_evac_state")
+    selector = hass.states.get("sensor.connected_vehicle")
+    selector.last_changed = datetime(2026, 12, 6, tzinfo=timezone.utc)
+    hass.states.async_all = lambda: []
+    from test_ev_price_level_ownership import ev_planner as planner
+
+    monkeypatch.setitem(sys.modules, planner.__name__, planner)
+    monkeypatch.setattr(planner, "_configured_ble_prefixes", lambda *args, **kwargs: [])
+    monkeypatch.setattr(planner, "_iter_tesla_vehicle_devices", lambda *args, **kwargs: [])
+
+    async def native_read(*args):
+        if selector_change == "other_profile":
+            selector.state = "tesla"
+        if selector_change:
+            selector.last_changed = datetime(2026, 12, 7, tzinfo=timezone.utc)
+        return connected
+
+    read = AsyncMock(side_effect=native_read)
+    monkeypatch.setattr(planner, "_read_sigenergy_charger_plugged_state", read)
 
     result = asyncio.run(actions._preflight_shared_solar_surplus_decision(hass, entry))
 
-    assert result == {"allowed": True, "reason": "", "source": "solar_surplus"}
-    plugged.assert_awaited_once_with(hass, entry, vehicle_vin="shared_ev_profile_a")
+    assert (result is not None and result["allowed"]) is allowed
+    read.assert_awaited_once_with(entry, hass)
+    if result and not allowed:
+        assert result["reason"] == ("Sigenergy charger connection is unavailable" if connected is None or selector_change
+                                    else "vehicle is not plugged in")
+    hass.services.async_call.assert_not_awaited()
+
+
+def test_shared_solar_bootstrap_includes_connected_evac_with_no_session(monkeypatch):
+    from test_ev_price_level_ownership import ev_planner as planner
+
+    hass, entry = _shared_solar_preflight_setup(charger_type="sigenergy", physical_id="sigenergy_charger")
+    hass.states.async_all = lambda: []
+    monkeypatch.setattr(planner, "_configured_ble_prefixes", lambda *args, **kwargs: [])
+    monkeypatch.setattr(planner, "_iter_tesla_vehicle_devices", lambda *args, **kwargs: [])
+    read = AsyncMock(side_effect=[True, False, None])
+    monkeypatch.setattr(planner, "_read_sigenergy_charger_plugged_state", read)
+    selected = {"vehicle_id": "shared_ev_profile_a", "charger_type": "sigenergy"}
+    sibling = {"vehicle_id": "shared_ev_profile_b", "charger_type": "sigenergy", "priority": 1}
+
+    async def candidates(active_ids):
+        return await planner.get_solar_surplus_start_configs(
+            hass, entry, [sibling, selected], active_ids, allow_parallel=True,
+        )
+
+    async def check():
+        assert await candidates({"sigenergy_charger"}) == []
+        read.assert_not_awaited()
+        assert await candidates(set()) == [selected]
+        assert await candidates(set()) == []
+        assert await candidates(set()) == []
+        assert read.await_count == 3
+
+    asyncio.run(check())
     hass.services.async_call.assert_not_awaited()
 
 

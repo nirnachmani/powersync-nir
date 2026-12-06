@@ -1596,6 +1596,7 @@ def test_shared_solar_uses_physical_ceiling_not_smart_departure_target(rig, monk
     rig.hass.states.get('sensor.connected_vehicle').last_changed = datetime.now(timezone.utc)
     rig.live.update(battery_soc=80, solar_power=5000, grid_power=-3000, load_power=2000)
     monkeypatch.setattr(planner, 'is_ev_plugged_in', AsyncMock(return_value=True))
+    monkeypatch.setattr(planner, '_read_sigenergy_charger_plugged_state', AsyncMock(return_value=True))
     monkeypatch.setattr(actions, '_get_observed_ev_power_reading_kw', AsyncMock(return_value=(1.4, True)))
     if backend == 'sigenergy':
         monkeypatch.setattr(actions, '_read_sigenergy_charger_power_kw', AsyncMock(return_value=1.4))

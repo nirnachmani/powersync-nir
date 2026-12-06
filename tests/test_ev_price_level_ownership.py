@@ -11121,6 +11121,7 @@ def test_solar_surplus_selects_logical_ev_before_retired_physical_record(
         return True
 
     monkeypatch.setattr(ev_planner, "is_ev_plugged_in", plugged_in)
+    monkeypatch.setattr(ev_planner, "_read_sigenergy_charger_plugged_state", AsyncMock(return_value=True))
     hass = _FakeHass(states={"sensor.connected_vehicle": selected_state})
     configs = ev_planner.get_solar_surplus_vehicle_configs(hass, entry, stored)
     selected = asyncio.run(ev_planner.get_solar_surplus_start_configs(

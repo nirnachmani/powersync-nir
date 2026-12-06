@@ -645,6 +645,25 @@ def _safe_int(value: Any, default: int = 0) -> int:
         return default
 
 
+async def _read_shared_solar_evac_connection(hass, config_entry, profile_id):
+    """Read only the selected Solar profile's bound EVAC; reject stale selection."""
+    from .shared_loadpoint import binding_for_entry, canonical_shared_loadpoint_id, resolve_active_shared_profile
+
+    binding = binding_for_entry(config_entry)
+    if (binding is None or canonical_shared_loadpoint_id(config_entry, profile_id) != "sigenergy_charger"
+            or resolve_active_shared_profile(hass, config_entry) != profile_id):
+        return None
+    selector = binding.connected_vehicle_entity
+    selected_at = getattr(hass.states.get(selector), "last_changed", None)
+    plugged = await _read_sigenergy_charger_plugged_state(config_entry, hass)
+    if (getattr(hass.states.get(selector), "last_changed", None) != selected_at
+            or resolve_active_shared_profile(hass, config_entry) != profile_id
+            or binding_for_entry(config_entry) != binding
+            or canonical_shared_loadpoint_id(config_entry, profile_id) != "sigenergy_charger"):
+        return None
+    return plugged
+
+
 async def _read_sigenergy_charger_plugged_state(
     config_entry: "ConfigEntry",
     hass: Optional["HomeAssistant"] = None,
@@ -11427,6 +11446,8 @@ async def get_solar_surplus_start_configs(
     allow_parallel: bool,
 ) -> list[dict[str, Any]]:
     """Select plugged-in Solar Surplus vehicles in configured priority order."""
+    from .shared_loadpoint import canonical_shared_loadpoint_id
+
     configs_to_start: list[dict[str, Any]] = []
     entry_data = hass.data.get(DOMAIN, {}).get(getattr(config_entry, "entry_id", None), {})
     executor = entry_data.get("auto_schedule_executor")
@@ -11450,7 +11471,12 @@ async def get_solar_surplus_start_configs(
                     location,
                 )
                 continue
-        if vehicle_id and not await is_ev_plugged_in(
+        if (config.get("charger_type") == "sigenergy"
+                and canonical_shared_loadpoint_id(config_entry, vehicle_id) == "sigenergy_charger"):
+            if ("sigenergy_charger" in active_vehicle_ids
+                    or await _read_shared_solar_evac_connection(hass, config_entry, vehicle_id) is not True):
+                continue
+        elif vehicle_id and not await is_ev_plugged_in(
             hass,
             config_entry,
             vehicle_vin=vehicle_id,
