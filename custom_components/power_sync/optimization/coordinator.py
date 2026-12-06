@@ -438,6 +438,7 @@ class OptimizationConfig:
     max_grid_import_w: int | None = None
     max_grid_export_w: int | None = None
     allow_grid_charge: bool = True
+    block_battery_export: bool = False
     max_grid_charge_price: float | None = None
     min_export_price: float = DEFAULT_OPTIMIZATION_MIN_EXPORT_PRICE
     grid_charge_soc_cap: float = 1.0
@@ -5270,6 +5271,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             from ..const import (
                 CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,
                 CONF_OPTIMIZATION_ALLOW_GRID_CHARGE,
+                CONF_OPTIMIZATION_BLOCK_BATTERY_EXPORT,
                 CONF_OPTIMIZATION_GRID_CHARGE_BLACKOUT_WINDOWS,
                 CONF_OPTIMIZATION_BATTERY_EFFICIENCY_LEARNING,
                 CONF_OPTIMIZATION_DISABLE_IDLE,
@@ -5289,6 +5291,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._entry.data.get(CONF_OPTIMIZATION_ALLOW_GRID_CHARGE, True),
             )
             self._config.allow_grid_charge = bool(allow_grid_charge)
+            self._config.block_battery_export = self._entry.options.get(
+                CONF_OPTIMIZATION_BLOCK_BATTERY_EXPORT,
+                self._entry.data.get(CONF_OPTIMIZATION_BLOCK_BATTERY_EXPORT, False),
+            ) is True
             try:
                 self._config.grid_charge_blackout_windows = (
                     normalize_grid_charge_blackout_windows(
@@ -11466,6 +11472,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 gap_slots > max_gap_slots
                 or getattr(previous_action, "action", None) not in EXPORT_ACTIONS
                 or getattr(next_action, "action", None) not in EXPORT_ACTIONS
+                or self._user_blocks_battery_export()
                 or not self._short_export_gap_prices_match(
                     gap_start,
                     gap_end,
@@ -11898,7 +11905,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 min_export_price,
             )
         )
-        if hard_runtime_block or not price_is_usable:
+        if hard_runtime_block or not price_is_usable or self._user_blocks_battery_export():
             return None
 
         export_allowed_slots = getattr(
@@ -12175,6 +12182,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         envelope snapshot, accounted for unmanaged PCC export and rechecked the
         snapshot version immediately before the actuator write.
         """
+        if self._user_blocks_battery_export():
+            return False, 0.0
         if self._sigenergy_zero_export_curtailment_active():
             slot = getattr(export_action, "timestamp", None)
             if slot is not None and getattr(self, "battery_system", None) == "sigenergy":
@@ -12213,6 +12222,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         async def _writer(power_w: float) -> bool:
             nonlocal applied_w
             require_current_dispatch(self)
+            if self._user_blocks_battery_export():
+                return False
             if self._sigenergy_zero_export_curtailment_active():
                 slot = getattr(export_action, "timestamp", None)
                 if slot is not None and getattr(self, "battery_system", None) == "sigenergy":
@@ -13098,6 +13109,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         min_export_price = normalize_min_export_price(
             getattr(self._config, "min_export_price", 0.0)
         )
+        if runtime_action in EXPORT_ACTIONS and self._user_blocks_battery_export():
+            runtime_action = "self_consumption"
+            battery_export_price_blocked = True
         if runtime_action in EXPORT_ACTIONS:
             settlement_export_prices = getattr(
                 self,
@@ -15242,6 +15256,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
             _LOGGER.error("Failed to execute optimizer action: %s", e)
 
+    def _user_blocks_battery_export(self) -> bool:
+        """Block automatic battery export, not solar or manual dispatch."""
+        return getattr(getattr(self, "_config", None), "block_battery_export", False) is True
+
     def _battery_export_price_status(self, action: Any | None = None) -> dict[str, Any]:
         """Describe the price gate, independently of solar and execution state."""
         floor = normalize_min_export_price(
@@ -15256,7 +15274,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if prices else None
         )
         allowed = floor <= 0 or export_price_allows_battery_export(price, floor)
-        if floor <= 0:
+        user_blocked = self._user_blocks_battery_export()
+        if user_blocked:
+            allowed, reason = False, "blocked_by_setting"
+        elif floor <= 0:
             reason = "disabled"
         elif price is None or not math.isfinite(price):
             reason = "price_unavailable"
@@ -15265,7 +15286,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         else:
             reason = "price_at_or_above_minimum"
         return {
-            "enabled": floor > 0,
+            "enabled": floor > 0 or user_blocked,
             "minimum_price_c_per_kwh": round(floor * 100, 3),
             "evaluated_price_c_per_kwh": (
                 round(price * 100, 6)
@@ -15286,7 +15307,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return []
 
         allowed = [False] * n
-
+        if self._user_blocks_battery_export():
+            return allowed
         slot_sources = [
             self._flow_power_profit_export_slots(n),
             self._export_boost_mask_for_run(n, export_prices),
@@ -15334,6 +15356,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return []
 
         allowed = [False] * n
+        if self._user_blocks_battery_export():
+            return allowed
         slot_sources = [
             self._agl_battery_reward_export_slots(n, export_prices),
             self._flow_power_export_window_slots(n),
@@ -23817,6 +23841,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     round(self._soc_ratio(self._config.grid_charge_soc_cap, 1.0) * 100)
                 ),
                 "allow_grid_charge": self._config.allow_grid_charge,
+                "block_battery_export": self._user_blocks_battery_export(),
                 "grid_charge_blackout_windows": self._grid_charge_blackout_windows(),
                 "amber_forecast_confidence_enabled": self.amber_forecast_confidence_enabled,
                 "spread_export_enabled": self._config.spread_export_enabled,
@@ -24545,7 +24570,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "max_grid_import_w", "max_grid_export_w",
             "max_grid_charge_price", "min_export_price", "grid_charge_soc_cap",
             "grid_charge_blackout_windows",
-            "allow_grid_charge", "backup_reserve", "horizon_hours",
+            "allow_grid_charge", "block_battery_export", "backup_reserve", "horizon_hours",
             "backup_energy_wh", "backup_energy_max_power_w",
             "backup_energy_start", "backup_energy_end",
         ]
@@ -24559,6 +24584,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 reserve = config_updates["backup_reserve"]
                 if reserve > 1:
                     config_updates["backup_reserve"] = reserve / 100
+            if "block_battery_export" in config_updates:
+                config_updates["block_battery_export"] = config_updates["block_battery_export"] is True
             if "max_grid_charge_price" in config_updates:
                 config_updates["max_grid_charge_price"] = (
                     self._normalize_optional_price(
@@ -24708,6 +24735,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     CONF_OPTIMIZATION_HORIZON,
                     CONF_OPTIMIZATION_BATTERY_CAPACITY_WH,
                     CONF_OPTIMIZATION_ALLOW_GRID_CHARGE,
+                    CONF_OPTIMIZATION_BLOCK_BATTERY_EXPORT,
                     CONF_OPTIMIZATION_MAX_CHARGE_W,
                     CONF_OPTIMIZATION_MAX_DISCHARGE_W,
                     CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
@@ -24819,6 +24847,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     new_data[CONF_OPTIMIZATION_GRID_CHARGE_BLACKOUT_WINDOWS] = windows
                 if "allow_grid_charge" in settings:
                     new_options[CONF_OPTIMIZATION_ALLOW_GRID_CHARGE] = bool(settings["allow_grid_charge"])
+                if "block_battery_export" in config_updates:
+                    new_options[CONF_OPTIMIZATION_BLOCK_BATTERY_EXPORT] = config_updates["block_battery_export"]
                 # Prevent reload from API-driven options update — only when
                 # this write actually changes persisted state (see the
                 # "enabled" toggle above for why an unconditional set is a bug).

@@ -185,6 +185,7 @@ def _install_power_sync_stubs() -> None:
     const_module.CONF_OPTIMIZATION_HORIZON = "optimization_horizon"
     const_module.CONF_OPTIMIZATION_BATTERY_CAPACITY_WH = "battery_capacity_wh"
     const_module.CONF_OPTIMIZATION_ALLOW_GRID_CHARGE = "allow_grid_charge"
+    const_module.CONF_OPTIMIZATION_BLOCK_BATTERY_EXPORT = "optimization_block_battery_export"
     const_module.CONF_OPTIMIZATION_SPREAD_EXPORT_ENABLED = "optimization_spread_export_enabled"
     const_module.CONF_OPTIMIZATION_SPREAD_IMPORT_ENABLED = "optimization_spread_import_enabled"
     const_module.CONF_OPTIMIZATION_DISABLE_IDLE = "optimization_disable_idle"
@@ -617,15 +618,17 @@ def test_profit_max_solar_export_fails_closed_without_capability(opt_module):
 
 
 @pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("block_export", [False, True])
 def test_battery_price_floor_preserves_solar_export_and_home_supply(
-    opt_module, monkeypatch, fallback
+    opt_module, monkeypatch, fallback, block_export
 ):
     """#368: sell 9c solar, refill at 3c, never sell battery below 30c."""
     coordinator = _sigenergy_profit_max_coordinator(opt_module)
     coordinator.battery_system = "fronius_reserva"
     coordinator._entry.options["electricity_provider"] = "amber"
     coordinator._saving_session_coordinator = None
-    coordinator._config.min_export_price = 0.30
+    coordinator._config.min_export_price = 0.0 if block_export else 0.30
+    coordinator._config.block_battery_export = block_export
     coordinator._config.allow_grid_charge = False
     coordinator._solar_export_hold.capability = lambda: {
         "supported": True,
@@ -637,6 +640,8 @@ def test_battery_price_floor_preserves_solar_export_and_home_supply(
     solar = [2.0, 5.0, 0.0, 0.0]
     load = [1.0] * 4
     allowed = coordinator._battery_export_allowed_slots(4, prices)
+    if block_export:
+        assert coordinator._priority_export_slots_for_run(4, prices) == [False] * 4
     held = coordinator._profit_max_solar_export_slots(
         [0.40] * 4, prices, solar, load, 0.5, [False] * 4, [False] * 4
     )
@@ -1418,6 +1423,25 @@ def test_set_settings_persists_grid_export_cap_zero_and_clear(opt_module):
     assert coordinator._config.max_grid_export_w is None
     assert "optimization_max_grid_export_w" not in coordinator._entry.options
     assert "optimization_max_grid_export_w" not in coordinator._entry.data
+
+
+def test_block_battery_export_round_trips_live_and_persisted_settings(opt_module):
+    coordinator = _coordinator(opt_module, "amber")
+
+    def update(entry, **values):
+        for field, value in values.items():
+            setattr(entry, field, value)
+
+    coordinator.hass = SimpleNamespace(
+        data={"power_sync": {"entry-1": {}}},
+        config_entries=SimpleNamespace(async_update_entry=update),
+    )
+    assert coordinator._battery_export_allowed_slots(1, [0.50]) == [True]
+    for block, allowed in ((True, False), (False, True)):
+        result = asyncio.run(coordinator.set_settings({"block_battery_export": block}))
+        assert result["success"] is True
+        assert coordinator._entry.options["optimization_block_battery_export"] is block
+        assert coordinator._battery_export_allowed_slots(1, [0.50]) == [allowed]
 
 
 def test_set_settings_grid_charge_cap_uses_minor_units_and_prunes_slots(opt_module):
@@ -10034,7 +10058,8 @@ def test_failed_site_replan_does_not_replace_adopted_export_permissions(opt_modu
     asyncio.run(run())
 
 
-def test_optimizer_owned_priority_export_releases_when_fresh_gate_closes(opt_module):
+@pytest.mark.parametrize("user_block", [False, True])
+def test_optimizer_owned_priority_export_releases_when_fresh_gate_closes(opt_module, user_block):
     """The commitment cannot carry export past a fresh hard eligibility gate."""
     battery = _FakeBattery()
     coordinator = _execution_coordinator(opt_module, battery, soc=0.90)
@@ -10076,9 +10101,15 @@ def test_optimizer_owned_priority_export_releases_when_fresh_gate_closes(opt_mod
         soc=0.89,
     )
     coordinator._last_price_timestamps = [stopped_action.timestamp]
-    coordinator._last_battery_export_allowed_slots = [False]
-    coordinator._last_priority_export_slots = [False]
-    coordinator._current_schedule = SimpleNamespace(actions=[stopped_action])
+    if user_block:
+        # The adopted schedule still calls for export; only the setting changed.
+        coordinator._config.block_battery_export = True
+        stopped_action.action = "export"
+        stopped_action.power_w = 8000
+    else:
+        coordinator._last_battery_export_allowed_slots = [False]
+        coordinator._last_priority_export_slots = [False]
+        coordinator._current_schedule = SimpleNamespace(actions=[stopped_action])
 
     asyncio.run(coordinator._execute_optimizer_action(stopped_action))
 

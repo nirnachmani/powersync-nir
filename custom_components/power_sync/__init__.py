@@ -887,6 +887,7 @@ from .const import (
     CONF_NETWORK_EXPORT_PCC_MAX_AGE_SECONDS,
     CONF_OPTIMIZATION_MAX_GRID_CHARGE_PRICE,
     CONF_OPTIMIZATION_MIN_EXPORT_PRICE,
+    CONF_OPTIMIZATION_BLOCK_BATTERY_EXPORT,
     CONF_OPTIMIZATION_BACKUP_ENERGY_WH,
     CONF_OPTIMIZATION_BACKUP_ENERGY_MAX_POWER_W,
     CONF_OPTIMIZATION_BACKUP_ENERGY_START,
@@ -46824,6 +46825,12 @@ class OptimizationSettingsView(HomeAssistantView):
                         if config_entry
                         else 48
                     ),
+                    "block_battery_export": (
+                        config_entry.options.get(
+                            CONF_OPTIMIZATION_BLOCK_BATTERY_EXPORT,
+                            config_entry.data.get(CONF_OPTIMIZATION_BLOCK_BATTERY_EXPORT, False),
+                        ) is True if config_entry else False
+                    ),
                     "allow_grid_charge": bool(
                         config_entry.options.get(
                             CONF_OPTIMIZATION_ALLOW_GRID_CHARGE,
@@ -46969,6 +46976,7 @@ class OptimizationSettingsView(HomeAssistantView):
                     ),
                 ),
                 "allow_grid_charge": opt_coordinator._config.allow_grid_charge,
+                "block_battery_export": getattr(opt_coordinator._config, "block_battery_export", False) is True,
                 "planned_ev_load_entity": opt_coordinator._planned_ev_load_entity_id,
                 "spread_export_enabled": opt_coordinator._config.spread_export_enabled,
                 "spread_import_enabled": opt_coordinator._config.spread_import_enabled,
@@ -47416,6 +47424,11 @@ class OptimizationSettingsView(HomeAssistantView):
             if "allow_grid_charge" in settings:
                 new_options[CONF_OPTIMIZATION_ALLOW_GRID_CHARGE] = bool(settings["allow_grid_charge"])
                 changes.append(f"Set grid charging to {settings['allow_grid_charge']}")
+
+            if "block_battery_export" in settings:
+                block_export = settings["block_battery_export"] is True
+                new_options[CONF_OPTIMIZATION_BLOCK_BATTERY_EXPORT] = block_export
+                changes.append(f"Set block battery export to {block_export}")
 
             if "grid_charge_blackout_windows" in settings:
                 try:
