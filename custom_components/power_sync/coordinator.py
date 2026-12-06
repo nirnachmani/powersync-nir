@@ -5922,13 +5922,17 @@ class SigenergyEnergyCoordinator(DataUpdateCoordinator):
             await controller.disconnect()
 
     async def _async_read_boost_evac_state(self):
-        """Pair the configured physical EVAC meter with this native plant poll."""
+        """Pair the configured EVAC meter for Battery Boost or Solar Surplus."""
         from .automations.actions import _evac_battery_boost_cutoff
         from .automations.shared_loadpoint import PROFILE_A_ID, canonical_shared_loadpoint_id
+        from .solar_surplus_config import get_stored_solar_surplus_config
 
         entry = self.hass.config_entries.async_get_entry(self._entry_id)
-        if (entry is None or _evac_battery_boost_cutoff(entry) is None
-                or canonical_shared_loadpoint_id(entry, PROFILE_A_ID) != "sigenergy_charger"):
+        if entry is None or canonical_shared_loadpoint_id(entry, PROFILE_A_ID) != "sigenergy_charger":
+            return None
+        entry_data = self.hass.data.get(DOMAIN, {}).get(self._entry_id, {})
+        if (_evac_battery_boost_cutoff(entry) is None
+                and not get_stored_solar_surplus_config(entry_data).get("enabled", False)):
             return None
         from . import _read_sigenergy_charger_state_for_entry
 
@@ -5936,7 +5940,7 @@ class SigenergyEnergyCoordinator(DataUpdateCoordinator):
             return await asyncio.wait_for(_read_sigenergy_charger_state_for_entry(entry, self.hass), timeout=5)
         except Exception:
             # Do not take down site metering when the optional EVAC read fails.
-            _LOGGER.debug("Sigenergy Battery Boost EVAC meter unavailable", exc_info=True)
+            _LOGGER.debug("Sigenergy paired EVAC meter unavailable", exc_info=True)
             return None
 
     async def _async_update_data(self) -> dict[str, Any]:
@@ -5992,10 +5996,15 @@ class SigenergyEnergyCoordinator(DataUpdateCoordinator):
             evac_state = await self._async_read_boost_evac_state() if evac_plant_ready else None
             evac_power_kw = None
             if (evac_state is not None and evac_state.charger_type == "evac"
-                    and evac_state.raw_state in (0x04, 0x05)
                     and timedelta(0) <= dt_util.utcnow() - battery_observed_at <= timedelta(seconds=15)):
                 power = _finite_float(evac_state.power_kw)
-                if power is not None and power > 0.05:
+                # C1/C2 with positive draw serves active verification; B1/B2
+                # with measured near-zero serves idle discovery. A charging
+                # state at zero or an unreadable meter proves neither.
+                if power is not None and (
+                    (evac_state.raw_state in (0x04, 0x05) and power > 0.05)
+                    or (evac_state.raw_state in (0x02, 0x03) and 0 <= power <= 0.05)
+                ):
                     evac_power_kw = power
 
             evdc_state = await self._async_read_evdc_charger_state()

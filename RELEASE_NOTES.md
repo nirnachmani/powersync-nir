@@ -1,3 +1,9 @@
+<!-- release: v2.12.1984-nir.7 -->
+
+## Native Sigenergy solar discovery
+
+- Preserve a fresh, measured idle reading from a connected EVAC so Solar Surplus can run the zero-export discovery trial. Unplugged, unavailable, stale, or contradictory readings still cannot start a trial. Solar discovery no longer depends on the optional Battery Boost cutoff being configured.
+
 <!-- release: v2.12.1984-nir.6 -->
 
 ## Solar Surplus connection check

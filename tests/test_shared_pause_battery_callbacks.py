@@ -1,5 +1,6 @@
 """Solar callback regressions using the shared physical charger fake."""
 import asyncio
+import sys
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -298,6 +299,8 @@ def test_idle_zero_export_discovery_applies_full_allowed_test_load_not_export_op
     from test_solar_ev_headroom import Site
     from test_ev_load_profile_bucketing import _extract_coordinator_method
     from test_shared_pause_evac_behavior import FakeEvac
+    from test_sigenergy_controller import _sigenergy_grid_coordinator
+    from power_sync.automations.live_status import coordinator_data_to_ev_live_status
     data = rig.hass.data['power_sync'][rig.entry.entry_id]
     now = datetime.now(timezone.utc)
     controller = FakeEvac()
@@ -374,7 +377,24 @@ def test_idle_zero_export_discovery_applies_full_allowed_test_load_not_export_op
         else:
             rig.hass.services.async_call.side_effect = curtail
 
+    async def refresh_native_pairing():
+        # Exercise the real poll and W/kW conversion, not an injected idle 0 W.
+        site_at = rig.live['evac_plant_observed_at']
+        meter_w = float(rig.power.state)
+        native, update = _sigenergy_grid_coordinator({
+            'battery_soc': rig.live['battery_soc'], 'pv_power_kw': rig.live['solar_power'] / 1000,
+            'grid_power_kw': rig.live['grid_power'] / 1000, 'battery_power_kw': -rig.live['battery_power'] / 1000,
+        }, timestamps=lambda: site_at, hass=rig.hass)
+        native._entry_id = rig.entry.entry_id
+        monkeypatch.setattr(sys.modules['power_sync'], '_read_sigenergy_charger_state_for_entry',
+                            AsyncMock(return_value=SimpleNamespace(charger_type='evac',
+                                raw_state=0x05 if meter_w > 50 else 0x02, power_kw=meter_w / 1000)), raising=False)
+        polled = coordinator_data_to_ev_live_status(await update(native))
+        rig.live.update({k: polled[k] for k in ('evac_site_observed_at', 'evac_power_at_site_sample')})
+
     async def tick():
+        if backend == 'sigenergy':
+            await refresh_native_pairing()
         await actions._dynamic_ev_update_surplus(rig.hass, rig.entry, rig.entry.entry_id, physical)
 
     def observe(*, power_w, pv_w, settled_key, battery_w=0):
@@ -391,6 +411,8 @@ def test_idle_zero_export_discovery_applies_full_allowed_test_load_not_export_op
             solar_power=pv_w / 1000, battery_power=battery_w / 1000)
 
     async def scenario():
+        if backend == 'sigenergy':
+            rig.hass.config_entries = SimpleNamespace(async_get_entry=lambda _: rig.entry)
         await tick()
         assert not headroom.permits()
         assert 'release' not in site.calls

@@ -6,6 +6,7 @@ import asyncio
 import ast
 import importlib
 import logging
+import math
 import sys
 import types
 import typing
@@ -81,6 +82,7 @@ def _sigenergy_grid_coordinator(attrs, previous=None, *, timestamps=None, evac_s
     }]
     namespace = {
         "__package__": "power_sync",
+        "DOMAIN": "power_sync",
         "asyncio": asyncio,
         "_LOGGER": logging.getLogger(__name__),
         "UpdateFailed": RuntimeError,
@@ -88,7 +90,7 @@ def _sigenergy_grid_coordinator(attrs, previous=None, *, timestamps=None, evac_s
         "timedelta": timedelta,
         "_fresh_site_ev_load": lambda *args: (0, True),
         "_get_current_prices": lambda *args: (0, 0),
-        "_finite_float": lambda value: float(value) if value is not None else None,
+        "_finite_float": _load_grid_nodes("coordinator.py", {"_finite_float"}, {"math": math})["_finite_float"],
     }
     exec(compile("from __future__ import annotations\n" + "\n".join(map(ast.unparse, methods)),
                  "coordinator.py", "exec"), namespace)
@@ -118,8 +120,23 @@ def _sigenergy_grid_coordinator(attrs, previous=None, *, timestamps=None, evac_s
     return coordinator, namespace["_async_update_data"]
 
 
-@pytest.mark.parametrize("outcome", ["paired", "delayed", "fault", "missing_grid", "cached"])
-def test_native_sigenergy_boost_uses_only_a_paired_evac_meter(outcome):
+@pytest.mark.parametrize("outcome,iec_state,meter_kw,expected", [
+    ("paired", 0x05, 1.44, 1.44),
+    ("paired", 0x02, 0., 0.),
+    ("paired", 0x03, 0.05, 0.05),
+    ("paired", 0x02, 0.10, None),
+    ("paired", 0x02, None, None),
+    ("paired", 0x02, float("nan"), None),
+    ("paired", 0x02, -0.01, None),
+    ("paired", 0x01, 0., None),
+    ("paired", 0x04, 0., None),
+    ("paired", 0x06, 0., None),
+    ("delayed", 0x05, 1.44, None),
+    ("delayed", 0x02, 0., None),
+    ("missing_grid", 0x02, 0., None),
+    ("cached", 0x02, 0., None),
+])
+def test_native_sigenergy_pairs_only_fresh_consistent_evac_meter(outcome, iec_state, meter_kw, expected):
     from datetime import datetime, timedelta, timezone
 
     start = datetime(2026, 11, 29, tzinfo=timezone.utc)
@@ -133,14 +150,13 @@ def test_native_sigenergy_boost_uses_only_a_paired_evac_meter(outcome):
     if outcome == "cached":
         attrs = {}
         prior = {"evac_power_at_site_sample": 1.44, "evac_site_observed_at": start}
-    meter = types.SimpleNamespace(charger_type="evac", is_connected=True,
-                                  raw_state=6 if outcome == "fault" else 5, power_kw=1.44)
+    meter = types.SimpleNamespace(charger_type="evac", raw_state=iec_state, power_kw=meter_kw)
     native, update = _sigenergy_grid_coordinator(
         attrs, prior, timestamps=lambda: next(times, last_poll), evac_state=meter,
     )
     result = asyncio.run(update(native))
-    assert result.get("evac_power_at_site_sample") == (1.44 if outcome == "paired" else None)
-    assert result.get("evac_site_observed_at") == (start if outcome == "paired" else None)
+    assert result.get("evac_power_at_site_sample") == expected
+    assert result.get("evac_site_observed_at") == (start if expected is not None else None)
 
 
 @pytest.mark.parametrize("status", ["Active", "Inactive", None])

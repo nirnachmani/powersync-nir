@@ -145,7 +145,7 @@ def measured_ev_draw_for_surplus(
     # Do not add an independently collected copy of the same loadpoint to it.
     evac_kw = site.get("evac_power_at_site_sample")
     if (isinstance(evac_kw, (int, float)) and not isinstance(evac_kw, bool)
-            and math.isfinite(evac_kw) and evac_kw > 0 and paired(site.get("evac_site_observed_at"))):
+            and math.isfinite(evac_kw) and evac_kw > 0.05 and paired(site.get("evac_site_observed_at"))):
         return float(evac_kw)
     if (isinstance(observation, ObservedEvLoadSnapshot) and observation.quality == EvLoadQuality.COMPLETE
             and observation.components and paired(observation.observed_at)
