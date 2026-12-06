@@ -3069,6 +3069,39 @@ def test_active_hold_soc_blocks_optimizer_and_reserve_write_generation():
     ]
 
 
+@pytest.mark.parametrize('result', [True, False, None, RuntimeError('write failed')])
+def test_non_tesla_reserve_response_gates_canonical_persistence(result):
+    handler = _find_function(ast.parse(INIT_PATH.read_text()), 'handle_set_backup_reserve')
+    updates = []
+
+    async def set_backup_reserve(percent):
+        assert percent == 35
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    data = {'goodwe_coordinator': SimpleNamespace(set_backup_reserve=set_backup_reserve)}
+    namespace = {
+        'Any': object, 'ServiceCall': object,
+        '_LOGGER': SimpleNamespace(**dict.fromkeys(('info', 'error', 'debug'), lambda *a, **kw: None)),
+        '_monitoring_mode_should_block_control': lambda call: False,
+        'hold_soc_state': {}, '_tesla_reserve_generation': [0], '_command_generation': [0],
+        '_supersede_tesla_charge_kick': lambda reason: 0,
+        'entry': SimpleNamespace(entry_id='entry', data={'CONF_GOODWE_HOST': True}, options={}),
+        'hass': SimpleNamespace(data={'power_sync': {'entry': data}}, config_entries=SimpleNamespace(
+            async_update_entry=lambda entry, **kwargs: updates.append(kwargs))),
+        'DOMAIN': 'power_sync',
+    }
+    namespace.update({node.id: node.id for node in ast.walk(handler)
+                      if isinstance(node, ast.Name) and node.id.startswith(('CONF_', 'BATTERY_SYSTEM_'))})
+    exec(compile(ast.Module(body=[handler], type_ignores=[]), str(INIT_PATH), 'exec'), namespace)
+    response = asyncio.run(namespace['handle_set_backup_reserve'](SimpleNamespace(data={'percent': 35})))
+    assert response['success'] is (result is True)
+    assert bool(updates) is (result is True)
+    if result is True:
+        assert updates[0]['options']['CONF_HARDWARE_BACKUP_RESERVE'] == .35
+
+
 def test_optimizer_startup_ignores_stale_force_restore_window():
     source = OPTIMIZATION_COORDINATOR_PATH.read_text()
     tree = ast.parse(source)
