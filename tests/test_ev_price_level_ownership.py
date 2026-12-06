@@ -1006,7 +1006,7 @@ def test_smart_plan_records_actual_forecast_and_windows(monkeypatch, tmp_path):
     assert event['candidate_decisions'][0]['solar_rank'] == 1
     assert event['candidate_decisions'][0]['solar_selected'] is True
     assert event['candidate_decisions'][0]['grid_rank'] == 2
-    assert event['candidate_decisions'][0]['grid_selected'] is False
+    assert event['candidate_decisions'][0]['grid_selected'] is True
     assert event['max_price_cents'] == 20
     assert len(event['planned_windows']) == len(result.windows)
     assert all('vehicle_id' not in row for row in rows)
@@ -11346,6 +11346,36 @@ def test_epex_cost_optimized_bounds_each_slot_to_real_duration(monkeypatch):
     assert plan.estimated_grid_kwh == pytest.approx(0.5)
     assert plan.can_meet_target is False
     assert "0.5kWh" in plan.warning
+
+
+@pytest.mark.parametrize('price,no_grid,demand,grid_kwh', [
+    (35., False, False, 4.6), (35.01, False, False, 0.), (None, False, False, 0.),
+    (35., True, False, 0.), (35., False, True, 0.),
+])
+def test_cheapest_solar_top_up_keeps_tariff_and_demand_fences(monkeypatch, price, no_grid, demand, grid_kwh):
+    now = datetime(2026, 9, 17, 18, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(ev_planner.dt_util, 'now', lambda: now)
+    planner = ev_planner.ChargingPlanner(_FakeHass(), _FakeConfigEntry())
+    monkeypatch.setattr(planner, '_get_grid_capacity_kw', lambda: 4.6)
+    monkeypatch.setattr(planner, '_is_grid_charging_blocked_at', lambda _: False)
+    stamp = '2026-09-17T18:00:00'
+    plan = asyncio.run(planner._plan_cost_optimized(
+        vehicle_id=VIN, current_soc=45, target_soc=75,
+        target_time=datetime(2026, 9, 17, 19), energy_needed_kwh=7., charger_power_kw=7.4,
+        surplus_forecast=[ev_planner.SurplusForecast(hour=stamp, solar_kw=2., load_kw=0., surplus_kw=2., confidence=.9)],
+        price_forecast=[ev_planner.PriceForecast(hour=stamp, import_cents=35., export_cents=2., period='offpeak')],
+        max_grid_price_cents=35.,
+    ))
+    assert plan.estimated_solar_kwh == pytest.approx(2.)
+    assert plan.estimated_grid_kwh == pytest.approx(4.6)
+    assert all('solar_top_up' not in window for window in plan.to_dict()['planned_windows'])
+    plan.max_grid_price_cents = 35.
+    monkeypatch.setattr(planner, '_is_grid_charging_blocked_at', lambda _: demand)
+    should_charge, _, source = asyncio.run(planner.should_charge_now(
+        VIN, plan, 2., price, 80., current_export_price_cents=0., no_grid=no_grid,
+    ))
+    assert should_charge
+    assert source == ('grid_offpeak' if grid_kwh else 'solar_surplus')
 
 
 def test_epex_cost_optimized_accumulates_distinct_final_slots(monkeypatch):

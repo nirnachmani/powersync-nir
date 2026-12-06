@@ -908,6 +908,7 @@ class PlannedChargingWindow:
     estimated_energy_kwh: float
     price_cents_kwh: float
     reason: str  # 'solar_forecast', 'offpeak_rate', 'target_deadline'
+    solar_top_up: bool = False  # internal source pairing, not part of the HTTP contract
 
 
 @dataclass
@@ -4338,8 +4339,8 @@ class ChargingPlanner:
                 grid_power = available_power
             else:
                 grid_power = min(
-                    available_power,
-                    charger_power_kw - max(0, solar_available),
+                    max(0.0, available_power - (solar_power if solar_allowed else 0.0)),
+                    charger_power_kw - (solar_power if solar_allowed else 0.0),
                 )
 
             # Skip grid hours that fall inside a demand-charge peak window unless
@@ -4477,16 +4478,21 @@ class ChargingPlanner:
         solar_energy = 0
         grid_energy = 0
         total_cost = 0
-        used_intervals = set()
+        used_intervals: dict[tuple, dict[str, PlannedChargingWindow]] = {}
 
         for option in charging_options:
             if energy_allocated >= energy_needed_kwh:
                 break
 
-            # Skip duplicate source intervals, but allow distinct EPEX slots
-            # within the same clock hour to contribute independently.
+            # A paid residual and forecast solar can share one bounded
+            # interval. Free grid already includes the whole available draw.
             interval_key = option["identity"]
-            if interval_key in used_intervals:
+            family = "solar" if option["source"] == "solar_surplus" else "grid"
+            claimed = used_intervals.setdefault(interval_key, {})
+            grid_window = claimed.get("grid")
+            if (family in claimed
+                    or (grid_window and grid_window.price_cents_kwh <= FREE_GRID_PRICE_EPSILON_CENTS)
+                    or (claimed and family == "grid" and option["cost_cents"] <= FREE_GRID_PRICE_EPSILON_CENTS)):
                 continue
 
             usable = option.get("usable_fraction", 1.0)
@@ -4503,7 +4509,7 @@ class ChargingPlanner:
                     bounded_start, bounded_end, option["preserve_offset"],
                 )
 
-            windows.append(PlannedChargingWindow(
+            window = PlannedChargingWindow(
                 start_time=start_time,
                 end_time=end_time,
                 source=option["source"],
@@ -4511,7 +4517,11 @@ class ChargingPlanner:
                 estimated_energy_kwh=energy_this_hour,
                 price_cents_kwh=option["cost_cents"],
                 reason="cost_optimized",
-            ))
+            )
+            windows.append(window)
+            claimed[family] = window
+            if "solar" in claimed and "grid" in claimed:
+                claimed["grid"].solar_top_up = True
 
             if diagnostic_rows is not None:
                 source = "solar" if option["source"] == "solar_surplus" else "grid"
@@ -4523,8 +4533,6 @@ class ChargingPlanner:
             else:
                 grid_energy += energy_this_hour
                 total_cost += energy_this_hour * option["cost_cents"]
-
-            used_intervals.add(interval_key)
 
         # Sort windows by time for display
         windows.sort(key=lambda w: w.start_time)
@@ -4847,7 +4855,9 @@ class ChargingPlanner:
         # calculation, but does NOT block charging from solar/grid.
         # The Powerwall's own backup reserve handles discharge protection.
 
-        # Check if we're in a planned window
+        # Check if we're in a planned window. Preserve the adopted-plan
+        # path; only a draft marked as a paid top-up gets this choice.
+        active_windows = []
         for window in plan.windows:
             try:
                 window_start, window_end, comparison_now = (
@@ -4859,23 +4869,33 @@ class ChargingPlanner:
                 )
 
                 if window_start <= comparison_now < window_end:
-                    optimized = getattr(window, "reason", None) == "optimizer"
-                    if (not no_grid and optimized and window.source.startswith("grid_")
-                            and current_price_cents is not None
-                            and current_price_cents <= FREE_GRID_PRICE_EPSILON_CENTS):
-                        return True, f"Free grid power ({current_price_cents:.1f}c/kWh)", "grid_free"
-                    if window.source == "solar_surplus" and not optimized:
-                        solar_allowed, solar_reason = _solar_export_gate()
-                        if not solar_allowed:
-                            return False, solar_reason, "waiting"
-                    _LOGGER.debug(
-                        f"In planned window: {window_start.strftime('%H:%M')}-{window_end.strftime('%H:%M')} "
-                        f"({window.source}, {window.price_cents_kwh:.1f}c/kWh)"
-                    )
-                    return True, f"In planned {window.source} window ({window.price_cents_kwh:.0f}c)", window.source
+                    active_windows.append(window)
             except Exception as e:
                 _LOGGER.debug(f"Error parsing window time: {e}")
                 continue
+
+        top_up = next((w for w in active_windows if getattr(w, "solar_top_up", False)), None)
+        if (top_up is not None and not no_grid and priority == ChargingPriority.COST_OPTIMIZED
+                and current_price_cents is not None and math.isfinite(current_price_cents)
+                and not self._is_grid_charging_blocked_at(now)
+                and is_smart_schedule_grid_price_allowed(
+                    source=top_up.source, price_cents=current_price_cents,
+                    max_grid_price_cents=getattr(plan, "max_grid_price_cents", None), priority=priority,
+                )):
+            return True, "Spare solar with grid top-up within the price limit", top_up.source
+        for window in active_windows:
+            if getattr(window, "solar_top_up", False):
+                continue
+            optimized = getattr(window, "reason", None) == "optimizer"
+            if (not no_grid and optimized and window.source.startswith("grid_")
+                    and current_price_cents is not None
+                    and current_price_cents <= FREE_GRID_PRICE_EPSILON_CENTS):
+                return True, f"Free grid power ({current_price_cents:.1f}c/kWh)", "grid_free"
+            if window.source == "solar_surplus" and not optimized:
+                solar_allowed, solar_reason = _solar_export_gate()
+                if not solar_allowed:
+                    return False, solar_reason, "waiting"
+            return True, f"In planned {window.source} window ({window.price_cents_kwh:.0f}c)", window.source
 
         # A partially usable free period may not appear in a time-critical
         # plan when it cannot supply all energy required before departure.
@@ -8573,8 +8593,11 @@ class AutoScheduleExecutor:
                     )
                 )
                 if window_start <= comparison_now < window_end:
-                    current_window = window
-                    break
+                    if current_window is None:
+                        current_window = window
+                    if window.source == source:
+                        current_window = window
+                        break
             except (TypeError, ValueError):
                 continue
 
@@ -8753,7 +8776,7 @@ class AutoScheduleExecutor:
         vehicle_id: str,
     ) -> _EVPowerReservations:
         """Sum other cars' simultaneous reservations over their actual windows."""
-        events: dict[datetime, list[tuple[str, float, int]]] = {}
+        events: dict[datetime, list[tuple[tuple[str, bool], float, int]]] = {}
         from .shared_loadpoint import (
             canonical_shared_loadpoint_id,
             is_retired_shared_vehicle_id,
@@ -8796,10 +8819,11 @@ class AutoScheduleExecutor:
                     continue
                 if end <= start:
                     continue
-                events.setdefault(start, []).append((other_id, power_kw, 1))
-                events.setdefault(end, []).append((other_id, power_kw, -1))
+                reservation = (other_id, bool(getattr(window, "solar_top_up", False)))
+                events.setdefault(start, []).append((reservation, power_kw, 1))
+                events.setdefault(end, []).append((reservation, power_kw, -1))
 
-        active: dict[str, Counter[float]] = {}
+        active: dict[tuple[str, bool], Counter[float]] = {}
         times = []
         powers = []
         for instant, changes in sorted(events.items()):
@@ -8810,7 +8834,7 @@ class AutoScheduleExecutor:
                     del counts[power_kw]
                 if not counts:
                     del active[other_id]
-            # Even overlapping legacy windows describe one physical car.
+            # Only explicitly paired residuals add to a car's ordinary draw.
             total = sum(max(counts) for counts in active.values())
             if not powers or abs(total - powers[-1]) > 1e-9:
                 times.append(instant)

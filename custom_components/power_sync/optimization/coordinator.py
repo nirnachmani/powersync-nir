@@ -10758,14 +10758,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         is_current = slot_start_utc <= now_utc < slot_start_utc + slot_duration
                         if is_current:
                             comparison = now.astimezone(comparison.tzinfo)
-                        active_window = next(
-                            (
-                                window
-                                for window_start, window_end, window in parsed_windows
-                                if window_start <= comparison < window_end
-                            ),
-                            None,
-                        )
+                        active_windows = [window for window_start, window_end, window in parsed_windows
+                                          if window_start <= comparison < window_end]
+                        active_window = next((window for window in active_windows
+                                              if not getattr(window, "solar_top_up", False)), None)
                         source = str(
                             getattr(active_window, "source", "") or ""
                         ).lower()
@@ -10818,6 +10814,21 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             "get_effective_max_grid_price", "max_grid_price_cents",
                             getattr(charging_plan, "max_grid_price_cents", None), day=pricing_weekday,
                         )
+                        planner = getattr(executor, "planner", None)
+                        demand_blocked = getattr(planner, "_is_grid_charging_blocked_at", None)
+                        top_up = next((window for window in active_windows
+                                       if getattr(window, "solar_top_up", False)), None)
+                        if (top_up is not None and strategy == "cost_optimized"
+                                and not _effective("get_effective_limit_grid_import", "limit_grid_import", False)
+                                and cents is not None and callable(demand_blocked) and not demand_blocked(comparison)
+                                and is_smart_schedule_grid_price_allowed(
+                                    source=top_up.source, price_cents=cents,
+                                    max_grid_price_cents=max_price, priority=priority)):
+                            # Expose one grid-capable EV envelope, not two
+                            # loads. The adopted solver owns the source split.
+                            active_window = top_up
+                            source = "grid_free" if cents <= FREE_GRID_PRICE_EPSILON_CENTS else top_up.source
+                            price_cents, reprice_grid, is_solar = cents, True, False
                         if (active_window is not None and source.startswith("grid")
                                 and strategy == "solar_only"
                                 and not (type(price_cents) in (int, float)
@@ -10842,10 +10853,6 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             active_window = None
                             source = "price_blocked"
                             is_solar = False
-                        planner = getattr(executor, "planner", None)
-                        demand_blocked = getattr(
-                            planner, "_is_grid_charging_blocked_at", None
-                        )
                         if (
                             active_window is not None
                             and source.startswith("grid")

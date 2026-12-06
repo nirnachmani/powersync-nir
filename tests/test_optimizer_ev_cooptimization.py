@@ -2205,6 +2205,46 @@ def test_a_stored_departure_time_still_reaches_the_solver(
 
 
 @pytest.mark.parametrize('physical', ['generic_ev', 'sigenergy_charger'])
+@pytest.mark.parametrize('retail,blocked,grid_ok', [(.35, False, True), (.351, False, False), (None, False, False), (.35, True, False)])
+def test_shared_cheapest_top_up_is_one_site_allocation(
+    build_ev_charge_plan, optimizer_module, physical, retail, blocked, grid_ok,
+):
+    method, holder, warnings = build_ev_charge_plan
+    profile = 'shared_ev_profile_a'
+    times = _solve_timestamps(4)
+    executor = _ev_executor((times[-1] + timedelta(minutes=30)).isoformat())
+    holder.update(executor=executor, selected_profile=profile, physical=physical)
+    executor.planner = types.SimpleNamespace(_is_grid_charging_blocked_at=lambda _: blocked)
+    state = executor._state[profile] = executor._state.pop('veh-1')
+    config = executor._settings[profile] = executor._settings.pop('veh-1')
+    config.max_charge_amps = 31
+    config.priority = 'cost_optimized'
+    config.max_grid_price_cents = 35.
+    state.current_plan.energy_needed_kwh = 6.6
+    state.current_plan.windows = [types.SimpleNamespace(
+        start_time=times[0].isoformat(), end_time=times[2].isoformat(), source=source,
+        estimated_power_kw=power, price_cents_kwh=price, solar_top_up=top_up,
+    ) for source, power, price, top_up in [
+        ('solar_surplus', 2., 2., False),
+        ('grid_cheap', 4.6, 35., True),
+    ]]
+    coordinator = types.SimpleNamespace(config_entry=_ENTRY, _ev_integration_enabled=True,
+                                        _config=types.SimpleNamespace(interval_minutes=30))
+    plans = method(coordinator, times, retail_import_prices=[retail, retail, None, None])
+    assert not warnings
+    assert [p.vehicle_id for p in plans] == [profile]
+    assert plans[0].allow_grid[:2] == (grid_ok, grid_ok)
+    opt = optimizer_module.BatteryOptimizer(capacity_wh=40_300, max_charge_w=0, max_discharge_w=0,
+        backup_reserve=.20, interval_minutes=30, horizon_hours=2, max_grid_import_w=4600)
+    result = opt.optimize(import_prices=[.35]*4, export_prices=[.02]*4,
+        solar_forecast=[2., 2., 0., 0.], load_forecast=[0.]*4, current_soc=.5,
+        schedule_timestamps=times, ev_plan=plans)
+    assert result.feasible
+    assert sum(result.ev_charge_by_vehicle_w[profile][:2]) / 2000 == pytest.approx(6.6 if grid_ok else 2., abs=.01)
+    assert max(result.grid_import_w) <= 4600 + 1
+
+
+@pytest.mark.parametrize('physical', ['generic_ev', 'sigenergy_charger'])
 def test_shared_resolved_evse_limits_reach_optimizer_and_overlay(
     build_ev_charge_plan, physical,
 ):
