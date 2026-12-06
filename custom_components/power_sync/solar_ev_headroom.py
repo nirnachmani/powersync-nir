@@ -195,6 +195,19 @@ class SolarEVHeadroom:
     def candidate(self):
         return self.lease["candidate"] if self.permits() else None
 
+    def _retry_deadline(self, load_only):
+        if not self.saved:
+            return None
+        # Old load-only records inherited the export-opening cooldown. Do not
+        # carry that forward, but still retain any legacy export budget.
+        last_deadline = datetime.fromisoformat(self.saved["not_before"])
+        if last_deadline.utcoffset() is None:
+            raise ValueError("naive retry deadline")
+        if not load_only and not self.saved.get("load_only"):
+            return last_deadline
+        value = self.saved.get("load_not_before" if load_only else "legacy_not_before")
+        return datetime.fromisoformat(value) if value is not None else None
+
     async def request(self, candidate, status, *, sustained_seconds=0, baseline_amps=0, baseline_power_kw=0,
                       load_only=False, load_min_soc=99):
         """Only the EV decision loop may request a lease; price polling cannot."""
@@ -203,8 +216,8 @@ class SolarEVHeadroom:
                 self._diagnostic('headroom_busy')
                 return False
             try:
-                not_before = datetime.fromisoformat(self.saved["not_before"])
-                if self.utcnow() < not_before:
+                not_before = self._retry_deadline(load_only)
+                if not_before is not None and self.utcnow() < not_before:
                     self._diagnostic('headroom_cooldown')
                     return False
             except (KeyError, TypeError, ValueError):
@@ -234,13 +247,18 @@ class SolarEVHeadroom:
             if not math.isfinite(duration) or not 0 < duration <= 3600:
                 return False
             record = {
+                **{key: self.saved[key] for key in ("legacy_not_before", "load_not_before", "load_misses")
+                   if key in self.saved},
                 "identity": self.identity, "pending": True,
                 "vehicle_id": candidate[0], "owner_token": list(candidate[2]),
                 "discovery_id": uuid4().hex,
                 "not_before": (self.utcnow() + timedelta(seconds=max(900, duration * 6))).isoformat(),
             }
             if load_only:
-                record["load_only"] = True
+                legacy = self._retry_deadline(False)
+                if legacy is not None:
+                    record["legacy_not_before"] = legacy.isoformat()
+                record.update(load_only=True, not_before=self.utcnow().isoformat())
             try:
                 await self.persist(record)
             except Exception:
@@ -263,7 +281,8 @@ class SolarEVHeadroom:
             }
             self.phase = "discovery"
             admitted_lease = self.lease
-            self.cancel = self.schedule(duration, lambda: self.expire(admitted_lease))
+            deadline = admitted_lease['deadline']
+            self.cancel = self.schedule(duration, lambda: self.expire(admitted_lease, deadline=deadline))
             if load_only:
                 self.lease["released_at"] = self.utcnow()
                 return True  # The inverter export cap is never released.
@@ -328,6 +347,23 @@ class SolarEVHeadroom:
             await self._close_locked(abort=False)
             return not self.saved.get("pending")
 
+    async def await_load_plan(self, lease, verified):
+        """Once only, hold the measured Solar rate beyond the discovery timer."""
+        async with self.lock:
+            if (self.lease is not lease or not lease.get("load_only") or not self.trial_is_current()
+                    or lease.get("load_verified") or not verified()):
+                return
+            lease["load_verified"] = True
+            deadline = max(lease["deadline"], self.clock() + 120)
+            if deadline > lease["deadline"]:
+                if self.cancel:
+                    self.cancel()
+                lease["deadline"] = deadline
+                # The old timer must not revoke an already verified hold if
+                # it fired concurrently with cancellation.
+                self.cancel = self.schedule(deadline - self.clock(), lambda: self.expire(lease, deadline=deadline))
+            self._diagnostic('headroom_waiting_for_solar_plan')
+
     async def observe(self, candidate, status, *, power_kw, power_available, safe_amps):
         """Close on acceptance or unsafe/expired trials, using fresh site reads."""
         async with self.lock:
@@ -367,9 +403,11 @@ class SolarEVHeadroom:
                 self._diagnostic('headroom_accepted')
                 await self._close_locked(abort=False)
 
-    async def expire(self, expected_lease=None):
+    async def expire(self, expected_lease=None, *, deadline=None):
         # Revoke synchronously before waiting for any in-flight writer.
         if expected_lease is not None and self.lease is not expected_lease:
+            return
+        if deadline is not None and (self.lease or {}).get('deadline') != deadline:
             return
         if not self.lease and not self.saved.get("pending"):
             return
@@ -452,6 +490,18 @@ class SolarEVHeadroom:
         if not abort_ok:
             return
         record = {**self.saved, "pending": False, "ev_abort_pending": False}
+        if record.get("load_only"):
+            attempted = bool(self.saved.get("ev_abort_pending"))
+            verified = bool((self.lease or {}).get("load_verified"))
+            misses = record.get("load_misses", 0)
+            misses = misses if type(misses) is int and 0 <= misses <= 3 else 0
+            if abort and attempted and not verified:
+                misses = min(3, misses + 1)
+            elif not abort or verified:
+                misses = 0
+            delay = (300 if misses >= 3 else 120) if abort and attempted else 0
+            until = (self.utcnow() + timedelta(seconds=delay)).isoformat()
+            record.update(load_misses=misses, load_not_before=until, not_before=until)
         try:
             await self.persist(record)
         except Exception:

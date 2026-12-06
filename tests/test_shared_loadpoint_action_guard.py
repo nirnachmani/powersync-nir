@@ -471,10 +471,11 @@ def test_shared_controller_stop_uses_selected_logical_soc_provenance(
         "solar_surplus_stop": actions._dynamic_ev_update_surplus,
         "battery_target_stop": actions._dynamic_ev_update,
     }[controller_path]
+    controller = inspect.unwrap(controller)
     if controller_path == "solar_surplus_stop":
-        assert "_dynamic_ev_update_surplus_impl" in inspect.getsource(controller)
+        assert "_dynamic_ev_update_surplus_impl" in controller.__code__.co_names
         controller = actions._dynamic_ev_update_surplus_impl
-    assert "_shared_session_end_soc_provenance" in inspect.getsource(controller)
+    assert "_shared_session_end_soc_provenance" in controller.__code__.co_names
 
     result = actions._shared_session_end_soc_provenance(
         hass,

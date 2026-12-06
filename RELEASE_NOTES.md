@@ -1,3 +1,10 @@
+<!-- release: v2.12.1984-nir.9 -->
+
+## Keep Solar Surplus charging during optimizer refreshes
+
+- With solar priority, an established shared Generic or Sigenergy EVAC session follows live solar while the optimizer catches up. It holds its current rate when solar covers it and reduces if needed, without stopping on a plan that omitted the session. A current decision for the session, manual stops, and charging limits still apply.
+- Zero-export discovery no longer waits 15 minutes after a successful trial. Unsuccessful trials retry after two minutes, backing off to five after repeated misses. A measured solar-supported rate can wait briefly for the optimizer without extending the initial test load or opening export. The cooldown for tests that open export is unchanged.
+
 <!-- release: v2.12.1984-nir.8 -->
 
 ## Solar discovery during tariff updates

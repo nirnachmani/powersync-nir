@@ -78,6 +78,45 @@ class Site:
         )
 
 
+def test_zero_export_discovery_backoff_is_outcome_based_and_survives_reload():
+    async def scenario():
+        site = Site()
+        for wait in (120, 120, 300):
+            trial = site.runtime
+            assert await trial.request(site.candidate, site.status(), load_only=True)
+            assert await trial.command_started(site.candidate)
+            site.seconds += 90
+            await site.timers[-1]['callback']()
+            assert not site.saved['pending']
+            site.runtime = site.make_runtime()
+            site.seconds += wait - 1
+            assert not await site.runtime.request(site.candidate, site.status(), load_only=True)
+            site.seconds += 1
+        trial = site.runtime
+        assert await trial.request(site.candidate, site.status(), load_only=True)
+        assert await trial.accept_load_trial(trial.lease, lambda: True)
+        assert await trial.request(site.candidate, site.status(), load_only=True)
+        assert not trial.permits() and 'release' not in site.calls
+
+    asyncio.run(scenario())
+
+
+def test_zero_export_retry_does_not_erase_legacy_export_budget():
+    async def scenario():
+        site = Site()
+        trial = site.runtime
+        assert await trial.request(site.candidate, site.status(), baseline_amps=6)
+        legacy_deadline = site.saved['not_before']
+        await trial.close()
+        assert await trial.request(site.candidate, site.status(), load_only=True)
+        assert await trial.accept_load_trial(trial.lease, lambda: True)
+        site.runtime = site.make_runtime()
+        assert not await site.runtime.request(site.candidate, site.status(), baseline_amps=6)
+        site.seconds = int((datetime.fromisoformat(legacy_deadline) - site.base).total_seconds())
+        assert await site.runtime.request(site.candidate, site.status(), baseline_amps=6)
+
+    asyncio.run(scenario())
+
 def test_unknown_soc_does_not_itself_grant_a_standing_export_exception():
     site = Site()
     assert not site.runtime.permits()

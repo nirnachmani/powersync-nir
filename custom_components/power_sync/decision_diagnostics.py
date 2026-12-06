@@ -332,6 +332,7 @@ class AsyncDecisionWriter:
             'headroom_busy', 'headroom_cooldown', 'headroom_invalid_budget', 'headroom_sample_ineligible',
             'headroom_policy_ineligible', 'headroom_persist_failed', 'headroom_open_failed',
             'headroom_opened', 'headroom_commanded', 'headroom_accepted', 'headroom_expired',
+            'headroom_waiting_for_solar_plan',
             'headroom_abort_unconfirmed', 'headroom_restore_unconfirmed', 'headroom_stop_verified', 'headroom_closed'}:
             snapshot['reason'] = event['reason']
         if event.get('reason') in {'selected', 'grid_export_limit_blocked', 'dc_curtailment', 'insufficient_solar_surplus',
@@ -340,6 +341,7 @@ class AsyncDecisionWriter:
                                     'charge_by_time_target_protection', 'battery_below_pause_floor',
                                     'optimizer_zero', 'trial_ended', 'insufficient_surplus',
                                     'sustained_surplus_wait', 'surplus_available', 'surplus_stop_delay_elapsed',
+                                    'solar_live_pending_plan',
                                     'surplus_stop_delay_wait', 'cycle_unavailable',
                                     'selector_changed', 'telemetry_unknown', 'solar_disabled', 'profile_unconfigured',
                                     'profile_solar_disabled', 'backend_mismatch', 'unplugged', 'solar_only',

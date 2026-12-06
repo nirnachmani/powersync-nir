@@ -11,10 +11,15 @@ from test_shared_loadpoint_action_guard import _Entry, _Hass, _generic_params, a
 from test_shared_stop_storage import Store
 
 
+class _SolarHass(_Hass):
+    entity_registry = SimpleNamespace(entities={})
+    device_registry = SimpleNamespace(devices={})
+
+
 @pytest.fixture
 def rig(monkeypatch):
     actions._dynamic_ev_state.clear()
-    hass, entry = _Hass(), _Entry()
+    hass, entry = _SolarHass(), _Entry()
     hass.states.async_all = lambda: []
     hass.data['power_sync'][entry.entry_id]['automation_store'] = Store()
     original_get = hass.states.get
@@ -89,6 +94,63 @@ def test_active_shared_zero_export_uses_net_error_not_nominal_ev_power(rig, monk
     else:
         call = rate.await_args
         assert call is not None and 0 <= call.args[3] < amps
+
+
+@pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
+@pytest.mark.parametrize('deficit,adopted_session,expected', [
+    (0, None, None), (2210, None, 11), (0, 'previous', None), (0, 'running', 0), (4424, None, 0),
+])
+def test_established_solar_uses_live_rate_until_considered(rig, monkeypatch, backend, deficit, adopted_session, expected):
+    from test_shared_pause_evac_behavior import FakeEvac
+    controller = FakeEvac()
+    physical = 'generic_ev'
+    if backend == 'sigenergy':
+        physical = 'sigenergy_charger'
+        rig.entry.options = {**rig.entry.options, 'generic_charger_enabled': False,
+                            'sigenergy_charger_enabled': True, 'sigenergy_charger_type': 'evac',
+                            'sigenergy_charger_host': 'charger.invalid'}
+        actions._dynamic_ev_state[rig.entry.entry_id] = {physical: rig.runtime}
+        rig.runtime['params'].update(charger_type=backend, sigenergy_charger_type='evac', vehicle_id=physical)
+        ownership.claim_ev_ownership(rig.hass, rig.entry, physical, owner_mode='solar_surplus',
+                                    extra={'active_profile_id': 'shared_ev_profile_a'})
+        monkeypatch.setattr(actions, '_read_sigenergy_charger_power_kw', AsyncMock(return_value=4.424))
+        monkeypatch.setattr(actions, '_new_sigenergy_charger', lambda _: controller)
+    now = datetime.now(timezone.utc)
+    rig.hass.states.get('sensor.connected_vehicle').last_changed = now
+    rig.runtime.update(current_amps=20, target_amps=20, session_id='running')
+    if deficit == 4424:
+        rig.runtime['low_surplus_start'] = datetime.now() - timedelta(minutes=10)
+    ownership.get_ev_ownership(rig.hass, rig.entry, physical)[1]['session_id'] = 'running'
+    rig.runtime['params'].update(voltage=240)
+    rig.power.state, rig.power.last_reported = '4424', now
+    rig.live.update(battery_soc=100, battery_power=deficit, grid_power=0,
+                    solar_power=4924-deficit, load_power=4924, native_zero_export=True,
+                    site_observed_at=now, evac_site_observed_at=now, evac_plant_observed_at=now,
+                    evac_power_at_site_sample=4424)
+    data = rig.hass.data['power_sync'][rig.entry.entry_id]
+    data['automation_store']._data['solar_surplus_config'] = {'enabled': True}
+    request = {'mode': 'solar_surplus', 'profile': 'shared_ev_profile_a', 'generation': 'decision',
+               'decided_at': now, 'selection_changed': now, 'solar_session': adopted_session or 'running'}
+    data['_shared_opportunity_request'] = request
+    action = SimpleNamespace(timestamp=now-timedelta(seconds=20))
+    schedule = SimpleNamespace(last_updated=now, actions=[action, SimpleNamespace(timestamp=now+timedelta(minutes=4))])
+    data['optimization_coordinator'] = SimpleNamespace(_enabled=True, _current_schedule=schedule,
+        _last_ev_charge_schedule_updated=now, _get_current_action=lambda: action,
+        _last_ev_charge_by_vehicle_w={'shared_ev_profile_a': [0, 0]},
+        _adopted_shared_opportunity={'request': request, 'schedule_updated': now} if adopted_session else None,
+        _schedule_settings_reoptimization=Mock())
+    # The runtime request publisher is exercised elsewhere; keep one exact
+    # generation here to distinguish a considered zero from an omitted one.
+    from power_sync.automations import shared_opportunity
+    monkeypatch.setattr(shared_opportunity, 'update_opportunity_request', lambda *_: (request, False))
+    rate = AsyncMock(wraps=actions._set_vehicle_amps) if expected else AsyncMock(return_value=True)
+    monkeypatch.setattr(actions, '_set_vehicle_amps', rate)
+    asyncio.run(actions._dynamic_ev_update_surplus(rig.hass, rig.entry, rig.entry.entry_id, physical))
+    assert [call.args[3] for call in rate.await_args_list] == ([] if expected is None else [expected])
+    if expected:
+        assert rig.runtime['current_amps'] == expected
+        controller.start_charging.assert_not_awaited()
+        assert all(c.args[:2] != ('switch', 'turn_on') for c in rig.hass.services.async_call.await_args_list)
 
 
 @pytest.mark.parametrize('method', ['grid_based', 'direct'])
@@ -498,9 +560,13 @@ def test_idle_zero_export_discovery_applies_full_allowed_test_load_not_export_op
                 assert 'trial-cleanup' not in site.calls
                 assert writes.await_count == 2
                 assert '_opportunity_generation' not in rig.runtime['params']
+                assert headroom.lease['load_verified']
+                site.seconds = 90
+                await site.timers[0]['callback']()  # The original pulse timer cannot stop a verified load.
+                assert headroom.lease is not None
                 if outcome == 'unapproved_price_refresh':
-                    site.seconds = 90
-                    await site.timers[0]['callback']()
+                    site.seconds = headroom.lease['deadline']
+                    await site.timers[-1]['callback']()
                     assert 'trial-cleanup' in site.calls
                     assert headroom.lease is None and 'release' not in site.calls
                     return
