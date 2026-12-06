@@ -9672,12 +9672,16 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._record_boundary_execution(action, name)
 
     def _solar_export_blocked_by_current_export(self) -> bool:
-        """Recognize an observed zero limit or the active DC-zero owner."""
-        if getattr(self, "battery_system", None) != "sigenergy":
-            return False
+        """Recognize a live owned zero-export mode, not a generic PV cap."""
         data = getattr(getattr(self, "hass", None), "data", {}) or {}
         state = data.get("power_sync", {}).get(getattr(self, "entry_id", None), {})
-        return state.get("sigenergy_export_limit_owner") == "dc_zero"
+        if (getattr(self, "battery_system", None) == "sigenergy"
+                and state.get("sigenergy_export_limit_owner") == "dc_zero"):
+            return True
+        return (state.get("inverter_last_state") == "curtailed"
+                and state.get("inverter_curtailment_device_limit_confirmed") is True
+                and state.get("inverter_curtailment_physical_converged") is True
+                and getattr(state.get("inverter_controller"), "last_curtail_mode", None) == "native_export")
 
     async def _solar_export_live_zero(self) -> bool:
         """Read an active Sigenergy hold's actual export limit without writes."""
@@ -16372,6 +16376,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 deadline_target_kwh = required_kwh
                 deadline_capacity_remaining_kwh = reachable_kwh
         margin = 0.001  # Internal 0.1c/kWh anti-churn margin; not user config.
+        export_block = getattr(self, "_solar_export_blocked_by_current_export", None)
+        export_curtailed_now = callable(export_block) and export_block()
         current_slot_status: dict[str, Any] | None = None
         rejection_counts: dict[str, int] = {}
         observed_allocation: dict[str, list] = {}
@@ -16404,6 +16410,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         for idx in range(n - 1):
             if dc_curtailment_slots[idx]:
                 _record_slot(idx, "dc_curtailment")
+                continue
+            if idx == 0 and export_curtailed_now:
+                _record_slot(idx, "export_curtailed")
                 continue
             if remaining_headroom_kwh <= 1e-9:
                 for blocked_idx in range(idx, n - 1):

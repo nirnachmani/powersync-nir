@@ -498,6 +498,21 @@ def test_profit_max_does_not_hold_for_forecast_dc_curtailed_export(opt_module):
     assert coordinator._solar_export_capability_status['current_slot']['reason'] == 'dc_curtailment'
 
 
+def test_profit_max_masks_present_slot_for_confirmed_native_ac_zero(opt_module):
+    coordinator = _sigenergy_profit_max_coordinator(opt_module)
+    coordinator.hass.data['power_sync'] = {'entry-1': dict(
+        inverter_last_state='curtailed', inverter_curtailment_device_limit_confirmed=True,
+        inverter_curtailment_physical_converged=True,
+        inverter_controller=SimpleNamespace(last_curtail_mode='native_export'),
+    )}
+    slots = coordinator._profit_max_solar_export_slots(
+        import_prices=[.40, 0., .4], export_prices=[.50, .001, .2],
+        solar=[5., 0., 0.], load=[1.]*3, current_soc=.5,
+        hard_charge_blocks=[False]*3, grid_charge_allowed=[True]*3)
+    assert slots[0] is False
+    assert coordinator._solar_export_capability_status['current_slot']['reason'] == 'export_curtailed'
+
+
 def test_forecast_hold_uses_curtailment_release_hysteresis_and_real_prices(opt_module):
     coordinator = _sigenergy_profit_max_coordinator(opt_module)
     coordinator._entry.options.update({'sigenergy_dc_curtailment_enabled': True, 'curtailment_export_threshold_cents': 2.0})
@@ -5815,6 +5830,27 @@ def test_confirmed_dc_curtailment_releases_active_solar_export_hold(opt_module):
     asyncio.run(coordinator._execute_optimizer_action(action))
     assert hold.cleared and not hold.active
     assert hold.applied == []
+
+
+def test_confirmed_native_ac_zero_export_clears_profit_max_hold(opt_module):
+    coordinator = _execution_coordinator(opt_module, _FakeBattery(), soc=.5)
+    coordinator.battery_system = 'sigenergy'
+    coordinator._is_dynamic_pricing = True
+    coordinator.price_coordinator = SimpleNamespace(data={'current': []})
+    state = dict(inverter_last_state='curtailed', inverter_curtailment_device_limit_confirmed=True,
+                 inverter_curtailment_physical_converged=False,
+                 inverter_controller=SimpleNamespace(last_curtail_mode='native_export'))
+    coordinator.hass.data['power_sync'] = {'entry-1': state}
+    hold = _FakeSolarExportHold()
+    hold.active = True
+    coordinator._solar_export_hold = hold
+    action = SimpleNamespace(action='solar_export', power_w=4000,
+        timestamp=datetime(2026, 9, 12, 21, 35, tzinfo=timezone.utc))
+    asyncio.run(coordinator._execute_optimizer_action(action))
+    assert not hold.cleared
+    state['inverter_curtailment_physical_converged'] = True
+    asyncio.run(coordinator._execute_optimizer_action(action))
+    assert hold.cleared and not hold.applied
 
 
 def test_unsettled_self_consumption_does_not_drop_active_hold_without_zero(opt_module):
