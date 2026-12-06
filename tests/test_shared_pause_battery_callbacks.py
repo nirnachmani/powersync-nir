@@ -90,15 +90,16 @@ def test_active_shared_zero_export_uses_net_error_not_nominal_ev_power(rig, monk
         assert call is not None and 0 <= call.args[3] < amps
 
 
+@pytest.mark.parametrize('method', ['grid_based', 'direct'])
 @pytest.mark.parametrize('backend,outcome', [
     *((backend, outcome) for backend in ('generic', 'sigenergy')
-      for outcome in ('solar', 'grid_deficit', 'no_uptake', 'stale_sample',
+      for outcome in ('solar', 'grid_deficit', 'battery_diverted', 'battery_plan_unmet', 'no_uptake', 'stale_sample',
                       'grant_expired', 'rollback_unconfirmed', 'site_outage_no_grant',
                       'site_outage_with_grant', 'site_outage_replaced_lease',
                       'site_outage_replaced_while_stop_waits')),
     ('generic', 'unverified_actuator'),
 ])
-def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch, backend, outcome):
+def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch, backend, outcome, method):
     from test_shared_pause_evac_behavior import FakeEvac
     controller = FakeEvac()
     physical = 'generic_ev'
@@ -117,12 +118,12 @@ def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch
         monkeypatch.setattr(actions, '_new_sigenergy_charger', lambda _: controller)
     rig.runtime.update(current_amps=6, target_amps=6, session_id='observed-session')
     ownership.get_ev_ownership(rig.hass, rig.entry, physical)[1]['session_id'] = 'observed-session'
-    rig.runtime['params'].update(voltage=240, max_charge_amps=32, notify_on_start=False)
+    rig.runtime['params'].update(voltage=240, max_charge_amps=32, notify_on_start=False, surplus_calculation=method)
     data = rig.hass.data['power_sync'][rig.entry.entry_id]
     data.update(amber_prices={'import_cents': 12},
                 _shared_opportunity_request={'profile': 'shared_ev_profile_a', 'mode': 'solar_surplus',
                                              'generation': 'current-slot-1'})
-    data['automation_store']._data['solar_surplus_config'] = {'enabled': True}
+    data['automation_store']._data['solar_surplus_config'] = {'enabled': True, 'surplus_calculation': method}
     data['solar_ev_headroom'] = SimpleNamespace(lease=None, request=AsyncMock(return_value=False),
         saved={'not_before': 9999, 'pending': False})
     clock = datetime.now(timezone.utc)
@@ -131,6 +132,8 @@ def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch
     monkeypatch.setattr(actions, '_shared_opportunity_ceiling_amps', lambda *a: 32)
     monkeypatch.setattr(actions, '_shared_opportunity_handover_adopted', lambda *a, **k: True)
     monkeypatch.setattr(actions, '_optimizer_planned_ev_charge_kw', lambda *a: 7.68)
+    if outcome == 'battery_plan_unmet':
+        monkeypatch.setattr(actions, '_optimizer_planned_battery_charge_kw', lambda *a: 1.5)
     # Keep the applied-limit adapters and ownership/write seams in the path.
     # Only Modbus/HA responses, measured inputs and the grant reader are controlled.
     rig.hass.states.get('switch.shared_ev').state = 'on'
@@ -147,7 +150,7 @@ def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch
     rate = AsyncMock(wraps=actions._set_vehicle_amps)
     monkeypatch.setattr(actions, '_set_vehicle_amps', rate)
     rig.power.state = '1440'
-    rig.live.update(battery_soc=100, battery_power=0, grid_power=0, solar_power=1940,
+    rig.live.update(battery_soc=85, battery_power=-1000, grid_power=0, solar_power=2940,
                     load_power=1940, native_zero_export=True, is_curtailed=True,
                     site_observed_at=clock, evac_plant_observed_at=clock)
     def refresh_site():
@@ -156,7 +159,7 @@ def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch
         data['sigenergy_coordinator'] = SimpleNamespace(last_update_success=True, data={
             **{key: rig.live[key] / 1000 for key in ('solar_power', 'grid_power', 'battery_power', 'load_power')},
             'last_update': rig.live['site_observed_at'], 'evac_plant_observed_at': rig.live['evac_plant_observed_at'],
-            'battery_level': 100,
+            'battery_level': 85,
         })
     refresh_site()
 
@@ -166,12 +169,13 @@ def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch
     async def scenario():
         nonlocal monotonic
         await tick()
-        if outcome == 'unverified_actuator':
+        if outcome in {'unverified_actuator', 'battery_plan_unmet'}:
             rate.assert_not_awaited()
             assert rig.runtime['current_amps'] == 6
             return
         assert [call.args[3] for call in rate.await_args_list] == [7]
         assert rig.runtime['current_amps'] == 7
+        assert rig.runtime['_zero_export_active_retest']['amps'] == 6
         if backend == 'generic':
             assert rig.hass.services.async_call.await_args.args[:2] == ('number', 'set_value')
         else:
@@ -271,9 +275,11 @@ def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch
             rig.power.state = '1680'
             rig.live.update(load_power=2180)
         if outcome == 'solar':
-            rig.live['solar_power'] = 2180
+            rig.live['solar_power'] = 3180
         if outcome == 'grid_deficit':
             rig.live['grid_power'] = 240
+        if outcome == 'battery_diverted':
+            rig.live.update(battery_power=-930, solar_power=3110)
         refresh_site()
         await tick()
         assert [call.args[3] for call in rate.await_args_list] == ([7] if outcome == 'solar' else [7, 6])
@@ -285,7 +291,8 @@ def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch
 
 
 @pytest.mark.parametrize('outcome', ['settled_solar', 'no_uptake', 'production_block', 'tariff_changed',
-                                     'production_curtails_during_trial', 'production_curtails_at_write'])
+                                     'production_curtails_during_trial', 'production_curtails_at_write',
+                                     'eligible_at_floor', 'below_floor', 'battery_charge_diverted', 'battery_plan_reduced'])
 @pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
 def test_idle_zero_export_discovery_applies_full_allowed_test_load_not_export_opening(rig, monkeypatch, outcome, backend):
     from test_solar_ev_headroom import Site
@@ -327,9 +334,20 @@ def test_idle_zero_export_discovery_applies_full_allowed_test_load_not_export_op
     data['amber_prices'] = {'import_cents': 16}
     if outcome == 'production_block':
         data['solar_production_stop'] = {'restore_required': True}
-    data['automation_store']._data['solar_surplus_config'] = {'enabled': True}
+    partly_full = outcome in {'eligible_at_floor', 'below_floor', 'battery_charge_diverted', 'battery_plan_reduced'}
+    soc = 79 if outcome == 'below_floor' else 80
+    if partly_full:
+        rig.live.update(battery_soc=soc, battery_power=-1000, solar_power=1500)
+        data['sigenergy_coordinator'].data.update(battery_level=soc, battery_power=-1, solar_power=1.5)
+        rig.runtime['params'].update(home_battery_minimum=80, min_battery_soc=80, surplus_calculation='direct')
+    data['automation_store']._data['solar_surplus_config'] = {
+        'enabled': True, 'home_battery_minimum': 80,
+        'surplus_calculation': 'direct' if partly_full else 'grid_based',
+    }
     # No current Solar allocation: the EV is not consuming the hidden PV yet.
     monkeypatch.setattr(actions, '_optimizer_planned_ev_charge_kw', lambda *_: 0.)
+    if outcome == 'battery_plan_reduced':
+        monkeypatch.setattr(actions, '_optimizer_planned_battery_charge_kw', lambda *_: 1.5)
     monkeypatch.setattr(actions, '_resolve_max_grid_import_kw', AsyncMock(return_value=10))
     monkeypatch.setattr(actions, '_is_vehicle_charge_complete', AsyncMock(return_value=False))
     site = Site()
@@ -338,7 +356,7 @@ def test_idle_zero_export_discovery_applies_full_allowed_test_load_not_export_op
     data['solar_ev_headroom'] = headroom = site.make_runtime()
     # Exercise the production command router and adapter on the successful
     # path. No-uptake cases inject a transport acknowledgement without flow.
-    real_writes = outcome in {'settled_solar', 'production_curtails_during_trial', 'production_curtails_at_write'}
+    real_writes = partly_full or outcome in {'settled_solar', 'production_curtails_during_trial', 'production_curtails_at_write'}
     writes = AsyncMock(wraps=actions._set_vehicle_amps) if real_writes else AsyncMock(return_value=True)
     monkeypatch.setattr(actions, '_set_vehicle_amps', writes)
     async def service(domain, service, *_, **__):
@@ -359,23 +377,24 @@ def test_idle_zero_export_discovery_applies_full_allowed_test_load_not_export_op
     async def tick():
         await actions._dynamic_ev_update_surplus(rig.hass, rig.entry, rig.entry.entry_id, physical)
 
-    def observe(*, power_w, pv_w, settled_key):
+    def observe(*, power_w, pv_w, settled_key, battery_w=0):
         measured = datetime.now(timezone.utc)
         headroom.lease[settled_key] = measured - timedelta(seconds=20)
         rig.live.update(site_observed_at=measured, evac_plant_observed_at=measured,
                         evac_site_observed_at=measured, evac_power_at_site_sample=power_w,
-                        load_power=power_w + 500, solar_power=pv_w, grid_power=power_w + 500 - pv_w)
+                        load_power=power_w + 500, solar_power=pv_w, battery_power=battery_w,
+                        grid_power=power_w + 500 - pv_w - battery_w)
         rig.power.state, rig.power.last_reported = str(power_w), measured
         data['sigenergy_coordinator'].data.update(
             evac_plant_observed_at=measured, last_update=measured,
             load_power=rig.live['load_power'] / 1000, grid_power=rig.live['grid_power'] / 1000,
-            solar_power=pv_w / 1000)
+            solar_power=pv_w / 1000, battery_power=battery_w / 1000)
 
     async def scenario():
         await tick()
         assert not headroom.permits()
         assert 'release' not in site.calls
-        if outcome == 'production_block':
+        if outcome in {'production_block', 'below_floor'}:
             writes.assert_not_awaited()
             assert headroom.lease is None
             return
@@ -402,6 +421,21 @@ def test_idle_zero_export_discovery_applies_full_allowed_test_load_not_export_op
             site.seconds = 90
             await site.timers[0]['callback']()
             assert 'trial-cleanup' in site.calls
+        elif partly_full:
+            observe(power_w=7680, pv_w=6820 if outcome == 'battery_plan_reduced' else 6320,
+                    battery_w=-1000, settled_key='commanded_at')
+            await tick()
+            assert [call.args[3] for call in writes.await_args_list] == [32, 18]
+            data['_shared_opportunity_request'] = {'mode': 'solar_surplus', 'generation': 'settled-trial'}
+            monkeypatch.setattr(actions, '_shared_opportunity_ceiling_amps', lambda *a: 18)
+            monkeypatch.setattr(actions, '_shared_opportunity_handover_adopted', lambda *a, **k: True)
+            if outcome == 'battery_plan_reduced':
+                monkeypatch.setattr(actions, '_optimizer_planned_battery_charge_kw', lambda *_: 1.)
+            stored_w = 0 if outcome == 'battery_charge_diverted' else -1000
+            observe(power_w=4100, pv_w=4600 - stored_w, battery_w=stored_w, settled_key='reduced_at')
+            await tick()
+            assert ('trial-cleanup' in site.calls) == (outcome != 'eligible_at_floor')
+            assert writes.await_count == 2
         else:
             from power_sync.optimization.battery_optimizer import BatteryOptimizer
             coordinator = SimpleNamespace(hass=rig.hass, config_entry=rig.entry, _enabled=True,

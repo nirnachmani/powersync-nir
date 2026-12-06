@@ -1,3 +1,11 @@
+<!-- release: v2.12.1984-nir.5 -->
+
+## Solar Surplus discovery at zero export
+
+- An idle shared EV can test for curtailed solar from the configured home-battery minimum, without opening export. Continuing the charge requires measured solar support, the existing optimizer authorization and protection of the battery's pre-trial charging allocation.
+- An already-charging shared EV can test one amp of extra solar headroom with either surplus measurement setting. Keep the step only if fresh readings show additional PV, without a new grid or battery deficit or a drop in protected battery charging.
+- Avoid repeatedly reducing a verified idle-trial charge rate just because zero export makes PV follow the new load. No installation or live charger trial was performed.
+
 <!-- release: v2.12.1984-nir.4 -->
 
 ## Shared EV charging fixes

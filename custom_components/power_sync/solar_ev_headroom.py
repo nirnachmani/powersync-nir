@@ -40,7 +40,7 @@ def shared_candidate_current(hass, entry, vehicle_id, state):
                     params.get("owner_mode") or params.get("dynamic_mode")))
 
 
-def usable_discovery_sample(status, *, now=None):
+def usable_discovery_sample(status, *, now=None, min_soc=99):
     """Require an advancing-capable native sample, not cached control intent."""
     now = now or datetime.now(timezone.utc)
     at = status.get("site_observed_at")
@@ -53,7 +53,7 @@ def usable_discovery_sample(status, *, now=None):
     if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in values):
         return False
     soc, solar, grid, battery = values
-    return (soc >= 99 and solar > 50 and -100 <= grid <= 100 and battery <= 50
+    return (min_soc <= soc <= 100 and solar > 50 and -100 <= grid <= 100 and battery <= 50
             and status.get("native_zero_export") is True
             and not status.get("ac_production_curtailed"))
 
@@ -196,7 +196,7 @@ class SolarEVHeadroom:
         return self.lease["candidate"] if self.permits() else None
 
     async def request(self, candidate, status, *, sustained_seconds=0, baseline_amps=0, baseline_power_kw=0,
-                      load_only=False):
+                      load_only=False, load_min_soc=99):
         """Only the EV decision loop may request a lease; price polling cannot."""
         async with self.lock:
             if not self.current() or self.lease or self.saved.get("pending"):
@@ -216,7 +216,8 @@ class SolarEVHeadroom:
                 # Only a confirmed closed record may yield to a new source.
                 # Pending mutations were rejected above and remain retained.
                 self.saved = {}
-            if not usable_discovery_sample(status, now=self.utcnow()):
+            min_soc = load_min_soc if load_only else 99
+            if not usable_discovery_sample(status, now=self.utcnow(), min_soc=min_soc):
                 self._diagnostic('headroom_sample_ineligible')
                 return False
             if not await self.eligible(candidate) or not self.current():
@@ -248,7 +249,7 @@ class SolarEVHeadroom:
                 return False
             self.saved = record
             if (not self.current() or not await self.eligible(candidate)
-                    or not usable_discovery_sample(status, now=self.utcnow())):
+                    or not usable_discovery_sample(status, now=self.utcnow(), min_soc=min_soc)):
                 self.phase = "closing"
                 await self._close_locked(abort=False)
                 return False
