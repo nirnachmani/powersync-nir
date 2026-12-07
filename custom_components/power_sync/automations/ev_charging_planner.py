@@ -7996,6 +7996,19 @@ class AutoScheduleExecutor:
 
         # Check if EV has reached target SoC
         if ev_soc is not None and ev_soc >= settings.target_soc:
+            if shared_owner_id is not None:
+                from .actions import record_smart_schedule_effective_authorization
+
+                record_smart_schedule_effective_authorization(
+                    self.config_entry, vehicle_id, allowed=False, source="target_reached", hass=self.hass,
+                )
+                transferred = await self._yield_to_ready_shared_solar(vehicle_id)
+                if transferred is None:
+                    return  # The awaited handover superseded the original stop decision.
+                if transferred:
+                    state.last_decision = "complete"
+                    state.last_decision_reason = f"EV reached target {settings.target_soc}%; Solar Surplus took over"
+                    return
             # Stop charging if still charging
             if state.is_charging or _matching_shared_mode_owner(
                 self.hass, self.config_entry, vehicle_id, "smart_schedule"
@@ -8715,6 +8728,14 @@ class AutoScheduleExecutor:
                 state.last_decision_reason = reason
         elif not should_charge:
             self._clear_start_failure(vehicle_id)
+            if source == "waiting" and shared_owner_id is not None:
+                transferred = await self._yield_to_ready_shared_solar(vehicle_id)
+                if transferred is None:
+                    return
+                if transferred:
+                    state.last_decision = "waiting"
+                    state.last_decision_reason = f"{reason}; Solar Surplus took over"
+                    return
             if state.is_charging or _matching_shared_mode_owner(
                 self.hass, self.config_entry, vehicle_id, "smart_schedule"
             ):
@@ -9765,6 +9786,31 @@ class AutoScheduleExecutor:
         )
         failures[vehicle_id] = (count, time.monotonic() + delay)
         return count, delay
+
+    async def _yield_to_ready_shared_solar(self, profile: str) -> bool | None:
+        """Try Solar before Stop; None means the old decision must not act."""
+        from .actions import _shared_smart_intent
+        from .shared_loadpoint import canonical_shared_loadpoint_id
+
+        if not _matching_shared_mode_owner(self.hass, self.config_entry, profile, "smart_schedule"):
+            return False
+        price_executor = get_price_level_executor()
+        if price_executor is None or price_executor.config_entry is not self.config_entry:
+            return False
+        state = self.get_state(profile)
+        plan = self.get_execution_plan(profile, state)
+        revision = state.settings_revision
+        physical = canonical_shared_loadpoint_id(self.config_entry, profile)
+        await _evaluate_solar_for_idle_smart(price_executor)
+        if _matching_shared_mode_owner(self.hass, self.config_entry, profile, "solar_surplus"):
+            return True
+        if (not _matching_shared_mode_owner(self.hass, self.config_entry, profile, "smart_schedule")
+                or state is not self.get_state(profile) or revision != state.settings_revision
+                or self.get_execution_plan(profile, state) is not plan
+                or _shared_smart_intent(self.hass, self.config_entry, physical,
+                                       {"active_logical_vehicle_id": profile}) is not False):
+            return None
+        return False
 
     async def _start_charging(
         self,

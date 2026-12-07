@@ -1761,6 +1761,8 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
     ('sigenergy', 'tariff_changes_during_failed_read'), ('generic', 'compatible'),
     ('sigenergy', 'smart_yields'), ('generic', 'smart_yields'),
     ('sigenergy', 'smart_yields_with_grid'), ('sigenergy', 'smart_becomes_eligible_during_read'),
+    ('sigenergy', 'smart_reaches_target'), ('generic', 'smart_reaches_target'),
+    ('sigenergy', 'smart_plan_waits'), ('generic', 'smart_plan_waits'),
 ])
 def test_shared_price_or_smart_to_solar_uses_adopted_solve(monkeypatch, tmp_path, backend, scenario_kind):
     compatible = scenario_kind != 'incompatible'
@@ -1817,6 +1819,7 @@ def test_shared_price_or_smart_to_solar_uses_adopted_solve(monkeypatch, tmp_path
         if smart_yields:
             smart = ev_planner.AutoScheduleExecutor(hass, entry, ev_planner.ChargingPlanner(hass, entry))
             monkeypatch.setattr(ev_planner, 'get_auto_schedule_executor', lambda: smart)
+            smart.get_settings('shared_ev_profile_a')
             outgoing_state = smart.get_state('shared_ev_profile_a')
             outgoing_state.is_charging = True
             ev_planner._bind_shared_executor_runtime(smart, outgoing_state, 'shared_ev_profile_a', 'smart_schedule')
@@ -1883,7 +1886,23 @@ def test_shared_price_or_smart_to_solar_uses_adopted_solve(monkeypatch, tmp_path
 
             monkeypatch.setattr(controller, 'read_state', AsyncMock(side_effect=live_smart))
         begin(True)
-        await executor.evaluate_all_vehicles(8)
+        if scenario_kind in ('smart_reaches_target', 'smart_plan_waits'):
+            auto = ev_planner.get_auto_schedule_executor()
+            assert auto is not None
+            settings = auto.get_settings('shared_ev_profile_a')
+            settings.enabled, settings.target_soc = True, 50
+            soc = 50 if scenario_kind == 'smart_reaches_target' else 35
+            auto._get_vehicle_soc = AsyncMock(return_value=soc)
+            auto._resolve_effective_charger_capability = AsyncMock(return_value=None)
+            loadpoint = importlib.import_module('power_sync.automations.shared_loadpoint')
+            monkeypatch.setattr(loadpoint, 'resolve_shared_profile_soc', lambda *_: SimpleNamespace(value=soc))
+            if scenario_kind == 'smart_plan_waits':
+                outgoing_state.current_plan = ev_planner.ChargingPlan(
+                    'shared_ev_profile_a', soc, 50, (now + timedelta(hours=1)).isoformat(), 2.)
+                outgoing_state.last_plan_update = now.replace(tzinfo=None)
+            await auto._evaluate_vehicle('shared_ev_profile_a', settings, live, 8)
+        else:
+            await executor.evaluate_all_vehicles(8)
         if scenario_kind == 'tariff_changes_during_failed_read':
             assert data['amber_prices']['import_cents'] == 0
             controller.stop_charging.assert_not_awaited()
@@ -1905,7 +1924,8 @@ def test_shared_price_or_smart_to_solar_uses_adopted_solve(monkeypatch, tmp_path
             assert actions._dynamic_ev_state[entry.entry_id][physical] is runtime
             assert data['session_manager'].active_sessions[physical] is session
             assert runtime['current_amps'] == 6 and runtime['params']['owner_mode'] == 'solar_surplus'
-            assert not outgoing_state.is_charging
+            assert not outgoing_state.is_charging, (outgoing_state.last_decision, outgoing_state.last_decision_reason,
+                                                     runtime.get('executor_stop_snapshot'))
             return
         assert runtime.get('pending_stop')
         controller.stop_charging.assert_awaited_once()
