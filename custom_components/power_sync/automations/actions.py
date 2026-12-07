@@ -8173,6 +8173,23 @@ def _shared_smart_intent(hass, config_entry, vehicle_id, params, *, for_planning
         return None if for_planning else False
     if for_planning and record.get('optimizer_wait') is True:
         return None
+    if (not for_planning and record.get('allowed') is True
+            and (params.get('owner_mode') or params.get('dynamic_mode')) == 'solar_surplus'):
+        incumbent = _dynamic_ev_state.get(config_entry.entry_id, {}).get(vehicle_id) or {}
+        if (incumbent.get('active') and not incumbent.get('pending_stop')
+                and incumbent.get('active_profile_id') == selected
+                and (incumbent.get('params') or {}).get('owner_mode') == 'solar_surplus'
+                and (incumbent.get('current_amps') or 0) > 0):
+            from .ev_ownership import get_ev_ownership
+
+            lease = get_ev_ownership(hass, config_entry, vehicle_id)[1] or {}
+            if (lease.get('owner') == 'powersync' and lease.get('owner_mode') == 'solar_surplus'
+                    and lease.get('active_profile_id') == selected
+                    and lease.get('session_id') and lease['session_id'] == incumbent.get('session_id')):
+                # Intent is not a takeover. The incoming Smart path must prove
+                # its grant and transport before releasing the incumbent, even
+                # during bounded discovery. Solar's own safety checks still apply.
+                return None
     return record.get('allowed') if type(record.get('allowed')) is bool else None
 
 

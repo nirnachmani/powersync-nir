@@ -946,8 +946,12 @@ class ChargingPlan:
 
     def execution_demand(self) -> tuple:
         """Identity of the request, excluding regenerated forecast windows."""
-        return (self.vehicle_id, self.settings_revision, self.current_soc, self.target_soc,
-                self.target_time, self.energy_needed_kwh, self.effective_battery_capacity_kwh,
+        return (*self.execution_policy(), self.current_soc, self.energy_needed_kwh)
+
+    def execution_policy(self) -> tuple:
+        """Settings that authorize dispatch independently of refreshed demand."""
+        return (self.vehicle_id, self.settings_revision, self.target_soc,
+                self.target_time, self.effective_battery_capacity_kwh,
                 self.priority, self.max_grid_price_cents, self.available_from,
                 self.charger_power_kw, self.charging_power_step_kw)
 
@@ -6655,7 +6659,13 @@ class AutoScheduleExecutor:
             # A new preview is advisory. Retain the exact solved schedule and
             # its source permissions, never promote the new preview itself.
             same_request = (original.settings_revision == state.settings_revision
-                            and original.execution_demand() == draft.execution_demand())
+                            and (original.execution_demand() == draft.execution_demand()
+                                 or (record.get("selector_changed") is not None
+                                     and original.execution_policy() == draft.execution_policy()
+                                     and original.current_soc is not None
+                                     and draft.current_soc is not None
+                                     and 0 <= original.current_soc < original.target_soc
+                                     and 0 <= draft.current_soc < draft.target_soc)))
         if (updated is not None and same_request
                 and updated == getattr(getattr(coordinator, "_current_schedule", None), "last_updated", None)
                 and -60 <= (dt_util.now() - updated).total_seconds()

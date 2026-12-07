@@ -2775,6 +2775,17 @@ def test_real_smart_solve_drives_the_display_and_live_window(monkeypatch, opport
     adopted = executor.get_execution_plan(profile, state)
     assert state.current_plan is refreshed
     assert adopted is not refreshed
+    # The 17:17 refresh recomputed remaining kWh from a one-point SoC change.
+    # It was not a change to the selected car, deadline, or source policy.
+    soc_refresh = copy(refreshed)
+    soc_refresh.current_soc += 1
+    soc_refresh.energy_needed_kwh -= .5
+    state.current_plan = soc_refresh
+    assert executor.get_execution_plan(profile, state) is adopted
+    soc_refresh.current_soc = soc_refresh.target_soc
+    soc_refresh.energy_needed_kwh = 0
+    assert executor.get_execution_plan(profile, state) is state.current_plan
+    state.current_plan = refreshed
     if price_wins:
         assert adopted.can_meet_target and not adopted.windows
         monkeypatch.setattr(_ha_dt, "now", lambda: stamps[1])

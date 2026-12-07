@@ -5830,6 +5830,79 @@ def test_sigenergy_current_export_from_solver_dispatches_after_verified_dc_relea
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('boundary', ['stop', 'extension', 'priority_hold'])
+def test_sigenergy_busy_planner_reduces_then_releases_only_the_current_export_plan(opt_module, monkeypatch, boundary):
+    reductions = []
+
+    class Battery(_FakeBattery):
+        async def force_discharge(self, duration_minutes=60, power_w=5000, _extend_hardware=False,
+                                  _tariff_duration=None, *, battery_discharge_w=None):
+            return await super().force_discharge(duration_minutes, power_w, _extend_hardware, _tariff_duration)
+
+        async def update_owned_export_boundary(self, *, target_kw, previous_cap_kw, authorized, may_restore_cap):
+            assert authorized()
+            if target_kw is None:
+                return await self.restore_normal()
+            reductions.append(target_kw)
+            return True
+
+    battery = Battery(restore_normal_result=True)
+    coordinator = _execution_coordinator(opt_module, battery, soc=.70)
+    coordinator.energy_coordinator = SimpleNamespace(_controller=battery, data={"battery_level": 70})
+    coordinator.battery_system = 'sigenergy'
+    coordinator._enabled = True
+    coordinator._optimization_lock = asyncio.Lock()
+    coordinator._execute_lock = asyncio.Lock()
+    coordinator._settled_solar_export_earnings_cents = lambda _: 20.
+    coordinator._config.battery_capacity_wh = 40300
+    start = datetime(2026, 12, 7, 21, 40, tzinfo=timezone(timedelta(hours=10, minutes=30)))
+    now = start + timedelta(minutes=4, seconds=15)
+    monkeypatch.setattr(opt_module.dt_util, 'utcnow', lambda: now)
+    monkeypatch.setattr(opt_module.dt_util, 'now', lambda: now)
+    large = SimpleNamespace(action='export', power_w=10000, battery_discharge_w=11507, timestamp=start)
+    small = SimpleNamespace(action='export', power_w=1466, battery_discharge_w=2900,
+                            timestamp=start + timedelta(minutes=5))
+    stop = SimpleNamespace(action='self_consumption', power_w=0,
+                           timestamp=start + timedelta(minutes=10))
+    following = SimpleNamespace(action='self_consumption', power_w=0,
+                                timestamp=start + timedelta(minutes=15))
+    coordinator._current_schedule = SimpleNamespace(actions=[large, small, stop, following])
+
+    async def run():
+        nonlocal now
+        await coordinator._execute_optimizer_action(large)
+        assert [call[1] for call in battery.force_discharge_calls] == [10000]
+        if boundary == 'priority_hold':
+            coordinator._last_price_timestamps = [large.timestamp, small.timestamp, stop.timestamp, following.timestamp]
+            coordinator._last_battery_export_allowed_slots = [True, True, True, False]
+            coordinator._last_priority_export_slots = [False, False, True, False]
+        async with coordinator._optimization_lock:
+            now = small.timestamp
+            await coordinator._execute_cached_current_action_if_changed()
+            assert reductions == [1.466]
+            now = stop.timestamp
+            async with coordinator._execute_lock:
+                queued = asyncio.create_task(coordinator._execute_cached_current_action_if_changed())
+                await asyncio.sleep(0)  # The old stop is due, but execution is serialized.
+                if boundary == 'extension':
+                    newer = SimpleNamespace(action='export', power_w=1466, battery_discharge_w=2900,
+                                            timestamp=stop.timestamp)
+                    coordinator._current_schedule = SimpleNamespace(actions=[small, newer, following])
+            await queued
+            kept = boundary != 'stop'
+            assert battery.restore_normal_calls == int(not kept)
+            assert len(battery.force_discharge_calls) == 1
+            assert coordinator._optimizer_force_state['active'] == kept
+            now = following.timestamp
+            await coordinator._execute_cached_current_action_if_changed()
+            assert battery.restore_normal_calls == 1
+            now = start + timedelta(minutes=20)
+            await coordinator._execute_cached_current_action_if_changed()
+            assert battery.restore_normal_calls == 1
+
+    asyncio.run(run())
+
+
 def test_fresh_solar_export_waits_at_unsettled_dynamic_boundary(opt_module):
     coordinator = _execution_coordinator(opt_module, _FakeBattery(), soc=0.5)
     coordinator._is_dynamic_pricing = True
@@ -11705,6 +11778,7 @@ def test_sigenergy_failed_disable_cleanup_retries_before_enable(opt_module):
             "powersync_enable_restore",
             "powersync_initial_optimization",
             "powersync_schedule_polling",
+            "powersync_sigenergy_export_boundary",
         ]
 
     asyncio.run(_run())

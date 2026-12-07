@@ -28,6 +28,54 @@ _STUB_MODULE_NAMES = (
 )
 
 
+@pytest.mark.parametrize("case", ["reduce", "zero", "network_lower", "release", "protected_release",
+                                  "external_cap", "external_mode", "revoked", "unconfirmed"])
+def test_owned_export_boundary_uses_actual_registers(sigenergy_module, case):
+    c = sigenergy_module.SigenergyController(host="127.0.0.1")
+    cap = c.REG_GRID_EXPORT_LIMIT
+    mode = c.REG_REMOTE_EMS_CONTROL_MODE
+    c._optimizer_owned_discharge_mode = c.REMOTE_EMS_MODE_DISCHARGE_ESS
+    live_w = {"zero": 0, "network_lower": 1000, "external_cap": 1000}.get(case, 10000)
+    regs = {c.REG_REMOTE_EMS_ENABLE: [1], cap: c._from_unsigned32(live_w),
+            mode: [c.REMOTE_EMS_MODE_STANDBY if case == "external_mode" else c._optimizer_owned_discharge_mode]}
+    writes = []
+    allowed = True
+
+    async def read(address, count=1, **kwargs):
+        nonlocal allowed
+        if case == "revoked" and address == cap:
+            allowed = False
+        return regs[address]
+
+    async def write(address, values, *, authorized=None):
+        if authorized is not None and not authorized():
+            return False
+        writes.append((address, values))
+        if case != "unconfirmed":
+            regs[address] = values
+        return True
+
+    c.connect = AsyncMock(return_value=True)
+    c._read_holding_registers = read
+    c._write_holding_registers = write
+    c._get_effective_export_safety_cap_kw = AsyncMock(return_value=10)
+    reduce = case in {"reduce", "zero", "network_lower", "revoked", "unconfirmed"}
+    result = asyncio.run(c.update_owned_export_boundary(
+        target_kw=1.466 if reduce else None, previous_cap_kw=10,
+        authorized=lambda: allowed, may_restore_cap=lambda: case != "protected_release",
+    ))
+    if case in {"reduce", "unconfirmed"}:
+        assert writes == [(cap, c._from_unsigned32(1466))]
+    elif case == "release":
+        assert [address for address, _ in writes] == [mode, cap]
+    elif case in {"protected_release", "external_cap"}:
+        assert writes == [(mode, [c.REMOTE_EMS_MODE_SELF_CONSUMPTION])]
+        assert c._to_unsigned32(*regs[cap]) == live_w
+    else:
+        assert not writes
+    assert result is (case in {"reduce", "release", "protected_release", "external_cap"})
+
+
 def _load_grid_nodes(filename, names, namespace):
     tree = ast.parse((COMPONENT_ROOT / filename).read_text())
     selected = [node for node in tree.body if getattr(node, "name", None) in names]

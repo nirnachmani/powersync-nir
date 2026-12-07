@@ -5973,6 +5973,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._polling_task = self.hass.async_create_background_task(
             self._schedule_polling_loop(), "powersync_schedule_polling"
         )
+        if self.battery_system == "sigenergy":
+            self._owned_export_boundary_task = self.hass.async_create_background_task(
+                self._owned_export_boundary_loop(), "powersync_sigenergy_export_boundary"
+            )
 
         # Start EV coordination if enabled
         if self._ev_coordinator and self._ev_configs:
@@ -6338,7 +6342,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 async with lock:
                     pass
         pending_tasks = []
-        for attr in ("_polling_task", "_initial_opt_task", "_deferred_restore_task",
+        for attr in ("_polling_task", "_owned_export_boundary_task", "_initial_opt_task", "_deferred_restore_task",
                      "_settings_reoptimize_task", "_price_reoptimize_task"):
             task = getattr(self, attr, None)
             if task is not None and task is not asyncio.current_task() and not task.done():
@@ -9090,6 +9094,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if staged_reserve is not None and result.feasible and not result.degraded:
                 self._apply_auto_reserve_recommendation(reserve_reference_result)
             self._current_schedule = result.schedule
+            self._committed_dispatch_revision = getattr(self, "_economic_mode_revision", 0)
             self._last_diagnostic_plan_trace_id = getattr(self, '_decision_diagnostic_trace_id', None)
             self._last_optimizer_result = result
             self._cost_neutral_status = cost_neutral_status
@@ -9440,6 +9445,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # never acquires _optimization_lock.
                 async with self._execute_lock:
                     if revision == getattr(self, "_economic_mode_revision", 0):
+                        if getattr(self, "battery_system", None) == "sigenergy" and getattr(self, "_current_schedule", None):
+                            # An independent boundary write may have occupied
+                            # the hardware lock across the end of this slot.
+                            if self._get_current_action() is not current_action:
+                                return
                         await self._execute_optimizer_action(
                             current_action,
                             execution_trigger=execution_trigger,
@@ -9555,6 +9565,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         optimization_lock = getattr(self, "_optimization_lock", None)
         if optimization_lock is not None and optimization_lock.locked():
+            await self._apply_owned_export_boundary()
             return
 
         current_action = self._get_current_action()
@@ -9610,6 +9621,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if (not getattr(self, "_enabled", False)
                     or revision != getattr(self, "_economic_mode_revision", 0)):
                 return
+            if ((getattr(self, "battery_system", None) == "sigenergy"
+                 and optimization_lock is not None and optimization_lock.locked())
+                    or self._get_current_action() is not current_action):
+                return  # Never forward the action captured before the lock wait.
             if (
                 action_name == getattr(self, "_last_executed_action", None)
                 and not self._idle_hold_kind_changed(current_action, action_name)
@@ -9632,6 +9647,158 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             applied_action = getattr(self, "_last_executed_action", None)
             if applied_action == action_name or applied_action != previous_action:
                 self._record_boundary_execution(current_action, applied_action)
+
+    async def _owned_export_boundary_loop(self) -> None:
+        """Wake at slot boundaries even when the normal polling loop is solving."""
+        while self._enabled:
+            await asyncio.sleep(min(5.0, self._seconds_until_next_interval()))
+            try:
+                if self._optimization_lock.locked() and await self._apply_owned_export_boundary():
+                    self.async_set_updated_data(self.get_api_data())
+            except Exception:
+                _LOGGER.exception("Sigenergy: failed to enforce committed export boundary")
+
+    async def _apply_owned_export_boundary(self) -> bool:
+        """Reduce or release an existing Sigenergy export, without taking the solve lock."""
+        if getattr(self, "battery_system", None) != "sigenergy":
+            return False
+        force = getattr(self, "_optimizer_force_state", None) or {}
+        if not force.get("active") or force.get("type") != "discharge":
+            return False
+        lock = self._execute_lock
+        async with lock:
+            # Both the force owner and the committed slot can change while
+            # queued behind hardware I/O. No timer carries an old stop action.
+            force = getattr(self, "_optimizer_force_state", None) or {}
+            schedule = self._current_schedule
+            if (not schedule or not schedule.actions or not force.get("active")
+                    or force.get("type") != "discharge" or force.get("scope") != "optimizer"):
+                return False
+            revision = getattr(self, "_economic_mode_revision", 0)
+            entry = self.hass.data.get("power_sync", {}).get(self.entry_id, {})
+            controller = getattr(getattr(self, "energy_coordinator", None), "_controller", None)
+            if controller is None:
+                return False
+            action = self._get_current_action()
+            if action is not None and action.timestamp.timestamp() > dt_util.utcnow().timestamp():
+                return False  # _get_current_action can return a future first slot.
+
+            def current():
+                return (self._enabled
+                        and self._current_schedule is schedule and self._get_current_action() is action
+                        and getattr(self, "_economic_mode_revision", 0) == revision
+                        and getattr(self, "_committed_dispatch_revision", 0) == revision
+                        and self._optimizer_force_state is force and not self._battery_restore_blocked()
+                        and not self._scheduled_ev_preserve_active()
+                        and not getattr(getattr(self, "_solar_export_hold", None), "active", False)
+                        and not entry.get("calibration_suspected")
+                        and not entry.get("optimizer_force_restart_restore_pending")
+                        and entry.get("sigenergy_export_limit_owner", "normal") in {"normal", "dc_zero"}
+                        and not entry.get("sigenergy_dc_zero_write_pending")
+                        and not entry.get("_sigenergy_curtailment_releasing"))
+
+            if not current():
+                return False
+            guard = self._network_export_guard()
+
+            def live_export_price_allows():
+                if not getattr(self, "_is_dynamic_pricing", False):
+                    return True
+                earnings = self._settled_solar_export_earnings_cents(action)
+                return None if earnings is None else export_price_allows_battery_export(
+                    earnings / 100, normalize_min_export_price(getattr(self._config, "min_export_price", 0.0)),
+                )
+
+            exporting = action is not None and action.action in EXPORT_ACTIONS
+            bridged = bool(getattr(action, "_optimizer_bridged_export_gap", False))
+            live_block = (self._user_blocks_battery_export() or self._should_block_export_for_demand()
+                          or self._sigenergy_zero_export_curtailment_active()
+                          or entry.get("sigenergy_export_limit_owner") == "dc_zero")
+            price_allowed = live_export_price_allows() if action is not None else None
+            prior_cap_w = force.get("grid_export_limit_w")
+            degraded = getattr(getattr(self, "_last_optimizer_result", None), "degraded", False)
+            target = None
+
+            def live_reserve_allows() -> bool | None:
+                level = (getattr(self.energy_coordinator, "data", None) or {}).get("battery_level")
+                if (type(level) not in (int, float) or not math.isfinite(level) or not 0 <= level <= 100
+                        or not getattr(self.energy_coordinator, "last_update_success", True)):
+                    return None
+                return not self._force_discharge_reaches_reserve(
+                    action, level / 100, self._force_discharge_reserve_floor(action),
+                )[0]
+
+            if not live_block and price_allowed is not False and exporting and not bridged:
+                if price_allowed is None or degraded or prior_cap_w is None:
+                    return False
+                target = self._sigenergy_grid_export_limit_w(action)
+                if (not 0 < target < prior_cap_w
+                        or self._export_command_power_w(action) > force.get("power_w", 0)):
+                    return False  # A same-rate extension or increase belongs to ordinary dispatch.
+                reserve_allows = live_reserve_allows()
+                if reserve_allows is None:
+                    return False
+                if not reserve_allows:
+                    target = None  # A known reserve violation ends force, not just the reduction.
+            elif (not live_block and not degraded and price_allowed is not False and action is not None
+                    and (bridged or action.action in SELF_USE_ACTIONS or action.action == "idle")):
+                remaining = self._optimizer_force_discharge_commitment_remaining(force, action)
+                if remaining is not None:
+                    soc, capacity_wh = await self._get_battery_state()
+                    efficiency = getattr(getattr(self, "_optimizer", None), "efficiency", .92)
+                    if soc is not None and capacity_wh > 0 and 0 < efficiency <= 1:
+                        projected_wh = force.get("power_w", 0) * remaining.total_seconds() / 3600 / efficiency
+                        if soc - projected_wh / capacity_wh >= self._force_discharge_reserve_floor(action) - .0001:
+                            return False  # Keep a still-authorized anti-cycling hold.
+
+            def may_restore_cap():
+                return (entry.get("sigenergy_export_limit_owner", "normal") == "normal"
+                        and not self._sigenergy_zero_export_curtailment_active()
+                        and (guard is None or guard.manager.snapshot.mode == "off")
+                        and (not getattr(self, "_is_dynamic_pricing", False)
+                             or (action is not None and live_export_price_allows() is True)))
+
+            async def write(power_w):
+                def authorized():
+                    return (current() and (target is None or (
+                        not self._user_blocks_battery_export() and not self._should_block_export_for_demand()
+                        and not self._sigenergy_zero_export_curtailment_active()
+                        and entry.get("sigenergy_export_limit_owner", "normal") == "normal"
+                        and live_export_price_allows() is True and live_reserve_allows())))
+                if not authorized():
+                    return False
+                return await controller.update_owned_export_boundary(
+                    target_kw=power_w / 1000 if target is not None else None,
+                    previous_cap_kw=prior_cap_w / 1000 if prior_cap_w is not None else None,
+                    authorized=authorized, may_restore_cap=may_restore_cap,
+                )
+
+            if target is not None and guard is not None:
+                applied = target
+
+                async def guarded_write(power_w):
+                    nonlocal applied
+                    applied = min(target, power_w)
+                    return await write(applied)
+
+                if not await guard.async_guard_write(target, guarded_write):
+                    return False
+                target = applied
+            elif not await write(target):
+                return False
+            if self._optimizer_force_state is not force:
+                return False
+            if target is None:
+                self._clear_optimizer_force_state()
+                self._last_executed_action = "self_consumption"
+                _LOGGER.info("Sigenergy: ended optimizer-owned export at committed boundary during solve")
+            else:
+                force["grid_export_limit_w"] = target
+                force["power_w"] = self._export_command_power_w(action)
+                _LOGGER.info("Sigenergy: lowered committed export ceiling to %.0fW during solve", target)
+            self._last_executed_planned_action = getattr(action, "action", None)
+            self._record_boundary_execution(action, self._last_executed_action)
+            return True
 
     async def async_reconsider_sigenergy_export(self, exit_threshold_cents: float) -> None:
         """Give a DC-zero-blocked slot one fresh dispatch evaluation after release."""
@@ -12042,7 +12209,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         expires_at = self._as_utc_datetime(state.get("expires_at"))
         now = dt_util.utcnow()
-        if expires_at is not None and expires_at <= now:
+        latched = getattr(self, "battery_system", None) == "sigenergy" and state.get("type") == "discharge"
+        if expires_at is not None and expires_at <= now and not latched:
             self._clear_optimizer_force_state()
             if shared_force_state.get("active"):
                 external_state = dict(shared_force_state)

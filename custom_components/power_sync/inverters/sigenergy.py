@@ -1230,6 +1230,58 @@ class SigenergyController(InverterController):
             self._configured_discharge_rate_limit_kw = float(limit_kw)
         return success
 
+    async def update_owned_export_boundary(
+        self, *, target_kw: float | None, previous_cap_kw: float | None,
+        authorized: Callable[[], bool], may_restore_cap: Callable[[], bool],
+    ) -> bool:
+        """Lower the live PCC ceiling or end our latched discharge, never start it."""
+        async with self._modbus_transaction():
+            owned_mode = getattr(self, "_optimizer_owned_discharge_mode", None)
+            if owned_mode is None or not authorized() or not await self.connect():
+                return False
+            enabled = await self._read_holding_registers(self.REG_REMOTE_EMS_ENABLE, 1)
+            mode = await self._read_holding_registers(self.REG_REMOTE_EMS_CONTROL_MODE, 1)
+            normal = [self.REMOTE_EMS_MODE_SELF_CONSUMPTION]
+            if (enabled != [1] or not authorized()
+                    or (mode != [owned_mode] and (target_kw is not None or mode != normal))):
+                return False
+            live_cap = await self.get_grid_export_limit_kw()
+            if not authorized():
+                return False
+            if target_kw is not None:
+                # 40034 is a capability limit, not the export target. Leave
+                # the existing ESS/EMS settings untouched when only lowering 40038.
+                if live_cap is None or live_cap <= 0 or target_kw <= 0:
+                    return False
+                scaled = int(target_kw * self.GAIN_POWER + 1e-8)
+                if scaled <= 0 or scaled > round(live_cap * self.GAIN_POWER):
+                    return False
+                if scaled == round(live_cap * self.GAIN_POWER):
+                    return True
+                if not await self._write_holding_registers(
+                    self.REG_GRID_EXPORT_LIMIT, self._from_unsigned32(scaled), authorized=authorized,
+                ):
+                    return False
+                return await self._get_current_export_limit() == scaled
+            # Do not call generic restore_normal: it can reset a separately
+            # owned PCC limit and write ESS settings that we did not change here.
+            if mode != normal:
+                if not await self._write_holding_registers(
+                    self.REG_REMOTE_EMS_CONTROL_MODE, normal, authorized=authorized,
+                ):
+                    return False
+                if await self._read_holding_registers(self.REG_REMOTE_EMS_CONTROL_MODE, 1) != normal:
+                    return False
+            if (live_cap is not None and live_cap > 0 and previous_cap_kw is not None
+                    and round(live_cap * self.GAIN_POWER) == int(previous_cap_kw * self.GAIN_POWER + 1e-8)
+                    and authorized() and may_restore_cap()
+                    and not await self.restore_export_limit(
+                        still_eligible=lambda: authorized() and may_restore_cap(),
+                    )):
+                return False
+            self._optimizer_owned_discharge_mode = None
+            return True
+
     async def ensure_solar_export_mode(self, *, authorized: Callable[[], bool]) -> bool:
         """Verify no forced discharge; only neutralize a mode written by our optimizer."""
         async with self._modbus_transaction():

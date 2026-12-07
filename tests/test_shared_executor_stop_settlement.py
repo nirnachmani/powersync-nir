@@ -2965,6 +2965,8 @@ def test_solar_to_smart_solar_requires_current_grant_for_no_stop_transfer(monkey
         assert actions._adopted_smart_slot_source(adopted, 1) == 'solar_surplus'
         actions._begin_automated_shared_loadpoint_cycle(hass, entry)
         actions.record_smart_schedule_effective_authorization(entry, profile, allowed=True, source='solar_surplus', hass=hass)
+        assert actions._shared_smart_intent(hass, entry, physical, prior) is None
+        assert actions._shared_smart_intent(hass, entry, physical, prior, for_planning=True) is True
         sampled = datetime.now(timezone.utc)
         controller = FakeEvac()
         if backend == 'generic':
