@@ -1759,9 +1759,13 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
 @pytest.mark.parametrize(('backend', 'scenario_kind'), [
     ('sigenergy', 'incompatible'), ('sigenergy', 'compatible'),
     ('sigenergy', 'tariff_changes_during_failed_read'), ('generic', 'compatible'),
+    ('sigenergy', 'smart_yields'), ('generic', 'smart_yields'),
+    ('sigenergy', 'smart_yields_with_grid'), ('sigenergy', 'smart_becomes_eligible_during_read'),
 ])
-def test_shared_price_to_solar_uses_adopted_solve_and_confirmed_stop(monkeypatch, tmp_path, backend, scenario_kind):
+def test_shared_price_or_smart_to_solar_uses_adopted_solve(monkeypatch, tmp_path, backend, scenario_kind):
     compatible = scenario_kind != 'incompatible'
+    smart_yields = scenario_kind.startswith('smart_')
+    outgoing_mode = 'smart_schedule_solar_surplus' if smart_yields else 'price_level_recovery'
     import importlib
     from test_pending_charging_sessions import _manager
     from test_ev_load_profile_bucketing import _extract_coordinator_method
@@ -1774,8 +1778,8 @@ def test_shared_price_to_solar_uses_adopted_solve_and_confirmed_stop(monkeypatch
             'price_level_charging': {'enabled': True, 'opportunity_price_cents': 10},
             'vehicle_charging_configs': [{'vehicle_id': 'shared_ev_profile_a', 'charger_type': backend,
                 'solar_charging_enabled': True, 'max_amps': 8, 'min_amps': 6, 'voltage': 230, 'phases': 1}]})
-        params.update(owner_mode='price_level_recovery', dynamic_mode='battery_target')
-        lease['owner_mode'] = 'price_level_recovery'
+        params.update(owner_mode=outgoing_mode, dynamic_mode='solar_surplus' if smart_yields else 'battery_target')
+        lease['owner_mode'] = outgoing_mode
         runtime.update(charging_started=True, current_amps=6, target_amps=6)
         data = hass.data['power_sync'][entry.entry_id]
         data['amber_prices'] = {'import_cents': 8}
@@ -1784,7 +1788,7 @@ def test_shared_price_to_solar_uses_adopted_solve_and_confirmed_stop(monkeypatch
             store._data['solar_surplus_config']['household_buffer_kw'] = 0
             store._data['price_level_charging']['opportunity_price_cents'] = 5
             _, manager = _manager(tmp_path)
-            session = await manager.start_session('shared_ev_profile_a', 'price_level_recovery',
+            session = await manager.start_session('shared_ev_profile_a', outgoing_mode,
                 logical_vehicle_id='shared_ev_profile_a', loadpoint_id=physical)
             data['session_manager'] = manager
             runtime['session_id'] = lease['session_id'] = session.id
@@ -1810,12 +1814,23 @@ def test_shared_price_to_solar_uses_adopted_solve_and_confirmed_stop(monkeypatch
         executor._get_ev_soc = AsyncMock(return_value=14)
         executor.apply_preserve_home_battery = AsyncMock()
         price_state = executor._get_or_create_vehicle_state('shared_ev_profile_a')
-        price_state.is_charging = True
-        ev_planner._bind_shared_executor_runtime(executor, price_state, 'shared_ev_profile_a', 'price_level')
+        if smart_yields:
+            smart = ev_planner.AutoScheduleExecutor(hass, entry, ev_planner.ChargingPlanner(hass, entry))
+            monkeypatch.setattr(ev_planner, 'get_auto_schedule_executor', lambda: smart)
+            outgoing_state = smart.get_state('shared_ev_profile_a')
+            outgoing_state.is_charging = True
+            ev_planner._bind_shared_executor_runtime(smart, outgoing_state, 'shared_ev_profile_a', 'smart_schedule')
+            actions.record_smart_schedule_effective_authorization(entry, 'shared_ev_profile_a',
+                allowed=False, source='waiting', hass=hass)
+        else:
+            outgoing_state = price_state
+            outgoing_state.is_charging = True
+            ev_planner._bind_shared_executor_runtime(executor, price_state, 'shared_ev_profile_a', 'price_level')
         monkeypatch.setattr(ev_planner, 'get_ev_location', AsyncMock(return_value='home'))
         monkeypatch.setattr(ev_planner, 'get_price_level_executor', lambda: executor)
         monkeypatch.setattr(ev_planner, 'discover_all_tesla_vehicles', AsyncMock(return_value=[]))
         monkeypatch.setattr(ev_planner, 'is_ev_plugged_in', AsyncMock(return_value=True))
+        monkeypatch.setattr(ev_planner, '_read_sigenergy_charger_plugged_state', AsyncMock(return_value=True))
         monkeypatch.setattr(actions, '_dynamic_ev_full_soc_reason', AsyncMock(return_value=None))
         monkeypatch.setattr(actions, '_get_current_ev_export_price', lambda *_: 5)
         monkeypatch.setattr(actions, '_read_sigenergy_charger_power_kw', AsyncMock(return_value=2.0))
@@ -1826,6 +1841,8 @@ def test_shared_price_to_solar_uses_adopted_solve_and_confirmed_stop(monkeypatch
                 'load_power': 2000, 'site_observed_at': datetime.now(timezone.utc), 'native_zero_export': compatible}
         if compatible:
             live.update(grid_power=0, solar_power=3380, load_power=3380)
+        if scenario_kind == 'smart_yields_with_grid':
+            live.update(grid_power=300, solar_power=3080)
         monkeypatch.setattr(actions, '_get_tesla_live_status', AsyncMock(return_value=live))
         coordinator = SimpleNamespace(hass=hass, config_entry=entry, _enabled=True,
             _schedule_settings_reoptimization=lambda: None, _config=SimpleNamespace(interval_minutes=60),
@@ -1856,6 +1873,15 @@ def test_shared_price_to_solar_uses_adopted_solve_and_confirmed_stop(monkeypatch
                 data['amber_prices']['import_cents'] = 0
                 raise TimeoutError('injected EVAC read interruption')
             setattr(controller, 'read_state', AsyncMock(side_effect=lose_authority))
+        if scenario_kind == 'smart_becomes_eligible_during_read':
+            observed = await getattr(controller, 'read_state')()
+
+            async def live_smart():
+                actions.record_smart_schedule_effective_authorization(entry, 'shared_ev_profile_a',
+                    allowed=True, source='solar_surplus', hass=hass)
+                return observed
+
+            monkeypatch.setattr(controller, 'read_state', AsyncMock(side_effect=live_smart))
         begin(True)
         await executor.evaluate_all_vehicles(8)
         if scenario_kind == 'tariff_changes_during_failed_read':
@@ -1864,7 +1890,14 @@ def test_shared_price_to_solar_uses_adopted_solve_and_confirmed_stop(monkeypatch
             assert not runtime.get('pending_stop')
             assert price_state.is_charging
             return
-        if compatible:
+        if scenario_kind == 'smart_becomes_eligible_during_read':
+            controller.stop_charging.assert_not_awaited()
+            controller.start_charging.assert_not_awaited()
+            controller.set_charging_amps.assert_not_awaited()
+            assert not runtime.get('pending_stop') and outgoing_state.is_charging
+            assert runtime['params']['owner_mode'] == outgoing_mode
+            return
+        if compatible and scenario_kind != 'smart_yields_with_grid':
             controller.stop_charging.assert_not_awaited()
             controller.start_charging.assert_not_awaited()
             controller.set_charging_amps.assert_not_awaited()
@@ -1872,10 +1905,14 @@ def test_shared_price_to_solar_uses_adopted_solve_and_confirmed_stop(monkeypatch
             assert actions._dynamic_ev_state[entry.entry_id][physical] is runtime
             assert data['session_manager'].active_sessions[physical] is session
             assert runtime['current_amps'] == 6 and runtime['params']['owner_mode'] == 'solar_surplus'
-            assert not price_state.is_charging
+            assert not outgoing_state.is_charging
             return
         assert runtime.get('pending_stop')
         controller.stop_charging.assert_awaited_once()
+        if scenario_kind == 'smart_yields_with_grid':
+            controller.start_charging.assert_not_awaited()
+            assert runtime['params']['owner_mode'] == outgoing_mode
+            return
         controller._read_input_registers.return_value = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         await actions.async_reconcile_pending_shared_stops(hass, entry)
         begin(False)
@@ -1885,6 +1922,7 @@ def test_shared_price_to_solar_uses_adopted_solve_and_confirmed_stop(monkeypatch
         asyncio.run(scenario())
     finally:
         actions._dynamic_ev_state.clear()
+        actions._smart_schedule_effective_authorizations.clear()
 
 
 def test_solar_takeover_revalidates_arbitration_after_await(monkeypatch):

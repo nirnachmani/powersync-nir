@@ -18149,8 +18149,11 @@ async def _try_active_shared_opportunity_handover(
     prior = runtime.get("params") or {}
     outgoing_mode = prior.get("owner_mode")
     incoming_mode = incoming.get("owner_mode")
-    if {owner_family(outgoing_mode), owner_family(incoming_mode)} != {"solar_surplus", "price_level"}:
+    from_smart = owner_family(outgoing_mode) == "smart_schedule" and incoming_mode == "solar_surplus"
+    if not from_smart and {owner_family(outgoing_mode), owner_family(incoming_mode)} != {"solar_surplus", "price_level"}:
         return False
+    if from_smart and not _shared_smart_has_inactive_intent(hass, entry, physical, incoming):
+        return None
     profile = incoming.get("active_logical_vehicle_id")
     sid, amps = runtime.get("session_id"), runtime.get("current_amps", 0)
     manager = data.get("session_manager")
@@ -18229,6 +18232,8 @@ async def _try_active_shared_opportunity_handover(
     live = await _get_tesla_live_status(hass, entry) if charge_kw is not None else None
     if not await _shared_opportunity_revalidate(hass, entry, physical, incoming):
         return None
+    if from_smart and not _shared_smart_has_inactive_intent(hass, entry, physical, incoming):
+        return None
     if (vehicles.get(physical) is not runtime or runtime.get("params") is not prior
             or runtime.get("session_id") != sid or runtime.get("current_amps") != amps
             or get_ev_ownership(hass, entry, physical)[1] is not lease
@@ -18290,7 +18295,9 @@ async def _try_active_shared_opportunity_handover(
         runtime["high_surplus_start"] = None
         runtime["low_surplus_start"] = None
         runtime["parallel_charging_mode"] = False
-    if owner_family(outgoing_mode) == "price_level" and snapshot:
+    if from_smart and snapshot:
+        _complete_shared_executor_stop(entry, snapshot)
+    elif owner_family(outgoing_mode) == "price_level" and snapshot:
         _complete_shared_executor_stop(entry, snapshot)
         executor = snapshot["executor"]
         if not any(state.is_charging for state in executor._vehicle_states.values()):
@@ -19011,6 +19018,13 @@ async def _action_start_ev_charging_dynamic_locked(
             # the existing controller in place. Keep this command-neutral so a
             # policy handoff cannot interrupt an EV that is already charging.
             if owner_family(existing_owner_mode) != owner_family(owner_mode):
+                if (shared_binding is not None and vid == vehicle_id
+                        and owner_family(existing_owner_mode) == "smart_schedule"
+                        and owner_mode == "solar_surplus"):
+                    # A shared Smart-to-Solar takeover must prove the live rate,
+                    # source and exact outgoing executor below. A parameter swap
+                    # would leave Smart's Stop callback active after the transfer.
+                    continue
                 if (
                     shared_binding is not None
                     and owner_family(existing_owner_mode) == "price_level"
