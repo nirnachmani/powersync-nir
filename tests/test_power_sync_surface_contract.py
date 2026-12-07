@@ -548,7 +548,35 @@ _SHARED_SMART_SOLAR_REVIEWED = "e45710f13e075e2682f75b0b6d48d83c0a98fcf7"
 _SHARED_SMART_SOLAR_PATHS = {COORDINATOR, BATTERY_OPTIMIZER, OPTIMIZATION / "ev_load_plan.py"}
 
 
+_OWNED_EXPORT_AND_SOLAR_PREVIOUS = "7e2bf06f798e4d571e39bd6020f3865c3f31eec5"
+_OWNED_EXPORT_AND_SOLAR_REVIEWED = "9d3af9ff2fc4c0de33ad304a4004ff31456b739e"
+_OWNED_EXPORT_AND_SOLAR_MUTATIONS = {
+    COORDINATOR: 'self._current_schedule is schedule and self._get_current_action() is action',
+    COORDINATOR.parent.parent / "inverters/sigenergy.py": "scaled > round(live_cap * self.GAIN_POWER)",
+    COORDINATOR.parent.parent / "automations/actions.py": "lease['session_id'] == incumbent.get('session_id')",
+    COORDINATOR.parent.parent / "automations/ev_charging_planner.py": "draft.current_soc < draft.target_soc",
+}
+
+
+def _before_owned_export_and_solar_handover(actual: str, path: Path) -> str:
+    # Peel only the reviewed runtime sources. All earlier optimizer and
+    # dispatch equivalence checks still run on the accepted predecessor.
+    if path in _OWNED_EXPORT_AND_SOLAR_MUTATIONS and actual == _git_show(_OWNED_EXPORT_AND_SOLAR_REVIEWED, path):
+        return _git_show(_OWNED_EXPORT_AND_SOLAR_PREVIOUS, path)
+    return actual
+
+
+@pytest.mark.parametrize("path, needle", _OWNED_EXPORT_AND_SOLAR_MUTATIONS.items())
+def test_owned_export_and_solar_handover_does_not_admit_guard_mutations(path, needle):
+    actual = (ROOT / path).read_text(encoding="utf-8")
+    assert _before_owned_export_and_solar_handover(actual, path) == _git_show(_OWNED_EXPORT_AND_SOLAR_PREVIOUS, path)
+    assert needle in actual
+    mutation = actual.replace(needle, "True", 1)
+    assert _before_owned_export_and_solar_handover(mutation, path) == mutation
+
+
 def _before_shared_smart_solar_continuity(actual: str, path: Path) -> str:
+    actual = _before_owned_export_and_solar_handover(actual, path)
     if path in _SHARED_SMART_SOLAR_PATHS and actual == _git_show(_SHARED_SMART_SOLAR_REVIEWED, path):
         return _git_show(_SHARED_SMART_SOLAR_BASE, path)
     return actual
