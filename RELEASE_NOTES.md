@@ -1,3 +1,11 @@
+<!-- release: v2.12.2001-nir.3 -->
+
+## Apply committed export reductions and preserve running Solar handovers
+
+- Sigenergy follows reductions and end times for optimizer-owned forced export even while a replacement plan is calculating. A newer committed plan can extend export, and valid anti-cycling holds remain in effect. The boundary handler cannot start export, raise the current export ceiling, or override a separately owned limit.
+- A routine vehicle battery-level refresh no longer discards a still-valid shared Smart Schedule allocation. A tentative Smart decision does not stop an already-running Solar Surplus session; Smart must qualify for the handover first.
+- No new settings. Previous release: `v2.12.2001-nir.2`.
+
 <!-- release: v2.12.2001-nir.2 -->
 
 ## Keep shared EV charging running through brief plan and mode changes
