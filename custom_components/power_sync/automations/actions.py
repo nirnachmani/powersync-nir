@@ -17484,12 +17484,16 @@ async def _dynamic_ev_update(
         paired_evac_kw = _evac_meter_kw_at_site_sample(live_status, tolerance_kw=grid_import_tolerance_kw)
         if paired_evac_kw is not None:
             observed_ev_power_kw = paired_evac_kw
+    elif share is not None and params.get("charger_type") == "generic" and current_amps == min_amps:
+        paired = _generic_evac_boost_observation(hass, config_entry, params)
+        if paired is not None and paired[0].get("evac_plant_observed_at") == live_status.get("evac_plant_observed_at"):
+            paired_evac_kw = observed_ev_power_kw = paired[1]
     current_ev_power_kw = (
         observed_ev_power_kw
         if observed_ev_power_kw > 0.05
         else (current_amps * voltage * phases) / 1000
     )
-    if native_evac and params.get("shared_loadpoint_binding"):
+    if params.get("shared_loadpoint_binding") and (native_evac or paired_evac_kw is not None):
         site_ev_power_kw = max(site_ev_power_kw, observed_ev_power_kw)
     else:
         site_ev_power_kw = current_ev_power_kw
@@ -17680,7 +17684,7 @@ async def _dynamic_ev_update(
     # Retaining an already delivered minimum is different from authorizing a
     # start or an increase. The nominal watts-per-amp estimate cannot veto
     # a verified operating point that fits the adopted and live budgets.
-    if (params.get("shared_loadpoint_binding") and native_evac and share is not None
+    if (params.get("shared_loadpoint_binding") and share is not None
             and current_amps == min_amps <= max_amps and optimizer_ceiling_amps == 0
             and paired_evac_kw is not None and 0.05 < paired_evac_kw
             and planned_ev_charge_kw is not None and planned_ev_charge_kw + 1e-6 >= paired_evac_kw

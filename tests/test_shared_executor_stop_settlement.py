@@ -2571,7 +2571,7 @@ def test_adopted_battery_only_smart_start(monkeypatch, backend, cutoff, soc, pre
         actions._dynamic_ev_state.clear()
 
 
-@pytest.mark.parametrize('result', ['battery', 'handover', 'refresh_site', 'grid', 'unpaired', 'tariff_changed', 'selector_after_start',
+@pytest.mark.parametrize('result', ['battery', 'steady_131', 'steady_131_grid', 'handover', 'refresh_site', 'grid', 'unpaired', 'tariff_changed', 'selector_after_start',
                                     'off', 'switch_only', 'cutoff', 'replan_cutoff', 'planner_cutoff',
                                     'stale_idle', 'start_timeout', 'headroom_changed'])
 def test_generic_evac_boost_only_starts_and_keeps_a_verified_minimum_rate(monkeypatch, result):
@@ -2742,7 +2742,8 @@ def test_generic_evac_boost_only_starts_and_keeps_a_verified_minimum_rate(monkey
             actions._record_automated_shared_loadpoint_decision(
                 hass, entry, allowed=True, responsible_mode='smart_schedule', reason='', source='grid')
         started = await asyncio.wait_for(actions._action_start_ev_charging_dynamic(hass, entry, params), 5)
-        assert started is (result in ('battery', 'handover', 'refresh_site'))
+        accepted = ('battery', 'handover', 'refresh_site', 'steady_131', 'steady_131_grid')
+        assert started is (result in accepted)
         actuators = [(domain, method) for domain, method, _ in writes]
         if result in ('off', 'switch_only', 'cutoff', 'stale_idle'):
             assert actuators == []
@@ -2750,11 +2751,23 @@ def test_generic_evac_boost_only_starts_and_keeps_a_verified_minimum_rate(monkey
             assert writes[0] == ('number', 'set_value', {'entity_id': 'number.shared_ev_amps', 'value': 6})
             if result in ('tariff_changed', 'headroom_changed'):
                 assert ('switch', 'turn_on') not in actuators
-            elif result in ('battery', 'handover', 'refresh_site'):
+            elif result in accepted:
                 assert actuators == [('number', 'set_value'), ('switch', 'turn_on')]
                 assert actions._dynamic_ev_state[entry.entry_id]['generic_ev']['current_amps'] == 6
                 if result == 'refresh_site':
                     native.async_refresh.assert_awaited_once()
+                if result.startswith('steady_131'):
+                    runtime = actions._dynamic_ev_state[entry.entry_id]['generic_ev']
+                    reported = runtime['_ev_rate_changed_at'] + timedelta(seconds=20)
+                    monkeypatch.setattr(actions.dt_util, 'utcnow', lambda: reported + timedelta(seconds=1), raising=False)
+                    meter.state, meter.last_reported = '1310', reported
+                    from_grid = result.endswith('_grid')
+                    native.data.update(last_update=reported, evac_plant_observed_at=reported,
+                                       battery_power=0 if from_grid else 1.31,
+                                       grid_power=1.31 if from_grid else 0)
+                    await actions._dynamic_ev_update(hass, entry, entry.entry_id, 'generic_ev')
+                    assert bool(runtime.get('pending_stop')) is from_grid
+                    assert [pair[:2] for pair in writes[2:]] == ([('switch', 'turn_off')] if from_grid else [])
             else:
                 assert actuators == [('number', 'set_value'), ('switch', 'turn_on'), ('switch', 'turn_off')]
                 assert actions.is_shared_stop_fenced(hass, entry, 'generic_ev')
