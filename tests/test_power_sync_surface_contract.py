@@ -558,9 +558,38 @@ _OWNED_EXPORT_AND_SOLAR_MUTATIONS = {
 }
 
 
+_NATIVE_SMART_DEPARTURE_PREVIOUS = "74b200c30e446cad3864947ffc77895ffdc646f5"
+_NATIVE_SMART_DEPARTURE_REVIEWED = "c5a3e0367b97ef94c999ac297f0cd3c94a8bf7f9"
+_NATIVE_SMART_DEPARTURE_MUTATIONS = [
+    (COORDINATOR, 'smart_boost_cutoff = _evac_battery_boost_cutoff(self.config_entry)'),
+    (COORDINATOR, 'if initially_charging and _shared_smart_pause_without_draw(hass, self.config_entry, vehicle_id):'),
+    (COORDINATOR.parent.parent / 'automations/actions.py', 'lease is not paused_lease'),
+    (COORDINATOR.parent.parent / 'automations/actions.py', '_datetime_is_after(observed_at, after_pause)'),
+    (COORDINATOR.parent.parent / 'automations/ev_charging_planner.py', 'is_pre_dispatch_start_refusal(refusal)'),
+    (COORDINATOR.parent.parent / 'automations/ev_start_refusals.py', 'code != "unconfirmed"'),
+]
+_NATIVE_SMART_DEPARTURE_PATHS = {path for path, _ in _NATIVE_SMART_DEPARTURE_MUTATIONS}
+
+
+def _before_native_smart_departure(actual: str, path: Path) -> str:
+    if path in _NATIVE_SMART_DEPARTURE_PATHS and actual == _git_show(_NATIVE_SMART_DEPARTURE_REVIEWED, path):
+        return _git_show(_NATIVE_SMART_DEPARTURE_PREVIOUS, path)
+    return actual
+
+
+@pytest.mark.parametrize("path, needle", _NATIVE_SMART_DEPARTURE_MUTATIONS)
+def test_native_smart_departure_admits_only_reviewed_sources(path, needle):
+    actual = (ROOT / path).read_text(encoding="utf-8")
+    assert _before_native_smart_departure(actual, path) == _git_show(_NATIVE_SMART_DEPARTURE_PREVIOUS, path)
+    assert needle in actual
+    mutation = actual.replace(needle, "True", 1)
+    assert _before_native_smart_departure(mutation, path) == mutation
+
+
 def _before_owned_export_and_solar_handover(actual: str, path: Path) -> str:
-    # Peel only the reviewed runtime sources. All earlier optimizer and
-    # dispatch equivalence checks still run on the accepted predecessor.
+    # Peel only reviewed runtime sources and run the earlier invariants on
+    # the accepted predecessor, not on an unreviewed fingerprint.
+    actual = _before_native_smart_departure(actual, path)
     if path in _OWNED_EXPORT_AND_SOLAR_MUTATIONS and actual == _git_show(_OWNED_EXPORT_AND_SOLAR_REVIEWED, path):
         return _git_show(_OWNED_EXPORT_AND_SOLAR_PREVIOUS, path)
     return actual
