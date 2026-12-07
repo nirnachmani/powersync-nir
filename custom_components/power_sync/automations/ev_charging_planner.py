@@ -8455,7 +8455,21 @@ class AutoScheduleExecutor:
             if _should_block_smart_schedule_solar_start(
                 current_surplus_kw, min_surplus, active_owner_mode, stop_delay_elapsed=stop_delay_elapsed,
             ):
-                if not _use_deadline_grid_fallback():
+                hidden_solar_trial = False
+                if shared_owner_id is not None and not effective_limit_grid and not stop_delay_elapsed:
+                    from .actions import _smart_solar_discovery_grant
+
+                    hidden_solar_trial = _smart_solar_discovery_grant(
+                        self.hass, self.config_entry, shared_owner_id,
+                        {"active_logical_vehicle_id": vehicle_id, "owner_mode": "smart_schedule_solar_surplus",
+                         "_smart_handover_source": "solar_surplus", "_smart_handover_plan_id": id(execution_plan),
+                         "voltage": settings.voltage, "phases": settings.phases,
+                         "min_charge_amps": settings.min_charge_amps, "max_charge_amps": settings.max_charge_amps},
+                        live_status, require_intent=False,
+                    ) is not None
+                if hidden_solar_trial:
+                    reason = "Checking for solar hidden by zero export"
+                elif not _use_deadline_grid_fallback():
                     should_charge = False
                     reason = f"Surplus {current_surplus_kw:.1f}kW < min {min_surplus:.1f}kW"
             elif current_surplus_kw < min_surplus:
@@ -8545,6 +8559,16 @@ class AutoScheduleExecutor:
                     'time_critical': is_time_critical})
         except Exception:
             pass
+
+        if not should_charge and source == "waiting" and gap_runtime is not None and shared_owner_id is not None:
+            from .actions import _shared_smart_solar_rollover_hold
+
+            if _shared_smart_solar_rollover_hold(
+                self.hass, self.config_entry, shared_owner_id, gap_runtime, live_status,
+            ):
+                state.last_decision = "charging"
+                state.last_decision_reason = "Holding verified Smart Solar rate while the next plan is pending"
+                return  # No new Start, rate permission, or transfer from this hold.
 
         # Publish the effective, post-policy decision separately from the
         # stored optimizer envelope. A bounded exact-VIN free-grid signal is
@@ -9969,9 +9993,14 @@ class AutoScheduleExecutor:
 
         if source == "solar_surplus":
             dynamic_mode = "solar_surplus"
-            # Disable curtailment to allow full solar production for EV charging
-            # This prevents solar being curtailed when we could use it to charge the EV
-            await self._disable_curtailment_for_ev(state)
+            from .shared_loadpoint import canonical_shared_loadpoint_id
+
+            site = self.hass.data.get("power_sync", {}).get(self.config_entry.entry_id, {})
+            # The shared Sigenergy load trial finds PV without opening export.
+            # Preserve the legacy export-rule override on other sites.
+            if not (site.get("sigenergy_coordinator") is not None
+                    and canonical_shared_loadpoint_id(self.config_entry, vehicle_id) is not None):
+                await self._disable_curtailment_for_ev(state)
             solar_surplus_policy = await self.planner._get_solar_surplus_config()
         else:
             dynamic_mode = "battery_target"

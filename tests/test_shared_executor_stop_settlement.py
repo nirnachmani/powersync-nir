@@ -1757,6 +1757,83 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
         actions._dynamic_ev_state.clear()
 
 
+@pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
+@pytest.mark.parametrize('case', ['late', 'fresh_zero', 'expired', 'insufficient_pv', 'changed_selector'])
+def test_running_smart_solar_holds_only_a_live_safe_late_rollover(monkeypatch, backend, case):
+    from test_shared_pause_evac_behavior import setup
+
+    now = datetime.now(timezone.utc)
+    hass, entry, _, physical, params, runtime, lease = setup(backend)
+    profile = 'shared_ev_profile_a'
+    entry.options = {**entry.options, 'shared_loadpoint_profile_a_soc_entity': 'sensor.tank_soc'}
+    params.update(owner_mode='smart_schedule_solar_surplus', sigenergy_charger_type='evac', voltage=230,
+                  phases=1, household_buffer_kw=0, min_charge_amps=6, max_charge_amps=32)
+    runtime.update(session_id='running', charging_started=True)
+    lease.update(session_id='running', owner_mode=params['owner_mode'])
+    selector = hass.states.get('sensor.connected_vehicle')
+    initial_selector = now - timedelta(minutes=15)
+    selector.last_changed = now - timedelta(seconds=1) if case == 'changed_selector' else initial_selector
+    original_get = hass.states.get
+    readings = {'sensor.tank_soc': SimpleNamespace(state='40'), 'sensor.shared_ev_power': SimpleNamespace(
+        state='1380', last_reported=now, attributes={'unit_of_measurement': 'W'})}
+    hass.states.get = lambda entity: readings.get(entity) or original_get(entity)
+    data = hass.data['power_sync'][entry.entry_id]
+    data['observed_sigenergy_charger_state'] = SimpleNamespace(charger_type='evac', status='c1',
+        is_connected=True, is_charging=True, power_kw=1.38)
+    data['observed_sigenergy_charger_state_at'] = now
+    boundary = now - timedelta(seconds=301 if case == 'expired' else 10)
+    start = boundary - timedelta(minutes=5)
+    previous = ev_planner.PlannedChargingWindow(start.isoformat(), boundary.isoformat(),
+                                                'solar_surplus', 1.38, .115, 0., 'optimizer')
+    draft = ev_planner.ChargingPlan(profile, 40, 50, (now + timedelta(hours=1)).isoformat(), 1., windows=[
+        ev_planner.PlannedChargingWindow(start.isoformat(), (now + timedelta(hours=1)).isoformat(),
+                                         'solar_surplus', 2., 1., 0., 'legacy'),
+    ])
+    adopted = ev_planner.ChargingPlan(profile, 40, 50, draft.target_time, 1., windows=[previous])
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, ev_planner.ChargingPlanner(hass, entry))
+    settings = executor.get_settings(profile)
+    settings.enabled, settings.target_soc = True, 50
+    state = executor.get_state(profile)
+    state.is_charging, state.current_plan = True, draft
+    monkeypatch.setattr(ev_planner, 'get_auto_schedule_executor', lambda: executor)
+    monkeypatch.setattr(actions.dt_util, 'now', lambda: now)
+    monkeypatch.setattr(actions, '_get_current_ev_export_price', lambda *_: 0.)
+    schedule = SimpleNamespace(last_updated=now if case == 'fresh_zero' else start + timedelta(seconds=3),
+        actions=[SimpleNamespace(timestamp=ts) for ts in (start, boundary, boundary + timedelta(minutes=5))])
+    coordinator = SimpleNamespace(_enabled=True, _config=SimpleNamespace(interval_minutes=5),
+        _current_schedule=schedule, _last_ev_charge_schedule_updated=schedule.last_updated,
+        _last_ev_charge_by_vehicle_w={profile: [1380., 0., 0.]},
+        _last_ev_source_by_vehicle_w={profile: {'solar': [1380., 0., 0.], 'grid': [0.] * 3, 'battery': [0.] * 3}},
+        _adopted_smart_handover={profile: {'plan': adopted, 'input_plan': draft, 'selector_changed': initial_selector,
+            'schedule_updated': schedule.last_updated, 'sources_by_slot': ('solar_surplus', None, None)}})
+    data['optimization_coordinator'] = coordinator
+    grid = 400. if case == 'insufficient_pv' else 0.
+    live = {'grid_power': grid, 'battery_power': 0., 'solar_power': 2380. - grid, 'load_power': 2380.,
+            'battery_soc': 100, 'site_observed_at': now, 'evac_plant_observed_at': now,
+            'evac_site_observed_at': now, 'evac_power_at_site_sample': 1380.}
+    try:
+        assert actions._shared_smart_solar_rollover_hold(hass, entry, physical, runtime, live) is (case == 'late')
+        if case in ('late', 'fresh_zero'):
+            state.last_plan_update = now.replace(tzinfo=None)
+            monkeypatch.setattr(ev_planner, '_ha_local_now_naive', lambda: now.replace(tzinfo=None))
+            monkeypatch.setattr(ev_planner, 'get_ev_location', AsyncMock(return_value='home'))
+            monkeypatch.setattr(ev_planner, 'is_ev_plugged_in', AsyncMock(return_value=True))
+            executor._get_vehicle_soc = AsyncMock(return_value=40)
+            executor._resolve_effective_charger_capability = AsyncMock(return_value=None)
+            stop = AsyncMock(return_value=False)
+            executor._stop_charging = stop
+            asyncio.run(executor._evaluate_vehicle(profile, settings, live, 30.))
+            if case == 'late':
+                assert state.last_decision_reason.startswith('Holding verified Smart Solar rate')
+                stop.assert_not_awaited()
+            else:
+                stop.assert_awaited_once()
+        assert runtime['current_amps'] == 6
+        hass.services.async_call.assert_not_awaited()
+    finally:
+        actions._dynamic_ev_state.pop(entry.entry_id, None)
+
+
 @pytest.mark.parametrize(('backend', 'scenario_kind'), [
     ('sigenergy', 'incompatible'), ('sigenergy', 'compatible'),
     ('sigenergy', 'tariff_changes_during_failed_read'), ('generic', 'compatible'),
@@ -2545,6 +2622,278 @@ def _adopt_solved_smart_overlap(monkeypatch, hass, entry, *, battery_only=False,
     adopted = coordinator._adopted_smart_handover[profile]
     assert adopted['optimizer_only_starts'] == frozenset({now})
     return coordinator, adopted, now
+
+
+@pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
+@pytest.mark.parametrize('outcome', ['settle', 'withdrawn', 'zero_at_start', 'active_step', 'active_expired_no_site'])
+def test_smart_solar_load_trial_uses_same_session_without_opening_export(monkeypatch, backend, outcome):
+    from homeassistant.helpers import entity_registry
+    from power_sync import ev_load
+    from power_sync.automations.live_status import coordinator_data_to_ev_live_status
+    from power_sync.solar_ev_headroom import SolarEVHeadroom
+    from test_shared_pause_evac_behavior import FakeEvac, setup
+
+
+    hass, entry, _, physical, params, runtime, lease = setup(backend)
+    profile = 'shared_ev_profile_a'
+    meter_name = 'sensor.shared_ev_power'
+    entry.options.update(shared_loadpoint_profile_a_soc_entity='sensor.tank_soc',
+                         generic_charger_power_entity=meter_name)
+    coordinator, adopted, _ = _adopt_solved_smart_overlap(monkeypatch, hass, entry, solar_only=True)
+    executor = ev_planner.get_auto_schedule_executor()
+    executor.planner = ev_planner.ChargingPlanner(hass, entry)
+    executor.get_settings(profile).enabled = True
+    executor.get_state(profile).current_plan = adopted['input_plan']
+    runtime.update(current_amps=0, charging_started=False, session_id='same-session')
+    lease.update(owner_mode='smart_schedule_solar_surplus', session_id='same-session')
+    params.update(owner_mode='smart_schedule_solar_surplus', sigenergy_charger_type='evac',
+                  voltage=230, phases=1, min_charge_amps=6, max_charge_amps=16,
+                  household_buffer_kw=0., notify_on_start=False, charger_power_entity=meter_name,
+                  _generic_start_confirmation_timeout_seconds=0,
+                  _smart_handover_source='solar_surplus', _smart_handover_plan_id=id(adopted['plan']))
+    actions.record_smart_schedule_effective_authorization(entry, profile, allowed=True, source='solar_surplus', hass=hass)
+    site = SimpleNamespace(last_update_success=True, data={})
+    data = hass.data['power_sync'][entry.entry_id]
+    data['sigenergy_coordinator'] = site
+    data['amber_coordinator'] = SimpleNamespace(data={'current': [
+        {'channelType': 'general', 'perKwh': 25}, {'channelType': 'feedIn', 'perKwh': 0},
+    ]})
+    params['max_export_price_cents'] = 15
+    clock = [datetime.now(timezone.utc)]
+    class SimDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0].astimezone(tz) if tz is not None else clock[0].replace(tzinfo=None)
+
+    monkeypatch.setattr(actions, 'datetime', SimDatetime)
+    monkeypatch.setattr(actions.dt_util, 'utcnow', lambda: clock[0], raising=False)
+    monkeypatch.setattr(ev_load, 'utc_now', lambda: clock[0])
+    clock[0] = SimDatetime.fromtimestamp(clock[0].timestamp(), timezone.utc)
+    controller = FakeEvac()
+    monkeypatch.setattr(actions, '_new_sigenergy_charger', lambda _: controller)
+    monkeypatch.setattr(ev_planner, '_read_sigenergy_charger_plugged_state', AsyncMock(return_value=True))
+    monkeypatch.setattr(actions, '_is_vehicle_charge_complete', AsyncMock(return_value=False))
+    monkeypatch.setattr(actions, '_resolve_max_grid_import_kw', AsyncMock(return_value=8.))
+    meter = SimpleNamespace(state='0', attributes={'unit_of_measurement': 'W'}, last_reported=clock[0])
+    original_get = hass.states.get
+    monkeypatch.setattr(hass.states, 'get', lambda key: meter if key == meter_name else original_get(key))
+    switch, limit = hass.states.get('switch.shared_ev'), hass.states.get('number.shared_ev_amps')
+    switch.state = 'off'
+    registry = {'number.shared_ev_amps': SimpleNamespace(platform='sigen', unique_id='test_ac_charger_output_current')}
+    monkeypatch.setattr(entity_registry, 'async_get', lambda _: SimpleNamespace(async_get=registry.get))
+    writes = []
+
+    async def generic_write(domain, service, payload, **_):
+        if (domain, service) == ('number', 'set_value'):
+            if payload['value'] == 8 and outcome == 'settle':
+                assert not headroom.lease.get('load_settling')  # No extended full-power lease before readback.
+            writes.append(payload['value'])
+            limit.state, limit.last_reported = str(payload['value']), clock[0] + timedelta(microseconds=1)
+        elif (domain, service) == ('switch', 'turn_on'):
+            switch.state = 'on'
+            meter.state, meter.last_reported = '3680', datetime.now(timezone.utc)
+            clock[0] = SimDatetime.fromtimestamp(meter.last_reported.timestamp(), timezone.utc)
+
+    hass.services.async_call.side_effect = generic_write
+
+    def sample(ev_w, pv_w, grid_w):
+        meter.state, meter.last_reported = str(ev_w), clock[0]
+        site.data.update(last_update=clock[0], evac_plant_observed_at=clock[0], evac_site_observed_at=clock[0],
+                         evac_power_at_site_sample=ev_w / 1000, battery_level=100.,
+                         export_limit_kw=0., solar_power=pv_w / 1000, grid_power=grid_w / 1000,
+                         battery_power=0., load_power=(1100 + ev_w) / 1000)
+
+    monkeypatch.setattr(actions, '_get_tesla_live_status', AsyncMock(
+        side_effect=lambda *_: coordinator_data_to_ev_live_status(site.data) if site.data else None))
+    monkeypatch.setattr(actions, '_read_sigenergy_charger_power_kw', AsyncMock(side_effect=lambda *_: float(meter.state) / 1000))
+
+    async def abort(probe):
+        assert probe['candidate'][1] is runtime
+        await actions._set_vehicle_amps(hass, entry, physical, 0, params, expected_pause_lease=lease)
+        return False  # Neither transport gives a fresh idle sample in this test.
+
+    reconcile = AsyncMock(return_value=True)
+    headroom = SolarEVHeadroom(identity=['site'], saved=None, persist=AsyncMock(),
+        eligible=AsyncMock(return_value=False), load_eligible=AsyncMock(return_value=True),
+        reconcile=reconcile, abort=abort, schedule=lambda *_: lambda: None,
+        current=lambda: True, utcnow=lambda: clock[0], clock=lambda: clock[0].timestamp())
+    data['solar_ev_headroom'] = headroom
+
+    async def tick():
+        await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
+
+    async def run():
+        if outcome.startswith('active_'):
+            runtime.update(current_amps=7, target_amps=7, charging_started=True)
+            switch.state, limit.state, limit.last_reported = 'on', '7', clock[0]
+            sample(1610, 2710, 0)
+            await tick()
+            assert runtime['current_amps'] == 8
+            assert runtime['_zero_export_active_retest']['amps'] == 7
+            assert headroom.lease is None
+            if outcome == 'active_expired_no_site':
+                site.data.clear()
+                runtime['_zero_export_active_retest']['deadline'] = actions.time.monotonic() - 1
+                await tick()
+                assert actions.is_shared_stop_fenced(hass, entry, physical)
+                if backend == 'sigenergy':
+                    controller.stop_charging.assert_awaited_once()
+                    controller.start_charging.assert_not_awaited()
+                else:
+                    assert writes == [8]
+                    assert ('switch', 'turn_off') in [c.args[:2] for c in hass.services.async_call.await_args_list]
+                return
+            clock[0] += timedelta(seconds=16)
+            sample(1840, 2940, 0)
+            await tick()
+            assert '_zero_export_active_retest' not in runtime
+            assert runtime['current_amps'] == 8
+            assert ownership.get_ev_ownership(hass, entry, physical)[1] is lease
+            if backend == 'sigenergy':
+                controller.set_charging_amps.assert_awaited_once_with(8)
+                controller.start_charging.assert_not_awaited()
+                controller.stop_charging.assert_not_awaited()
+            else:
+                assert writes == [8]
+                assert not [c for c in hass.services.async_call.await_args_list if c.args[0] == 'switch']
+            return
+        if outcome == 'zero_at_start':
+            coordinator._last_ev_charge_by_vehicle_w[profile][1] = 0.
+        sample(0, 1100, 0)
+        await tick()
+        if outcome == 'zero_at_start':
+            assert headroom.lease is None and not writes
+            controller.start_charging.assert_not_awaited()
+            hass.services.async_call.assert_not_awaited()
+            return
+        assert headroom.lease and headroom.lease['load_only'] and not headroom.permits()
+        assert runtime['current_amps'] == 16
+        clock[0] += timedelta(seconds=16)
+        sample(3680, 3020, 1760)
+        if outcome == 'withdrawn':
+            coordinator._last_ev_charge_by_vehicle_w[profile][1] = 0.
+            await tick()
+            assert actions.is_shared_stop_fenced(hass, entry, physical)
+            assert not headroom.permits()
+            if backend == 'sigenergy':
+                controller.stop_charging.assert_awaited_once()
+            else:
+                assert ('switch', 'turn_off') in [c.args[:2] for c in hass.services.async_call.await_args_list]
+            return
+        await tick()
+        assert runtime['current_amps'] == 8
+        assert headroom.lease and headroom.lease['reduced_at']
+        clock[0] += timedelta(seconds=16)
+        sample(1840, 2940, 0)
+        await tick()
+        assert headroom.lease is None and not headroom.saved['pending']
+        assert runtime['charging_started'] and runtime['current_amps'] == 8
+        assert ownership.get_ev_ownership(hass, entry, physical)[1] is lease
+        assert lease['session_id'] == 'same-session'
+        if backend == 'sigenergy':
+            assert [c.args[0] for c in controller.set_charging_amps.await_args_list] == [16, 8]
+            controller.start_charging.assert_awaited_once()
+            controller.stop_charging.assert_not_awaited()
+        else:
+            assert writes == [16, 8]
+            switch_writes = [c.args[:2] for c in hass.services.async_call.await_args_list if c.args[0] == 'switch']
+            assert switch_writes == [('switch', 'turn_on')]
+
+    try:
+        asyncio.run(run())
+        reconcile.assert_not_awaited()
+    finally:
+        actions._dynamic_ev_state.pop(entry.entry_id, None)
+        actions._smart_schedule_effective_authorizations.clear()
+
+
+@pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
+@pytest.mark.parametrize('available', [True, False])
+def test_smart_planner_allows_only_adopted_hidden_solar_to_reach_controller(monkeypatch, backend, available):
+    from test_shared_pause_evac_behavior import setup
+
+    hass, entry, _, physical, _, _, _ = setup(backend)
+    ownership.release_ev_ownership(hass, entry, physical, command='stop', success=True)
+    actions._dynamic_ev_state.pop(entry.entry_id, None)
+    entry.options.update(shared_loadpoint_profile_a_soc_entity='sensor.tank_soc')
+    coordinator, adopted, now = _adopt_solved_smart_overlap(monkeypatch, hass, entry, solar_only=True)
+    executor = ev_planner.get_auto_schedule_executor()
+    executor.planner = ev_planner.ChargingPlanner(hass, entry)
+    profile = 'shared_ev_profile_a'
+    settings = executor.get_settings(profile)
+    settings.enabled, settings.target_soc = True, 15
+    settings.voltage, settings.phases, settings.min_charge_amps = 230, 1, 6
+    state = executor.get_state(profile)
+    state.current_plan, state.last_plan_update = adopted['input_plan'], now.replace(tzinfo=None)
+    executor._get_vehicle_soc = AsyncMock(return_value=14)
+    data = hass.data['power_sync'][entry.entry_id]
+    data['sigenergy_coordinator'] = SimpleNamespace(last_update_success=True)
+    data['solar_ev_headroom'] = SimpleNamespace(lease=None, saved={})
+    data['amber_coordinator'] = SimpleNamespace(data={'current': [{'channelType': 'general', 'perKwh': 25}]})
+    live = dict(load_power=1100, grid_power=0, solar_power=1100, battery_power=0, battery_soc=100,
+                native_zero_export=True, is_curtailed=True, evac_plant_observed_at=now)
+    monkeypatch.setattr(actions.dt_util, 'parse_datetime', datetime.fromisoformat, raising=False)
+    monkeypatch.setattr(actions.dt_util, 'DEFAULT_TIME_ZONE', timezone.utc, raising=False)
+    monkeypatch.setattr(ev_planner, '_ha_local_now_naive', lambda: now.replace(tzinfo=None))
+    monkeypatch.setattr(ev_planner, 'get_ev_location', AsyncMock(return_value='home'))
+    monkeypatch.setattr(ev_planner, 'is_ev_plugged_in', AsyncMock(return_value=True))
+    monkeypatch.setattr(ev_planner, '_read_sigenergy_charger_plugged_state', AsyncMock(return_value=True))
+    start = AsyncMock(return_value=True)
+    monkeypatch.setattr(actions, '_action_start_ev_charging_dynamic', start)
+    set_export = AsyncMock()
+    monkeypatch.setattr(executor, '_set_export_rule', set_export)
+    monkeypatch.setattr(executor, '_get_current_export_rule', AsyncMock(return_value='never'))
+    if not available:
+        coordinator._last_ev_charge_by_vehicle_w[profile][1] = 0.
+    try:
+        actions._begin_automated_shared_loadpoint_cycle(hass, entry)
+        asyncio.run(executor._evaluate_vehicle(profile, settings, live, 25))
+        if available:
+            start.assert_awaited_once()
+            assert start.call_args.args[2]['owner_mode'] == 'smart_schedule_solar_surplus'
+        else:
+            start.assert_not_awaited()
+        set_export.assert_not_awaited()
+    finally:
+        actions._smart_schedule_effective_authorizations.clear()
+
+
+@pytest.mark.parametrize('case', ['valid', 'zero', 'stale', 'other_owner', 'grid_protected'])
+def test_smart_hidden_solar_probe_needs_exact_positive_adoption(monkeypatch, case):
+    from test_shared_pause_evac_behavior import setup
+
+    hass, entry, _, physical, params, runtime, lease = setup('sigenergy')
+    profile = 'shared_ev_profile_a'
+    coordinator, adopted, now = _adopt_solved_smart_overlap(monkeypatch, hass, entry, solar_only=True)
+    executor = ev_planner.get_auto_schedule_executor()
+    assert executor is not None
+    # Read live demand-window policy through the real planner.
+    executor.planner = ev_planner.ChargingPlanner(hass, entry)
+    settings = executor.get_settings(profile)
+    settings.enabled = True
+    executor.get_state(profile).current_plan = adopted['input_plan']
+    runtime.update(current_amps=0, charging_started=False, session_id='exact-session')
+    lease.update(owner_mode='solar_surplus' if case == 'other_owner' else 'smart_schedule_solar_surplus',
+                 session_id='exact-session')
+    params.update(owner_mode='smart_schedule_solar_surplus', sigenergy_charger_type='evac',
+        no_grid_import=case == 'grid_protected', voltage=230, phases=1, min_charge_amps=6, max_charge_amps=32,
+        _smart_handover_source='solar_surplus', _smart_handover_plan_id=id(adopted['plan']))
+    actions.record_smart_schedule_effective_authorization(entry, profile, allowed=True, source='solar_surplus', hass=hass)
+    data = hass.data['power_sync'][entry.entry_id]
+    data['solar_ev_headroom'] = SimpleNamespace(lease=None, saved={})
+    live = {'native_zero_export': True, 'battery_soc': 100, 'solar_power': 1100.,
+            'grid_power': 0., 'battery_power': 0., 'load_power': 1100., 'evac_plant_observed_at': now}
+    if case == 'zero':
+        coordinator._last_ev_charge_by_vehicle_w[profile][1] = 0.
+    if case == 'stale':
+        hass.states.get('sensor.connected_vehicle').last_changed = now
+    try:
+        grant = actions._smart_solar_discovery_grant(hass, entry, physical, params, live, require_intent=True)
+        assert grant == (8 if case == 'valid' else None)
+        hass.services.async_call.assert_not_awaited()
+    finally:
+        actions._dynamic_ev_state.pop(entry.entry_id, None)
+        actions._smart_schedule_effective_authorizations.clear()
 
 
 @pytest.mark.parametrize('backend', ['sigenergy', 'generic'])

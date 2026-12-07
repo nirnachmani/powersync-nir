@@ -43640,7 +43640,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             from .automations.shared_stop_storage import save_headroom
             await save_headroom(automation_store, entry.entry_id, record)
 
-        async def _headroom_eligible(candidate):
+        async def _headroom_eligible(candidate, *, load_only=False):
             from .automations.actions import _dynamic_ev_state
             from .automations.ev_ownership import is_solar_surplus_owner_mode
             from .solar_surplus_config import get_stored_solar_surplus_config
@@ -43656,7 +43656,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 and (_dynamic_ev_state.get(entry.entry_id) or {}).get(vehicle_id) is state
                 and candidate_token(state) == token
                 and shared_candidate_current(hass, entry, vehicle_id, state)
-                and get_stored_solar_surplus_config(_headroom_entry).get("enabled", False)
+                and (get_stored_solar_surplus_config(_headroom_entry).get("enabled", False)
+                     or (load_only and is_sigenergy and params.get("shared_loadpoint_binding")
+                         and params.get("owner_mode") == "smart_schedule_solar_surplus"))
                 and state.get("active") and not state.get("paused")
                 and not state.get("stop_outcome") and not state.get("transport_recovery_pending")
                 and not state.get("external_manual_override")
@@ -43749,6 +43751,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 identity=_headroom_identity,
                 saved=(automation_store._data.get(_headroom_key) or {}).get(entry.entry_id),
                 persist=_persist_headroom, eligible=_headroom_eligible,
+                load_eligible=lambda candidate: _headroom_eligible(candidate, load_only=True),
                 reconcile=_headroom_reconcile, abort=_abort_headroom_trial,
                 schedule=_schedule_headroom_expiry, current=_headroom_current,
             )

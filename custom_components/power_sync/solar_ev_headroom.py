@@ -76,7 +76,7 @@ def solar_discovery_status(entry_data, states, is_current, ownership=None, *, cl
     return list(trials.values())
 
 
-def usable_discovery_sample(status, *, now=None, min_soc=99):
+def usable_discovery_sample(status, *, now=None, min_soc: float = 99):
     """Require an advancing-capable native sample, not cached control intent."""
     now = now or datetime.now(timezone.utc)
     at = status.get("site_observed_at")
@@ -190,11 +190,12 @@ class SolarEVHeadroom:
     """One non-renewable site lease, with durable pending closure and backoff."""
 
     def __init__(self, *, identity, saved, persist, eligible, reconcile, abort,
-                 schedule, current, clock=time.monotonic, utcnow=None):
+                 schedule, current, clock=time.monotonic, utcnow=None, load_eligible=None):
         self.identity = list(identity)
         self.saved = dict(saved) if isinstance(saved, dict) else ({"pending": True, "identity": None} if saved is not None else {})
         self.persist = persist
         self.eligible = eligible
+        self.load_eligible = load_eligible if load_eligible is not None else eligible
         self.reconcile = reconcile
         self.abort = abort
         self.schedule = schedule
@@ -245,7 +246,7 @@ class SolarEVHeadroom:
         return datetime.fromisoformat(value) if value is not None else None
 
     async def request(self, candidate, status, *, sustained_seconds=0, baseline_amps=0, baseline_power_kw=0,
-                      load_only=False, load_min_soc=99):
+                      load_only=False, load_min_soc: float = 99):
         """Only the EV decision loop may request a lease; price polling cannot."""
         async with self.lock:
             if not self.current() or self.lease or self.saved.get("pending"):
@@ -269,7 +270,8 @@ class SolarEVHeadroom:
             if not usable_discovery_sample(status, now=self.utcnow(), min_soc=min_soc):
                 self._diagnostic('headroom_sample_ineligible')
                 return False
-            if not await self.eligible(candidate) or not self.current():
+            eligible = self.load_eligible if load_only else self.eligible
+            if not await eligible(candidate) or not self.current():
                 self._diagnostic('headroom_policy_ineligible')
                 return False
             # Bootstrap must fit the user's sustained-surplus timer as well as
@@ -302,7 +304,7 @@ class SolarEVHeadroom:
                 self._diagnostic('headroom_persist_failed')
                 return False
             self.saved = record
-            if (not self.current() or not await self.eligible(candidate)
+            if (not self.current() or not await eligible(candidate)
                     or not usable_discovery_sample(status, now=self.utcnow(), min_soc=min_soc)):
                 self.phase = "closing"
                 await self._close_locked(abort=False)
@@ -355,7 +357,10 @@ class SolarEVHeadroom:
         """Persist trial cleanup before the existing EV executor may submit."""
         async with self.lock:
             lease = self.lease
-            if lease is None or not self.trial_is_current() or lease["candidate"] is not candidate or not await self.eligible(candidate):
+            if lease is None or not self.trial_is_current() or lease["candidate"] is not candidate:
+                return False
+            eligible = self.load_eligible if lease.get("load_only") else self.eligible
+            if not await eligible(candidate):
                 return False
             record = {**self.saved, "ev_abort_pending": True,
                       "ev_abort_id": self.saved.get("ev_abort_id") or uuid4().hex}
@@ -365,7 +370,7 @@ class SolarEVHeadroom:
                 self.error = "could not persist EV trial cleanup"
                 return False
             self.saved = record
-            if not self.trial_is_current() or not await self.eligible(candidate):
+            if not self.trial_is_current() or not await eligible(candidate):
                 return False
             lease["ev_commanded"] = True
             self._diagnostic('headroom_commanded')

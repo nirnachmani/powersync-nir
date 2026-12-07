@@ -13548,13 +13548,177 @@ def _running_charger_confirms_availability(
             and (selection is None or _datetime_is_after(observed_at, selection[1])))
 
 
+def _shared_smart_solar_rollover_hold(hass, entry, physical, runtime, live):
+    """Retain only the exact measured Smart Solar load while its next solve is late."""
+    from ..const import CONF_GENERIC_CHARGER_POWER_ENTITY
+    from .ev_charging_planner import ChargingPriority, _plan_policy_weekday, get_auto_schedule_executor
+    from .ev_ownership import get_ev_ownership, manual_stop_hold_reason
+    from .live_status import known_home_battery_soc
+    from .shared_loadpoint import resolve_shared_profile_soc
+    from ..solar_surplus_config import get_stored_solar_surplus_config, solar_surplus_price_allows_charging
+
+    params = runtime.get("params") or {}
+    profile = params.get("active_logical_vehicle_id")
+    if (not isinstance(profile, str) or not params.get("shared_loadpoint_binding")
+            or params.get("owner_mode") != "smart_schedule_solar_surplus"):
+        return False
+    data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+    coordinator = data.get("optimization_coordinator")
+    schedule = getattr(coordinator, "_current_schedule", None)
+    rows = getattr(schedule, "actions", None) or ()
+    if not getattr(coordinator, "_enabled", False) or len(rows) < 2:
+        return False
+    now = dt_util.now()
+    updated = getattr(schedule, "last_updated", None)
+    record = (getattr(coordinator, "_adopted_smart_handover", None) or {}).get(profile) or {}
+    start, boundary = (getattr(row, "timestamp", None) for row in rows[:2])
+    if (not isinstance(start, datetime) or not isinstance(boundary, datetime)
+            or not isinstance(updated, datetime) or record.get("schedule_updated") != updated
+            or getattr(coordinator, "_last_ev_charge_schedule_updated", None) != updated
+            or not (start.timestamp() <= updated.timestamp() < boundary.timestamp())
+            or not 0 <= now.timestamp() - boundary.timestamp() < min(300, boundary.timestamp() - start.timestamp())
+            or (record.get("sources_by_slot") or ())[:1] != ("solar_surplus",)):
+        return False  # A fresh commitment, including zero, always wins.
+    scope = _running_ev_gap_scope(hass, entry, physical, params, runtime)
+    lease = get_ev_ownership(hass, entry, physical)[1]
+    if (not scope or scope[-1] != (profile, record.get("selector_changed"))
+            or not lease or not runtime.get("session_id") or runtime["session_id"] != lease.get("session_id")
+            or manual_stop_hold_reason(hass, entry, physical) or _has_pending_sigen_limit(runtime)
+            or _phase_load_management_applies(hass, entry, params)
+            or runtime.get("_policy_input_gaps") or runtime.get("_zero_export_active_retest")
+            or data.get("solar_ev_load_probe") or getattr(data.get("solar_ev_headroom"), "lease", None)
+            or not _running_charger_confirms_availability(hass, entry, physical, params, runtime)):
+        return False
+    executor = get_auto_schedule_executor()
+    if executor is None or executor.config_entry is not entry:
+        return False
+    settings, state = executor.get_settings(profile), executor.get_state(profile)
+    draft = state.current_plan
+    old_input = record.get("input_plan")
+    if (not settings.enabled or state.settings_write_pending or draft is None or old_input is None
+            or old_input.settings_revision != state.settings_revision
+            or executor.get_execution_plan(profile, state) is not record.get("plan")):
+        return False
+    # Require an actual solar window in the current draft, not merely generic
+    # eligibility or an old future opportunity row in the optimiser schedule.
+    def within_solar_window(window):
+        try:
+            return (window.source == "solar_surplus"
+                    and datetime.fromisoformat(window.start_time).timestamp() <= now.timestamp()
+                    < datetime.fromisoformat(window.end_time).timestamp())
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            return False
+
+    ev_soc = resolve_shared_profile_soc(hass, entry, profile)
+    home_soc = known_home_battery_soc(live)
+    weekday = now.weekday()
+    floor = settings.get_effective_consume_battery_level(weekday)
+    if (ev_soc is None or ev_soc.value >= settings.target_soc or home_soc is None
+            or (floor > 0 and home_soc <= floor and settings.get_effective_stop_at_battery_floor(weekday))
+            or not any(within_solar_window(window) for window in draft.windows)):
+        return False
+    if not solar_surplus_price_allows_charging(
+        _get_current_ev_export_price(hass, entry.entry_id), get_stored_solar_surplus_config(data),
+        deadline_override=settings.get_effective_priority(_plan_policy_weekday(draft, weekday)) == ChargingPriority.TIME_CRITICAL,
+    ):
+        return False
+    site_at = live.get("site_measured_at") or live.get("site_observed_at")
+    if physical == "generic_ev":
+        meter = entry.options.get(CONF_GENERIC_CHARGER_POWER_ENTITY, entry.data.get(CONF_GENERIC_CHARGER_POWER_ENTITY))
+        sample = hass.states.get(meter) if meter else None
+        draw_kw, usable = _power_state_kw_reading(sample)
+        draw_at = getattr(sample, "last_reported", None)
+    else:
+        draw_kw = _evac_meter_kw_at_site_sample(live)
+        usable = draw_kw is not None
+        draw_at = live.get("evac_site_observed_at")
+    if (not usable or draw_kw is None or draw_kw <= .05
+            or not isinstance(draw_at, datetime) or not isinstance(site_at, datetime)
+            or not is_current_ev_power_observation(draw_at, max_age=timedelta(seconds=30))
+            or not is_current_ev_power_observation(site_at, max_age=timedelta(seconds=30))
+            or abs((draw_at - site_at).total_seconds()) > 5):
+        return False
+    try:
+        sources = coordinator._last_ev_source_by_vehicle_w[profile]
+        grid, battery, pv = live["grid_power"], live["battery_power"], live["solar_power"]
+        load = live.get("site_load_power")
+        if load is None and live.get("home_load_basis", "includes_ev") == "includes_ev":
+            load = live.get("load_power")
+        if not isinstance(load, (int, float)) or isinstance(load, bool) or not math.isfinite(load):
+            return False
+        if (sources["solar"][0] + 100 < draw_kw * 1000 or sources["grid"][0] > 1 or sources["battery"][0] > 1
+                or not all(type(value) in (int, float) and math.isfinite(value) for value in (grid, battery, pv))
+                or grid > 100 or battery > 50 or load < draw_kw * 1000 - 100
+                or abs(pv + grid + battery - load) > 150):
+            return False
+        battery_charge_kw = max(0.0, -battery / 1000)
+        method = params.get("surplus_calculation", "grid_based")
+        reserve_kw = _parallel_battery_reserve_kw(live, params, method, battery_charge_kw, site_data=data)
+        if method == "direct":
+            reserve_kw += battery_charge_kw
+        pv_kw, _ = _smart_grid_share_live_sources_kw(live, reserve_kw, ev_kw_at_sample=draw_kw)
+        return (pv_kw >= draw_kw + get_household_buffer_kw(params) - .1
+                and params.get("min_charge_amps", 6) <= runtime.get("current_amps", 0) <= params.get("max_charge_amps", 32))
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
+def _smart_solar_discovery_grant(hass, entry, physical, params, live, *, require_intent):
+    """Return the exact Smart Solar settlement ceiling, not permission to ramp."""
+    from .ev_charging_planner import _ha_local_now_naive, get_auto_schedule_executor
+    from .ev_ownership import get_ev_ownership, manual_stop_hold_reason
+    from .shared_loadpoint import canonical_shared_loadpoint_id, resolve_active_shared_profile
+
+    profile = params.get("active_logical_vehicle_id")
+    if (not profile or resolve_active_shared_profile(hass, entry) != profile
+            or physical != canonical_shared_loadpoint_id(entry, profile)
+            or params.get("owner_mode") != "smart_schedule_solar_surplus"
+            or params.get("no_grid_import") or params.get("no_battery_discharge")
+            or live.get("native_zero_export") is not True or live.get("ac_production_curtailed")
+            or not is_current_ev_power_observation(live.get("evac_plant_observed_at"), max_age=timedelta(seconds=30))
+            or manual_stop_hold_reason(hass, entry, physical) or is_shared_stop_fenced(hass, entry, physical)):
+        return None
+    data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+    production = data.get("solar_production_stop") or {}
+    if (data.get("solar_ev_headroom") is None or production.get("restore_required")
+            or production.get("state", "normal") not in {"normal", "protection_limited"}
+            or data.get("inverter_last_state") == "curtailed"):
+        return None
+    _, lease = get_ev_ownership(hass, entry, physical)
+    runtime = _dynamic_ev_state.get(entry.entry_id, {}).get(physical)
+    if ((lease and (lease.get("owner") != "powersync" or lease.get("owner_mode") != params["owner_mode"]
+                    or lease.get("active_profile_id") != profile or lease.get("stop_settling")))
+            or (not require_intent and runtime and (runtime.get("charging_started") or runtime.get("current_amps", 0) > 0))
+            or (require_intent and _shared_smart_intent(hass, entry, physical, params) is not True)):
+        return None
+    executor = get_auto_schedule_executor()
+    if (executor is None or executor.config_entry is not entry or not executor.get_settings(profile).enabled
+            or executor.planner._is_grid_charging_blocked_at(_ha_local_now_naive())):
+        return None
+    slot = _optimizer_ev_slot(hass, entry, physical, params)
+    if slot is None or not _shared_smart_handover_adopted(hass, entry, physical, params):
+        return None
+    coordinator, _, index, power_kw = slot
+    try:
+        sources = coordinator._last_ev_source_by_vehicle_w[profile]
+        solar, grid, battery = (sources[key][index] for key in ("solar", "grid", "battery"))
+        if (not all(type(value) in (int, float) and math.isfinite(value) for value in (solar, grid, battery))
+                or grid > 1. or battery > 1. or abs(solar - power_kw * 1000) > 1.):
+            return None
+        cap = _optimizer_ev_ceiling_amps(power_kw, voltage=params["voltage"], phases=params["phases"],
+                                         min_amps=params["min_charge_amps"], max_amps=params["max_charge_amps"])
+        return cap or None
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
 async def _shared_zero_export_idle_trial(
     hass, entry, physical, state, params, live, headroom, *, minimum, maximum,
     watts_per_amp, owned_power_kw, owned_power_available, reserve_kw,
 ):
     """Use the existing finite headroom lease, but never open the export limit."""
     from .ev_ownership import get_ev_ownership, manual_stop_hold_reason
-    from .live_status import _native_zero_export
+    from .live_status import _native_zero_export, coordinator_data_to_ev_live_status
     from .shared_loadpoint import binding_for_entry, resolve_active_shared_profile
     from ..solar_ev_headroom import candidate_token, usable_discovery_sample
     from ..solar_surplus_config import get_stored_solar_surplus_config
@@ -13570,7 +13734,10 @@ async def _shared_zero_export_idle_trial(
     if not selector or site is None:
         return
     settings = dict(get_stored_solar_surplus_config(data))
-    min_soc = get_solar_surplus_min_battery_soc(settings)
+    smart_trial = params.get("owner_mode") == "smart_schedule_solar_surplus"
+    mode = "smart_schedule_solar_surplus" if smart_trial else "solar_surplus"
+    min_soc = (params.get("pause_below_soc", 0) if params.get("stop_at_battery_floor") else 0) if smart_trial else (
+        get_solar_surplus_min_battery_soc(settings))
     charger_binding = _shared_stop_binding_snapshot(entry)
     signature = candidate_token(state)
     own = (physical, state, signature)
@@ -13586,13 +13753,13 @@ async def _shared_zero_export_idle_trial(
             and _dynamic_ev_state.get(entry.entry_id, {}).get(physical) is state
             and state.get("params") is params and state.get("active") and not state.get("paused")
             and candidate_token(state) == signature and get_ev_ownership(hass, entry, physical)[1] is lease
-            and lease.get("owner") == "powersync" and lease.get("owner_mode") == "solar_surplus"
+            and lease.get("owner") == "powersync" and lease.get("owner_mode") == mode
             and lease.get("session_id") == state.get("session_id") and lease.get("active_profile_id") == profile
             and not state.get("external_manual_override") and not state.get("transport_recovery_pending")
             and _shared_stop_binding_snapshot(entry) == charger_binding
             and resolve_active_shared_profile(hass, entry) == profile
             and getattr(hass.states.get(binding.connected_vehicle_entity), "last_changed", None) == selector
-            and settings.get("enabled", False) and get_stored_solar_surplus_config(data) == settings
+            and (smart_trial or (settings.get("enabled", False) and get_stored_solar_surplus_config(data) == settings))
             and not production.get("restore_required")
             and production.get("state", "normal") not in {"stop_pending", "limit_confirmed", "external_control", "control_error"}
             and data.get("inverter_last_state") != "curtailed" and not live.get("ac_production_curtailed")
@@ -13601,8 +13768,10 @@ async def _shared_zero_export_idle_trial(
             and isinstance(soc, (float, int)) and not isinstance(soc, bool) and min_soc <= soc <= 100
             and is_current_ev_power_observation(latest_site.get("evac_plant_observed_at"), max_age=timedelta(seconds=30))
             and not manual_stop_hold_reason(hass, entry, physical) and not is_shared_stop_fenced(hass, entry, physical)
-            and _shared_smart_intent(hass, entry, physical, params) is not True
-            and _shared_solar_discovery_allowed_at_zero(hass, entry, physical, params)
+            and ((_smart_solar_discovery_grant(hass, entry, physical, params,
+                  coordinator_data_to_ev_live_status(latest_site), require_intent=True) is not None)
+                 if smart_trial else (_shared_smart_intent(hass, entry, physical, params) is not True
+                                      and _shared_solar_discovery_allowed_at_zero(hass, entry, physical, params)))
             and not data.get("_shared_solar_rollover"))
 
     if probe and probe.get("load_only"):
@@ -13655,29 +13824,38 @@ async def _shared_zero_export_idle_trial(
             return
         state["charging_started"] = True  # Only the paired, advancing physical observation.
         request = data.get("_shared_opportunity_request") or {}
-        bound_params = {**params, "_opportunity_generation": request.get("generation")}
-        granted = _shared_opportunity_ceiling_amps(hass, entry, physical, bound_params) if request else None
+        bound_params = (params if smart_trial else {**params, "_opportunity_generation": request.get("generation")})
+
+        def settlement_cap():
+            if smart_trial:
+                return _smart_solar_discovery_grant(hass, entry, physical, params, live, require_intent=True)
+            return _shared_opportunity_ceiling_amps(hass, entry, physical, bound_params) if request else None
+
+        granted = settlement_cap()
+        if smart_trial and (granted is None or granted < minimum):
+            await headroom.expire(probe)
+            return
         if granted is not None and granted >= minimum:
             safe_amps = min(safe_amps, granted)
         if safe_amps < state["current_amps"]:
-            # At this point the paired sample supports the lower target, not
-            # the initial pulse. Reserve time to measure it before the pulse
-            # timer can stop it. This cannot be renewed by further reductions.
-            await headroom.await_load_settlement(probe, current_policy)
+            # Keep the full-power deadline until the lower setting is read back.
             after = {**params, "_exact_runtime_rate_params": params, "_solar_reduction_only": True,
                      "_unmodeled_solar_write_ready": lambda: current_policy() and headroom.trial_is_current()}
             after.pop("_opportunity_generation", None)
             if await _set_vehicle_amps(hass, entry, physical, safe_amps, after) and current_policy():
                 state["current_amps"] = state["target_amps"] = _phase_applied_amps(after, safe_amps)
                 probe["reduced_at"] = datetime.now(dt_timezone.utc)
+                # A single reduced-rate verification window; never renew it.
+                if not probe.get("load_settling") and not await headroom.await_load_settlement(probe, current_policy):
+                    await headroom.expire(probe)
             else:
                 await headroom.expire(probe)
             return  # Verify the new operating point before turning a trial into normal charging.
 
         def ordinary_solar_ready():
-            grant = _shared_opportunity_ceiling_amps(hass, entry, physical, bound_params) if request else None
+            grant = settlement_cap()
             return (balanced and current_policy() and grant is not None
-                    and _shared_opportunity_handover_adopted(hass, entry, physical, bound_params)
+                    and (smart_trial or _shared_opportunity_handover_adopted(hass, entry, physical, bound_params))
                     and minimum <= state["current_amps"] <= min(grant, safe_amps))
         if not balanced:
             await headroom.expire(probe)
@@ -13774,11 +13952,13 @@ async def _expire_active_solar_retest_without_site_status(hass, entry, physical,
 
     lease, session, baseline = retest["lease"], retest["session"], retest["amps"]
     profile = params.get("active_logical_vehicle_id")
+    mode = params.get("owner_mode")
 
     def still_owns_trial():
         lease_id, current_lease = get_ev_ownership(hass, entry, physical)
         return (lease_id == physical and current_lease is lease and lease.get("owner") == "powersync"
-                and lease.get("owner_mode") == "solar_surplus" and lease.get("session_id") == session
+                and mode in {"solar_surplus", "smart_schedule_solar_surplus"}
+                and lease.get("owner_mode") == mode and lease.get("session_id") == session
                 and lease.get("active_profile_id") == profile == state.get("active_profile_id")
                 and _dynamic_ev_state.get(entry.entry_id, {}).get(physical) is state
                 and state.get("active") and state.get("params") is params and state.get("session_id") == session
@@ -13793,7 +13973,7 @@ async def _expire_active_solar_retest_without_site_status(hass, entry, physical,
 
     data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
     request = data.get("_shared_opportunity_request")
-    granted = _active_solar_retest_grant_params(params, request)
+    granted = _active_solar_retest_grant_params(params, request) if mode == "solar_surplus" else None
     cap = _shared_opportunity_ceiling_amps(hass, entry, physical, granted) if granted else None
     amps = min(baseline, cap) if cap is not None else 0
 
@@ -14998,6 +15178,11 @@ async def _dynamic_ev_update_surplus_impl(
     headroom = entry_data.get("solar_ev_headroom")
     coordinator = entry_data.get('optimization_coordinator')
 
+    if (planned_ev_charge_kw in (None, 0.) and gap_reason is None
+            and _shared_smart_solar_rollover_hold(hass, config_entry, vehicle_id, state, live_status)):
+        state["reason"] = "Holding verified Smart Solar rate while the next plan is pending"
+        return  # Never hold by dispatching another rate or Start.
+
     def awaiting_solar_plan():
         request = entry_data.get('_shared_opportunity_request') or {}
         bound = {**params, '_opportunity_generation': request.get('generation')}
@@ -15114,8 +15299,10 @@ async def _dynamic_ev_update_surplus_impl(
 
     # An active zero-export retest is a one-amp rate adjustment, not an
     # export-limit release. Leave legacy/Sungrow and pending restoration alone.
+    owner = params.get("owner_mode")
+    smart_retest = owner == "smart_schedule_solar_surplus"
     active_native_test = bool(
-        params.get("shared_loadpoint_binding") and params.get("owner_mode") == "solar_surplus"
+        params.get("shared_loadpoint_binding") and owner in {"solar_surplus", "smart_schedule_solar_surplus"}
         and current_amps > 0 and live_status.get("native_zero_export") is True
         and (params.get("charger_type") == "generic" or params.get("sigenergy_charger_type") == "evac")
     )
@@ -15154,14 +15341,27 @@ async def _dynamic_ev_update_surplus_impl(
         lease = get_ev_ownership(hass, config_entry, vehicle_id)[1]
         request = entry_data.get("_shared_opportunity_request")
         profile = params.get("active_logical_vehicle_id")
-        retest_params = _active_solar_retest_grant_params(params, request)
-        cap = (_shared_opportunity_ceiling_amps(hass, config_entry, vehicle_id, retest_params)
-               if retest_params and _shared_opportunity_handover_adopted(
-                   hass, config_entry, vehicle_id, retest_params) else None)
+        if smart_retest:
+            adoption = (getattr(coordinator, "_adopted_smart_handover", None) or {}).get(profile) or {}
+            retest_params = {**params, "_smart_handover_source": "solar_surplus",
+                             "_smart_handover_plan_id": id(adoption.get("plan"))}
+        else:
+            retest_params = _active_solar_retest_grant_params(params, request)
+
+        def active_trial_cap(probe_params):
+            if smart_retest:
+                return _smart_solar_discovery_grant(hass, config_entry, vehicle_id, probe_params,
+                                                    live_status, require_intent=True)
+            if (_shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, probe_params)
+                    and entry_data.get("_shared_opportunity_request") is request):
+                return _shared_opportunity_ceiling_amps(hass, config_entry, vehicle_id, probe_params)
+            return None
+
+        cap = active_trial_cap(retest_params) if retest_params is not None else None
         production = entry_data.get('solar_production_stop') or {}
         allowed = bool(active_native_test and token and lease and lease.get("session_id") == token
             and lease.get("owner") == "powersync" and lease.get("active_profile_id") == profile
-            and lease.get("owner_mode") == "solar_surplus" and not manual_stop_hold_reason(hass, config_entry, vehicle_id)
+            and lease.get("owner_mode") == owner and not manual_stop_hold_reason(hass, config_entry, vehicle_id)
             and not is_shared_stop_fenced(hass, config_entry, vehicle_id) and not state.get("pending_stop")
             and not state.get("external_manual_override") and not state.get("stop_outcome")
             and not getattr(headroom, "lease", None) and not getattr(headroom, "saved", {}).get("pending")
@@ -15220,10 +15420,10 @@ async def _dynamic_ev_update_surplus_impl(
               and optimizer_ceiling_amps >= current_amps + 1
               and time.monotonic() >= entry_data.get("_active_solar_retest_after", 0)):
             executable_available_amps = max(executable_available_amps, current_amps + 1)
-            retest_offer = (cap, lease, request, sample, retest_params, battery_charge_kw, grid_power_kw)
+            retest_offer = (lease, sample, retest_params, battery_charge_kw, grid_power_kw)
     if headroom is not None:
         lease = headroom.lease
-        load_first = (params.get("shared_loadpoint_binding") and params.get("owner_mode") == "solar_surplus"
+        load_first = (params.get("shared_loadpoint_binding") and owner in {"solar_surplus", "smart_schedule_solar_surplus"}
                       and (params.get("charger_type") == "generic" or params.get("sigenergy_charger_type") == "evac")
                       and entry_data.get("sigenergy_coordinator") is not None)
         if ((lease and lease.get("load_only")) or (load_first and not lease and effective_current_amps == 0
@@ -15237,6 +15437,8 @@ async def _dynamic_ev_update_surplus_impl(
                                                         battery_charge_kw, site_data=entry_data),
             )
             return  # Never fall back to opening export for this shared controller.
+        if load_first and owner == "smart_schedule_solar_surplus" and effective_current_amps == 0 and lease is not None:
+            return  # A busy site discovery lease cannot be borrowed to start Smart.
         if lease and lease["candidate"][0] == vehicle_id and lease["candidate"][1] is state:
             await headroom.observe(
                 lease["candidate"], live_status, power_kw=observed_current_power_kw,
@@ -15249,7 +15451,8 @@ async def _dynamic_ev_update_surplus_impl(
                 if effective_current_amps == 0:
                     state["high_surplus_start"] = None
                 return  # Wait for a post-closure sample before another command.
-        elif (not active_native_test and not retest_rollback and unmodeled_schedule is None and gap_reason is None and battery_soc is not None and not lease
+        elif (not active_native_test and not (load_first and smart_retest) and not retest_rollback
+              and unmodeled_schedule is None and gap_reason is None and battery_soc is not None and not lease
               and (optimizer_ceiling_amps != 0 or (effective_current_amps == 0
                    and current_vehicle_power_available and observed_current_power_kw <= 0.05
                    and _shared_solar_discovery_allowed_at_zero(hass, config_entry, vehicle_id, params)))
@@ -15665,19 +15868,17 @@ async def _dynamic_ev_update_surplus_impl(
             command_params = {**command_params, "_exact_runtime_rate_params": params,
                 "_unmodeled_solar_write_ready": lambda: ordinary_ready() and trial_rate_can_be_verified()}
         if retest_offer is not None and new_amps == effective_current_amps + 1:
-            _, probe_lease, probe_request, probe_sample, probe_params, baseline_battery_kw, baseline_grid_kw = retest_offer
+            probe_lease, probe_sample, probe_params, baseline_battery_kw, baseline_grid_kw = retest_offer
 
             def probe_ready():
                 return (not _session_was_replaced("active Solar retest")
                         and state.get("params") is params and state.get("current_amps") == effective_current_amps
                         and get_ev_ownership(hass, config_entry, vehicle_id)[1] is probe_lease
-                        and entry_data.get("_shared_opportunity_request") is probe_request
-                        and _shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, probe_params)
+                        and (active_trial_cap(probe_params) or 0) >= new_amps
                         and not is_shared_stop_fenced(hass, config_entry, vehicle_id)
                         and not manual_stop_hold_reason(hass, config_entry, vehicle_id)
                         and entry_data.get("inverter_last_state") != "curtailed" and trial_rate_can_be_verified()
-                        and is_current_ev_power_observation(probe_sample[0], max_age=timedelta(seconds=30))
-                        and (_shared_opportunity_ceiling_amps(hass, config_entry, vehicle_id, probe_params) or 0) >= new_amps)
+                        and is_current_ev_power_observation(probe_sample[0], max_age=timedelta(seconds=30)))
 
             if not probe_ready() or state.get("_zero_export_active_retest"):
                 return
@@ -17110,9 +17311,10 @@ async def _dynamic_ev_update(
             finally:
                 headroom = hass.data.get("power_sync", {}).get(entry_id, {}).get("solar_ev_headroom")
                 lease = headroom.lease if headroom is not None else None
-                if lease and lease["candidate"][0] == vehicle_id:
-                    if not await headroom.eligible(lease["candidate"]):
-                        await headroom.close()
+                if headroom is not None and lease and lease["candidate"][0] == vehicle_id:
+                    eligible = headroom.load_eligible if lease.get("load_only") else headroom.eligible
+                    if not await eligible(lease["candidate"]) and headroom.lease is lease:
+                        await headroom.expire(lease)
         return
 
     if await _release_dynamic_tesla_if_away(
