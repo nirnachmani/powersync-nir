@@ -539,8 +539,38 @@ _DECEMBER_UPSTREAM_SOURCES = {
     COORDINATOR: "ba153974b52230fdaff98e323609e316a6c43e48",
 }
 
+# Shared Smart Solar next-slot arbitration only relabels an already-selected
+# allocation after a second proof with fixed watts, sources and battery/site
+# flows. Compare the complete reviewed files before peeling this one delta;
+# older source guards must still see any other change, not a refreshed hash.
+_SHARED_SMART_SOLAR_BASE = "17459963525e57791934d2a203acbc040fac8a89"
+_SHARED_SMART_SOLAR_REVIEWED = "e45710f13e075e2682f75b0b6d48d83c0a98fcf7"
+_SHARED_SMART_SOLAR_PATHS = {COORDINATOR, BATTERY_OPTIMIZER, OPTIMIZATION / "ev_load_plan.py"}
+
+
+def _before_shared_smart_solar_continuity(actual: str, path: Path) -> str:
+    if path in _SHARED_SMART_SOLAR_PATHS and actual == _git_show(_SHARED_SMART_SOLAR_REVIEWED, path):
+        return _git_show(_SHARED_SMART_SOLAR_BASE, path)
+    return actual
+
+
+@pytest.mark.parametrize(("path", "old", "new"), [
+    (COORDINATOR, 'running["session_id"] == lease.get("session_id")', "True"),
+    (BATTERY_OPTIMIZER, 'hold_bounds[ev_grid_source_var(lane, 1)] = (0.0, 0.0)', 'pass'),
+    (BATTERY_OPTIMIZER, 'earlier + delivery > smart_targets[vehicle] + 1e-7', 'False'),
+    (OPTIMIZATION / "ev_load_plan.py", 'smart_solar_continuity=plan.smart_solar_continuity is True,',
+     'smart_solar_continuity=True,'),
+])
+def test_shared_smart_solar_continuity_admits_only_the_reviewed_sources(path, old, new):
+    actual = (ROOT / path).read_text(encoding="utf-8")
+    assert _before_shared_smart_solar_continuity(actual, path) == _git_show(_SHARED_SMART_SOLAR_BASE, path)
+    edited = actual.replace(old, new, 1)
+    assert edited != actual
+    assert _before_shared_smart_solar_continuity(edited, path) == edited
+
 
 def _before_december_upstream(actual: str, path: Path) -> str:
+    actual = _before_shared_smart_solar_continuity(actual, path)
     reviewed = _DECEMBER_UPSTREAM_SOURCES.get(path)
     if reviewed is not None and actual == _git_show(reviewed, path):
         return _git_show(_DECEMBER_UPSTREAM_BASE, path)
@@ -651,7 +681,7 @@ def _before_independent_opportunity(actual: str, path: Path) -> str:
     if path not in _INDEPENDENT_OPPORTUNITY_DELTAS:
         return actual
     previous = _git_show('b4db825b74b6487296ddd9243e01f3399b38be5b', path)
-    reviewed = _before_sigenergy_export_handoffs(actual, path)
+    reviewed = _before_sigenergy_export_handoffs(_before_shared_smart_solar_continuity(actual, path), path)
     delta = '\n'.join(difflib.unified_diff(previous.splitlines(), reviewed.splitlines(),
                                           fromfile='nir16', tofile='independent_ev_opportunity', lineterm=''))
     return previous if hashlib.sha256(delta.encode()).hexdigest() == _INDEPENDENT_OPPORTUNITY_DELTAS[path] else actual
@@ -1954,6 +1984,7 @@ def _smart_solar_grid_unlock_diff_is_allowlisted(actual: str) -> bool:
 
 
 def _smart_boost_plan_diff_is_allowlisted(actual: str, relative_path: Path) -> bool:
+    actual = _before_shared_smart_solar_continuity(actual, relative_path)
     actual = _before_parallel_solar(actual, relative_path)
     if relative_path == BATTERY_OPTIMIZER and _smart_solar_grid_unlock_diff_is_allowlisted(actual):
         actual = _git_show(_SMART_SOLAR_GRID_UNLOCK_BASE, relative_path)
