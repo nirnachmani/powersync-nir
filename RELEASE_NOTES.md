@@ -1,3 +1,12 @@
+<!-- release: v2.12.2001-nir.4 -->
+
+## Make shared Smart Schedule charging plans executable
+
+- The optimizer uses the configured Battery Boost cutoff for native Sigenergy EVAC when planning shared Smart Schedule charging. It no longer plans on battery power below that cutoff where the same EV demand can use permitted grid power instead.
+- A verified charger pause reports waiting and is not carried into the next optimization as active charging. Smart keeps control of the same session and can resume when permitted; an acknowledged command alone does not establish resumed charging.
+- A Start deferred by the current plan or live rate checks can be reevaluated without charger-failure backoff. Unconfirmed charger attempts still back off.
+- No new settings. Previous release: `v2.12.2001-nir.3`.
+
 <!-- release: v2.12.2001-nir.3 -->
 
 ## Apply committed export reductions and preserve running Solar handovers
