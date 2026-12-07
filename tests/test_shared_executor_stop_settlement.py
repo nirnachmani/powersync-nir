@@ -2482,7 +2482,8 @@ def test_solar_to_smart_solar_requires_current_grant_for_no_stop_transfer(monkey
         hass, entry, store, physical, prior, runtime, lease = setup(backend)
         profile = 'shared_ev_profile_a'
         data = hass.data['power_sync'][entry.entry_id]
-        store._data.update({'solar_surplus_config': {'enabled': True, 'household_buffer_kw': 0}})
+        setattr(store, '_data', {**store._data,
+                'solar_surplus_config': {'enabled': True, 'household_buffer_kw': 0}})
         _, manager = _manager(tmp_path)
         session = await manager.start_session(profile, 'solar_surplus', logical_vehicle_id=profile, loadpoint_id=physical)
         data['session_manager'] = manager
