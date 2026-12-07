@@ -1,3 +1,12 @@
+<!-- release: v2.12.2001-nir.2 -->
+
+## Keep shared EV charging running through brief plan and mode changes
+
+- Smart Schedule and Solar Surplus can transfer an already-charging shared Generic or Sigenergy EVAC session without stopping and restarting when the new mode permits the measured rate. If Smart was relying on grid power, PowerSync verifies a lower, solar-supported rate before transferring, or uses the existing confirmed-stop procedure.
+- A verified running rate can continue briefly while a replacement plan is pending. An adopted decision not to charge, lost eligibility or insufficient measured solar ends that allowance. The optimizer keeps compatible near-term solar under an eligible running Smart Solar schedule without removing later independent charging opportunities.
+- When zero export hides available solar, an authorized Smart Solar window can test for it by briefly charging the EV, without opening the export cap. The controller confirms a sustainable rate before continuing. Active Solar discovery also preserves a verified step across a late slot transition where permitted.
+- No new settings, changes to export limits, or changes to charger ownership rules for manual charging. Previous release: `v2.12.2001-nir.1`.
+
 <!-- release: v2.12.2001-nir.1 -->
 
 ## Smart Schedule, demand windows and battery export
