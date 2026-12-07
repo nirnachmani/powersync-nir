@@ -2422,6 +2422,7 @@ def _adopt_solved_smart_overlap(monkeypatch, hass, entry, *, battery_only=False,
     ('evac', 40, 70, False, 0, 25, 'grid'),
     ('evac', 40, 70, False, 0, 30, 'battery'),
     ('evac', 40, 70, False, 0, 25, 'below_nominal'),
+    ('evac', 40, 70, False, 0, 25, 'below_nominal_131'),
     ('evac', 40, 70, False, 0, 25, 'below_nominal_grid'),
     ('evac', 40, 70, False, 0, 25, 'at_cutoff'),
     ('evac', 40, 70, False, 0, 25, 'tariff_changed'),
@@ -2520,7 +2521,8 @@ def test_adopted_battery_only_smart_start(monkeypatch, backend, cutoff, soc, pre
             measured_at = iter([sample_time, sample_time + timedelta(seconds=1)])
             checked_at = sample_time + timedelta(seconds=45 if post_start == 'expired' else 2)
             monkeypatch.setattr(actions.dt_util, 'utcnow', lambda: checked_at, raising=False)
-            draw_kw = 1.33 if post_start.startswith('below_nominal') else 1.44
+            draw_kw = {'below_nominal': 1.33, 'below_nominal_131': 1.31,
+                       'below_nominal_grid': 1.33}.get(post_start, 1.44)
             from_grid = post_start in ('grid', 'below_nominal_grid')
             meter = AsyncMock(return_value=None if post_start == 'unpaired' else
                               SimpleNamespace(charger_type='evac', raw_state=5,
@@ -2538,7 +2540,7 @@ def test_adopted_battery_only_smart_start(monkeypatch, backend, cutoff, soc, pre
             meter.assert_awaited_once_with(entry, hass)
             await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
             assert writes.mock_calls == [call.rate(6), call.start(amps=None)]
-            if post_start in ('battery', 'below_nominal'):
+            if post_start in ('battery', 'below_nominal', 'below_nominal_131'):
                 assert not runtime.get('pending_stop')
                 assert '_evac_smart_boost_start' not in runtime
                 controller.stop_charging.assert_not_awaited()
