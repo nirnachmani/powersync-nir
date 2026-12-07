@@ -10250,7 +10250,10 @@ def test_smart_grid_ignores_battery_source_start_floor(
 
 
 @pytest.mark.parametrize('backend, physical', [('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger')])
-@pytest.mark.parametrize('phase,counted', [('boost', False), ('settling', False), ('refused', True)])
+@pytest.mark.parametrize('phase,counted', [
+    ('boost', False), ('settling', False), ('refused', True),
+    ('evac_handover_rate', False), ('smart_paid_source_shortfall', False),
+])
 def test_smart_start_cooldown_distinguishes_waiting_from_failure(monkeypatch, backend, physical, phase, counted):
     actions = importlib.import_module('power_sync.automations.actions')
     ownership = importlib.import_module('power_sync.automations.ev_ownership')
@@ -10267,14 +10270,27 @@ def test_smart_start_cooldown_distinguishes_waiting_from_failure(monkeypatch, ba
             'stop_settling_expires_at': (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(),
         })
     else:
-        monkeypatch.setattr(actions, '_action_start_ev_charging_dynamic_locked', AsyncMock(return_value=False))
+        async def refuse(*_args):
+            if phase != 'refused':
+                actions._explain_start_refusal(phase)
+            return False
+        monkeypatch.setattr(actions, '_action_start_ev_charging_dynamic_locked', refuse)
     executor = ev_planner.AutoScheduleExecutor(hass, entry, planner=SimpleNamespace())
     settings = ev_planner.AutoScheduleSettings(enabled=True, vehicle_id=physical, charger_type=backend)
     state = executor.get_state(physical)
-    assert not asyncio.run(executor._start_charging(physical, settings, state, 'grid_offpeak'))
-    assert (physical in executor._start_failure_state) == counted
-    assert not state.is_charging
-    hass.services.async_call.assert_not_awaited()
+
+    async def scenario():
+        assert not await executor._start_charging(physical, settings, state, 'grid_offpeak')
+        assert (physical in executor._start_failure_state) == counted
+        assert not state.is_charging
+        hass.services.async_call.assert_not_awaited()
+        if phase in ('evac_handover_rate', 'smart_paid_source_shortfall'):
+            next_plan = AsyncMock(return_value=True)
+            monkeypatch.setattr(actions, '_action_start_ev_charging_dynamic_locked', next_plan)
+            assert await executor._start_charging(physical, settings, state, 'grid_offpeak')
+            next_plan.assert_awaited_once()
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize('backend, physical', [('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger')])

@@ -92,6 +92,88 @@ def test_evac_dynamic_pause_invalid_then_idle_retains_exact_runtime_and_lease(mo
     asyncio.run(scenario())
 
 
+def test_confirmed_native_smart_pause_reports_idle_without_losing_controller(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from importlib import import_module
+    from types import SimpleNamespace
+    from test_ev_load_profile_bucketing import _extract_coordinator_method
+
+    planner = import_module('power_sync.automations.ev_charging_planner')
+
+    async def scenario():
+        hass, entry, _, physical, params, runtime, lease = setup('sigenergy')
+        profile = params['active_logical_vehicle_id']
+        params.update(owner_mode='smart_schedule', dynamic_mode='battery_target', sigenergy_charger_type='evac')
+        entry.options['shared_loadpoint_profile_a_soc_entity'] = 'sensor.tank_soc'
+        original_get = hass.states.get
+        soc = _Hass(profile_a_soc='35').states.get('sensor.tank_soc')
+        hass.states.get = lambda entity: soc if entity == 'sensor.tank_soc' else original_get(entity)
+        lease.update(owner_mode='smart_schedule', session_id='session')
+        runtime.update(charging_started=True, session_id='session')
+        observed_at = datetime.now(timezone.utc)
+        hass.states.get('sensor.connected_vehicle').last_changed = observed_at - timedelta(minutes=5)
+        monkeypatch.setattr(planner.dt_util, 'now', lambda: datetime.now(timezone.utc))
+        monkeypatch.setattr(planner.dt_util, 'parse_datetime', datetime.fromisoformat, raising=False)
+        monkeypatch.setattr(planner.dt_util, 'UTC', timezone.utc, raising=False)
+        monkeypatch.setattr(planner.dt_util, 'DEFAULT_TIME_ZONE', timezone.utc, raising=False)
+        data = hass.data['power_sync'][entry.entry_id]
+        data['dynamic_ev_state'] = actions._dynamic_ev_state[entry.entry_id]
+        data['observed_sigenergy_charger_state'] = SimpleNamespace(
+            charger_type='evac', status='c1', is_connected=True, is_charging=True, power_kw=1.38,
+        )
+        data['observed_sigenergy_charger_state_at'] = observed_at
+        executor = planner.AutoScheduleExecutor(hass, entry, planner.ChargingPlanner(hass, entry))
+        executor._settings[profile] = planner.AutoScheduleSettings(enabled=True, vehicle_id=profile, charger_type='sigenergy')
+        state = executor.get_state(profile)
+        state.is_charging = True
+        state.last_decision = 'charging'
+        slots = [observed_at + timedelta(minutes=5*i) for i in range(3)]
+        state.current_plan = planner.ChargingPlan(profile, 35, 50, slots[1].isoformat(), .60, windows=[
+            planner.PlannedChargingWindow(slots[0].isoformat(), slots[1].isoformat(),
+                                          'grid_offpeak', 7.36, .6, 25., 'legacy'),
+        ])
+        state.current_plan.charger_power_kw = 7.36
+        monkeypatch.setattr(planner, 'get_auto_schedule_executor', lambda: executor)
+        coordinator = SimpleNamespace(hass=hass, config_entry=entry, _ev_integration_enabled=True,
+                                      _config=SimpleNamespace(interval_minutes=5))
+        build = _extract_coordinator_method('_build_ev_charge_plan')
+        assert executor.get_all_states()[profile]['is_charging']
+        assert build(coordinator, slots, retail_import_prices=[.25]*3)[0].initially_charging
+        controller = FakeEvac()
+        monkeypatch.setattr(actions, '_new_sigenergy_charger', lambda config: controller)
+        await actions._set_vehicle_amps(hass, entry, physical, 0, params)
+        assert actions.is_shared_stop_fenced(hass, entry, physical)
+        assert executor.get_all_states()[profile]['is_charging']  # No idle proof yet.
+        controller._read_input_registers.return_value = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        await actions.async_reconcile_pending_shared_stops(hass, entry)
+        assert not actions.is_shared_stop_fenced(hass, entry, physical)
+        assert ownership.get_ev_ownership(hass, entry, physical)[1] is lease
+        assert runtime['current_amps'] == 0
+        assert not executor.get_all_states()[profile]['is_charging']
+        assert executor.get_all_states()[profile]['last_decision'] == 'waiting'
+        assert not build(coordinator, slots, retail_import_prices=[.25]*3)[0].initially_charging
+        assert await actions._set_vehicle_amps(hass, entry, physical, 6, params)
+        controller.start_charging.assert_awaited_once_with(amps=None)
+        runtime.update(current_amps=6, target_amps=6)
+        assert not executor.get_all_states()[profile]['is_charging']  # Command ACK is not draw.
+        data['session_manager'] = SimpleNamespace(active_sessions={physical: SimpleNamespace(
+            id='session', pending=False, logical_vehicle_id=profile, loadpoint_id=physical,
+        )})
+        reconcile = import_module('power_sync.automations.external_session_reconciler')
+        data['observed_sigenergy_charger_state'].raw_state = 4
+        params['notify_on_start'] = False
+        data['_shared_start_receipts'][physical]['notify'] = False
+        await reconcile.reconcile_selected_shared_loadpoint_cycle(hass, entry,
+            read_evac_state=AsyncMock(return_value=data['observed_sigenergy_charger_state']))
+        assert not runtime.get('_shared_start_waiting')
+        data['observed_sigenergy_charger_state_at'] = datetime.now(timezone.utc)
+        assert executor.get_all_states()[profile]['is_charging']
+        assert build(coordinator, slots, retail_import_prices=[.25]*3)[0].initially_charging
+        controller.stop_charging.assert_awaited_once()
+
+    asyncio.run(scenario())
+
+
 def test_evac_pause_blocks_concurrent_resume_until_dispatch_and_idle(monkeypatch):
     async def scenario():
         hass, entry, _, physical, params, runtime, lease = setup('sigenergy')

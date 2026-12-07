@@ -3163,6 +3163,9 @@ def test_adopted_battery_only_smart_start(monkeypatch, backend, cutoff, soc, pre
         assert any(call.kwargs.get('command') == 'start_smart_schedule'
                    and call.kwargs.get('success') is False
                    for call in record.call_args_list)
+        if backend == 'evac' and soc == 40 and cutoff == 40 and post_start is None:
+            refusals = import_module('power_sync.automations.ev_start_refusals')
+            assert refusals.latest_start_refusal(hass, entry, resolved)['code'] == 'smart_paid_source_shortfall'
         if controller is not None:
             controller.set_charging_amps.assert_not_awaited()
             controller.start_charging.assert_not_awaited()

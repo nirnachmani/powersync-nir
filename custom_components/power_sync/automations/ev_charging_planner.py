@@ -5660,7 +5660,13 @@ def _observe_smart_schedule(function):
             try:
                 observer = self.hass.data.get('power_sync', {}).get(self.config_entry.entry_id, {}).get('decision_diagnostics')
                 if observer is not None:
+                    from .actions import _shared_smart_pause_without_draw
+
                     state = self._state.get(vehicle_id)
+                    paused = _shared_smart_pause_without_draw(self.hass, self.config_entry, vehicle_id)
+                    reported = getattr(state, 'last_decision', None)
+                    if paused and reported in ('charging', 'started', 'switched'):
+                        reported = 'waiting'
                     trace_id = None
                     try:
                         from .actions import _current_decision_trace
@@ -5668,13 +5674,13 @@ def _observe_smart_schedule(function):
                     except Exception:
                         pass
                     observer.emit('ev', {'event': 'smart_schedule_decision', 'trace_id': trace_id,
-                        'reported_state': 'exception' if failed else getattr(state, 'last_decision', None),
+                        'reported_state': 'exception' if failed else reported,
                         'target_soc': settings.target_soc, 'price_cents': current_price_cents,
                         'battery_soc': live_status.get('battery_soc'),
                         'solar_power_w': live_status.get('solar_power'),
                         'grid_power_w': live_status.get('grid_power'),
                         'load_power_w': live_status.get('load_power'),
-                        'is_charging': getattr(state, 'is_charging', None)})
+                        'is_charging': False if paused else getattr(state, 'is_charging', None)})
             except Exception:
                 pass
             finally:
@@ -6733,6 +6739,7 @@ class AutoScheduleExecutor:
 
     def get_all_states(self, *, enabled_only: bool = False) -> Dict[str, dict]:
         """Get API-safe vehicle states, optionally limited to enabled schedules."""
+        from .actions import _shared_smart_pause_without_draw
         from .shared_start_receipt import inactive_profile_for_mode
 
         states: Dict[str, dict] = {}
@@ -6769,6 +6776,10 @@ class AutoScheduleExecutor:
             elif vehicle_id == inactive_profile:
                 state_data.update(is_charging=False, started_at=None, last_decision="waiting",
                                   last_decision_reason=inactive_reason)
+            elif _shared_smart_pause_without_draw(self.hass, self.config_entry, vehicle_id):
+                state_data.update(is_charging=False, started_at=None)
+                if state_data.get("last_decision") in {"charging", "started", "switched"}:
+                    state_data.update(last_decision="waiting", last_decision_reason="Smart charger paused; waiting for verified draw")
 
             states[vehicle_id] = state_data
 
@@ -10120,12 +10131,18 @@ class AutoScheduleExecutor:
         if self.get_execution_plan(vehicle_id, state) is not execution_plan:
             return False
         try:
-            from .ev_start_refusals import latest_start_refusal
+            from asyncio import current_task
+            from .actions import _start_refusal_scope
+            from .ev_start_refusals import is_pre_dispatch_start_refusal
 
-            prior_refusal = latest_start_refusal(self.hass, self.config_entry, params)
-            success = await _action_start_ev_charging_dynamic(
-                self.hass, self.config_entry, params, context=None
-            )
+            refusals: list[str] = []
+            token = _start_refusal_scope.set((current_task(), refusals))
+            try:
+                success = await _action_start_ev_charging_dynamic(
+                    self.hass, self.config_entry, params, context=None
+                )
+            finally:
+                _start_refusal_scope.reset(token)
 
             if success:
                 self._clear_start_failure(vehicle_id)
@@ -10151,19 +10168,18 @@ class AutoScheduleExecutor:
                 if charger_type == "tesla":
                     state.current_plan = None
                     state.current_window = None
-                refusal = latest_start_refusal(self.hass, self.config_entry, params)
-                current_refusal = refusal if refusal and refusal != prior_refusal else None
-                if current_refusal and current_refusal.get("code") in {"owner_busy", "stop_unconfirmed"}:
-                    _LOGGER.debug("Auto-schedule: start for %s deferred: %s", vehicle_id, current_refusal["reason"])
+                refusal = refusals[-1] if refusals else None
+                if (success is False and charger_type in {"generic", "sigenergy"}
+                        and is_pre_dispatch_start_refusal(refusal)):
+                    _LOGGER.debug("Auto-schedule: start for %s deferred: %s", vehicle_id, refusal)
                     return False
                 count, delay = self._record_start_failure(vehicle_id)
                 _LOGGER.warning(
                     "Auto-schedule: Failed to start charging for %s "
-                    "(attempt %d; retry in %ds)%s",
+                    "(attempt %d; retry in %ds)",
                     vehicle_id,
                     count,
                     delay,
-                    f": {current_refusal['reason']}" if success is False and current_refusal else "",
                 )
                 return False
         except Exception as e:

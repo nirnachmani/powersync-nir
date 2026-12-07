@@ -13487,7 +13487,8 @@ async def _dynamic_ev_update_surplus(
             state.pop('_solar_opportunity_cycle', None)
 
 
-def _running_ev_gap_scope(hass, config_entry, physical, params, state, *, allow_zero_rate=False) -> tuple | None:
+def _running_ev_gap_scope(hass, config_entry, physical, params, state, *, allow_zero_rate=False,
+                          require_started=True) -> tuple | None:
     """Identify a running Generic/EVAC lease, not authority to command it."""
     from .ev_ownership import get_ev_ownership
     from .shared_loadpoint import binding_for_entry, resolve_active_shared_profile
@@ -13497,7 +13498,7 @@ def _running_ev_gap_scope(hass, config_entry, physical, params, state, *, allow_
         return None
     if charger == "sigenergy" and params.get("sigenergy_charger_type") != "evac":
         return None
-    if (not state.get("active") or not state.get("charging_started")
+    if (not state.get("active") or (require_started and not state.get("charging_started"))
             or (not allow_zero_rate and state.get("current_amps", 0) <= 0)
             or state.get("paused") or state.get("external_manual_override") or state.get("external_generic_session")
             or state.get("pending_stop") or state.get("handoff_settling") or state.get("stop_outcome")):
@@ -13522,7 +13523,7 @@ def _running_ev_gap_scope(hass, config_entry, physical, params, state, *, allow_
 
 
 def _running_charger_confirms_availability(
-    hass, config_entry, physical, params, state, *, plug_unreadable=False,
+    hass, config_entry, physical, params, state, *, plug_unreadable=False, after_pause=None,
 ) -> bool:
     """Read exact supported charger draw to retain an existing session only."""
     from ..const import CONF_GENERIC_CHARGER_POWER_ENTITY, CONF_GENERIC_CHARGER_STATUS_ENTITY
@@ -13530,7 +13531,8 @@ def _running_charger_confirms_availability(
 
     if _dynamic_ev_state.get(config_entry.entry_id, {}).get(physical) is not state:
         return False
-    scope = _running_ev_gap_scope(hass, config_entry, physical, params, state)
+    scope = _running_ev_gap_scope(hass, config_entry, physical, params, state,
+                                  require_started=after_pause is None)
     if scope is None:
         return False
     selection = scope[-1]
@@ -13565,7 +13567,34 @@ def _running_charger_confirms_availability(
         observed_at = entry_data.get("observed_sigenergy_charger_state_at")
     return (valid_power and power_kw > _GENERIC_ACTIVE_POWER_EPSILON_KW
             and is_current_ev_power_observation(observed_at)
+            and (after_pause is None or _datetime_is_after(observed_at, after_pause))
             and (selection is None or _datetime_is_after(observed_at, selection[1])))
+
+
+def _shared_smart_pause_without_draw(hass, config_entry, profile):
+    """A settled pause retains control but is not physical charging."""
+    from .ev_ownership import get_ev_ownership, owner_family
+    from .shared_loadpoint import canonical_shared_loadpoint_id, resolve_active_shared_profile
+
+    physical = canonical_shared_loadpoint_id(config_entry, profile)
+    if not physical:
+        return False
+    runtime = _dynamic_ev_state.get(config_entry.entry_id, {}).get(physical) or {}
+    pause = runtime.get("_shared_confirmed_pause")
+    params = runtime.get("params") or {}
+    if (not pause or not runtime.get("active") or runtime.get("active_profile_id") != profile
+            or owner_family(params.get("owner_mode")) != "smart_schedule"
+            or resolve_active_shared_profile(hass, config_entry) != profile):
+        return False
+    observed_at, paused_lease, session = pause
+    lease_id, lease = get_ev_ownership(hass, config_entry, physical)
+    if (lease_id != physical or not lease or lease is not paused_lease or lease.get("session_id") != session
+            or runtime.get("session_id") != session or lease.get("owner") != "powersync"
+            or lease.get("active_profile_id") != profile or lease.get("owner_mode") != params.get("owner_mode")):
+        return False
+    return bool(runtime.get("_shared_start_waiting")) or not _running_charger_confirms_availability(
+        hass, config_entry, physical, params, runtime, after_pause=observed_at,
+    )
 
 
 def _hold_smart_while_solar_pending(hass, entry, physical, live, candidate=None):
@@ -18330,9 +18359,11 @@ async def _action_start_ev_charging_dynamic(
         pass
     try:
         async with _start_dynamic_lock:
-            token = _dynamic_start_lock_task.set(asyncio.current_task())
-            refusal: list[str] = []
-            refusal_token = _start_refusal_scope.set((asyncio.current_task(), refusal))
+            task = asyncio.current_task()
+            token = _dynamic_start_lock_task.set(task)
+            caller_scope = _start_refusal_scope.get()
+            refusal = caller_scope[1] if caller_scope is not None and caller_scope[0] is task else []
+            refusal_token = _start_refusal_scope.set((task, refusal))
             try:
                 result = await _action_start_ev_charging_dynamic_locked(
                     hass, config_entry, params, context
@@ -20038,6 +20069,7 @@ async def _action_start_ev_charging_dynamic_locked(
                         paid_share_limited_start = True
         if initial_amps is None:
             reason = "live site power is unavailable or invalid"
+            _explain_start_refusal("site_power_unavailable")
             _LOGGER.info("Dynamic EV: start waiting for %s", reason)
             record_ev_command(
                 hass,
@@ -20052,6 +20084,7 @@ async def _action_start_ev_charging_dynamic_locked(
             reason = ("adopted Smart grid share cannot support an executable rate"
                       if paid_share_limited_start else
                       f"site import headroom is below the configured {min_charge_amps}A minimum")
+            _explain_start_refusal("smart_paid_source_shortfall" if paid_share_limited_start else "phase_headroom")
             _LOGGER.info("Dynamic EV: start waiting because %s", reason)
             record_ev_command(
                 hass,
@@ -21189,6 +21222,7 @@ async def _settle_pending_shared_stop(hass, config_entry, vid, state, vehicles):
         state["current_amps"] = 0
         state["target_amps"] = 0
         state["charging_started"] = False
+        state["_shared_confirmed_pause"] = (observation.observed_at, pending["lease"], state.get("session_id"))
         state.pop("_zero_export_active_retest", None)
         waiting = state.pop("_shared_start_waiting", None)
         if waiting is not None:

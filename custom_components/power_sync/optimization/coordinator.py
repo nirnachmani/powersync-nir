@@ -10790,6 +10790,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 initially_charging = bool(getattr(state, "is_charging", False))
                 smart_solar_continuity = False
                 if not forecast_only and vehicle_id == selected_shared_profile and shared_physical_loadpoint:
+                    from ..automations.actions import _shared_smart_pause_without_draw
+
+                    if initially_charging and _shared_smart_pause_without_draw(hass, self.config_entry, vehicle_id):
+                        initially_charging = False
                     running = (entry_data.get("dynamic_ev_state") or {}).get(shared_physical_loadpoint)
                     running_params = (running or {}).get("params") or {}
                     if (running and running_params.get("owner_mode") == "smart_schedule_solar_surplus"
@@ -10806,6 +10810,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             )
                         )
                 smart_boost_cutoff = None
+                if (not forecast_only and vehicle_id == selected_shared_profile
+                        and shared_physical_loadpoint == "sigenergy_charger"
+                        and str(ev_options.get("sigenergy_charger_type") or "evac").lower() == "evac"
+                        and getattr(charging_plan, "priority", None) != "time_critical"):
+                    from ..automations.actions import _evac_battery_boost_cutoff
+
+                    smart_boost_cutoff = _evac_battery_boost_cutoff(self.config_entry)
                 if (not forecast_only and vehicle_id == selected_shared_profile
                         and shared_physical_loadpoint == "generic_ev"
                         and ev_options.get("generic_charger_amps_entity")
