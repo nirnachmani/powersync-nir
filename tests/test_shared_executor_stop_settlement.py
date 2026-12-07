@@ -1846,6 +1846,11 @@ def test_running_smart_solar_holds_only_a_live_safe_late_rollover(monkeypatch, b
     ('sigenergy', 'smart_yields_with_grid'), ('sigenergy', 'smart_becomes_eligible_during_read'),
     ('sigenergy', 'smart_reaches_target'), ('generic', 'smart_reaches_target'),
     ('sigenergy', 'smart_plan_waits'), ('generic', 'smart_plan_waits'),
+    ('sigenergy', 'smart_solar_adoption_pending'), ('generic', 'smart_solar_adoption_pending'),
+    ('sigenergy', 'smart_solar_adoption_zero'), ('generic', 'smart_solar_adoption_zero'),
+    ('sigenergy', 'smart_solar_adoption_timeout'), ('generic', 'smart_solar_adoption_timeout'),
+    ('sigenergy', 'smart_grid_yields_solar_adoption_pending'), ('generic', 'smart_grid_yields_solar_adoption_pending'),
+    ('sigenergy', 'smart_solar_adoption_loses_pv'), ('generic', 'smart_solar_adoption_loses_pv'),
 ])
 def test_shared_price_or_smart_to_solar_uses_adopted_solve(monkeypatch, tmp_path, backend, scenario_kind):
     compatible = scenario_kind != 'incompatible'
@@ -1986,7 +1991,39 @@ def test_shared_price_or_smart_to_solar_uses_adopted_solve(monkeypatch, tmp_path
             data['_shared_loadpoint_cycle_context'] = {'binding_id': physical,
                 'active_profile_id': 'shared_ev_profile_a', 'physical_active': active}
         begin(True)
-        await executor.evaluate_all_vehicles(8)
+        awaiting_solar = 'solar_adoption_' in scenario_kind
+
+        async def smart_reaches_target():
+            auto = ev_planner.get_auto_schedule_executor()
+            assert auto is not None
+            settings = auto.get_settings('shared_ev_profile_a')
+            settings.enabled, settings.target_soc = True, 50
+            auto._get_vehicle_soc = AsyncMock(return_value=50)
+            loadpoint = importlib.import_module('power_sync.automations.shared_loadpoint')
+            monkeypatch.setattr(loadpoint, 'resolve_shared_profile_soc', lambda *_: SimpleNamespace(value=50))
+            await auto._evaluate_vehicle('shared_ev_profile_a', settings, live, 8)
+
+        if awaiting_solar:
+            live.update(evac_power_at_site_sample=1380, evac_site_observed_at=live['site_observed_at'],
+                        evac_plant_observed_at=live['site_observed_at'])
+            await smart_reaches_target()
+            assert not runtime.get('pending_stop')
+            assert outgoing_state.is_charging
+            await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
+            assert not runtime.get('pending_stop')
+            controller.stop_charging.assert_not_awaited()
+            controller.start_charging.assert_not_awaited()
+            hass.services.async_call.assert_not_awaited()
+            if scenario_kind in ('smart_solar_adoption_timeout', 'smart_solar_adoption_loses_pv'):
+                if scenario_kind.endswith('timeout'):
+                    runtime['_smart_yield_solar_hold']['deadline'] = actions.time.monotonic() - 1
+                else:
+                    live.update(solar_power=3000, grid_power=380)
+                await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
+                assert actions.is_shared_stop_fenced(hass, entry, physical)
+                return
+        else:
+            await executor.evaluate_all_vehicles(8)
         assert data['_shared_opportunity_request']['mode'] == 'solar_surplus'
         assert not runtime.get('pending_stop')
         timestamps = [now + timedelta(hours=i) for i in range(8)]
@@ -1995,8 +2032,9 @@ def test_shared_price_or_smart_to_solar_uses_adopted_solve(monkeypatch, tmp_path
         optimizer = importlib.import_module('power_sync.optimization.battery_optimizer').BatteryOptimizer(
             capacity_wh=40000, max_charge_w=14700, max_discharge_w=10000,
             max_grid_import_w=5000, backup_reserve=.05, interval_minutes=60, horizon_hours=8)
+        zero = scenario_kind == 'smart_solar_adoption_zero'
         result = optimizer.optimize(import_prices=[.08]*8, export_prices=[.05]*8,
-            solar_forecast=[6.] + [0.]*7, load_forecast=[.5]*8, current_soc=1.,
+            solar_forecast=[0. if zero else 6.] + [0.]*7, load_forecast=[.5]*8, current_soc=1.,
             schedule_timestamps=timestamps, allow_grid_charge=False, ev_plan=plans)
         _extract_coordinator_method('_adopt_solved_ev_series')(coordinator, result)
         coordinator._current_schedule = result.schedule
@@ -2016,7 +2054,14 @@ def test_shared_price_or_smart_to_solar_uses_adopted_solve(monkeypatch, tmp_path
 
             monkeypatch.setattr(controller, 'read_state', AsyncMock(side_effect=live_smart))
         begin(True)
-        if scenario_kind in ('smart_reaches_target', 'smart_plan_waits'):
+        if awaiting_solar:
+            await smart_reaches_target()
+            if zero:
+                assert runtime.get('pending_stop') or not outgoing_state.is_charging
+                assert ownership.get_ev_ownership(hass, entry, physical)[1]['owner_mode'] == outgoing_mode
+                return
+            assert '_smart_yield_solar_hold' not in runtime
+        elif scenario_kind in ('smart_reaches_target', 'smart_plan_waits'):
             auto = ev_planner.get_auto_schedule_executor()
             assert auto is not None
             settings = auto.get_settings('shared_ev_profile_a')
@@ -2637,8 +2682,8 @@ def test_smart_solar_load_trial_uses_same_session_without_opening_export(monkeyp
     hass, entry, _, physical, params, runtime, lease = setup(backend)
     profile = 'shared_ev_profile_a'
     meter_name = 'sensor.shared_ev_power'
-    entry.options.update(shared_loadpoint_profile_a_soc_entity='sensor.tank_soc',
-                         generic_charger_power_entity=meter_name)
+    entry.options = {**entry.options, 'shared_loadpoint_profile_a_soc_entity': 'sensor.tank_soc',
+                     'generic_charger_power_entity': meter_name}
     coordinator, adopted, _ = _adopt_solved_smart_overlap(monkeypatch, hass, entry, solar_only=True)
     executor = ev_planner.get_auto_schedule_executor()
     executor.planner = ev_planner.ChargingPlanner(hass, entry)
@@ -2815,7 +2860,7 @@ def test_smart_planner_allows_only_adopted_hidden_solar_to_reach_controller(monk
     hass, entry, _, physical, _, _, _ = setup(backend)
     ownership.release_ev_ownership(hass, entry, physical, command='stop', success=True)
     actions._dynamic_ev_state.pop(entry.entry_id, None)
-    entry.options.update(shared_loadpoint_profile_a_soc_entity='sensor.tank_soc')
+    entry.options = {**entry.options, 'shared_loadpoint_profile_a_soc_entity': 'sensor.tank_soc'}
     coordinator, adopted, now = _adopt_solved_smart_overlap(monkeypatch, hass, entry, solar_only=True)
     executor = ev_planner.get_auto_schedule_executor()
     executor.planner = ev_planner.ChargingPlanner(hass, entry)
