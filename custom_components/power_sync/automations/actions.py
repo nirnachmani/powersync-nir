@@ -18150,7 +18150,8 @@ async def _try_active_shared_opportunity_handover(
     outgoing_mode = prior.get("owner_mode")
     incoming_mode = incoming.get("owner_mode")
     from_smart = owner_family(outgoing_mode) == "smart_schedule" and incoming_mode == "solar_surplus"
-    if not from_smart and {owner_family(outgoing_mode), owner_family(incoming_mode)} != {"solar_surplus", "price_level"}:
+    to_smart = outgoing_mode == "solar_surplus" and incoming_mode == "smart_schedule_solar_surplus"
+    if not (from_smart or to_smart) and {owner_family(outgoing_mode), owner_family(incoming_mode)} != {"solar_surplus", "price_level"}:
         return False
     if from_smart and not _shared_smart_has_inactive_intent(hass, entry, physical, incoming):
         return None
@@ -18164,21 +18165,35 @@ async def _try_active_shared_opportunity_handover(
             or runtime.get("active_profile_id") != profile or runtime.get("paused")
             or runtime.get("external_manual_override") or not lease or lease.get("owner") != "powersync"
             or lease.get("active_profile_id") != profile or lease.get("owner_mode") != outgoing_mode
-            or lease.get("session_id") != sid or lease.get("stop_settling") or "_opportunity_generation" not in incoming):
+            or lease.get("session_id") != sid or lease.get("stop_settling")
+            or (not to_smart and "_opportunity_generation" not in incoming)):
         return False
     if runtime.get("pending_stop") or is_shared_stop_fenced(hass, entry, physical):
         return None
     coordinator = data.get("optimization_coordinator")
     grant = getattr(coordinator, "_adopted_shared_opportunity", None)
     request = data.get("_shared_opportunity_request") or {}
+    slot = None
+    if to_smart:
+        if (not getattr(coordinator, "_enabled", False)
+                or incoming.get("_smart_handover_source") != "solar_surplus"
+                or _shared_smart_intent(hass, entry, physical, incoming) is not True
+                or not _shared_smart_handover_adopted(hass, entry, physical, incoming)):
+            return None
+        slot = _optimizer_ev_slot(hass, entry, physical, incoming)
+        if slot is None:
+            return None
     # A new battery hold needs the existing dedicated pre-start proof.
-    if incoming_mode != "solar_surplus" and (request.get("preserve_home_battery") or incoming.get("_price_preserve_ready")):
+    if not (from_smart or to_smart) and incoming_mode != "solar_surplus" and (
+            request.get("preserve_home_battery") or incoming.get("_price_preserve_ready")):
         return False
-    cap = _shared_opportunity_ceiling_amps(hass, entry, physical, incoming)
+    cap = (_optimizer_ev_ceiling_amps(slot[3], voltage=incoming["voltage"], phases=incoming["phases"],
+                                    min_amps=incoming["min_charge_amps"], max_amps=incoming["max_charge_amps"])
+           if slot is not None else _shared_opportunity_ceiling_amps(hass, entry, physical, incoming))
     if cap is None or not incoming.get("min_charge_amps", 6) <= amps <= cap:
         return False  # Never transfer a rate above the successor's executable cap.
-    if (incoming_mode != "solar_surplus" and (amps > start_amps
-            or (incoming.get("fixed_charge_amps") is not None and amps > incoming["fixed_charge_amps"]))):
+    if not to_smart and incoming_mode != "solar_surplus" and (amps > start_amps
+            or (incoming.get("fixed_charge_amps") is not None and amps > incoming["fixed_charge_amps"])):
         return False
     probe = runtime.get("_zero_export_active_retest")
     if probe and time.monotonic() < probe["deadline"]:
@@ -18230,7 +18245,12 @@ async def _try_active_shared_opportunity_handover(
             except Exception:
                 charge_kw = None
     live = await _get_tesla_live_status(hass, entry) if charge_kw is not None else None
-    if not await _shared_opportunity_revalidate(hass, entry, physical, incoming):
+    if to_smart:
+        if (_shared_smart_intent(hass, entry, physical, incoming) is not True
+                or not _shared_smart_handover_adopted(hass, entry, physical, incoming)
+                or _optimizer_ev_slot(hass, entry, physical, incoming) != slot):
+            return None
+    elif not await _shared_opportunity_revalidate(hass, entry, physical, incoming):
         return None
     if from_smart and not _shared_smart_has_inactive_intent(hass, entry, physical, incoming):
         return None
@@ -18238,8 +18258,8 @@ async def _try_active_shared_opportunity_handover(
             or runtime.get("session_id") != sid or runtime.get("current_amps") != amps
             or get_ev_ownership(hass, entry, physical)[1] is not lease
             or getattr(manager, "active_sessions", {}).get(physical) is not managed_session
-            or data.get("_shared_opportunity_request") is not request
-            or getattr(coordinator, "_adopted_shared_opportunity", None) is not grant
+            or (not to_smart and (data.get("_shared_opportunity_request") is not request
+                or getattr(coordinator, "_adopted_shared_opportunity", None) is not grant))
             or is_shared_stop_fenced(hass, entry, physical) or manual_stop_hold_reason(hass, entry, physical)):
         return None
     if not isinstance(charge_kw, (int, float)) or isinstance(charge_kw, bool) or not math.isfinite(charge_kw) or charge_kw <= .05:
@@ -18258,10 +18278,11 @@ async def _try_active_shared_opportunity_handover(
             or not isinstance(battery, (int, float)) or isinstance(battery, bool) or not math.isfinite(battery)):
         return False
     tolerance_w = 1000 * incoming.get("grid_import_tolerance_kw", 0.1)
-    if incoming_mode == "solar_surplus":
+    if incoming_mode == "solar_surplus" or to_smart:
         sources = (getattr(coordinator, "_last_ev_source_by_vehicle_w", None) or {}).get(profile, {})
+        index = slot[2] if slot is not None else 0
         try:
-            solar, planned_grid, planned_battery = (sources[key][0] for key in ("solar", "grid", "battery"))
+            solar, planned_grid, planned_battery = (sources[key][index] for key in ("solar", "grid", "battery"))
         except (KeyError, IndexError, TypeError):
             return False
         if (not all(type(value) in (int, float) and math.isfinite(value) for value in (solar, planned_grid, planned_battery))
@@ -18291,7 +18312,7 @@ async def _try_active_shared_opportunity_handover(
         hass, entry, physical, owner_mode=incoming_mode, session_id=sid, command=f"update_{incoming_mode}",
         extra={"active_profile_id": profile, "charger_type": incoming.get("charger_type"), "last_commanded_amps": amps},
     )
-    if incoming_mode == "solar_surplus":
+    if incoming_mode == "solar_surplus" or to_smart:
         runtime["high_surplus_start"] = None
         runtime["low_surplus_start"] = None
         runtime["parallel_charging_mode"] = False
@@ -19019,11 +19040,14 @@ async def _action_start_ev_charging_dynamic_locked(
             # policy handoff cannot interrupt an EV that is already charging.
             if owner_family(existing_owner_mode) != owner_family(owner_mode):
                 if (shared_binding is not None and vid == vehicle_id
-                        and owner_family(existing_owner_mode) == "smart_schedule"
-                        and owner_mode == "solar_surplus"):
-                    # A shared Smart-to-Solar takeover must prove the live rate,
-                    # source and exact outgoing executor below. A parameter swap
-                    # would leave Smart's Stop callback active after the transfer.
+                        and ((owner_family(existing_owner_mode) == "smart_schedule" and owner_mode == "solar_surplus")
+                             or (existing_owner_mode == "solar_surplus" and owner_mode == "smart_schedule_solar_surplus"))):
+                    # Both ways require a current plan and measured power. A
+                    # parameter swap would bypass the verified handover below.
+                    if owner_mode == "smart_schedule_solar_surplus" and (
+                            _shared_smart_intent(hass, config_entry, vid, params) is not True
+                            or not _shared_smart_handover_adopted(hass, config_entry, vid, params)):
+                        return False
                     continue
                 if (
                     shared_binding is not None

@@ -2397,7 +2397,8 @@ def test_time_critical_adopted_above_cap_still_obeys_live_limits(
         actions._smart_schedule_effective_authorizations.clear()
 
 
-def _adopt_solved_smart_overlap(monkeypatch, hass, entry, *, battery_only=False, slot_kw=2., draft_factory=None):
+def _adopt_solved_smart_overlap(monkeypatch, hass, entry, *, battery_only=False, solar_only=False,
+                               slot_kw=2., draft_factory=None):
     import importlib
     from test_ev_load_profile_bucketing import _extract_coordinator_method
 
@@ -2414,22 +2415,24 @@ def _adopt_solved_smart_overlap(monkeypatch, hass, entry, *, battery_only=False,
     draft = (draft_factory(profile, now) if draft_factory else
              ev_planner.ChargingPlan(profile, 14, 15, stamps[2].isoformat(), slot_kw / 12))
     smart = battery.EVChargePlan(profile, (0., slot_kw, 0.), slot_kw / 12, charge_efficiency=1.,
-        min_power_kw=min(1.38, slot_kw), deadline_requirements=((1, slot_kw / 12),), allow_battery=(False, battery_only, False),
+        min_power_kw=min(1.38, slot_kw), deadline_requirements=((1, slot_kw / 12),),
+        allow_grid=(False,) * 3 if solar_only else (), allow_battery=(False, battery_only, False),
+        window_source=('', 'solar_surplus', '') if solar_only else (),
         smart_optimizer_only_slots=(False, True, False))
     opportunity = battery.EVChargePlan(profile, (0., 2., 0.), 0., charge_efficiency=1.,
         min_power_kw=1.38, optional_capacity_kwh=1., optional_value_per_ac_kwh=.05,
         allow_battery=(False,) * 3)
-    plan = smart if battery_only else ev_load.merge_deadline_opportunity(smart, opportunity)
+    plan = smart if battery_only or solar_only else ev_load.merge_deadline_opportunity(smart, opportunity)
     optimizer = battery.BatteryOptimizer(interval_minutes=5, horizon_hours=1,
         max_charge_w=0, max_discharge_w=4000 if battery_only else 0)
     imports = [.05, .25, .05] if battery_only else [.25, .16, .25]
     result = optimizer.optimize(import_prices=imports, export_prices=[0.] * 3,
-        solar_forecast=[0., 0. if battery_only else .5, 0.], load_forecast=[0.] * 3,
+        solar_forecast=[0., slot_kw if solar_only else 0. if battery_only else .5, 0.], load_forecast=[0.] * 3,
         current_soc=.7, ev_plan=plan,
         schedule_timestamps=stamps, allow_grid_charge=False, allow_battery_export=False,
         disable_idle=battery_only)
     assert result.feasible and not result.degraded and result.solver_used == 'highs'
-    if not battery_only:
+    if not battery_only and not solar_only:
         assert result.ev_smart_overlap_slots == {profile: [False, True, False]}
     result.schedule.last_updated = begin
     coordinator = SimpleNamespace(hass=hass, config_entry=entry, _enabled=True,
@@ -2447,6 +2450,78 @@ def _adopt_solved_smart_overlap(monkeypatch, hass, entry, *, battery_only=False,
     adopted = coordinator._adopted_smart_handover[profile]
     assert adopted['optimizer_only_starts'] == frozenset({now})
     return coordinator, adopted, now
+
+
+@pytest.mark.parametrize('backend', ['sigenergy', 'generic'])
+@pytest.mark.parametrize('grant', ['valid', 'stale', 'revoked_during_read'])
+def test_solar_to_smart_solar_requires_current_grant_for_no_stop_transfer(monkeypatch, tmp_path, backend, grant):
+    from test_pending_charging_sessions import _manager
+    from test_shared_pause_evac_behavior import setup, FakeEvac
+
+    async def scenario():
+        hass, entry, store, physical, prior, runtime, lease = setup(backend)
+        profile = 'shared_ev_profile_a'
+        data = hass.data['power_sync'][entry.entry_id]
+        store._data.update({'solar_surplus_config': {'enabled': True, 'household_buffer_kw': 0}})
+        _, manager = _manager(tmp_path)
+        session = await manager.start_session(profile, 'solar_surplus', logical_vehicle_id=profile, loadpoint_id=physical)
+        data['session_manager'] = manager
+        data['dynamic_ev_state'] = actions._dynamic_ev_state[entry.entry_id]
+        lease['session_id'] = session.id
+        runtime.update(session_id=session.id, ownership=lease, charging_started=True, target_amps=6)
+        prior.update(voltage=230, phases=1)
+        coordinator, adopted, _ = _adopt_solved_smart_overlap(monkeypatch, hass, entry, solar_only=True)
+        assert coordinator._last_ev_source_by_vehicle_w[profile]['solar'][1] == pytest.approx(2000)
+        assert actions._adopted_smart_slot_source(adopted, 1) == 'solar_surplus'
+        actions._begin_automated_shared_loadpoint_cycle(hass, entry)
+        actions.record_smart_schedule_effective_authorization(entry, profile, allowed=True, source='solar_surplus', hass=hass)
+        sampled = datetime.now(timezone.utc)
+        controller = FakeEvac()
+        if backend == 'generic':
+            old_get = hass.states.get
+            hass.states.get('switch.shared_ev').state = 'on'
+            samples = {'sensor.shared_ev_power': SimpleNamespace(state='1380',
+                attributes={'unit_of_measurement': 'W'}, last_reported=sampled),
+                'number.shared_ev_amps': SimpleNamespace(state='6',
+                attributes={'min': 6, 'max': 32}, last_reported=sampled)}
+            hass.states.get = lambda key: samples.get(key) or old_get(key)
+        else:
+            monkeypatch.setattr(controller, 'read_state', AsyncMock(return_value=SimpleNamespace(
+                charger_type='evac', raw_state=4, is_connected=True, is_charging=True, power_kw=1.38)), raising=False)
+            monkeypatch.setattr(controller, 'read_evac_charging_amps', AsyncMock(return_value=6), raising=False)
+            monkeypatch.setattr(actions, '_new_sigenergy_charger', lambda _: controller)
+        async def get_live(*_):
+            if grant == 'revoked_during_read':
+                actions.record_smart_schedule_effective_authorization(entry, profile,
+                    allowed=False, source='waiting', hass=hass)
+            return {
+                'battery_soc': 90, 'solar_power': 3380, 'grid_power': 0, 'battery_power': 0,
+                'load_power': 3380, 'site_observed_at': sampled, 'native_zero_export': True,
+            }
+
+        monkeypatch.setattr(actions, '_get_tesla_live_status', AsyncMock(side_effect=get_live))
+        monkeypatch.setattr(actions, '_dynamic_ev_full_soc_reason', AsyncMock(return_value=None))
+        incoming = {**prior, 'vehicle_id': profile, 'owner_mode': 'smart_schedule_solar_surplus',
+                    'allow_ownership_takeover': True, '_optimizer_smart_start': True,
+                    '_smart_handover_plan_id': -1 if grant == 'stale' else id(adopted['plan']),
+                    '_smart_handover_source': 'solar_surplus', 'min_charge_amps': 6, 'max_charge_amps': 8}
+        assert await actions._action_start_ev_charging_dynamic(hass, entry, incoming) is (grant == 'valid')
+        controller.stop_charging.assert_not_awaited()
+        controller.start_charging.assert_not_awaited()
+        controller.set_charging_amps.assert_not_awaited()
+        hass.services.async_call.assert_not_awaited()
+        if backend == 'sigenergy' and grant != 'stale':
+            getattr(controller, 'read_evac_charging_amps').assert_awaited_once()
+        expected_owner = incoming['owner_mode'] if grant == 'valid' else 'solar_surplus'
+        assert runtime['params']['owner_mode'] == expected_owner
+        assert ownership.get_ev_ownership(hass, entry, physical)[1]['owner_mode'] == expected_owner
+        assert manager.active_sessions[physical] is session and runtime['current_amps'] == 6
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        actions._dynamic_ev_state.clear()
+        actions._smart_schedule_effective_authorizations.clear()
 
 
 @pytest.mark.parametrize('backend,cutoff,soc,preserve,grid_w,price,post_start', [
