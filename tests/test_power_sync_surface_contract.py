@@ -559,7 +559,7 @@ _OWNED_EXPORT_AND_SOLAR_MUTATIONS = {
 
 
 _NATIVE_SMART_DEPARTURE_PREVIOUS = "74b200c30e446cad3864947ffc77895ffdc646f5"
-_NATIVE_SMART_DEPARTURE_REVIEWED = "c5a3e0367b97ef94c999ac297f0cd3c94a8bf7f9"
+_NATIVE_SMART_DEPARTURE_REVIEWED = "12fd967edacd41fd36bc70c237a8e5a63733c073"
 _NATIVE_SMART_DEPARTURE_MUTATIONS = [
     (COORDINATOR, 'smart_boost_cutoff = _evac_battery_boost_cutoff(self.config_entry)'),
     (COORDINATOR, 'if initially_charging and _shared_smart_pause_without_draw(hass, self.config_entry, vehicle_id):'),
