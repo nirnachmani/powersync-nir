@@ -85,6 +85,7 @@ CLASS_FIELDS = {
         "current_economic_solar",
         "partial_departure_slot",
         "smart_boost_cutoff_soc",
+        "smart_solar_continuity",
     ),
     "CostNeutralPlan": (
         "day_ids", "earnings_caps_by_day", "forecast_import_costs_by_day",
@@ -222,10 +223,13 @@ def _valid_dataclass_fields(name, values):
     if type(name) is not str or name not in CLASS_FIELDS or type(values) is not dict:
         return False
     expected = set(CLASS_FIELDS[name])
-    # Earlier v1 captures predate the optional cutoff. All other fields are
-    # still mandatory, and the separate strict source binding is unchanged.
-    return (set(values) == expected or (name == "EVChargePlan"
-            and set(values) == expected - {"smart_boost_cutoff_soc"}))
+    fields = set(values)
+    if name != "EVChargePlan":
+        return fields == expected
+    # Successive older captures predate these trailing fields. Never accept
+    # unknown fields or a missing older field in a newer full capture.
+    older = expected - {"smart_solar_continuity"}
+    return fields in (expected, older, older - {"smart_boost_cutoff_soc"})
 
 
 def decode(value, module, depth=0):

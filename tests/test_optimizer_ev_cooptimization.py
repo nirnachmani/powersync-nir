@@ -829,6 +829,43 @@ def test_smart_charge_continues_across_unchanged_policy_at_overlap_boundary(opti
     assert result.ev_smart_overlap_slots['car'][1]
 
 
+@pytest.mark.parametrize('case', ['running', 'idle', 'unverified', 'economic_zero', 'minimum_too_high', 'target_too_low'])
+def test_running_shared_smart_keeps_compatible_solar_in_next_slot(optimizer_module, case):
+    ev_load = importlib.import_module('power_sync.optimization.ev_load_plan')
+    profile = 'shared_ev_profile_a'
+    stamps = [_NOW + timedelta(minutes=5 * i) for i in range(8)]
+    needed = .25 if case in ('economic_zero', 'target_too_low') else .5
+    smart = _ev_plan(optimizer_module, vehicle_id=profile, max_power_kw=(2., 4., 0.) + (0.,) * 5,
+                     energy_needed_kwh=needed, deadline_requirements=((4, needed),),
+                     allow_grid=(False,) * 8, allow_battery=(False,) * 8,
+                     min_power_kw=4.1 if case == 'minimum_too_high' else 1.38,
+                     initially_charging=case != 'idle', smart_solar_continuity=case not in ('idle', 'unverified'),
+                     window_source=('solar_surplus',) * 2 + ('',) * 6)
+    opportunity = _ev_plan(optimizer_module, vehicle_id=profile,
+                           max_power_kw=(0., 4., 4.) + (0.,) * 5,
+                           allow_grid=(False,) * 8, allow_battery=(False,) * 8,
+                           allow_solar=(False, True, True) + (False,) * 5,
+                           min_power_kw=1.38, energy_needed_kwh=0.,
+                           optional_capacity_kwh=1., optional_value_per_ac_kwh=.35)
+    args = _kwargs()
+    args.update(schedule_timestamps=stamps, current_soc=1., load_forecast=[0.] * 8,
+                import_prices=[.3] * 8, export_prices=[0., .6 if case == 'economic_zero' else 0.] + [0.] * 6,
+                solar_forecast=[2., 4., 4.] + [0.] * 5,
+                allow_grid_charge=False, allow_battery_export=False)
+
+    plan = ev_load.merge_deadline_opportunity(smart, opportunity)
+    optimizer = optimizer_module.BatteryOptimizer(interval_minutes=5, horizon_hours=1,
+                                                   max_charge_w=0, max_discharge_w=0)
+    result = optimizer.optimize(**args, ev_plan=plan)
+    assert result.feasible and result.solver_used == 'highs'
+    watts = result.ev_source_by_vehicle_w[profile]
+    assert watts['solar'][1:3] == pytest.approx([0 if case == 'economic_zero' else 4000, 4000], abs=1)
+    assert watts['grid'][1:3] == [0., 0.]
+    assert watts['battery'][1:3] == [0., 0.]
+    chosen = result.ev_smart_overlap_slots.get(profile, [False] * 8)
+    assert chosen[1:3] == [case == 'running', False]
+
+
 def test_recovery_crossing_keeps_current_charge_now_then_rechecks_cutoff(optimizer_module):
     from power_sync.optimization.price_level_projection import classify_price_level_policy
 

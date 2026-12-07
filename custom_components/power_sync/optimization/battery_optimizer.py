@@ -8383,8 +8383,87 @@ class BatteryOptimizer:
                         price_continuations.append(plan.vehicle_id)
                 except Exception:
                     _LOGGER.debug("Unproven EV continuation; keeping the current plan", exc_info=True)
-        solver_time_s = time.monotonic() - solver_start
         economic_selection_proven = primary_optimal and result.success and result.status == optimal_status
+        smart_continuations = []
+        if economic_selection_proven and p_n > 1 and periods[1].start == 1 and periods[1].end == 2:
+            # Preserve a real, independently selected PV allocation. Merely
+            # banning the competing lane can lose the earlier draw when later
+            # opportunities already cover the departure requirement.
+            for vehicle, branch in overlap_by_vehicle.items():
+                plan, smart = ev_plans_lp[vehicle], ev_plans_lp[branch]
+                power = float(result.x[ev_charge_var(vehicle, 1)])
+                if (plan.vehicle_id not in {"shared_ev_profile_a", "shared_ev_profile_b"}
+                        or not smart.smart_solar_continuity or smart.forecast_only
+                        or vehicle not in smart_target_rows or 1 not in overlapping_periods[vehicle]
+                        or smart.window_source[:2] != ("solar_surplus", "solar_surplus")
+                        or (smart.smart_optimizer_only_slots and smart.smart_optimizer_only_slots[1])
+                        or (smart.partial_departure_slot and smart.partial_departure_slot[0] == 1)
+                        or p_import[1] <= 0 or not p_ev_allow_solar[branch][1]
+                        or not max(1e-6, p_ev_min_power_by_vehicle[branch][1]) <= power <= p_ev_max_by_vehicle[branch][1]
+                        or abs(result.x[ev_solar_source_var(vehicle, 1)] - power) > 1e-7
+                        or result.x[ev_charge_var(branch, 1)] > 1e-7):
+                    continue
+                delivery = power * ev_stage_credit(plan, smart_deadlines[vehicle], 1)
+                earlier = sum(result.x[ev_charge_var(lane, 0)] * ev_stage_credit(plan, smart_deadlines[vehicle], 0)
+                              for lane in (vehicle, branch))
+                if delivery <= 0.0 or earlier + delivery > smart_targets[vehicle] + 1e-7:
+                    continue
+                remaining = solve_time_limit - (time.monotonic() - solver_start)
+                if remaining <= 0:
+                    break
+
+                # Check the substitution in the real model, including Smart's
+                # own start/stop floors and battery protections. Pin the site
+                # trajectory, every EV/source in every other slot, and both
+                # the allocation's watts and its source here. Do not use an
+                # economic bonus or relax limits to create a new allocation.
+                hold_bounds = list(bounds)
+                for t in range(p_n):
+                    pinned = [charge_var(t), discharge_var(t), grid_charge_var(t), curtail_var(t),
+                              grid_import_var(t), grid_export_var(t)]
+                    if battery_to_grid_active:
+                        pinned.append(battery_to_grid_var(t))
+                    for lane in range(n_ev_vehicles):
+                        if t != 1 or lane not in (vehicle, branch):
+                            pinned.extend(column(lane, t) for column in (
+                                ev_charge_var, ev_grid_source_var, ev_solar_source_var, ev_battery_source_var,
+                            ))
+                    for i in pinned:
+                        value = max(0.0, float(result.x[i]))
+                        hold_bounds[i] = (value, value)
+                for lane, assigned in ((vehicle, 0.0), (branch, power)):
+                    hold_bounds[ev_charge_var(lane, 1)] = (assigned, assigned)
+                    hold_bounds[ev_solar_source_var(lane, 1)] = (assigned, assigned)
+                    hold_bounds[ev_grid_source_var(lane, 1)] = (0.0, 0.0)
+                    hold_bounds[ev_battery_source_var(lane, 1)] = (0.0, 0.0)
+                for i in range(len(ev_stages)):
+                    col = ev_shortfall_var(i)
+                    hold_bounds[col] = (0.0, max(0.0, float(result.x[col])))
+                hold_rhs = list(b_ub)
+                # Later independent delivery may consume the residual Smart
+                # target cap. It cannot preclude this earlier, approved load
+                # while the EV is still below target. Add only the energy we
+                # are moving; every actual power and the physical cap stay fixed.
+                row = smart_target_rows[vehicle]
+                hold_rhs[row] += delivery
+                try:
+                    held = _solve_lp_highs(
+                        c, A_ub, hold_rhs, A_eq, b_eq, hold_bounds,
+                        time_limit=remaining, integer_indices=integer_indices, solve_role="tiebreak",
+                    )
+                    if (held.success and held.status == optimal_status and _solver_point_is_feasible(
+                        held.x, A_ub, hold_rhs, A_eq, b_eq, hold_bounds, integer_indices,
+                        getattr(held, "stats", {}).get("feasibility_tolerance", 1e-7),
+                    )):
+                        # Keep the economic optimum's score: no bought/sold
+                        # or delivered energy changed, only the policy lane.
+                        result.x = held.x
+                        smart_continuations.append(plan.vehicle_id)
+                except OptimizerPlanSuperseded:
+                    raise
+                except Exception:
+                    _LOGGER.debug("Could not prove Smart continuity under its own limits", exc_info=True)
+        solver_time_s = time.monotonic() - solver_start
         lp_stats = {
             "backend": "highspy",
             "ev_independent_opportunity": independent_status,
@@ -8392,6 +8471,7 @@ class BatteryOptimizer:
             "ev_opportunity_solver": opportunity_solver_stats,
             "ev_charge_now_joint": charge_now_stats,
             "ev_price_continuations": price_continuations,
+            "ev_smart_continuations": smart_continuations,
             "ev_smart_solar_preference_credit": math.fsum(
                 weight * max(0.0, float(result.x[col]))
                 for col, weight in smart_solar_preference.items()

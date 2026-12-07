@@ -10621,6 +10621,23 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     pending_plan_refs[str(vehicle_id)] = charging_plan
 
                 initially_charging = bool(getattr(state, "is_charging", False))
+                smart_solar_continuity = False
+                if not forecast_only and vehicle_id == selected_shared_profile and shared_physical_loadpoint:
+                    running = (entry_data.get("dynamic_ev_state") or {}).get(shared_physical_loadpoint)
+                    running_params = (running or {}).get("params") or {}
+                    if (running and running_params.get("owner_mode") == "smart_schedule_solar_surplus"
+                            and running_params.get("active_logical_vehicle_id") == vehicle_id):
+                        from ..automations.actions import _running_charger_confirms_availability
+                        from ..automations.ev_ownership import get_ev_ownership, manual_stop_hold_reason
+
+                        _, lease = get_ev_ownership(hass, self.config_entry, shared_physical_loadpoint)
+                        smart_solar_continuity = bool(
+                            lease and running.get("session_id") and running["session_id"] == lease.get("session_id")
+                            and not manual_stop_hold_reason(hass, self.config_entry, shared_physical_loadpoint)
+                            and _running_charger_confirms_availability(
+                                hass, self.config_entry, shared_physical_loadpoint, running_params, running,
+                            )
+                        )
                 smart_boost_cutoff = None
                 if (not forecast_only and vehicle_id == selected_shared_profile
                         and shared_physical_loadpoint == "generic_ev"
@@ -11121,6 +11138,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     window_source=window_sources,
                     initially_charging=initially_charging,
                     smart_boost_cutoff_soc=(None if smart_boost_cutoff is None else smart_boost_cutoff / 100.0),
+                    smart_solar_continuity=smart_solar_continuity,
                     forecast_only=forecast_only,
                     physical_energy_cap_kwh=physical_energy_cap_kwh,
                     smart_solar_preference_per_kwh=smart_solar_preference_by_slot,
