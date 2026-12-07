@@ -2421,6 +2421,8 @@ def _adopt_solved_smart_overlap(monkeypatch, hass, entry, *, battery_only=False,
     ('evac', 40, 70, False, 0, 25, 'expired'),
     ('evac', 40, 70, False, 0, 25, 'grid'),
     ('evac', 40, 70, False, 0, 30, 'battery'),
+    ('evac', 40, 70, False, 0, 25, 'below_nominal'),
+    ('evac', 40, 70, False, 0, 25, 'below_nominal_grid'),
     ('evac', 40, 70, False, 0, 25, 'at_cutoff'),
     ('evac', 40, 70, False, 0, 25, 'tariff_changed'),
     ('evac', 40, 40, False, 0, 25, None),
@@ -2514,17 +2516,19 @@ def test_adopted_battery_only_smart_start(monkeypatch, backend, cutoff, soc, pre
             runtime = actions._dynamic_ev_state[entry.entry_id][physical]
             assert runtime['current_amps'] == 6
             started_at = runtime['_evac_smart_boost_start']['started_at']
-            sample_time = now if post_start == 'stale' else started_at + timedelta(seconds=1)
+            sample_time = now if post_start == 'stale' else started_at + timedelta(seconds=17)
             measured_at = iter([sample_time, sample_time + timedelta(seconds=1)])
             checked_at = sample_time + timedelta(seconds=45 if post_start == 'expired' else 2)
             monkeypatch.setattr(actions.dt_util, 'utcnow', lambda: checked_at, raising=False)
+            draw_kw = 1.33 if post_start.startswith('below_nominal') else 1.44
+            from_grid = post_start in ('grid', 'below_nominal_grid')
             meter = AsyncMock(return_value=None if post_start == 'unpaired' else
                               SimpleNamespace(charger_type='evac', raw_state=5,
-                                              power_kw=3.0 if post_start == 'imbalanced' else 1.44))
+                                              power_kw=3.0 if post_start == 'imbalanced' else draw_kw))
             monkeypatch.setattr(sys.modules['power_sync'], '_read_sigenergy_charger_state_for_entry', meter, raising=False)
             native, update = _sigenergy_grid_coordinator({
-                'pv_power_kw': 0, 'grid_power_kw': 1.44 if post_start == 'grid' else 0,
-                'battery_power_kw': 0 if post_start == 'grid' else -1.44,
+                'pv_power_kw': 0, 'grid_power_kw': draw_kw if from_grid else 0,
+                'battery_power_kw': 0 if from_grid else -draw_kw,
                 'battery_soc': cutoff if post_start == 'at_cutoff' else soc,
             }, timestamps=lambda: next(measured_at, checked_at), hass=hass)
             # Use native site/charger polling and live-status normalization,
@@ -2534,7 +2538,7 @@ def test_adopted_battery_only_smart_start(monkeypatch, backend, cutoff, soc, pre
             meter.assert_awaited_once_with(entry, hass)
             await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
             assert writes.mock_calls == [call.rate(6), call.start(amps=None)]
-            if post_start == 'battery':
+            if post_start in ('battery', 'below_nominal'):
                 assert not runtime.get('pending_stop')
                 assert '_evac_smart_boost_start' not in runtime
                 controller.stop_charging.assert_not_awaited()

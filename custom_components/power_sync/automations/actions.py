@@ -17634,12 +17634,13 @@ async def _dynamic_ev_update(
         boost_soc = live_status.get("battery_soc")
         if (_datetime_is_after(live_status.get("evac_site_observed_at"), boost["started_at"])
                 and paired_evac_kw is not None
+                and 0.05 < paired_evac_kw <= min_amps * voltage * phases / 1000 + grid_import_tolerance_kw
                 and isinstance(boost_soc, (int, float)) and not isinstance(boost_soc, bool)
                 and boost["cutoff"] < boost_soc <= 100
                 and _evac_battery_boost_cutoff(config_entry) == boost["cutoff"]
                 and _evac_smart_boost_tariff_allowed(hass, config_entry, params)
                 and share is not None and planned_ev_charge_kw is not None
-                and planned_ev_charge_kw + 1e-6 >= min_amps * voltage * phases / 1000
+                and planned_ev_charge_kw + 1e-6 >= paired_evac_kw
                 and grid_power_kw <= max(0.0, boost["baseline_grid_kw"]) + share[0] + grid_import_tolerance_kw):
             state.pop("_evac_smart_boost_start", None)
         else:
@@ -17676,6 +17677,17 @@ async def _dynamic_ev_update(
         min_amps=min_amps,
         max_amps=max_amps,
     )
+    # Retaining an already delivered minimum is different from authorizing a
+    # start or an increase. The nominal watts-per-amp estimate cannot veto
+    # a verified operating point that fits the adopted and live budgets.
+    if (params.get("shared_loadpoint_binding") and native_evac and share is not None
+            and current_amps == min_amps <= max_amps and optimizer_ceiling_amps == 0
+            and paired_evac_kw is not None and 0.05 < paired_evac_kw
+            and planned_ev_charge_kw is not None and planned_ev_charge_kw + 1e-6 >= paired_evac_kw
+            and available_power_kw >= -1e-6 and grid_headroom_kw >= -1e-6
+            and grid_power_kw <= share[0] + grid_import_tolerance_kw
+            and not _site_sample_predates_ev_rate_change(live_status, state)):
+        optimizer_ceiling_amps = new_amps = min_amps
     if optimizer_ceiling_amps is not None:
         new_amps = min(new_amps, optimizer_ceiling_amps)
     if bridge_slot:
