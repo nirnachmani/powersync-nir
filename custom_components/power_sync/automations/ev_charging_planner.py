@@ -10132,17 +10132,16 @@ class AutoScheduleExecutor:
             return False
         try:
             from asyncio import current_task
-            from .actions import _start_refusal_scope
-            from .ev_start_refusals import is_pre_dispatch_start_refusal
+            from .ev_start_refusals import is_pre_dispatch_start_refusal, start_refusal_scope
 
             refusals: list[str] = []
-            token = _start_refusal_scope.set((current_task(), refusals))
+            token = start_refusal_scope.set((current_task(), refusals))
             try:
                 success = await _action_start_ev_charging_dynamic(
                     self.hass, self.config_entry, params, context=None
                 )
             finally:
-                _start_refusal_scope.reset(token)
+                start_refusal_scope.reset(token)
 
             if success:
                 self._clear_start_failure(vehicle_id)

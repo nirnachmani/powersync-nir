@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from asyncio import Task
+from contextvars import ContextVar
 from datetime import datetime, timezone
 import logging
 import time
@@ -21,6 +23,9 @@ if EV_DECISION_LOGGER.level == logging.NOTSET or EV_DECISION_LOGGER.level > logg
 _STORE_KEY = "ev_start_refusals"
 _LOG_REPEAT_SECONDS = 900
 _PHYSICAL_IDS = {"generic": "generic_ev", "sigenergy": "sigenergy_charger"}
+start_refusal_scope: ContextVar[tuple[Task | None, list[str]] | None] = ContextVar(
+    "ev_start_refusal_scope", default=None,
+)
 _REASONS = {
     "unconfirmed": "Start was refused or not confirmed; no specific reason was recorded.",
     "charger_feedback_not_configured": "Configure a measured EV charging power sensor or a charger status sensor that reports charging.",

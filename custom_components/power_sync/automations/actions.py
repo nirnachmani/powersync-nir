@@ -5616,13 +5616,12 @@ _direct_shared_stop_owner: ContextVar[Any] = ContextVar("direct_shared_stop_owne
 _shared_callback_capability: ContextVar[Any] = ContextVar("shared_callback_capability", default=None)
 _decision_trace_id: ContextVar[Any] = ContextVar("ev_decision_trace_id", default=None)
 _opportunity_diagnostic_scope: ContextVar[Any] = ContextVar("ev_opportunity_diagnostic_scope", default=None)
-_start_refusal_scope: ContextVar[tuple[asyncio.Task | None, list[str]] | None] = ContextVar(
-    "ev_start_refusal_scope", default=None,
-)
 
 
 def _explain_start_refusal(code: str) -> None:
-    scope = _start_refusal_scope.get()
+    from .ev_start_refusals import start_refusal_scope
+
+    scope = start_refusal_scope.get()
     if scope is not None and scope[0] is asyncio.current_task():
         scope[1].append(code)
 
@@ -18359,22 +18358,22 @@ async def _action_start_ev_charging_dynamic(
         pass
     try:
         async with _start_dynamic_lock:
+            from .ev_start_refusals import record_start_refusal, start_refusal_scope
+
             task = asyncio.current_task()
             token = _dynamic_start_lock_task.set(task)
-            caller_scope = _start_refusal_scope.get()
+            caller_scope = start_refusal_scope.get()
             refusal = caller_scope[1] if caller_scope is not None and caller_scope[0] is task else []
-            refusal_token = _start_refusal_scope.set((task, refusal))
+            refusal_token = start_refusal_scope.set((task, refusal))
             try:
                 result = await _action_start_ev_charging_dynamic_locked(
                     hass, config_entry, params, context
                 )
                 if result is False and params.get("charger_type") in ("generic", "sigenergy"):
-                    from .ev_start_refusals import record_start_refusal
-
                     record_start_refusal(hass, config_entry, params, refusal[-1] if refusal else "unconfirmed")
                 return result
             finally:
-                _start_refusal_scope.reset(refusal_token)
+                start_refusal_scope.reset(refusal_token)
                 _dynamic_start_lock_task.reset(token)
     finally:
         if trace_token is not None:
