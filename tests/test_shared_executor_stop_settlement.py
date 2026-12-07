@@ -1035,6 +1035,7 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
         monkeypatch.setattr(actions, '_is_vehicle_charge_complete', AsyncMock(return_value=False))
         monkeypatch.setattr(actions, '_read_sigenergy_charger_power_kw', AsyncMock(return_value=2.0))
         monkeypatch.setattr(actions, '_get_current_ev_export_price', lambda *_: 50 if economic else 5)
+        monkeypatch.setattr(ev_planner, '_read_sigenergy_charger_plugged_state', AsyncMock(return_value=True))
         monkeypatch.setattr(actions, '_get_observed_ev_power_reading_kw', AsyncMock(return_value=(2.0, True)))
         now = datetime.now(timezone.utc)
         if dst_fold:
@@ -1760,6 +1761,11 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
     ('sigenergy', 'incompatible'), ('sigenergy', 'compatible'),
     ('sigenergy', 'tariff_changes_during_failed_read'), ('generic', 'compatible'),
     ('sigenergy', 'smart_yields'), ('generic', 'smart_yields'),
+    ('sigenergy', 'smart_grid_yields_already_on_solar'), ('generic', 'smart_grid_yields_already_on_solar'),
+    ('sigenergy', 'smart_grid_yields_after_downrate'), ('generic', 'smart_grid_yields_after_downrate'),
+    ('sigenergy', 'smart_grid_yields_after_second_downrate'), ('generic', 'smart_grid_yields_after_second_downrate'),
+    ('sigenergy', 'smart_grid_yields_stale_after_downrate'), ('generic', 'smart_grid_yields_stale_after_downrate'),
+    ('sigenergy', 'smart_grid_requalified_during_downrate'), ('generic', 'smart_grid_requalified_during_downrate'),
     ('sigenergy', 'smart_yields_with_grid'), ('sigenergy', 'smart_becomes_eligible_during_read'),
     ('sigenergy', 'smart_reaches_target'), ('generic', 'smart_reaches_target'),
     ('sigenergy', 'smart_plan_waits'), ('generic', 'smart_plan_waits'),
@@ -1767,7 +1773,14 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
 def test_shared_price_or_smart_to_solar_uses_adopted_solve(monkeypatch, tmp_path, backend, scenario_kind):
     compatible = scenario_kind != 'incompatible'
     smart_yields = scenario_kind.startswith('smart_')
-    outgoing_mode = 'smart_schedule_solar_surplus' if smart_yields else 'price_level_recovery'
+    grid_label = scenario_kind.startswith('smart_grid_')
+    downrate = grid_label and 'downrate' in scenario_kind
+    second_step = 'second_downrate' in scenario_kind
+    stale = 'stale_after_downrate' in scenario_kind
+    requalified = 'requalified_during_downrate' in scenario_kind
+    initial_amps = 12 if downrate else 6
+    outgoing_mode = ('smart_schedule' if grid_label else
+                     'smart_schedule_solar_surplus' if smart_yields else 'price_level_recovery')
     import importlib
     from test_pending_charging_sessions import _manager
     from test_ev_load_profile_bucketing import _extract_coordinator_method
@@ -1780,12 +1793,20 @@ def test_shared_price_or_smart_to_solar_uses_adopted_solve(monkeypatch, tmp_path
             'price_level_charging': {'enabled': True, 'opportunity_price_cents': 10},
             'vehicle_charging_configs': [{'vehicle_id': 'shared_ev_profile_a', 'charger_type': backend,
                 'solar_charging_enabled': True, 'max_amps': 8, 'min_amps': 6, 'voltage': 230, 'phases': 1}]})
-        params.update(owner_mode=outgoing_mode, dynamic_mode='solar_surplus' if smart_yields else 'battery_target')
+        params.update(owner_mode=outgoing_mode,
+                      dynamic_mode='solar_surplus' if smart_yields and not grid_label else 'battery_target')
         lease['owner_mode'] = outgoing_mode
-        runtime.update(charging_started=True, current_amps=6, target_amps=6)
+        runtime.update(charging_started=True, current_amps=initial_amps, target_amps=initial_amps)
         data = hass.data['power_sync'][entry.entry_id]
         data['amber_prices'] = {'import_cents': 8}
         controller = FakeEvac()
+        samples = {}
+        if downrate:
+            entry.options = {**entry.options, 'shared_loadpoint_profile_a_soc_entity': 'sensor.tank_soc'}
+            original_get = hass.states.get
+            def get_state(entity):
+                return SimpleNamespace(state='35') if entity == 'sensor.tank_soc' else original_get(entity)
+            hass.states.get = get_state
         if compatible:
             store._data['solar_surplus_config']['household_buffer_kw'] = 0
             store._data['price_level_charging']['opportunity_price_cents'] = 5
@@ -1799,17 +1820,17 @@ def test_shared_price_or_smart_to_solar_uses_adopted_solve(monkeypatch, tmp_path
             params.update(voltage=230, phases=1)
             if backend == 'generic':
                 sampled_at = datetime.now(timezone.utc)
-                original_get = hass.states.get
+                original_generic_get = hass.states.get
                 hass.states.get('switch.shared_ev').state = 'on'
-                samples = {'sensor.shared_ev_power': SimpleNamespace(state='1380',
+                samples = {'sensor.shared_ev_power': SimpleNamespace(state=str(230 * initial_amps),
                     attributes={'unit_of_measurement': 'W'}, last_reported=sampled_at),
-                    'number.shared_ev_amps': SimpleNamespace(state='6',
+                    'number.shared_ev_amps': SimpleNamespace(state=str(initial_amps),
                     attributes={'min': 6, 'max': 32}, last_reported=sampled_at)}
-                hass.states.get = lambda key: samples.get(key) or original_get(key)
+                hass.states.get = lambda key: samples.get(key) or original_generic_get(key)
             else:
                 setattr(controller, 'read_state', AsyncMock(return_value=SimpleNamespace(charger_type='evac', raw_state=4,
-                    is_connected=True, is_charging=True, power_kw=1.38)))
-                setattr(controller, 'read_evac_charging_amps', AsyncMock(return_value=6))
+                    is_connected=True, is_charging=True, power_kw=.23 * initial_amps)))
+                setattr(controller, 'read_evac_charging_amps', AsyncMock(return_value=initial_amps))
         monkeypatch.setattr(actions, '_new_sigenergy_charger', lambda config: controller)
         executor = ev_planner.PriceLevelChargingExecutor(hass, entry)
         executor._get_home_battery_soc = AsyncMock(return_value=90)
@@ -1846,6 +1867,38 @@ def test_shared_price_or_smart_to_solar_uses_adopted_solve(monkeypatch, tmp_path
             live.update(grid_power=0, solar_power=3380, load_power=3380)
         if scenario_kind == 'smart_yields_with_grid':
             live.update(grid_power=300, solar_power=3080)
+        if downrate:
+            live.update(grid_power=460, solar_power=4300, load_power=4760)
+            if stale:
+                monkeypatch.setattr(actions, '_SMART_SOLAR_HANDOVER_VERIFY_SECONDS', 0)
+
+            def observe_reduction(amps):
+                observed_at = datetime.now(timezone.utc)
+                if requalified:
+                    actions.record_smart_schedule_effective_authorization(entry, 'shared_ev_profile_a',
+                        allowed=True, source='solar_surplus', hass=hass)
+                if not stale:
+                    # The first reduction can expose a new PV shortfall.
+                    grid_w = 350 if second_step and amps == 8 else 0
+                    live.update(grid_power=grid_w, solar_power=2000 + 230 * amps - grid_w,
+                                load_power=2000 + 230 * amps, site_observed_at=observed_at)
+                if backend == 'generic':
+                    samples['number.shared_ev_amps'].state = str(amps)
+                    samples['number.shared_ev_amps'].last_reported = observed_at
+                    samples['sensor.shared_ev_power'].state = str(230 * amps)
+                    samples['sensor.shared_ev_power'].last_reported = observed_at
+                else:
+                    getattr(controller, 'read_evac_charging_amps').return_value = amps
+                    getattr(controller, 'read_state').return_value.power_kw = .23 * amps
+                return amps
+
+            if backend == 'generic':
+                async def generic_write(domain, service, payload, **kwargs):
+                    if (domain, service) == ('number', 'set_value'):
+                        observe_reduction(payload['value'])
+                hass.services.async_call.side_effect = generic_write
+            else:
+                controller.set_verified_evac_charging_amps.side_effect = observe_reduction
         monkeypatch.setattr(actions, '_get_tesla_live_status', AsyncMock(return_value=live))
         coordinator = SimpleNamespace(hass=hass, config_entry=entry, _enabled=True,
             _schedule_settings_reoptimization=lambda: None, _config=SimpleNamespace(interval_minutes=60),
@@ -1916,14 +1969,35 @@ def test_shared_price_or_smart_to_solar_uses_adopted_solve(monkeypatch, tmp_path
             assert not runtime.get('pending_stop') and outgoing_state.is_charging
             assert runtime['params']['owner_mode'] == outgoing_mode
             return
+        if stale or requalified:
+            assert runtime['params']['owner_mode'] == outgoing_mode
+            assert runtime['current_amps'] == initial_amps  # Unsettled is not confirmed.
+            assert bool(runtime.get('pending_stop')) is stale
+            controller.start_charging.assert_not_awaited()
+            if backend == 'sigenergy':
+                controller.set_verified_evac_charging_amps.assert_awaited_once_with(8)
+                assert controller.stop_charging.await_count == int(stale)
+            else:
+                actual = [(c.args[:2], c.args[2].get('value')) for c in hass.services.async_call.await_args_list]
+                assert actual == [(('number', 'set_value'), 8)] + ([(('switch', 'turn_off'), None)] if stale else [])
+            return
         if compatible and scenario_kind != 'smart_yields_with_grid':
             controller.stop_charging.assert_not_awaited()
             controller.start_charging.assert_not_awaited()
             controller.set_charging_amps.assert_not_awaited()
-            hass.services.async_call.assert_not_awaited()
+            expected_rates = ([8, 6] if second_step else [8])
+            if downrate and backend == 'sigenergy':
+                assert [c.args[0] for c in controller.set_verified_evac_charging_amps.await_args_list] == expected_rates
+            elif downrate:
+                assert [(c.args[:2], c.args[2].get('value')) for c in hass.services.async_call.await_args_list] == [
+                    (('number', 'set_value'), amps) for amps in expected_rates
+                ]
+            else:
+                hass.services.async_call.assert_not_awaited()
             assert actions._dynamic_ev_state[entry.entry_id][physical] is runtime
             assert data['session_manager'].active_sessions[physical] is session
-            assert runtime['current_amps'] == 6 and runtime['params']['owner_mode'] == 'solar_surplus'
+            assert runtime['current_amps'] == (expected_rates[-1] if downrate else 6)
+            assert runtime['params']['owner_mode'] == 'solar_surplus'
             assert not outgoing_state.is_charging, (outgoing_state.last_decision, outgoing_state.last_decision_reason,
                                                      runtime.get('executor_stop_snapshot'))
             return
@@ -2061,6 +2135,7 @@ def test_evac_idle_smart_exposes_solar_when_price_disabled(monkeypatch):
             'battery_power': 0, 'load_power': 2000}))
         monkeypatch.setattr(actions, '_get_observed_ev_power_reading_kw', AsyncMock(return_value=(0.0, True)))
         monkeypatch.setattr(actions, '_read_sigenergy_charger_power_kw', AsyncMock(return_value=0.0))
+        monkeypatch.setattr(ev_planner, '_read_sigenergy_charger_plugged_state', AsyncMock(return_value=True))
         actions.record_smart_schedule_effective_authorization(entry, 'shared_ev_profile_a',
             allowed=False, source='waiting', hass=hass)
         actions._begin_automated_shared_loadpoint_cycle(hass, entry)

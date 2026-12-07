@@ -18130,12 +18130,17 @@ def _shared_session_end_soc_provenance(
     }
 
 
+# Leave time for one normal 15 s site poll plus the paired charger report.
+_SMART_SOLAR_HANDOVER_VERIFY_SECONDS = 20
+
+
 async def _try_active_shared_opportunity_handover(
     hass, entry, physical, runtime, incoming, *, live_import_limit_kw, start_amps,
+    _after_reduction=None, _deadline=None, _awaiting_amps=None,
 ):
     """Keep an exact active session only when its measured operating point fits.
 
-    True transfers without I/O writes. False retains the fenced Stop path.
+    True transfers without Start/Stop. False retains the fenced Stop path.
     None means authority changed while observing, so the caller must not Stop.
     The caller holds the existing transition and physical I/O locks.
     """
@@ -18156,7 +18161,8 @@ async def _try_active_shared_opportunity_handover(
     if from_smart and not _shared_smart_has_inactive_intent(hass, entry, physical, incoming):
         return None
     profile = incoming.get("active_logical_vehicle_id")
-    sid, amps = runtime.get("session_id"), runtime.get("current_amps", 0)
+    sid, recorded_amps = runtime.get("session_id"), runtime.get("current_amps", 0)
+    amps = recorded_amps if _awaiting_amps is None else _awaiting_amps
     manager = data.get("session_manager")
     managed_session = getattr(manager, "active_sessions", {}).get(physical)
     _, lease = get_ev_ownership(hass, entry, physical)
@@ -18190,8 +18196,9 @@ async def _try_active_shared_opportunity_handover(
     cap = (_optimizer_ev_ceiling_amps(slot[3], voltage=incoming["voltage"], phases=incoming["phases"],
                                     min_amps=incoming["min_charge_amps"], max_amps=incoming["max_charge_amps"])
            if slot is not None else _shared_opportunity_ceiling_amps(hass, entry, physical, incoming))
-    if cap is None or not incoming.get("min_charge_amps", 6) <= amps <= cap:
-        return False  # Never transfer a rate above the successor's executable cap.
+    minimum = incoming.get("min_charge_amps", 6)
+    if cap is None or cap < minimum or amps < minimum or (amps > cap and not from_smart):
+        return False
     if not to_smart and incoming_mode != "solar_surplus" and (amps > start_amps
             or (incoming.get("fixed_charge_amps") is not None and amps > incoming["fixed_charge_amps"])):
         return False
@@ -18202,6 +18209,18 @@ async def _try_active_shared_opportunity_handover(
         return False  # The command-neutral path cannot verify a new phase limit.
     if (prior.get("voltage", 240), prior.get("phases", 1)) != (incoming.get("voltage", 240), incoming.get("phases", 1)):
         return False
+
+    def still_authorized():
+        return (vehicles.get(physical) is runtime and runtime.get("params") is prior
+                and runtime.get("session_id") == sid and runtime.get("current_amps") == recorded_amps
+                and get_ev_ownership(hass, entry, physical)[1] is lease
+                and getattr(manager, "active_sessions", {}).get(physical) is managed_session
+                and data.get("_shared_opportunity_request") is request
+                and getattr(coordinator, "_adopted_shared_opportunity", None) is grant
+                and _shared_opportunity_handover_adopted(hass, entry, physical, incoming)
+                and _shared_smart_has_inactive_intent(hass, entry, physical, incoming)
+                and not is_shared_stop_fenced(hass, entry, physical)
+                and not manual_stop_hold_reason(hass, entry, physical))
 
     observed_at = datetime.now(dt_timezone.utc)
     charge_kw = None
@@ -18219,11 +18238,13 @@ async def _try_active_shared_opportunity_handover(
         if entity:
             limit = hass.states.get(entity)
             try:
+                limit_at = getattr(limit, "last_reported", None)
                 if (float(limit.state) != amps or not is_current_ev_power_observation(
-                        getattr(limit, "last_reported", None), max_age=timedelta(seconds=90))):
-                    return False
+                        limit_at, max_age=timedelta(seconds=90))
+                        or (_after_reduction is not None and limit_at <= _after_reduction)):
+                    charge_kw = None
             except (AttributeError, TypeError, ValueError):
-                return False
+                charge_kw = None
         elif amps != incoming.get("max_charge_amps", 32):
             return False
     elif physical == "sigenergy_charger" and incoming.get("sigenergy_charger_type") == "evac":
@@ -18255,24 +18276,39 @@ async def _try_active_shared_opportunity_handover(
     if from_smart and not _shared_smart_has_inactive_intent(hass, entry, physical, incoming):
         return None
     if (vehicles.get(physical) is not runtime or runtime.get("params") is not prior
-            or runtime.get("session_id") != sid or runtime.get("current_amps") != amps
+            or runtime.get("session_id") != sid or runtime.get("current_amps") != recorded_amps
             or get_ev_ownership(hass, entry, physical)[1] is not lease
             or getattr(manager, "active_sessions", {}).get(physical) is not managed_session
             or (not to_smart and (data.get("_shared_opportunity_request") is not request
                 or getattr(coordinator, "_adopted_shared_opportunity", None) is not grant))
             or is_shared_stop_fenced(hass, entry, physical) or manual_stop_hold_reason(hass, entry, physical)):
         return None
-    if not isinstance(charge_kw, (int, float)) or isinstance(charge_kw, bool) or not math.isfinite(charge_kw) or charge_kw <= .05:
-        return False
-    if live is None:
-        return False
-    site_at = live.get("site_measured_at") or live.get("site_observed_at")
+    site_at = (live.get("site_measured_at") or live.get("site_observed_at")) if live else None
     now = datetime.now(dt_timezone.utc)
-    if (not isinstance(site_at, datetime) or not isinstance(observed_at, datetime)
-            or not is_current_ev_power_observation(site_at, at=now, max_age=timedelta(seconds=30))
-            or not is_current_ev_power_observation(observed_at, at=now, max_age=timedelta(seconds=30))
-            or abs((site_at - observed_at).total_seconds()) > 15):
+    credible_draw = (type(charge_kw) in (int, float) and math.isfinite(charge_kw) and charge_kw > .05)
+    if credible_draw and _awaiting_amps is not None:
+        credible_draw = charge_kw <= (amps * incoming["voltage"] * incoming["phases"] / 1000
+                                      + incoming.get("grid_import_tolerance_kw", 0.1))
+    paired = (is_current_ev_power_observation(site_at, at=now, max_age=timedelta(seconds=30))
+              and is_current_ev_power_observation(observed_at, at=now, max_age=timedelta(seconds=30))
+              and abs((site_at - observed_at).total_seconds()) <= 15
+              and (_after_reduction is None or min(site_at, observed_at) > _after_reduction))
+    if _deadline is not None and time.monotonic() >= _deadline:
         return False
+    if not credible_draw or charge_kw is None or not paired or live is None:
+        if _deadline is not None and time.monotonic() < _deadline:
+            await asyncio.sleep(1)
+            if not still_authorized():
+                return None
+            return await _try_active_shared_opportunity_handover(
+                hass, entry, physical, runtime, incoming, live_import_limit_kw=live_import_limit_kw,
+                start_amps=start_amps, _after_reduction=_after_reduction, _deadline=_deadline,
+                _awaiting_amps=_awaiting_amps,
+            )
+        return False
+    if _awaiting_amps is not None:
+        # The command result alone is not evidence of the running limit (Generic).
+        runtime["current_amps"] = runtime["target_amps"] = recorded_amps = amps
     grid, battery = (live.get(key) for key in ("grid_power", "battery_power"))
     if (not isinstance(grid, (int, float)) or isinstance(grid, bool) or not math.isfinite(grid)
             or not isinstance(battery, (int, float)) or isinstance(battery, bool) or not math.isfinite(battery)):
@@ -18286,8 +18322,56 @@ async def _try_active_shared_opportunity_handover(
         except (KeyError, IndexError, TypeError):
             return False
         if (not all(type(value) in (int, float) and math.isfinite(value) for value in (solar, planned_grid, planned_battery))
-                or solar < charge_kw * 1000 - tolerance_w or max(planned_grid, planned_battery) > 1
-                or grid > tolerance_w or battery > tolerance_w):
+                or max(planned_grid, planned_battery) > 1):
+            return False
+        if from_smart:
+            pv = live.get("solar_power")
+            load = live.get("site_load_power")
+            load_excludes_ev = False
+            if load is None:
+                load = live.get("load_power")
+                load_excludes_ev = live.get("home_load_basis") == "excludes_ev"
+            if (not isinstance(pv, (int, float)) or isinstance(pv, bool) or not math.isfinite(pv)
+                    or not isinstance(load, (int, float)) or isinstance(load, bool) or not math.isfinite(load)):
+                return False
+            if load_excludes_ev:
+                load += charge_kw * 1000
+            total = pv + grid + battery
+            if total < charge_kw * 1000 - tolerance_w or abs(total - load) > tolerance_w:
+                return False
+            charging_kw = max(0., -battery / 1000)
+            method = incoming.get("surplus_calculation", "grid_based")
+            parallel_kw = _parallel_battery_reserve_kw(live, incoming, method, charging_kw, site_data=data)
+            reserve_kw = max(
+                charging_kw + parallel_kw if method == "direct" else max(charging_kw, parallel_kw),
+                _optimizer_planned_battery_charge_kw(hass, entry) or 0.,
+            )
+            pv_kw, _ = _smart_grid_share_live_sources_kw(live, reserve_kw, ev_kw_at_sample=charge_kw)
+            pv_kw = min(pv_kw - get_household_buffer_kw(incoming), solar / 1000)
+            watts_per_amp = incoming["voltage"] * incoming["phases"]
+            if amps > cap or charge_kw > pv_kw + tolerance_w / 1000:
+                target = min(amps - 1, cap, math.floor((pv_kw * 1000 + 1e-6) / watts_per_amp))
+                if target < minimum or (_deadline is not None and time.monotonic() >= _deadline):
+                    return False
+                if not still_authorized():
+                    return None
+                boundary = datetime.now(dt_timezone.utc)
+                deadline = (_deadline if _deadline is not None else
+                            time.monotonic() + _SMART_SOLAR_HANDOVER_VERIFY_SECONDS)
+                command = {**prior, "_exact_runtime_rate_params": prior, "_solar_reduction_only": True,
+                           "_unmodeled_solar_write_ready": still_authorized}
+                command.pop("_opportunity_generation", None)
+                if not await _set_vehicle_amps(hass, entry, physical, target, command):
+                    return False if still_authorized() else None
+                if not still_authorized():
+                    return None
+                runtime["_shared_pause_generation"] = runtime.get("_shared_pause_generation", 0) + 1
+                return await _try_active_shared_opportunity_handover(
+                    hass, entry, physical, runtime, incoming, live_import_limit_kw=live_import_limit_kw,
+                    start_amps=start_amps, _after_reduction=boundary, _deadline=deadline,
+                    _awaiting_amps=_phase_applied_amps(command, target),
+                )
+        elif solar < charge_kw * 1000 - tolerance_w or grid > tolerance_w or battery > tolerance_w:
             return False
     else:
         if live_import_limit_kw is None or grid > live_import_limit_kw * 1000:

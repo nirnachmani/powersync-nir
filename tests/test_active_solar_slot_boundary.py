@@ -1,5 +1,6 @@
 """Active Solar retest at the boundary of its first-slot authorization."""
 import asyncio
+import importlib
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -22,6 +23,7 @@ def test_active_solar_respects_remaining_grant_window(rig, monkeypatch, backend,
     physical = 'generic_ev'
     controller = FakeEvac()
     if backend == 'sigenergy':
+        ev_charging_planner = importlib.import_module('power_sync.automations.ev_charging_planner')
         physical = 'sigenergy_charger'
         rig.entry.options = {**rig.entry.options, 'generic_charger_enabled': False,
             'sigenergy_charger_enabled': True, 'sigenergy_charger_type': 'evac',
@@ -31,6 +33,7 @@ def test_active_solar_respects_remaining_grant_window(rig, monkeypatch, backend,
                                      extra={'active_profile_id': profile})
         actions._dynamic_ev_state[rig.entry.entry_id] = {physical: rig.runtime}
         monkeypatch.setattr(actions, '_new_sigenergy_charger', lambda _: controller)
+        monkeypatch.setattr(ev_charging_planner, '_read_sigenergy_charger_plugged_state', AsyncMock(return_value=True))
         async def read_kw(*_):
             return float(rig.power.state) / 1000
         monkeypatch.setattr(actions, '_read_sigenergy_charger_power_kw', read_kw)
