@@ -1,5 +1,6 @@
 """Solar callback regressions using the shared physical charger fake."""
 import asyncio
+import importlib
 import sys
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -19,6 +20,10 @@ class _SolarHass(_Hass):
 @pytest.fixture
 def rig(monkeypatch):
     actions._dynamic_ev_state.clear()
+    # Canonical EVAC plug checks otherwise hit the invalid fixture host when
+    # the real planner and optional Modbus transport have both been imported.
+    planner = importlib.import_module('power_sync.automations.ev_charging_planner')
+    monkeypatch.setattr(planner, '_read_sigenergy_charger_plugged_state', AsyncMock(return_value=True))
     hass, entry = _SolarHass(), _Entry()
     hass.states.async_all = lambda: []
     hass.data['power_sync'][entry.entry_id]['automation_store'] = Store()
@@ -453,6 +458,7 @@ def test_idle_zero_export_discovery_applies_full_allowed_test_load_not_export_op
     from power_sync.automations.live_status import coordinator_data_to_ev_live_status
     data = rig.hass.data['power_sync'][rig.entry.entry_id]
     now = datetime.now(timezone.utc)
+    monkeypatch.setattr(actions.dt_util, 'now', lambda: datetime.now(timezone.utc), raising=False)
     controller = FakeEvac()
     physical = 'generic_ev'
     if backend == 'sigenergy':
