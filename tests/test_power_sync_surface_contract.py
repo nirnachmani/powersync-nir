@@ -614,7 +614,34 @@ def test_native_evac_smart_floor_rejects_unreviewed_planning_changes():
         assert _before_native_evac_smart_floor(mutation, path) == mutation
 
 
+_SIGENERGY_FORCE_BOUNDARY_BASE = '56469190ab0dcb8d0537647d97201bb51fd57da7'
+_SIGENERGY_FORCE_BOUNDARY_SHA256 = '0d53434974cba8236e11a0f08ca715f79058f1b40f62d5a8f2d796739aee243b'
+
+
+def _before_sigenergy_force_boundary(actual: str, path: Path) -> str:
+    """Peel only the reviewed one-slot hold and late Sigenergy dispatch change."""
+    if path == COORDINATOR and hashlib.sha256(actual.encode()).hexdigest() == _SIGENERGY_FORCE_BOUNDARY_SHA256:
+        return _git_show(_SIGENERGY_FORCE_BOUNDARY_BASE, path)
+    return actual
+
+
+@pytest.mark.parametrize("guard", [
+    'state.get("sigenergy_gap_start", start) != start',
+    'now < slot or slot + interval - now < SIGENERGY_MIN_LATE_FORCE_WINDOW',
+    'dispatch_allowed is not None and not dispatch_allowed()',
+])
+def test_sigenergy_force_boundary_lineage_rejects_guard_mutations(guard):
+    source = (ROOT / COORDINATOR).read_text(encoding='utf-8')
+    assert _before_sigenergy_force_boundary(source, COORDINATOR) == _git_show(
+        _SIGENERGY_FORCE_BOUNDARY_BASE, COORDINATOR,
+    )
+    mutated = source.replace(guard, 'False', 1)
+    assert mutated != source
+    assert _before_sigenergy_force_boundary(mutated, COORDINATOR) == mutated
+
+
 def _before_native_smart_departure(actual: str, path: Path) -> str:
+    actual = _before_sigenergy_force_boundary(actual, path)
     actual = _before_native_evac_smart_floor(actual, path)
     if (path == COORDINATOR.parent.parent / 'automations/actions.py'
             and hashlib.sha256(actual.encode('utf-8')).hexdigest()

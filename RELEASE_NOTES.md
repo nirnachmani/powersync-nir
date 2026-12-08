@@ -1,3 +1,10 @@
+<!-- release: v2.12.2001-nir.9 -->
+
+## Respect Sigenergy battery force gaps and late plans
+
+- An optimizer-owned charge or export can carry across at most one short slot, and only when the rate for the gap is at least as favorable as the upcoming run's, with protections still satisfied. A later forecast cannot roll the gap forward. Longer gaps return to normal control.
+- A late routine Sigenergy plan can start charging or exporting when at least two minutes remain in its current slot, the tariff still supports it, and the existing controls permit it. No change to EV charging policy, the site export ceiling, manual force modes, or other inverter backends.
+
 <!-- release: v2.12.2001-nir.8 -->
 
 ## Plan Smart Schedule at the native Sigenergy charger minimum

@@ -5830,7 +5830,7 @@ def test_sigenergy_current_export_from_solver_dispatches_after_verified_dc_relea
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('boundary', ['stop', 'extension', 'priority_hold'])
+@pytest.mark.parametrize('boundary', ['stop', 'extension', 'priority_without_nearby_export'])
 def test_sigenergy_busy_planner_reduces_then_releases_only_the_current_export_plan(opt_module, monkeypatch, boundary):
     reductions = []
 
@@ -5872,7 +5872,7 @@ def test_sigenergy_busy_planner_reduces_then_releases_only_the_current_export_pl
         nonlocal now
         await coordinator._execute_optimizer_action(large)
         assert [call[1] for call in battery.force_discharge_calls] == [10000]
-        if boundary == 'priority_hold':
+        if boundary == 'priority_without_nearby_export':
             coordinator._last_price_timestamps = [large.timestamp, small.timestamp, stop.timestamp, following.timestamp]
             coordinator._last_battery_export_allowed_slots = [True, True, True, False]
             coordinator._last_priority_export_slots = [False, False, True, False]
@@ -5889,7 +5889,7 @@ def test_sigenergy_busy_planner_reduces_then_releases_only_the_current_export_pl
                                             timestamp=stop.timestamp)
                     coordinator._current_schedule = SimpleNamespace(actions=[small, newer, following])
             await queued
-            kept = boundary != 'stop'
+            kept = boundary == 'extension'
             assert battery.restore_normal_calls == int(not kept)
             assert len(battery.force_discharge_calls) == 1
             assert coordinator._optimizer_force_state['active'] == kept
@@ -7481,6 +7481,55 @@ def test_cached_no_idle_retries_failed_goodwe_charge_by_time_hold_release(opt_mo
     assert coordinator._last_executed_planned_action == "idle"
     assert coordinator._last_executed_action == "idle"
     assert getattr(coordinator, "_boundary_execution", None) is None
+
+
+@pytest.mark.parametrize("action_name", ["export", "charge"])
+@pytest.mark.parametrize(
+    "elapsed, observed_price, safe, expected",
+    [(120, 10, True, True), (180, 10, True, True), (181, 10, True, False),
+     (120, None, True, False), (120, 5, True, False), (120, 10, False, False)],
+)
+def test_sigenergy_late_poll_dispatches_only_a_still_usable_slot(
+    opt_module, monkeypatch, action_name, elapsed, observed_price, safe, expected
+):
+    class Battery(_FakeBattery):
+        async def force_discharge(self, duration_minutes=60, power_w=5000, _extend_hardware=False,
+                                  _tariff_duration=None, *, battery_discharge_w=None):
+            return await super().force_discharge(duration_minutes, power_w, _extend_hardware, _tariff_duration)
+
+    battery = Battery()
+    c = _execution_coordinator(opt_module, battery, soc=0.60)
+    c.battery_system = "sigenergy"
+    c._enabled = True
+    c._is_dynamic_pricing = True
+    slot = datetime(2026, 12, 8, 10, 5, tzinfo=timezone.utc)
+    end = slot + timedelta(minutes=5)
+    now = slot + timedelta(seconds=elapsed)
+    monkeypatch.setattr(opt_module.dt_util, "now", lambda: now)
+    monkeypatch.setattr(opt_module.dt_util, "utcnow", lambda: now)
+    previous = SimpleNamespace(action="self_consumption", timestamp=slot)
+    c._record_boundary_execution(previous, "self_consumption")
+    action = SimpleNamespace(action=action_name, timestamp=slot, power_w=2000,
+                             battery_discharge_w=3000 if action_name == "export" else 0)
+    c._current_schedule = SimpleNamespace(actions=[action])
+    c._last_settlement_price_timestamps = [slot]
+    c._last_settlement_import_prices = [0.10]
+    c._last_settlement_export_prices = [0.10]
+    channel = "general" if action_name == "charge" else "feedIn"
+    value = 20 if action_name == "charge" and observed_price == 5 else observed_price
+    current = [] if value is None else [{"type": "CurrentInterval", "channelType": channel,
+        "nemTime": end.isoformat(), "perKwh": value if channel == "general" else -value}]
+    c.price_coordinator = SimpleNamespace(data={"current": current})
+    if not safe:
+        if action_name == "charge":
+            c._grid_charge_blackout_active_now = lambda: True
+        else:
+            c._should_block_export_for_demand = lambda: True
+
+    asyncio.run(c._execute_optimizer_action(action, execution_trigger="poll"))
+
+    assert bool(battery.force_charge_calls or battery.force_discharge_calls) is expected
+    assert c._last_executed_action == (action_name if expected else "self_consumption")
 
 
 def test_periodic_slow_solve_defers_new_force_until_next_boundary(opt_module):
@@ -9846,6 +9895,82 @@ def test_optimizer_owned_force_charge_holds_when_current_slot_stops_charging(opt
     assert coordinator._last_executed_action == "charge"
 
 
+@pytest.mark.parametrize("direction, case", [
+    (direction, case)
+    for direction in ("export", "charge")
+    for case in ("single", "fifteen_minutes", "expensive_gap", "unknown_tariff", "rolling", "rolling_busy")
+] + [("charge", "near_cap"), ("charge", "near_cap_busy")])
+def test_sigenergy_force_holds_only_one_economic_gap(opt_module, monkeypatch, direction, case):
+    class Battery(_FakeBattery):
+        async def update_owned_export_boundary(self, *, target_kw, previous_cap_kw, authorized, may_restore_cap):
+            assert target_kw is None and authorized()
+            return await self.restore_normal()
+
+    battery = Battery(restore_normal_result=True)
+    c = _execution_coordinator(opt_module, battery, soc=0.70)
+    c.battery_system = "sigenergy"
+    c._enabled = True
+    c._optimization_lock = asyncio.Lock()
+    c._execute_lock = asyncio.Lock()
+    c.energy_coordinator = SimpleNamespace(_controller=battery, data={"battery_level": 70})
+    c._is_dynamic_pricing = True
+    c._config.battery_capacity_wh = 40300
+    gap = datetime(2026, 12, 8, 10, 5, tzinfo=timezone.utc)
+    slot = timedelta(minutes=5)
+    now = gap
+    monkeypatch.setattr(opt_module.dt_util, "utcnow", lambda: now)
+    monkeypatch.setattr(opt_module.dt_util, "now", lambda: now)
+    c._last_executed_action = direction
+    force_type = "discharge" if direction == "export" else "charge"
+    c._optimizer_force_state.update(active=True, type=force_type, started_at=gap - timedelta(minutes=2),
+                                   expires_at=gap + timedelta(minutes=4), power_w=2000, grid_export_limit_w=2000)
+    want_hold = case in {"single", "rolling", "rolling_busy"}
+    channel = "feedIn" if direction == "export" else "general"
+
+    def publish(gap_start, slot_count):
+        rows = [SimpleNamespace(action="self_consumption", power_w=0, timestamp=gap_start + i * slot)
+                for i in range(slot_count)]
+        rows.append(SimpleNamespace(action=direction, power_w=2000, timestamp=gap_start + slot_count * slot))
+        c._current_schedule = SimpleNamespace(actions=rows)
+        c._last_price_timestamps = [r.timestamp for r in rows]
+        c._last_settlement_price_timestamps = c._last_price_timestamps
+        c._last_settlement_import_prices = [0.1] * len(rows)
+        c._last_settlement_export_prices = [0.1] * len(rows)
+        c._last_battery_export_allowed_slots = [True] * len(rows)
+        c._last_priority_export_slots = [case == "fifteen_minutes"] * len(rows)
+        value = (-5 if channel == "feedIn" else 20) if case == "expensive_gap" else (-10 if channel == "feedIn" else 10)
+        c.price_coordinator = SimpleNamespace(data={"current": [] if case == "unknown_tariff" else [{
+            "type": "CurrentInterval", "channelType": channel, "perKwh": value,
+            "nemTime": (gap_start + slot).isoformat(),
+        }]})
+        return rows[0]
+
+    async def while_solving():
+        async with c._optimization_lock:
+            await c._execute_cached_current_action_if_changed()
+
+    action = publish(now, 3 if case == "fifteen_minutes" else 1)
+    if case.startswith("near_cap"):
+        c._config.grid_charge_soc_cap = 0.701
+    if case == "near_cap_busy":
+        asyncio.run(while_solving())
+    else:
+        asyncio.run(c._execute_optimizer_action(action))
+    assert battery.restore_normal_calls == int(not want_hold)
+    assert c._last_executed_action == (direction if want_hold else "self_consumption")
+    assert not (battery.force_charge_calls or battery.force_discharge_calls)
+    if case in {"rolling", "rolling_busy"}:
+        # A replan shifting the next start forward by one slot must not renew the hold.
+        now += slot
+        action = publish(now, 1)
+        if case == "rolling_busy":
+            asyncio.run(while_solving())
+        else:
+            asyncio.run(c._execute_optimizer_action(action))
+        assert battery.restore_normal_calls == 1
+        assert c._last_executed_action == "self_consumption"
+
+
 def test_optimizer_owned_force_discharge_holds_when_future_export_remains(opt_module):
     battery = _FakeBattery()
     coordinator = _execution_coordinator(opt_module, battery, soc=0.60)
@@ -10108,11 +10233,14 @@ def test_failed_site_replan_does_not_replace_adopted_export_permissions(opt_modu
         coordinator._last_battery_export_allowed_slots = [True, True]
         coordinator._last_priority_export_slots = [True, False]
         coordinator._last_profit_max_solar_export_slots = [False, True]
+        coordinator._last_settlement_price_timestamps = coordinator._last_price_timestamps
+        coordinator._last_settlement_export_prices = [0.1, 0.1]
         action = SimpleNamespace(action="self_consumption", timestamp=now)
-        adopted = SimpleNamespace(actions=[action])
+        following = SimpleNamespace(action="export", timestamp=now + timedelta(minutes=5))
+        adopted = SimpleNamespace(actions=[action, following])
         coordinator._current_schedule = adopted
-        active_force = {"active": True, "type": "discharge", "scope": "optimizer",
-                        "started_at": now - timedelta(minutes=5)}
+        active_force = coordinator._optimizer_force_state
+        active_force.update(active=True, type="discharge", scope="optimizer", started_at=now - timedelta(minutes=5))
         assert coordinator._optimizer_force_discharge_commitment_remaining(active_force, action) is not None
         during_failure = {}
 

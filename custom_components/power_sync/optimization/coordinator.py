@@ -197,6 +197,7 @@ SELF_USE_ACTIONS = {"consume", "self_consumption"}
 CHARGE_ACTIONS = {"charge"}
 FORCED_ACTIONS = CHARGE_ACTIONS | EXPORT_ACTIONS
 BOUNDARY_FRESH_SOLVE_GRACE = timedelta(seconds=30)
+SIGENERGY_MIN_LATE_FORCE_WINDOW = timedelta(minutes=2)
 OPTIMIZER_FORCE_CHARGE_MIN_COMMITMENT = timedelta(minutes=20)
 OPTIMIZER_FORCE_DISCHARGE_MIN_COMMITMENT = timedelta(minutes=20)
 TESLA_STALE_GRID_CHARGE_RESTORE_COOLDOWN = timedelta(minutes=5)
@@ -9600,7 +9601,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         optimization_lock = getattr(self, "_optimization_lock", None)
         if optimization_lock is not None and optimization_lock.locked():
-            await self._apply_owned_export_boundary()
+            await self._apply_owned_force_boundary()
             return
 
         current_action = self._get_current_action()
@@ -9688,10 +9689,70 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         while self._enabled:
             await asyncio.sleep(min(5.0, self._seconds_until_next_interval()))
             try:
-                if self._optimization_lock.locked() and await self._apply_owned_export_boundary():
+                if self._optimization_lock.locked() and await self._apply_owned_force_boundary():
                     self.async_set_updated_data(self.get_api_data())
             except Exception:
-                _LOGGER.exception("Sigenergy: failed to enforce committed export boundary")
+                _LOGGER.exception("Sigenergy: failed to enforce committed force boundary")
+
+    async def _apply_owned_force_boundary(self) -> bool:
+        """Enforce an existing Sigenergy force boundary without starting a force."""
+        if getattr(self, "battery_system", None) != "sigenergy":
+            return False
+        force = getattr(self, "_optimizer_force_state", None) or {}
+        if force.get("active") and force.get("type") == "charge":
+            return await self._release_owned_charge_boundary()
+        return await self._apply_owned_export_boundary()
+
+    async def _release_owned_charge_boundary(self) -> bool:
+        """A slow solve cannot extend a latched charge into an unapproved slot."""
+        async with self._execute_lock:
+            force = self._optimizer_force_state
+            action = self._get_current_action()
+            now = dt_util.utcnow()
+            start = self._as_utc_datetime(getattr(action, "timestamp", None))
+            interval = timedelta(minutes=self._config.interval_minutes)
+            revision = getattr(self, "_economic_mode_revision", 0)
+            schedule = self._current_schedule
+            executor = getattr(self, "_executor", None)
+            entry = self.hass.data.get("power_sync", {}).get(self.entry_id, {})
+            if (action is None or not force.get("active") or force.get("scope") != "optimizer"
+                    or force.get("type") != "charge" or start is None or not start <= now < start + interval
+                    or getattr(action, "action", None) not in SELF_USE_ACTIONS | {"idle"}
+                    or executor is None or not hasattr(executor.battery_controller, "restore_normal")):
+                return False
+
+            def current() -> bool:
+                return bool(self._enabled and self._optimizer_force_state is force
+                            and self._current_schedule is schedule and self._get_current_action() is action
+                            and getattr(self, "_economic_mode_revision", 0) == revision
+                            and getattr(self, "_committed_dispatch_revision", 0) == revision
+                            and self._get_active_force_state().get("scope") == "optimizer"
+                            and not self._battery_restore_blocked() and not self._monitoring_mode_active()
+                            and not self._scheduled_ev_preserve_active()
+                            and not entry.get("optimizer_force_restart_restore_pending")
+                            and entry.get("sigenergy_export_limit_owner", "normal") != "manual_force")
+
+            if not current():
+                return False
+            cap_reached, soc, cap = await self._grid_charge_soc_cap_reached()
+            may_hold = (not cap_reached and not self._grid_charge_blackout_active_now()
+                        and not self._demand_protection_active()
+                        and not entry.get("calibration_suspected")
+                        and not getattr(getattr(self, "_last_optimizer_result", None), "degraded", False))
+            if not current():
+                return False
+            remaining = self._optimizer_force_charge_commitment_remaining(force, action) if may_hold else None
+            if remaining is not None and self._sigenergy_charge_gap_below_cap(force, remaining, soc, cap):
+                return False
+            if not await executor.battery_controller.restore_normal():
+                return False
+            if self._optimizer_force_state is not force:
+                return False
+            self._clear_optimizer_force_state()
+            self._last_executed_planned_action = action.action
+            self._last_executed_action = "self_consumption"
+            self._record_boundary_execution(action, "self_consumption")
+            return True
 
     async def _apply_owned_export_boundary(self) -> bool:
         """Reduce or release an existing Sigenergy export, without taking the solve lock."""
@@ -9830,6 +9891,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             else:
                 force["grid_export_limit_w"] = target
                 force["power_w"] = self._export_command_power_w(action)
+                self._clear_sigenergy_gap_after_resume(force, action)
                 _LOGGER.info("Sigenergy: lowered committed export ceiling to %.0fW during solve", target)
             self._last_executed_planned_action = getattr(action, "action", None)
             self._record_boundary_execution(action, self._last_executed_action)
@@ -9909,6 +9971,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def _settled_solar_export_earnings_cents(self, action: Any) -> float | None:
         """Get the current interval's real feed-in earnings, not the forecast."""
+        price = self._settled_force_slot_price_cents(action, "feedIn")
+        return -price if price is not None else None
+
+    def _settled_force_slot_price_cents(self, action: Any, channel: str) -> float | None:
+        """Read the raw current tariff for an exact interval, in provider cents."""
         slot_start = getattr(action, "timestamp", None)
         if not isinstance(slot_start, datetime) or slot_start.tzinfo is None:
             return None
@@ -9919,7 +9986,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not isinstance(current, list):
             return None
         for row in current:
-            if not isinstance(row, dict) or row.get("channelType") != "feedIn":
+            if not isinstance(row, dict) or row.get("channelType") != channel:
                 continue
             if row.get("type", "CurrentInterval") != "CurrentInterval":
                 continue
@@ -9927,10 +9994,38 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 end = datetime.fromisoformat(str(self._get_entry_end_time(row)).replace("Z", "+00:00"))
                 value = float(str(row.get("perKwh")))
                 if end.tzinfo is not None and end == slot_end and math.isfinite(value):
-                    return -value
+                    return value
             except (TypeError, ValueError):
                 continue
         return None
+
+    def _sigenergy_late_poll_force_allowed(self, action: Any, effective_action: str) -> bool:
+        """Allow a new late start only in its still-useful, priced current slot."""
+        slot = self._as_utc_datetime(getattr(action, "timestamp", None))
+        now = dt_util.utcnow()
+        interval = timedelta(minutes=max(1, int(self._config.interval_minutes)))
+        if (slot is None or now < slot or slot + interval - now < SIGENERGY_MIN_LATE_FORCE_WINDOW
+                or self._get_current_action() is not action):
+            return False
+        if not getattr(self, "_is_dynamic_pricing", False):
+            return True
+        if effective_action == "charge":
+            actual = self._settled_force_slot_price_cents(action, "general")
+            planned = self._current_import_price_for_action(
+                getattr(self, "_last_settlement_import_prices", None) or [], action
+            )
+            return actual is not None and planned is not None and actual <= planned * 100 + 1e-6
+        actual = self._settled_solar_export_earnings_cents(action)
+        planned = self._current_export_price_for_action(
+            getattr(self, "_last_settlement_export_prices", None) or [], action
+        )
+        from ..curtailment_config import get_curtailment_price_thresholds
+
+        cutoff, _ = get_curtailment_price_thresholds(self._entry)
+        return (actual is not None and planned is not None and actual + 1e-6 >= planned * 100
+                and actual >= cutoff and export_price_allows_battery_export(
+                    actual / 100, normalize_min_export_price(getattr(self._config, "min_export_price", 0.0))
+                ))
 
     def _cached_solar_export_has_settled_feed_in_price(
         self, action: Any, action_name: str
@@ -11672,6 +11767,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         actions = getattr(schedule, "actions", None) or []
         if len(actions) < 3:
             return schedule
+        if getattr(self, "battery_system", None) == "sigenergy":
+            # Leave the gap visible to the bounded native dispatch policy.
+            return schedule
         if self._dynamic_export_prices_can_have_real_one_slot_gaps():
             return schedule
 
@@ -12071,12 +12169,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if remaining <= timedelta(0):
             return None
 
-        # Release the anti-thrash hold if the schedule no longer wants to
-        # charge anywhere in the remaining window. A price spike flips every
-        # remaining slot away from "charge" (e.g. to self_consumption), so
-        # without this the battery would keep grid-charging at the spike price
-        # for the full 20-minute commitment. Discharge has an additional
-        # priority-window hold because its tariff opportunity is time-bounded.
+        # On Sigenergy a force is latched, so only a priced, single-slot
+        # gap can be retained.
+        if self.battery_system == "sigenergy":
+            return self._sigenergy_short_force_gap(force_state, action, remaining, CHARGE_ACTIONS)
+        # Release the legacy hold when no later charge is planned, e.g. a
+        # price spike cancels all remaining charge slots.
         if not self._schedule_has_future_action(action, CHARGE_ACTIONS, remaining):
             return None
         return remaining
@@ -12156,6 +12254,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if export_allowed_slots and not export_allowed_now:
             return None
 
+        if self.battery_system == "sigenergy":
+            return self._sigenergy_short_force_gap(force_state, action, remaining, EXPORT_ACTIONS)
+
         if (
             export_allowed_now
             and self._action_slot_enabled(
@@ -12168,6 +12269,81 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not self._schedule_has_future_action(action, EXPORT_ACTIONS, remaining):
             return None
         return remaining
+
+    def _sigenergy_short_force_gap(
+        self, force_state: dict[str, Any], action: Any, remaining: timedelta,
+        matching_actions: set[str],
+    ) -> timedelta | None:
+        """Allow one priced gap, anchored to the existing optimizer force."""
+        now = dt_util.utcnow()
+        start = self._as_utc_datetime(getattr(action, "timestamp", None))
+        interval = timedelta(minutes=max(1, int(self._config.interval_minutes)))
+        if start is None or interval > timedelta(minutes=5) or not start <= now < start + interval:
+            return None
+        end = start + interval
+        state = self._optimizer_force_state
+        if (not state.get("active") or state.get("type") != force_state.get("type")
+                or state.get("started_at") != force_state.get("started_at")
+                or state.get("sigenergy_gap_start", start) != start
+                or end > now + remaining):
+            return None
+        schedule = getattr(getattr(self, "_current_schedule", None), "actions", None) or []
+        next_action = next((row for row in schedule if (
+            self._as_utc_datetime(getattr(row, "timestamp", None)) == end
+            and getattr(row, "action", None) in matching_actions
+            and not getattr(row, "_optimizer_bridged_export_gap", False)
+        )), None)
+        if next_action is None:
+            return None
+
+        dynamic = getattr(self, "_is_dynamic_pricing", False)
+        charging = matching_actions == CHARGE_ACTIONS
+        if charging:
+            prices = getattr(self, "_last_settlement_import_prices", None) or []
+            current_cents = self._settled_force_slot_price_cents(action, "general") if dynamic else None
+        else:
+            if self._sigenergy_zero_export_curtailment_active():
+                return None
+            prices = getattr(self, "_last_settlement_export_prices", None) or []
+            current_cents = self._settled_solar_export_earnings_cents(action) if dynamic else None
+        next_price = self._current_import_price_for_action(prices, next_action)
+        current_price = (current_cents / 100 if current_cents is not None else None) if dynamic else (
+            self._current_import_price_for_action(prices, action)
+        )
+        if (current_price is None or next_price is None
+                or not math.isfinite(current_price) or not math.isfinite(next_price)):
+            return None
+        if charging:
+            if current_price > next_price + 1e-8:
+                return None
+        else:
+            from ..curtailment_config import get_curtailment_price_thresholds
+
+            cutoff, _ = get_curtailment_price_thresholds(self._entry)
+            if (current_price + 1e-8 < next_price or current_price < cutoff / 100
+                    or not export_price_allows_battery_export(
+                        current_price, normalize_min_export_price(getattr(self._config, "min_export_price", 0.0))
+                    )):
+                return None
+        state["sigenergy_gap_start"] = start
+        return end - now
+
+    def _sigenergy_charge_gap_below_cap(
+        self, force: dict[str, Any], remaining: timedelta, soc: float | None, cap: float,
+    ) -> bool:
+        if cap >= 0.999:
+            return True  # No separate configured grid-charge cap.
+        capacity = float(getattr(self._config, "battery_capacity_wh", 0) or 0)
+        power = float(force.get("power_w", 0) or 0)
+        # Conservative: assume the whole commanded AC power can enter the ESS.
+        return bool(soc is not None and capacity > 0 and power > 0
+                    and soc + power * remaining.total_seconds() / (3600 * capacity) < cap)
+
+    def _clear_sigenergy_gap_after_resume(self, force: dict[str, Any], action: Any) -> None:
+        gap = force.get("sigenergy_gap_start")
+        slot = self._as_utc_datetime(getattr(action, "timestamp", None))
+        if gap is not None and slot is not None and slot > gap:
+            force.pop("sigenergy_gap_start", None)
 
     def _action_slot_enabled(
         self,
@@ -12260,7 +12436,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         expires_at = self._as_utc_datetime(state.get("expires_at"))
         now = dt_util.utcnow()
-        latched = getattr(self, "battery_system", None) == "sigenergy" and state.get("type") == "discharge"
+        # Neither native Sigenergy force writes a device-side countdown.
+        latched = (getattr(self, "battery_system", None) == "sigenergy"
+                   and (state or {}).get("type") in {"charge", "discharge"})
         if expires_at is not None and expires_at <= now and not latched:
             self._clear_optimizer_force_state()
             if shared_force_state.get("active"):
@@ -12411,6 +12589,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         total_battery_discharge_w: float | None = None,
         *,
         export_action: Any | None = None,
+        dispatch_allowed: Callable[[], bool] | None = None,
         **command_kwargs: Any,
     ) -> tuple[bool, float]:
         """Issue one export-increasing write through the centralized guard.
@@ -12459,6 +12638,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         async def _writer(power_w: float) -> bool:
             nonlocal applied_w
             require_current_dispatch(self)
+            if dispatch_allowed is not None and not dispatch_allowed():
+                return False
             if self._user_blocks_battery_export():
                 return False
             if self._sigenergy_zero_export_curtailment_active():
@@ -14129,6 +14310,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     logged_expiry = self._as_utc_datetime(
                         _ext_state.get("expires_at")
                     ) or new_expiry
+                    if self.battery_system == "sigenergy" and not bridged_export_gap:
+                        self._clear_sigenergy_gap_after_resume(self._optimizer_force_state, action)
                     _LOGGER.debug(
                         "Optimizer: force %s active (optimizer) — LP still wants %s, "
                         "extended expiry to %s",
@@ -14155,6 +14338,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                     action,
                                 )
                             )
+                            if (self.battery_system == "sigenergy" and commitment_remaining is not None
+                                    and not self._sigenergy_charge_gap_below_cap(
+                                        force_state, commitment_remaining, charge_soc_now, charge_soc_cap,
+                                    )):
+                                commitment_remaining = None
                         else:
                             commitment_remaining = (
                                 self._optimizer_force_discharge_commitment_remaining(
@@ -14537,15 +14725,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         )
                         effective_action = "self_consumption"
 
-            # A cached boundary action owns this slot once the fresh periodic
-            # solve is genuinely late. Normal boundary solves finish a few
-            # seconds after the cached action is applied; suppressing those for
-            # the whole interval can miss a newly-started tariff window. Keep a
-            # short boundary grace, then preserve the cached action for the
-            # rest of the slot. Safety gates above may still turn a forced plan
-            # into self-consumption; explicit price/settings/startup/manual
-            # runs do not pass the polling trigger and retain immediate
-            # execution authority.
+            # Keep other backends' boundary policy. A late Sigenergy poll
+            # can use the rest of a genuinely actionable slot instead of
+            # publishing a force action that never reaches the battery.
+            late_sigenergy_start = False
             boundary_execution = getattr(self, "_boundary_execution", None)
             if (
                 execution_trigger == "poll"
@@ -14562,14 +14745,14 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     and slot_start <= now < slot_end
                     and now - slot_start >= BOUNDARY_FRESH_SOLVE_GRACE
                 ):
-                    _LOGGER.info(
-                        "Optimizer: deferring periodic mid-slot %s after cached %s "
-                        "until boundary %s",
-                        effective_action,
-                        boundary_execution.get("action"),
-                        slot_end.isoformat(),
-                    )
-                    return
+                    late_sigenergy_start = self.battery_system == "sigenergy"
+                    if not late_sigenergy_start or not self._sigenergy_late_poll_force_allowed(action, effective_action):
+                        _LOGGER.info(
+                            "Optimizer: deferring periodic mid-slot %s after cached %s "
+                            "until boundary %s",
+                            effective_action, boundary_execution.get("action"), slot_end.isoformat(),
+                        )
+                        return
 
             if effective_action == "charge":
                 if self._grid_charge_blackout_active_now():
@@ -14735,6 +14918,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     # fresh tariff, so the 30-min TOU rounding is irrelevant.
                     # Within 1 minute of demand, override to self_consumption.
                     mins_to_demand = self._minutes_to_demand_start()
+                    if late_sigenergy_start and (
+                        not self._sigenergy_late_poll_force_allowed(action, effective_action)
+                        or charge_power_w <= 0
+                        or (mins_to_demand is not None and mins_to_demand <= 2)
+                    ):
+                        return
                     if mins_to_demand is not None and mins_to_demand <= 1:
                         _LOGGER.info(
                             "Optimizer: Blocking CHARGE — %d min to demand "
@@ -14931,6 +15120,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     tariff_duration = self._tesla_tariff_duration_for_force_window(
                         discharge_duration
                     )
+                    if late_sigenergy_start and (
+                        not grid_export_limit_w or not self._sigenergy_late_poll_force_allowed(action, effective_action)
+                    ):
+                        return
                     force_result, discharge_power = (
                         await self._force_discharge_through_export_guard(
                             battery,
@@ -14947,6 +15140,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             ),
                             duration_minutes=discharge_duration,
                             _tariff_duration=tariff_duration,
+                            **({"dispatch_allowed": lambda: self._sigenergy_late_poll_force_allowed(action, effective_action)}
+                               if late_sigenergy_start else {}),
                         )
                     )
                     self._set_export_reserve_control_outcome(
