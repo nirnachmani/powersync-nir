@@ -2578,7 +2578,12 @@ def test_smart_solar_continuity_input_requires_bound_running_draw(monkeypatch, b
         actions._dynamic_ev_state.pop(entry.entry_id, None)
 
 
-def test_shared_smart_solver_uses_bound_generic_current_floor(monkeypatch):
+@pytest.mark.parametrize(('backend', 'configured_min', 'hardware_min'), [
+    ('generic', 5, 6), ('sigenergy', 5, 6), ('sigenergy', 8, 8),
+])
+def test_shared_smart_draft_and_solver_respect_charger_minimum(
+    monkeypatch, backend, configured_min, hardware_min,
+):
     from unittest.mock import AsyncMock
     from test_shared_loadpoint_action_guard import _Entry, _Hass, actions
 
@@ -2588,13 +2593,16 @@ def test_shared_smart_solver_uses_bound_generic_current_floor(monkeypatch):
     monkeypatch.setattr(_ha_dt, 'UTC', timezone.utc, raising=False)
     slots = [now + timedelta(minutes=5 * i) for i in range(4)]
     hass, entry = _Hass(profile_a_soc='35'), _Entry()
+    if backend == 'sigenergy':
+        entry.options = {**entry.options, 'generic_charger_enabled': False,
+                         'sigenergy_charger_enabled': True, 'sigenergy_charger_type': 'evac'}
     hass.states.get('number.shared_ev_amps').attributes.update(min=6, max=32, step=1)
     hass.states.get('sensor.connected_vehicle').last_changed = now - timedelta(minutes=10)
     profile = 'shared_ev_profile_a'
     executor = ev_planner.AutoScheduleExecutor(hass, entry, ev_planner.ChargingPlanner(hass, entry))
     settings = ev_planner.AutoScheduleSettings.from_dict({
-        'vehicle_id': profile, 'enabled': True, 'charger_type': 'generic',
-        'min_charge_amps': 5, 'max_charge_amps': 32, 'voltage': 230, 'phases': 1,
+        'vehicle_id': profile, 'enabled': True, 'charger_type': backend,
+        'min_charge_amps': configured_min, 'max_charge_amps': 32, 'voltage': 230, 'phases': 1,
     })
     executor._settings[profile] = settings
     draft = ev_planner.ChargingPlan(profile, 35, 52, slots[-1].isoformat(), 1.15 / 12, windows=[
@@ -2617,16 +2625,17 @@ def test_shared_smart_solver_uses_bound_generic_current_floor(monkeypatch):
         allow_grid_charge=False, allow_battery_export=False, ev_plan=intent, schedule_timestamps=slots)
     assert result.feasible and result.solver_used == 'highs'
     watts = result.ev_charge_by_vehicle_w[profile]
-    assert intent.min_power_kw == pytest.approx(1.38)
+    assert intent.min_power_kw == pytest.approx(hardware_min * .23)
     assert any(w > 0 for w in watts)
     assert all(w == 0 or actions._optimizer_ev_ceiling_amps(
-        w / 1000, voltage=230, phases=1, min_amps=6, max_amps=32) >= 6 for w in watts), watts
+        w / 1000, voltage=230, phases=1, min_amps=hardware_min, max_amps=32) >= hardware_min
+        for w in watts), watts
     plan_charging = AsyncMock(return_value=draft)
     monkeypatch.setattr(executor.planner, 'plan_charging', plan_charging)
     asyncio.run(executor._regenerate_plan(profile, settings, executor.get_state(profile), current_soc=35))
     call = plan_charging.await_args
-    assert call is not None and call.kwargs['minimum_charging_power_kw'] == pytest.approx(1.38)
-    assert settings.min_charge_amps == 5  # resolution must not rewrite user settings
+    assert call is not None and call.kwargs['minimum_charging_power_kw'] == pytest.approx(hardware_min * .23)
+    assert settings.min_charge_amps == configured_min  # resolution must not rewrite user settings
 
 
 @pytest.mark.parametrize('solar_refill', [False, True])

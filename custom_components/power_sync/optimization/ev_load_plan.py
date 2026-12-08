@@ -28,14 +28,17 @@ from typing import Iterable, Mapping, Sequence
 EV_SHORTFALL_PENALTY_PER_KWH = 100.0
 
 
-def shared_generic_smart_min_amps(hass, entry, vehicle_id, configured_min) -> float:
-    """Use the same bound HA current floor as shared Generic actuation."""
+def smart_schedule_min_amps(hass, entry, vehicle_id, configured_min, *, charger_type=None) -> float:
+    """Resolve the planning floor for the charger that will execute Smart."""
     minimum = float(configured_min or 0)
-    if getattr(hass, "states", None) is None:
-        return minimum
     from ..automations.shared_loadpoint import canonical_shared_loadpoint_id
 
-    if canonical_shared_loadpoint_id(entry, vehicle_id) != "generic_ev":
+    physical = canonical_shared_loadpoint_id(entry, vehicle_id) if entry is not None else None
+    if physical == "sigenergy_charger" or (physical is None and charger_type == "sigenergy"):
+        from ..automations.actions import _effective_min_charge_amps
+
+        return _effective_min_charge_amps({"charger_type": "sigenergy", "min_charge_amps": configured_min})
+    if physical != "generic_ev" or getattr(hass, "states", None) is None:
         return minimum
     from ..automations.shared_loadpoint import shared_physical_charger_fields
 
@@ -59,7 +62,10 @@ def smart_schedule_charger_limits_kw(settings, plan, *, hass=None, entry=None, v
     configured_kw = float(getattr(settings, "max_charge_amps", 0) or 0) * step_kw
     physical_kw = getattr(plan, "charger_power_kw", None)
     maximum_kw = min(configured_kw, physical_kw) if physical_kw is not None else configured_kw
-    minimum_kw = shared_generic_smart_min_amps(hass, entry, vehicle_id, getattr(settings, "min_charge_amps", 0)) * step_kw
+    minimum_kw = smart_schedule_min_amps(
+        hass, entry, vehicle_id, getattr(settings, "min_charge_amps", 0),
+        charger_type=getattr(settings, "charger_type", None),
+    ) * step_kw
     return maximum_kw, minimum_kw
 
 

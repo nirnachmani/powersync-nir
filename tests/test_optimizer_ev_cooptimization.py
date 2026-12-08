@@ -2020,8 +2020,26 @@ def _extract_build_ev_charge_plan():
     raise AssertionError("_build_ev_charge_plan not found in coordinator.py")
 
 
+@pytest.fixture(scope='module')
+def native_evse_planning_floor_code():
+    """Load the production current-floor rule without importing charger I/O."""
+    import ast
+
+    path = COMPONENT_ROOT / 'automations/actions.py'
+    names = {'_coerce_positive_int', '_effective_min_charge_amps'}
+    nodes: list[ast.stmt] = [node for node in ast.parse(path.read_text()).body if (
+        isinstance(node, ast.FunctionDef) and node.name in names
+        or isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == 'OCPP_MIN_CHARGE_AMPS'
+            for target in node.targets
+        )
+    )]
+    assert len(nodes) == 3
+    return compile(ast.Module(body=nodes, type_ignores=[]), str(path), 'exec')
+
+
 @pytest.fixture()
-def build_ev_charge_plan():
+def build_ev_charge_plan(native_evse_planning_floor_code):
     """The real _build_ev_charge_plan, plus the log lines it swallows."""
     names = _STUBS + (
         "power_sync.automations",
@@ -2058,6 +2076,9 @@ def build_ev_charge_plan():
     # This planner fixture has no settled EVSE pause and no configured EVAC
     # boost cutoff. Keep live charger state out of these economic-policy tests.
     actions = types.ModuleType("power_sync.automations.actions")
+    from typing import Any, Optional
+    vars(actions).update(Any=Any, Optional=Optional, HomeAssistant=object)
+    exec(native_evse_planning_floor_code, actions.__dict__)
     setattr(actions, "_shared_smart_pause_without_draw", lambda _hass, _entry, _profile: False)
     setattr(actions, "_evac_battery_boost_cutoff", lambda _entry: None)
     planner = types.ModuleType("power_sync.automations.ev_charging_planner")

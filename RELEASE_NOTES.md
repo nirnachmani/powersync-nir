@@ -1,3 +1,10 @@
+<!-- release: v2.12.2001-nir.8 -->
+
+## Plan Smart Schedule at the native Sigenergy charger minimum
+
+- Smart Schedule and the site optimizer now use the native Sigenergy EVAC's existing 6 A minimum, even if 5 A is saved. Higher configured minimums remain in effect; saved settings, tariffs and charging permissions are unchanged.
+- The optimizer no longer counts below-minimum charging allocations toward the Smart departure target.
+
 <!-- release: v2.12.2001-nir.7 -->
 
 ## Let shared Smart charging verify solar and battery supply on native EVAC

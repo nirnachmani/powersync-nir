@@ -588,7 +588,34 @@ _SMART_INPUT_CLOCK_SOURCES = {
 }
 
 
+_NATIVE_EVAC_SMART_FLOOR_BASE = 'c88a1b62da7aa32b6434167f8aa219aa7bac8fb6'
+_NATIVE_EVAC_SMART_FLOOR_SOURCES = {
+    COORDINATOR.parent.parent / 'automations/ev_charging_planner.py': '4d6b8399c42ca9f2893b86ea1af39e38eee855b953fcc0521987fa9abdcf6689',
+    OPTIMIZATION / 'ev_load_plan.py': '88d900ae048c5e0d8d576247972636c31c1826c63335e3548b33e4a974d9b128',
+}
+
+
+def _before_native_evac_smart_floor(actual: str, path: Path) -> str:
+    """Allow only the reviewed draft and solver use of the native actuator floor."""
+    if hashlib.sha256(actual.encode()).hexdigest() == _NATIVE_EVAC_SMART_FLOOR_SOURCES.get(path):
+        return _git_show(_NATIVE_EVAC_SMART_FLOOR_BASE, path)
+    return actual
+
+
+def test_native_evac_smart_floor_rejects_unreviewed_planning_changes():
+    for path, boundary in zip(_NATIVE_EVAC_SMART_FLOOR_SOURCES, (
+        'planning_min_amps * charging_power_step_kw',
+        'return _effective_min_charge_amps',
+    ), strict=True):
+        actual = (ROOT / path).read_text(encoding='utf-8')
+        assert _before_native_evac_smart_floor(actual, path) == _git_show(_NATIVE_EVAC_SMART_FLOOR_BASE, path)
+        mutation = actual.replace(boundary, 'configured_min', 1)
+        assert mutation != actual
+        assert _before_native_evac_smart_floor(mutation, path) == mutation
+
+
 def _before_native_smart_departure(actual: str, path: Path) -> str:
+    actual = _before_native_evac_smart_floor(actual, path)
     if (path == COORDINATOR.parent.parent / 'automations/actions.py'
             and hashlib.sha256(actual.encode('utf-8')).hexdigest()
             == '11d702950f40ace5bfcdfc01975a637657d209525444c49afc2c28f739e187c0'):

@@ -9031,10 +9031,11 @@ class AutoScheduleExecutor:
             charging_power_step_kw = (
                 charger_voltage * charger_phases / 1000.0
             )
-            from ..optimization.ev_load_plan import shared_generic_smart_min_amps
+            from ..optimization.ev_load_plan import smart_schedule_min_amps
 
-            planning_min_amps = shared_generic_smart_min_amps(
+            planning_min_amps = smart_schedule_min_amps(
                 self.hass, self.config_entry, vehicle_id, settings.min_charge_amps,
+                charger_type=settings.charger_type,
             )
             preview_options = {"preview": True} if preview else {}
             plan = await self.planner.plan_charging(
