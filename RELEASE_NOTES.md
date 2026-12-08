@@ -1,3 +1,10 @@
+<!-- release: v2.12.2001-nir.10 -->
+
+## Keep Smart charging capped during battery percentage updates
+
+- A valid EV battery percentage update refreshes trip forecasts without clearing the committed charging allocation. The existing rate cap remains subject to normal eligibility and freshness checks until a new plan replaces it. Vehicle-selection and presence changes still invalidate the allocation.
+- Local diagnostics now identify failed Smart and opportunity checks, early solar-trial exits, native charger write outcomes, and late battery dispatch decisions. Records distinguish charger acknowledgment from measured charging.
+
 <!-- release: v2.12.2001-nir.9 -->
 
 ## Respect Sigenergy battery force gaps and late plans
