@@ -1,3 +1,10 @@
+<!-- release: v2.12.2001-nir.5 -->
+
+## Respect battery export permissions in joint EV plans
+
+- Solar can export while the battery supplies local demand. In a joint EV plan, PowerSync no longer treats that combination as permission to command forced battery export. Slots that permit battery export remain eligible.
+- No settings or solver tolerances changed. Previous release: `v2.12.2001-nir.4`.
+
 <!-- release: v2.12.2001-nir.4 -->
 
 ## Make shared Smart Schedule charging plans executable
