@@ -2025,6 +2025,7 @@ def build_ev_charge_plan():
     """The real _build_ev_charge_plan, plus the log lines it swallows."""
     names = _STUBS + (
         "power_sync.automations",
+        "power_sync.automations.actions",
         "power_sync.automations.ev_charging_planner",
         "power_sync.automations.shared_loadpoint",
         "power_sync.const",
@@ -2054,6 +2055,11 @@ def build_ev_charge_plan():
     optimization = types.ModuleType("power_sync.optimization")
     optimization.__path__ = [str(COMPONENT_ROOT / "optimization")]
     automations = types.ModuleType("power_sync.automations")
+    # This planner fixture has no settled EVSE pause and no configured EVAC
+    # boost cutoff. Keep live charger state out of these economic-policy tests.
+    actions = types.ModuleType("power_sync.automations.actions")
+    setattr(actions, "_shared_smart_pause_without_draw", lambda _hass, _entry, _profile: False)
+    setattr(actions, "_evac_battery_boost_cutoff", lambda _entry: None)
     planner = types.ModuleType("power_sync.automations.ev_charging_planner")
     shared_loadpoint = types.ModuleType("power_sync.automations.shared_loadpoint")
     holder: dict = {
@@ -2104,6 +2110,7 @@ def build_ev_charge_plan():
             "power_sync": package,
             "power_sync.optimization": optimization,
             "power_sync.automations": automations,
+            "power_sync.automations.actions": actions,
             "power_sync.automations.ev_charging_planner": planner,
             "power_sync.automations.shared_loadpoint": shared_loadpoint,
             "power_sync.const": const,
