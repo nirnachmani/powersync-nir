@@ -571,7 +571,20 @@ _NATIVE_SMART_DEPARTURE_MUTATIONS = [
 _NATIVE_SMART_DEPARTURE_PATHS = {path for path, _ in _NATIVE_SMART_DEPARTURE_MUTATIONS}
 
 
+def test_joint_ev_export_permission_admits_only_reviewed_optimizer():
+    source = (ROOT / BATTERY_OPTIMIZER).read_text(encoding="utf-8")
+    assert _before_native_smart_departure(source, BATTERY_OPTIMIZER) == _git_show(
+        "ba2cb755779c6b7e7dfb8a9a53efea87578c7fb5", BATTERY_OPTIMIZER
+    )
+    mutated = source.replace("or battery_export_permission[t])", "or True)", 1)
+    assert mutated != source
+    assert _before_native_smart_departure(mutated, BATTERY_OPTIMIZER) == mutated
+
+
 def _before_native_smart_departure(actual: str, path: Path) -> str:
+    # Peel only the reviewed joint-EV renderer; never normalize additional edits.
+    if path == BATTERY_OPTIMIZER and actual == _git_show("140a36568679dca7f23f85e04657b084f7862d27", path):
+        actual = _git_show("ba2cb755779c6b7e7dfb8a9a53efea87578c7fb5", path)
     if path in _NATIVE_SMART_DEPARTURE_PATHS and actual == _git_show(_NATIVE_SMART_DEPARTURE_REVIEWED, path):
         return _git_show(_NATIVE_SMART_DEPARTURE_PREVIOUS, path)
     return actual
