@@ -20300,24 +20300,26 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except Exception as err:
             _LOGGER.debug("Optimizer: EV forecast refresh skipped: %s", err)
 
-    def _record_historical_ev_invalidation(self, event, old, new) -> None:
-        """Record loss of a published EV allocation without persisting entity IDs."""
+    @staticmethod
+    def _historical_ev_numeric_soc(state) -> float | None:
+        try:
+            value = float(getattr(state, 'state', None))
+            return value if 0 <= value <= 100 else None
+        except (TypeError, ValueError):
+            return None
+
+    def _record_historical_ev_invalidation(self, event, old, new, *, keep_live_allocation: bool) -> None:
+        """Record forecast invalidation separately from live allocation invalidation."""
         try:
             from ..decision_diagnostics import emit_decision_check
 
-            def numeric_soc(state):
-                try:
-                    value = float(getattr(state, 'state', None))
-                    return value if 0 <= value <= 100 else None
-                except (TypeError, ValueError):
-                    return None
-
             at = getattr(event, 'time_fired', None)
+            had_live = bool(self._last_ev_charge_by_vehicle_w)
             emit_decision_check(self.hass, self.entry_id, 'optimizer', 'historical_ev_input',
                 'forecast_inputs_changed', event_at=at.isoformat() if isinstance(at, datetime) else None,
                 trigger_plan_trace_id=getattr(self, '_last_diagnostic_plan_trace_id', None),
-                had_live_allocation=bool(self._last_ev_charge_by_vehicle_w),
-                previous_soc=numeric_soc(old), current_soc=numeric_soc(new),
+                had_live_allocation=had_live, retained_live_allocation=had_live and keep_live_allocation,
+                previous_soc=self._historical_ev_numeric_soc(old), current_soc=self._historical_ev_numeric_soc(new),
                 generation=getattr(self, '_historical_ev_generation', 0) + 1)
         except Exception:
             pass
@@ -20360,11 +20362,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             sources = discover_sources(self.hass, self._entry, identifiers)
             from ..automations.shared_loadpoint import binding_for_entry
             binding = binding_for_entry(self._entry)
-            watched = {entity for source in sources.values()
-                       for entity in (source.soc, source.home)}
+            soc_entities = {source.soc for source in sources.values()}
+            identity_entities = {source.home for source in sources.values()}
             if binding is not None:
-                watched.add(binding.connected_vehicle_entity)
-            entities = tuple(sorted(watched))
+                identity_entities.add(binding.connected_vehicle_entity)
+            self._historical_ev_soc_only_entities = frozenset(soc_entities - identity_entities)
+            entities = tuple(sorted(soc_entities | identity_entities))
             if entities != getattr(self, "_historical_ev_listener_entities", ()):
                 from homeassistant.helpers.event import async_track_state_change_event
                 previous = getattr(self, "_historical_ev_listener_unsub", None)
@@ -20379,12 +20382,21 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     new = _event.data.get("new_state")
                     if old is not None and new is not None and old.state == new.state:
                         return  # Attribute-only telemetry refreshes do not change the trip.
-                    self._record_historical_ev_invalidation(_event, old, new)
+                    # A numeric update changes the next plan's demand, not the
+                    # authority of the already-published interval. Dropping its
+                    # allocation here would remove the running EV's rate cap.
+                    keep_live = (
+                        _event.data.get('entity_id') in self._historical_ev_soc_only_entities
+                        and self._historical_ev_numeric_soc(old) is not None
+                        and self._historical_ev_numeric_soc(new) is not None
+                    )
+                    self._record_historical_ev_invalidation(_event, old, new, keep_live_allocation=keep_live)
                     self._historical_ev_generation = getattr(self, "_historical_ev_generation", 0) + 1
                     self._historical_ev_forecasts = {}
                     self._historical_ev_plans = {}
-                    self._last_ev_charge_by_vehicle_w = None
-                    self._last_ev_charge_schedule_updated = None
+                    if not keep_live:
+                        self._last_ev_charge_by_vehicle_w = None
+                        self._last_ev_charge_schedule_updated = None
                     if getattr(self, "_enabled", False):
                         self._schedule_settings_reoptimization()
 

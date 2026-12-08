@@ -28,7 +28,8 @@ _NAS_MOUNT = Path('/share/NAS_Backup')
 # and explicitly typed operands can leave the process in a decision check.
 _CHECK_CONTRACT = {
     'historical_ev_input': ('optimizer', {'forecast_inputs_changed'},
-                            {'previous_soc', 'current_soc', 'generation'}, {'had_live_allocation'}, {'event_at'}),
+                            {'previous_soc', 'current_soc', 'generation'},
+                            {'had_live_allocation', 'retained_live_allocation'}, {'event_at'}),
     'smart_slot': ('ev', {'selection_unresolved', 'profile_mismatch', 'optimizer_unavailable',
         'no_current_action', 'allocation_generation_mismatch', 'future_slot', 'inputs_stale',
         'forecast_only', 'vehicle_allocation_missing', 'slot_index_missing', 'invalid_power', 'lookup_error'},

@@ -191,23 +191,44 @@ def test_return_or_setting_change_during_solve_cannot_publish_old_visit(changed)
                           'owner_answer': ['smart_availability_changed']}[changed])
 
 
-@pytest.mark.parametrize('value', ['75', '74'])
-def test_trip_listener_ignores_attribute_refreshes_but_invalidates_new_soc(value):
+@pytest.mark.parametrize('entity, value, retain', [
+    ('sensor.ev_soc', '40', True),
+    ('sensor.ev_soc', '41', True),
+    ('sensor.ev_soc', 'unavailable', False),
+    ('sensor.ev_soc', '101', False),
+    ('sensor.vehicle_selector', '41', False),
+    ('device_tracker.ev', 'away', False),
+    ('sensor.ev_soc', 'nan', False),
+])
+def test_trip_listener_preserves_live_allocation_only_for_valid_soc_updates(entity, value, retain):
     tree = ast.parse((ROOT / 'coordinator.py').read_text())
     callback = next(node for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef)
                     and node.name == '_history_input_changed')
     queued = []
+    allocation = {'car': [2218.9]}
+    published = object()
     coordinator = types.SimpleNamespace(_use_historical_ev_data=True, _enabled=True,
         _historical_ev_generation=0, _historical_ev_forecasts={'car': 1}, _historical_ev_plans={'car': 1},
+        _last_ev_charge_by_vehicle_w=allocation, _last_ev_charge_schedule_updated=published,
+        _historical_ev_soc_only_entities=frozenset({'sensor.ev_soc'}),
         _schedule_settings_reoptimization=lambda: queued.append(True))
     observed = []
-    coordinator._record_historical_ev_invalidation = lambda event, old, new: observed.append((old.state, new.state))
+    coordinator._record_historical_ev_invalidation = lambda event, old, new, **kw: observed.append(
+        (old.state, new.state, kw['keep_live_allocation']))
     namespace = {'self': coordinator}
+    numeric_soc = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
+                       and node.name == '_historical_ev_numeric_soc')
+    numeric_soc.decorator_list = []
+    exec(compile(ast.Module(body=[numeric_soc], type_ignores=[]), '<trip telemetry>', 'exec'), namespace)
+    coordinator._historical_ev_numeric_soc = namespace[numeric_soc.name]
     exec(compile(ast.Module(body=[callback], type_ignores=[]), '<trip listener>', 'exec'), namespace)
-    event = types.SimpleNamespace(data={'old_state': state(75), 'new_state': state(value)})
+    old = 'home' if entity == 'device_tracker.ev' else '40'
+    event = types.SimpleNamespace(data={'entity_id': entity, 'old_state': state(old), 'new_state': state(value)})
     asyncio.run(namespace[callback.name](event))
-    changed = value != '75'
+    changed = value != old
     assert coordinator._historical_ev_generation == int(changed)
     assert bool(coordinator._historical_ev_plans) is (not changed)
     assert queued == ([True] if changed else [])
-    assert observed == ([('75', value)] if changed else [])
+    assert observed == ([(old, value, retain)] if changed else [])
+    assert coordinator._last_ev_charge_by_vehicle_w is (allocation if retain else None)
+    assert coordinator._last_ev_charge_schedule_updated is (published if retain else None)

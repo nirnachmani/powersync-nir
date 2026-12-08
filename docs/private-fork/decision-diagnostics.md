@@ -24,7 +24,7 @@ Solver captures include `negative_import_pv_slots`. If local diagnostics encount
 
 | Symptom | Records to inspect |
 | --- | --- |
-| A running Smart charge loses its planned cap | `historical_ev_input` records the state change, forecast generation, and whether an allocation existed before the clear. `smart_slot` distinguishes a missing allocation for the published schedule from stale inputs or a forecast-only row. A genuine zero allocation is not a lookup failure. |
+| A running Smart charge loses its planned cap | `historical_ev_input` records the state change, forecast generation, and whether an existing allocation was retained. A valid SoC-only refresh retains the committed allocation under its existing validity checks. `smart_slot` distinguishes a missing allocation for the published schedule from stale inputs or a forecast-only row. A genuine zero allocation is not a lookup failure. |
 | Smart or an opportunity refuses to start or transfer | Follow `smart_slot`, `smart_handover` or `opportunity_grant`, then `positive_ev_write`. Compare the source ceilings, live source budget and paired measurements in `battery_target_decision` rather than inferring permission from the total kW. |
 | Solar discovery stops before its timer | Join `solar_trial.discovery_trace_id` to `solar_headroom.trace_id`. `headroom_expired.expiry_trigger` distinguishes the scheduled timer from a non-timer expiry; check the paired sample, protected battery target, sustainable power, or policy rejection before it. |
 | A native EVAC request did not take effect | `evac_write` distinguishes a revoked write, submission, device error, transport exception, and acknowledgment. Acknowledgment still does not establish fresh current readback or charging. |
