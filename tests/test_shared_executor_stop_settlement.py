@@ -2621,7 +2621,7 @@ def test_time_critical_adopted_above_cap_still_obeys_live_limits(
 
 
 def _adopt_solved_smart_overlap(monkeypatch, hass, entry, *, battery_only=False, solar_only=False,
-                               slot_kw=2., draft_factory=None, input_offset=None):
+                               slot_kw=2., draft_factory=None, input_offset=None, trial_pv_kw=0.):
     import importlib
     from test_ev_load_profile_bucketing import _extract_coordinator_method
 
@@ -2651,7 +2651,7 @@ def _adopt_solved_smart_overlap(monkeypatch, hass, entry, *, battery_only=False,
         max_charge_w=0, max_discharge_w=4000 if battery_only else 0)
     imports = [.05, .25, .05] if battery_only else [.25, .16, .25]
     result = optimizer.optimize(import_prices=imports, export_prices=[0.] * 3,
-        solar_forecast=[0., slot_kw if solar_only else 0. if battery_only else .5, 0.], load_forecast=[0.] * 3,
+        solar_forecast=[0., slot_kw if solar_only else trial_pv_kw if battery_only else .5, 0.], load_forecast=[0.] * 3,
         current_soc=.7, ev_plan=plan,
         schedule_timestamps=stamps, allow_grid_charge=False, allow_battery_export=False,
         disable_idle=battery_only)
@@ -3230,6 +3230,116 @@ def test_adopted_battery_only_smart_start(monkeypatch, backend, cutoff, soc, pre
         asyncio.run(scenario())
     finally:
         actions._dynamic_ev_state.clear()
+
+
+@pytest.mark.parametrize('settlement', ['solar_fallback', 'battery_follows', 'cutoff', 'withdrawn', 'stale',
+                                        'site_limit', 'reserve', 'phase_limit', 'same_sample', 'subminimum'])
+def test_native_mixed_smart_tries_recommended_rate_before_solar_fallback(monkeypatch, settlement):
+    from test_shared_pause_evac_behavior import FakeEvac
+    from test_sigenergy_controller import _sigenergy_grid_coordinator
+
+    async def scenario():
+        hass, entry = _Hass(profile_a_soc='14'), _Entry()
+        entry.options = dict(entry.options, generic_charger_enabled=False, sigenergy_charger_enabled=True,
+            sigenergy_charger_type='evac', sigenergy_charger_host='charger.invalid',
+            shared_loadpoint_profile_a_soc_entity='sensor.tank_soc', sigenergy_evac_battery_boost_cutoff_soc=40)
+        controller = FakeEvac()
+        monkeypatch.setattr(actions, '_new_sigenergy_charger', lambda _: controller)
+        monkeypatch.setattr(hass, 'config_entries', SimpleNamespace(async_get_entry=lambda _: entry), raising=False)
+        hass.states.async_all = lambda: []
+        data = hass.data['power_sync'][entry.entry_id]
+        data['automation_store'] = Store()
+        data['amber_coordinator'] = SimpleNamespace(data={'current': [{'channelType': 'general', 'perKwh': 25}]})
+        profile, physical = 'shared_ev_profile_a', 'sigenergy_charger'
+        optimizer, adopted, slot_at = _adopt_solved_smart_overlap(
+            monkeypatch, hass, entry, battery_only=True, slot_kw=5.52, trial_pv_kw=2.)
+        assert [optimizer._last_ev_source_by_vehicle_w[profile][key][1] for key in ('grid','solar','battery')] == pytest.approx([0,2000,3520])
+        now = slot_at + timedelta(seconds=8)
+        monkeypatch.setattr(actions.dt_util, 'now', lambda: now)
+        monkeypatch.setattr(actions.dt_util, 'utcnow', lambda: now, raising=False)
+        physical_sample = {'pv_power_kw': 3.4, 'grid_power_kw': 0., 'battery_power_kw': 2.5, 'battery_soc': 98.}
+        draw = 0.
+        native, update = _sigenergy_grid_coordinator(physical_sample, timestamps=lambda: now, hass=hass)
+        async def sample(*_):
+            return SimpleNamespace(charger_type='evac', raw_state=5 if draw else 2, power_kw=draw)
+        monkeypatch.setattr(sys.modules['power_sync'], '_read_sigenergy_charger_state_for_entry', sample, raising=False)
+        native.data, native.last_update_success = await update(native), True
+        data['sigenergy_coordinator'] = native
+        monkeypatch.setattr(actions, '_get_initial_smart_schedule_live_status', AsyncMock(return_value={
+            'solar_power': 3400, 'load_power': 900, 'grid_power': 0, 'battery_power': -2500,
+            'battery_soc': 98, 'site_observed_at': now, 'evac_plant_observed_at': now,
+        }))
+        params = dict(charger_type='sigenergy', vehicle_id=profile, dynamic_mode='battery_target',
+            owner_mode='smart_schedule', voltage=230, min_charge_amps=6, max_charge_amps=32,
+            notify_on_start=False, preserve_home_battery=False, max_grid_import_kw=12.5,
+            _smart_max_grid_price_cents=30, _optimizer_smart_start=True,
+            _smart_handover_plan_id=id(adopted['plan']), _smart_handover_source='grid_offpeak')
+        actions._begin_automated_shared_loadpoint_cycle(hass, entry)
+        actions._record_automated_shared_loadpoint_decision(
+            hass, entry, allowed=True, responsible_mode='smart_schedule', reason='', source='grid')
+        assert await actions._action_start_ev_charging_dynamic(hass, entry, params)
+        controller.set_charging_amps.assert_awaited_once_with(24)
+        controller.start_charging.assert_awaited_once()
+        runtime = actions._dynamic_ev_state[entry.entry_id][physical]
+        async def tick(seconds, ev, *, good=False, soc=98., fresh=True, grid=None, surplus=2.5):
+            nonlocal now, draw
+            now = slot_at + timedelta(seconds=8 + seconds)
+            draw = ev
+            physical_sample.update(grid_power_kw=grid if grid is not None else (0. if good else max(0., ev-surplus)),
+                                   battery_power_kw=surplus-ev if good else max(0.,surplus-ev), battery_soc=soc)
+            if fresh:
+                native.data = await update(native)
+            await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
+        await tick(18, 5.45)
+        assert runtime['current_amps'] == 24
+        if settlement == 'battery_follows':
+            for second in (23, 28, 33):
+                await tick(second, 5.45, good=True)
+            await tick(80, 5.45, good=True)
+            assert runtime['current_amps'] == 24
+            controller.set_charging_amps.assert_awaited_once_with(24)
+        elif settlement == 'solar_fallback':
+            await tick(77, 5.45)
+            assert runtime['current_amps'] == 24
+            await tick(78, 5.45)
+            assert runtime['current_amps'] == 10
+            await tick(83, 2.28)
+            assert runtime['current_amps'] == 10
+            assert [c.args[0] for c in controller.set_charging_amps.await_args_list] == [24, 10]
+        elif settlement == 'cutoff':
+            await tick(23, 5.45, soc=40.)
+            assert runtime['current_amps'] == 10
+        elif settlement == 'reserve':
+            optimizer._current_schedule.actions[1].battery_charge_w = 800.
+            await tick(23, 5.45)
+            assert runtime['current_amps'] == 7
+        elif settlement == 'phase_limit':
+            monkeypatch.setattr(actions, '_phase_load_managed_target_amps', AsyncMock(return_value=7))
+            await tick(23, 5.45)
+            assert runtime['current_amps'] == 7
+        elif settlement == 'same_sample':
+            await tick(23, 5.45, good=True)
+            for second in (24, 25, 26):
+                await tick(second, 5.45, good=True, fresh=False)
+            await tick(30, 5.45)
+            assert runtime['current_amps'] == 24  # Still settling, not verified then failed.
+        else:
+            if settlement == 'withdrawn':
+                optimizer._adopted_smart_handover.clear()
+            if settlement == 'subminimum':
+                await tick(78, 5.45, surplus=1.2)
+            else:
+                await tick(50 if settlement == 'stale' else 23, 5.45, fresh=settlement != 'stale',
+                           grid=13. if settlement == 'site_limit' else None)
+            controller.stop_charging.assert_awaited_once()
+            return
+        controller.stop_charging.assert_not_awaited()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        actions._dynamic_ev_state.clear()
+        actions._smart_schedule_effective_authorizations.clear()
 
 
 @pytest.mark.parametrize('result', ['battery', 'steady_131', 'steady_131_grid', 'handover', 'refresh_site', 'grid', 'unpaired', 'tariff_changed', 'selector_after_start',

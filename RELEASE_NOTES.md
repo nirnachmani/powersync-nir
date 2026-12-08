@@ -1,3 +1,11 @@
+<!-- release: v2.12.2001-nir.7 -->
+
+## Let shared Smart charging verify solar and battery supply on native EVAC
+
+- For a matching solar-and-battery allocation with no planned EV grid import, try the allocated rate within charger and site limits. Allow up to 60 seconds from measured draw at that rate for the battery to follow, and keep the rate only when paired readings confirm supply.
+- If battery support is not established, fall back to measured solar: surplus the inverter was absorbing is available, but battery charging reserved by the plan remains protected. The Battery Boost cutoff, site limits, telemetry and session guards still apply.
+- No inverter-mode, tariff policy or opportunistic Solar planning changes. Previous release: `v2.12.2001-nir.6`.
+
 <!-- release: v2.12.2001-nir.6 -->
 
 ## Keep fresh Smart Schedule allocations usable across tariff boundaries

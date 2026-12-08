@@ -589,6 +589,10 @@ _SMART_INPUT_CLOCK_SOURCES = {
 
 
 def _before_native_smart_departure(actual: str, path: Path) -> str:
+    if (path == COORDINATOR.parent.parent / 'automations/actions.py'
+            and hashlib.sha256(actual.encode('utf-8')).hexdigest()
+            == '11d702950f40ace5bfcdfc01975a637657d209525444c49afc2c28f739e187c0'):
+        actual = _git_show('ed63505b88c5b758bd0d8099a7bf999c2089a5d6', path)
     # Peel only the exact Smart input-clock and discard diagnostics change.
     if path in _SMART_INPUT_CLOCK_SOURCES and hashlib.sha256(actual.encode('utf-8')).hexdigest() == _SMART_INPUT_CLOCK_SOURCES[path]:
         actual = _git_show('90b04ad99ca81687057017397cef2f10e51077a1', path)
@@ -608,6 +612,15 @@ def test_publication_diagnostics_do_not_admit_a_bypassed_slot_guard():
     mutated = source.replace('elif not opportunity_is_in_first_slot(', 'elif False and not opportunity_is_in_first_slot(', 1)
     assert mutated != source
     assert _before_native_smart_departure(mutated, COORDINATOR) == mutated
+
+
+def test_mixed_evac_trial_lineage_does_not_admit_a_bypassed_floor():
+    path = COORDINATOR.parent.parent / 'automations/actions.py'
+    source = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_native_smart_departure(source, path) == _git_show(_NATIVE_SMART_DEPARTURE_PREVIOUS, path)
+    mutated = source.replace('floor < battery_soc <= 100', 'battery_soc <= 100', 1)
+    assert mutated != source
+    assert _before_native_smart_departure(mutated, path) == mutated
 
 
 @pytest.mark.parametrize("path, needle", _NATIVE_SMART_DEPARTURE_MUTATIONS)

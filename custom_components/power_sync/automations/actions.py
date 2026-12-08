@@ -11642,6 +11642,9 @@ def _smart_grid_share_live_sources_kw(live_status, reserve_kw, *, starting=False
 
 
 _EVAC_BOOST_SAMPLE_MAX_AGE = timedelta(seconds=30)
+_SMART_MIXED_EVAC_SETTLE = timedelta(seconds=60)
+_SMART_MIXED_EVAC_REACH_LIMIT = timedelta(seconds=30)
+_SMART_MIXED_EVAC_POLL_SECONDS = 5
 
 
 def _evac_meter_kw_at_site_sample(live_status, *, tolerance_kw=0.1):
@@ -11841,6 +11844,74 @@ def _evac_smart_boost_start_ready(
 
 
 _SHARED_IDLE_FREE_GRID = object()
+
+
+def _mixed_evac_smart_grant(hass, entry, vehicle_id, params):
+    """Re-resolve the adopted slot; a held paid share is not trial authority."""
+    if (params.get("owner_mode") != "smart_schedule"
+            or params.get("charger_type") != "sigenergy"
+            or params.get("sigenergy_charger_type") != "evac"
+            or not params.get("shared_loadpoint_binding")
+            or params.get("preserve_home_battery") is not False
+            or params.get("no_grid_import") or not _evac_smart_boost_tariff_allowed(hass, entry, params)):
+        return None
+    slot = _optimizer_ev_slot(hass, entry, vehicle_id, params)
+    if slot is None:
+        return None
+    coordinator, profile, index, _ = slot
+    adopted = (getattr(coordinator, "_adopted_smart_handover", None) or {}).get(profile) or {}
+    exact = {**params, "_smart_handover_plan_id": id(adopted.get("plan")),
+             "_smart_handover_source": _adopted_smart_slot_source(adopted, index)}
+    exact.pop("_smart_paid_grid_share", None)
+    if not _shared_smart_handover_adopted(hass, entry, vehicle_id, exact):
+        return None
+    share = _smart_paid_grid_share(hass, entry, vehicle_id, exact, starting=True)
+    if share is None or share[0] > 1e-6 or min(share[1:]) <= 1e-6:
+        return None
+    return coordinator, share
+
+
+def _mixed_evac_smart_rate(trial, live, draw_kw, *, now, unit_kw, minimum, cap,
+                          charge_reserve_kw, tolerance_kw, boost_allowed):
+    """Track a bounded load-follow trial using distinct paired measurements."""
+    sample_at = live["evac_site_observed_at"]
+    solar, grid, battery = (float(live[key]) / 1000 for key in ("solar_power", "grid_power", "battery_power"))
+    house_kw = max(0., solar + grid + battery - draw_kw)
+    # Battery charging that the inverter chose is redirectable; the committed
+    # reservation isn't. This budget contains no battery discharge or grid.
+    solar_kw = max(0., solar - house_kw - charge_reserve_kw)
+    solar_amps = min(cap, math.floor(solar_kw / unit_kw + 1e-9))
+    solar_amps = solar_amps if solar_amps >= minimum else 0
+    if trial["phase"] == "solar" or not boost_allowed:
+        trial["phase"] = "solar"
+        return min(solar_amps, trial["amps"])
+    target = min(trial["amps"], cap)
+    target_kw = target * unit_kw
+    if target < minimum or target != trial["amps"]:
+        trial["phase"] = "solar"
+        return solar_amps
+    reached = abs(draw_kw - target_kw) <= max(.12, target_kw * .08)
+    proven = (reached and grid <= tolerance_kw and battery > tolerance_kw
+              and battery + tolerance_kw >= draw_kw - solar_kw)
+    if trial["phase"] == "verified":
+        if proven:
+            return target
+        trial["phase"] = "solar"
+        return solar_amps
+    if sample_at > trial.get("last_sample", trial["started_at"]):
+        trial["last_sample"] = sample_at
+        if reached:
+            trial.setdefault("reached_at", sample_at)
+        trial["proofs"] = trial.get("proofs", 0) + 1 if proven else 0
+    if trial.get("proofs", 0) >= 3:
+        trial["phase"] = "verified"
+        return target
+    reached_at = trial.get("reached_at")
+    if (reached_at is not None and now - reached_at >= _SMART_MIXED_EVAC_SETTLE
+            or reached_at is None and now - trial["started_at"] >= _SMART_MIXED_EVAC_REACH_LIMIT):
+        trial["phase"] = "solar"
+        return solar_amps
+    return target
 
 
 def _shared_free_grid_authorized(hass, config_entry, vehicle_id, params):
@@ -17834,7 +17905,8 @@ async def _dynamic_ev_update(
                 and state.get('current_amps') == current_amps
                 and _running_price_continuation(hass, config_entry, vehicle_id, request) is continuation['runtime'])
     if not live_status:
-        if share is None and not bridge_slot and recovery != ('pause', None):
+        trial = state.get("_evac_smart_boost_start") or {}
+        if share is None and "phase" not in trial and not bridge_slot and recovery != ('pause', None):
             _LOGGER.debug("Dynamic EV: Could not get live status, keeping current amps")
             return
         # Missing telemetry never authorizes an increase or any solar credit.
@@ -17859,6 +17931,7 @@ async def _dynamic_ev_update(
     observed_ev_power_kw = site_ev_power_kw
     paired_evac_kw = None
     boost = state.get("_evac_smart_boost_start")
+    mixed = boost is not None and "phase" in boost
     native_evac = params.get("charger_type") == "sigenergy" and params.get("sigenergy_charger_type") == "evac"
     if native_evac and params.get("shared_loadpoint_binding"):
         from ..ev_load import ObservedEvLoadSnapshot
@@ -18013,7 +18086,7 @@ async def _dynamic_ev_update(
         )
         planned_ev_charge_kw = None
     params["_enforce_smart_paid_rate"] = share is not None
-    if share is not None:
+    if share is not None and not mixed:
         other_kw = sum(
             _dynamic_ev_commanded_power_kw(other)
             for identifier, other in _dynamic_ev_state.get(entry_id, {}).items()
@@ -18028,7 +18101,56 @@ async def _dynamic_ev_update(
         )
         planned_ev_charge_kw = (share_kw if planned_ev_charge_kw is None
                                 else min(planned_ev_charge_kw, share_kw))
-    if boost is not None:
+    mixed_amps = None
+    grant = None
+    if boost is not None and "phase" in boost:
+        grant = _mixed_evac_smart_grant(hass, config_entry, vehicle_id, params)
+        now = dt_util.utcnow()
+        mixed_amps = 0
+        old_phase = boost["phase"]
+        if (grant is not None and not state.get("_policy_input_gaps") and not no_grid_import
+                and grid_power_kw < max_grid_import_kw
+                and all(type(live_status.get(key)) in (float, int) and math.isfinite(live_status[key])
+                        for key in ("solar_power", "grid_power", "battery_power", "battery_soc"))
+                and is_current_ev_power_observation(live_status.get("evac_plant_observed_at"), at=now,
+                                                    max_age=_EVAC_BOOST_SAMPLE_MAX_AGE)):
+            opt, exact_share = grant
+            cutoff = _evac_battery_boost_cutoff(config_entry)
+            cfg = opt._config
+            unit_kw = voltage * phases / 1000
+            cap = _optimizer_ev_ceiling_amps(sum(exact_share), voltage=voltage, phases=phases,
+                                              min_amps=min_amps, max_amps=max_amps) or 0
+            cap = min(cap, max(0, math.floor((max_inverter_kw - home_load_kw) / unit_kw)))
+            cap = await _phase_load_managed_target_amps(
+                hass, config_entry, vehicle_id, min(boost["amps"], cap), params,
+            )
+            if not _session_is_current():
+                return
+            if _mixed_evac_smart_grant(hass, config_entry, vehicle_id, params) != grant:
+                cap = 0
+            floor = max(cutoff if cutoff is not None else 100.,
+                        float(params.get("pause_below_soc", 0)), cfg.backup_reserve * 100)
+            boost_allowed = (cutoff == boost["cutoff"] and floor < battery_soc <= 100
+                             and target_battery_charge_kw <= 1e-6
+                             and battery_power_kw <= cfg.max_discharge_w / 1000
+                             and max(0., boost["amps"] * unit_kw + home_load_kw - solar_power_kw)
+                             <= cfg.max_discharge_w / 1000)
+            if (paired_evac_kw is not None
+                    and _datetime_is_after(live_status.get("evac_site_observed_at"), boost["started_at"])):
+                mixed_amps = _mixed_evac_smart_rate(
+                    boost, live_status, paired_evac_kw, now=now, unit_kw=unit_kw, minimum=min_amps,
+                    cap=min(cap, current_amps), charge_reserve_kw=target_battery_charge_kw,
+                    tolerance_kw=grid_import_tolerance_kw, boost_allowed=boost_allowed,
+                )
+            elif (boost_allowed and cap >= boost["amps"] and old_phase == "trial" and not boost.get("last_sample")
+                  and boost["started_at"] <= now < boost["started_at"] + _SMART_MIXED_EVAC_REACH_LIMIT):
+                # Fresh plant telemetry during startup is not yet proof of EV draw.
+                mixed_amps = min(current_amps, boost["amps"])
+        if mixed_amps == 0 or boost["phase"] != old_phase:
+            _LOGGER.info("Smart EVAC combined-source %s: %sA (was %sA)",
+                         boost["phase"] if mixed_amps else "paused", mixed_amps, current_amps)
+        planned_ev_charge_kw = mixed_amps * voltage * phases / 1000
+    elif boost is not None:
         # Only a post-command, matched EV/site sample can clear the pilot.
         # On a failed check the existing guarded zero-amp path settles a stop.
         boost_soc = live_status.get("battery_soc")
@@ -18090,6 +18212,10 @@ async def _dynamic_ev_update(
         optimizer_ceiling_amps = new_amps = min_amps
     if optimizer_ceiling_amps is not None:
         new_amps = min(new_amps, optimizer_ceiling_amps)
+    if mixed_amps is not None:
+        # Trial import is bounded by the hard site limit, not the ordinary
+        # steady-state source ceiling. This path never increases the rate.
+        new_amps = mixed_amps
     if bridge_slot:
         # Continuation is permission to keep an existing rate, never to
         # start, resume, increase, or issue a new paid positive command.
@@ -18204,16 +18330,22 @@ async def _dynamic_ev_update(
                 vehicle_id,
             )
             return
+        write_params = params
+        if mixed and new_amps > 0:
+            write_params = {**params, "_evac_smart_boost_start_ready": lambda: (
+                _session_is_current() and _mixed_evac_smart_grant(hass, config_entry, vehicle_id, params) == grant
+                and grant is not None
+            )}
         amps_set = await _set_vehicle_amps(
             hass,
             config_entry,
             vehicle_id,
             new_amps,
-            params,
+            write_params,
         )
         if not _session_is_current():
             return
-        if (amps_set is False and share is not None and 0 < new_amps < current_amps
+        if (amps_set is False and (share is not None or mixed) and 0 < new_amps < current_amps
                 and _session_still_owns_vehicle()
                 and not _active_shared_sigen_limit(hass, params, state)):
             # If the charger rejected a mandatory reduction, pause via its
@@ -18222,7 +18354,7 @@ async def _dynamic_ev_update(
             amps_set = await _set_vehicle_amps(hass, config_entry, vehicle_id, 0, params)
             if not _session_is_current():
                 return
-        applied_amps = _phase_applied_amps(params, new_amps)
+        applied_amps = _phase_applied_amps(write_params, new_amps)
         success = amps_set
         if amps_set and tesla_restart_required and applied_amps > 0:
             if not _session_still_owns_vehicle():
@@ -20046,7 +20178,31 @@ async def _action_start_ev_charging_dynamic_locked(
                                                              live_status, current_share, min_start_kw,
                                                              max_grid_kw=max_grid_import_kw if generic_boost else None))
 
-                if cutoff is not None and boost_candidate and (share_amps or 0) < min_charge_amps <= min(initial_amps, start_amps) and boost_ready():
+                mixed_grant = None if generic_boost else _mixed_evac_smart_grant(hass, config_entry, vehicle_id, params)
+                mixed_amps = 0
+                if (mixed_grant is not None and live_status and cutoff is not None
+                        and initial_reserve_kw <= 1e-6 and boost_ready()):
+                    opt, _ = mixed_grant
+                    unit_kw = voltage * resolved_phases / 1000
+                    demand_kw = _non_ev_home_load_kw(live_status, 0.)
+                    solar_kw = _live_status_power_kw(live_status, "solar_power")
+                    live_cap = math.floor(max(0., min(
+                        max_grid_import_kw - max(0., _live_status_power_kw(live_status, "grid_power")),
+                        params.get("max_inverter_kw", 10.) - demand_kw,
+                        opt._config.max_discharge_w / 1000 + solar_kw - demand_kw,
+                    )) / unit_kw + 1e-9)
+                    mixed_amps = min(initial_amps, start_amps, live_cap)
+                    if (mixed_amps <= (share_amps or 0)
+                            or mixed_amps * unit_kw <= max(0., solar_kw - demand_kw - initial_reserve_kw)):
+                        mixed_amps = 0
+                if mixed_amps >= min_charge_amps and mixed_grant is not None and cutoff is not None:
+                    share_amps = mixed_amps
+                    boost_start = {"phase": "trial", "cutoff": cutoff, "amps": mixed_amps}
+                    params["_evac_smart_boost_start_ready"] = lambda: (
+                        _mixed_evac_smart_grant(hass, config_entry, vehicle_id, params) == mixed_grant
+                        and boost_ready()
+                    )
+                elif cutoff is not None and boost_candidate and (share_amps or 0) < min_charge_amps <= min(initial_amps, start_amps) and boost_ready():
                     share_amps = min_charge_amps
                     params["_evac_smart_boost_start_ready"] = boost_ready
                     if generic_boost:
@@ -20195,6 +20351,7 @@ async def _action_start_ev_charging_dynamic_locked(
                 ).setdefault("_pending_generic_ev_starts", {})
                 start_params["_generic_pending_start"] = {"cancelled": False}
                 pending_starts[vehicle_id] = start_params["_generic_pending_start"]
+            mixed_dispatched_at = dt_util.utcnow() if boost_start and "phase" in boost_start else None
             try:
                 start_success = await _set_vehicle_amps(
                     hass, config_entry, vehicle_id, start_amps, start_params
@@ -20209,7 +20366,10 @@ async def _action_start_ev_charging_dynamic_locked(
             if start_success:
                 start_amps = _phase_applied_amps(start_params, start_amps)
                 if boost_start is not None:
-                    boost_start["started_at"] = datetime.now(dt_timezone.utc)
+                    boost_start["started_at"] = mixed_dispatched_at or datetime.now(dt_timezone.utc)
+                    if mixed_dispatched_at is not None:
+                        boost_start["amps"] = start_amps
+                        _LOGGER.info("Smart EVAC combined-source trial started at %sA", start_amps)
             if not start_success:
                 from .ev_ownership import get_ev_ownership
 
@@ -20217,6 +20377,9 @@ async def _action_start_ev_charging_dynamic_locked(
                 if (charger_type == "sigenergy" and native_receipt is not None
                         and native_receipt is not previous_native_receipt and native_receipt.get("waiting_for_power")
                         and native_receipt["lease"] is get_ev_ownership(hass, config_entry, vehicle_id)[1]):
+                    if boost_start is not None and mixed_dispatched_at is not None:
+                        boost_start["started_at"] = mixed_dispatched_at
+                        boost_start["amps"] = start_amps = _phase_applied_amps(start_params, start_amps)
                     # The write may have reached the charger. Bind the exact
                     # submitted attempt below rather than allowing a replay.
                     _LOGGER.info("Dynamic EV: EVAC Start dispatched without acknowledgement; awaiting observation")
@@ -20409,8 +20572,13 @@ async def _action_start_ev_charging_dynamic_locked(
             return False
 
     # Create the periodic update callback for this vehicle
+    mixed_poll_lock = asyncio.Lock() if boost_start and "phase" in boost_start else None
     async def periodic_update(now) -> None:
-        await _dynamic_ev_update(hass, config_entry, entry_id, vehicle_id)
+        if mixed_poll_lock is None:
+            await _dynamic_ev_update(hass, config_entry, entry_id, vehicle_id)
+        elif not mixed_poll_lock.locked():
+            async with mixed_poll_lock:
+                await _dynamic_ev_update(hass, config_entry, entry_id, vehicle_id)
 
     # Use faster update interval for BLE (no API rate limits) vs Fleet API
     ev_config = _get_ev_config(config_entry)
@@ -20419,7 +20587,8 @@ async def _action_start_ev_charging_dynamic_locked(
     tbt_prefix = _resolve_teslemetry_bt_prefix(hass)
     use_tbt = _is_teslemetry_bt_available(hass, tbt_prefix)
     use_bt = use_ble or use_tbt
-    update_interval = 10 if use_bt else 30
+    update_interval = (_SMART_MIXED_EVAC_POLL_SECONDS if boost_start and "phase" in boost_start
+                       else 10 if use_bt else 30)
     _LOGGER.debug(f"Dynamic EV update interval: {update_interval}s (BLE={use_ble}, teslemetry_bt={use_tbt})")
 
     cancel_timer = async_track_time_interval(
@@ -20508,6 +20677,8 @@ async def _action_start_ev_charging_dynamic_locked(
             if nonpositive:
                 full_params['_shared_nonpositive_price_grant'] = True
     full_params = _with_sigenergy_charger_capabilities(config_entry, full_params, hass)
+    if boost_start is not None and "phase" in boost_start:
+        full_params["preserve_home_battery"] = params.get("preserve_home_battery")
 
     # Initialize entry-level state dict if needed
     if entry_id not in _dynamic_ev_state:
@@ -20603,7 +20774,7 @@ async def _action_start_ev_charging_dynamic_locked(
     }
 
     # Start charging session tracking
-    if boost_start is not None:
+    if boost_start is not None and "started_at" in boost_start:
         _dynamic_ev_state[entry_id][vehicle_id]["_evac_smart_boost_start"] = boost_start
     try:
         from .ev_charging_session import get_session_manager
