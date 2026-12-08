@@ -212,11 +212,11 @@ class SolarEVHeadroom:
         self.receipt = lambda saved: bool(saved.get('ev_abort_id') and
             saved.get('ev_abort_verified') == saved.get('ev_abort_id'))
 
-    def _diagnostic(self, reason):
+    def _diagnostic(self, reason, **evidence):
         if self.diagnose is not None:
             try:
                 self.diagnose({'event': 'solar_headroom', 'reason': reason,
-                               'trace_id': self.saved.get('discovery_id')})
+                               'trace_id': self.saved.get('discovery_id'), **evidence})
             except Exception:
                 pass
 
@@ -464,7 +464,7 @@ class SolarEVHeadroom:
             return
         if not self.lease and not self.saved.get("pending"):
             return
-        self._diagnostic('headroom_expired')
+        self._diagnostic('headroom_expired', expiry_trigger='timer' if deadline is not None else 'guard')
         self.phase = "closing"
         async with self.lock:
             if expected_lease is not None and self.lease is not expected_lease:

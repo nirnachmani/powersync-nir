@@ -6,6 +6,8 @@ from zoneinfo import ZoneInfo
 from datetime import date, datetime, timezone
 from pathlib import Path
 
+import pytest
+
 MODULE = Path(__file__).resolve().parents[1] / 'custom_components/power_sync/decision_diagnostics.py'
 
 
@@ -58,7 +60,8 @@ def test_discard_reaches_disk_with_reason_and_both_clocks(tmp_path):
     assert 'private_entity' not in record
 
 
-def test_headroom_lifecycle_reaches_real_writer(tmp_path):
+@pytest.mark.parametrize('expiry_trigger', ('guard', 'timer'))
+def test_headroom_lifecycle_reaches_real_writer(tmp_path, expiry_trigger):
     from test_solar_ev_headroom import Site
     module = load_writer()
     async def exercise():
@@ -69,7 +72,10 @@ def test_headroom_lifecycle_reaches_real_writer(tmp_path):
         assert await site.runtime.request(site.candidate, site.status())
         assert await site.runtime.command_started(site.candidate)
         site.abort_ok = False
-        await site.runtime.expire()
+        if expiry_trigger == 'timer':
+            await site.runtime.expire(site.runtime.lease, deadline=site.runtime.lease['deadline'])
+        else:
+            await site.runtime.expire()
         await writer.close()
     asyncio.run(exercise())
     rows = [json.loads(x) for x in next(tmp_path.glob('ev-*.jsonl')).read_text().splitlines()]
@@ -77,6 +83,7 @@ def test_headroom_lifecycle_reaches_real_writer(tmp_path):
     assert 'headroom_opened' in reasons
     assert 'headroom_commanded' in reasons
     assert 'headroom_expired' in reasons
+    assert rows[reasons.index('headroom_expired')]['expiry_trigger'] == expiry_trigger
     assert 'headroom_abort_unconfirmed' in reasons
     trace_ids = {r['trace_id'] for r in rows if r.get('reason', '').startswith('headroom_')}
     assert len(trace_ids) == 1
@@ -529,3 +536,34 @@ def test_event_name_rejects_unrecognized_or_sensitive_string(tmp_path):
         await logger.close()
     asyncio.run(exercise())
     assert not list(tmp_path.glob('ev-*.jsonl'))
+
+
+def test_first_failure_evidence_is_joinable_bounded_and_stream_scoped(tmp_path):
+    module = load_writer()
+
+    async def exercise():
+        writer = module.AsyncDecisionWriter(tmp_path)
+        writer.start()
+        trace = 'a' * 32
+        event = {'event': 'decision_check', 'check': 'historical_ev_input',
+                 'reason': 'forecast_inputs_changed', 'trace_id': trace,
+                 'trigger_plan_trace_id': 'b' * 32, 'event_at': '2026-12-09T04:36:17+10:30',
+                 'had_live_allocation': True, 'previous_soc': 40, 'current_soc': 41,
+                 'entity_id': 'sensor.private-name', 'settings': {'token': 'secret'},
+                 'actual_price_cents': 999}
+        assert writer.emit('optimizer', event)
+        assert not writer.emit('ev', event)
+        assert not writer.emit('optimizer', {**event, 'reason': 'private free text'})
+        assert writer.emit('ev', {'event': 'battery_target_decision',
+                                 'smart_paid_grid_ceiling_kw': 0.065})
+        await writer.close()
+
+    asyncio.run(exercise())
+    row, = [json.loads(line) for line in next(tmp_path.glob('optimizer-*.jsonl')).read_text().splitlines()
+            if json.loads(line)['event'] == 'decision_check']
+    assert (row['previous_soc'], row['current_soc'], row['had_live_allocation']) == (40, 41, True)
+    assert row['trigger_plan_trace_id'] == 'b' * 32 and row['event_at'].startswith('2026-12-09T04:36')
+    assert not {'entity_id', 'settings', 'actual_price_cents'} & row.keys()
+    ev, = [json.loads(line) for line in next(tmp_path.glob('ev-*.jsonl')).read_text().splitlines()
+           if json.loads(line)['event'] == 'battery_target_decision']
+    assert ev['smart_paid_grid_ceiling_kw'] == 0.065

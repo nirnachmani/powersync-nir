@@ -9999,33 +9999,64 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 continue
         return None
 
+    def _record_dispatch_check(self, reason, **evidence) -> None:
+        try:
+            from ..decision_diagnostics import emit_decision_check
+
+            emit_decision_check(self.hass, self.entry_id, 'optimizer', 'optimizer_dispatch', reason,
+                trace_id=getattr(self, '_decision_diagnostic_trace_id', None)
+                         or getattr(self, '_last_diagnostic_plan_trace_id', None), **evidence)
+        except Exception:
+            pass
+
     def _sigenergy_late_poll_force_allowed(self, action: Any, effective_action: str) -> bool:
         """Allow a new late start only in its still-useful, priced current slot."""
         slot = self._as_utc_datetime(getattr(action, "timestamp", None))
         now = dt_util.utcnow()
         interval = timedelta(minutes=max(1, int(self._config.interval_minutes)))
-        if (slot is None or now < slot or slot + interval - now < SIGENERGY_MIN_LATE_FORCE_WINDOW
-                or self._get_current_action() is not action):
-            return False
-        if not getattr(self, "_is_dynamic_pricing", False):
-            return True
-        if effective_action == "charge":
-            actual = self._settled_force_slot_price_cents(action, "general")
-            planned = self._current_import_price_for_action(
-                getattr(self, "_last_settlement_import_prices", None) or [], action
-            )
-            return actual is not None and planned is not None and actual <= planned * 100 + 1e-6
-        actual = self._settled_solar_export_earnings_cents(action)
-        planned = self._current_export_price_for_action(
-            getattr(self, "_last_settlement_export_prices", None) or [], action
-        )
-        from ..curtailment_config import get_curtailment_price_thresholds
+        end = slot + interval if slot is not None else None
 
-        cutoff, _ = get_curtailment_price_thresholds(self._entry)
-        return (actual is not None and planned is not None and actual + 1e-6 >= planned * 100
-                and actual >= cutoff and export_price_allows_battery_export(
-                    actual / 100, normalize_min_export_price(getattr(self._config, "min_export_price", 0.0))
-                ))
+        def report(reason, allowed=False, *, actual=None, planned=None):
+            self._record_dispatch_check(reason, execution_trigger='poll',
+                slot_start=slot.isoformat() if slot is not None else None,
+                slot_end=end.isoformat() if end is not None else None,
+                remaining_seconds=(end - now).total_seconds() if end is not None else None,
+                actual_price_cents=actual, planned_price_cents=planned)
+            return allowed
+
+        if slot is None or end is None or now < slot:
+            return report('slot_missing_or_future')
+        if end - now < SIGENERGY_MIN_LATE_FORCE_WINDOW:
+            return report('insufficient_slot_time')
+        if self._get_current_action() is not action:
+            return report('action_superseded')
+        if not getattr(self, "_is_dynamic_pricing", False):
+            return report('static_tariff', True)
+        charging = effective_action == 'charge'
+        cutoff = 0.0  # Consulted only on the export branch below.
+        if charging:
+            actual = self._settled_force_slot_price_cents(action, 'general')
+            planned = self._current_import_price_for_action(
+                getattr(self, '_last_settlement_import_prices', None) or [], action)
+        else:
+            actual = self._settled_solar_export_earnings_cents(action)
+            planned = self._current_export_price_for_action(
+                getattr(self, '_last_settlement_export_prices', None) or [], action)
+            from ..curtailment_config import get_curtailment_price_thresholds
+
+            cutoff, _ = get_curtailment_price_thresholds(self._entry)
+        if actual is None:
+            return report('settled_price_missing', planned=planned * 100 if planned is not None else None)
+        if planned is None:
+            return report('planned_price_missing', actual=actual)
+        planned_cents = planned * 100
+        if not (actual <= planned_cents + 1e-6 if charging else actual + 1e-6 >= planned_cents):
+            return report('settled_price_worse', actual=actual, planned=planned_cents)
+        if not charging and not (actual >= cutoff and export_price_allows_battery_export(
+            actual / 100, normalize_min_export_price(getattr(self._config, 'min_export_price', 0.0))
+        )):
+            return report('export_threshold', actual=actual, planned=planned_cents)
+        return report('late_poll_allowed', True, actual=actual, planned=planned_cents)
 
     def _cached_solar_export_has_settled_feed_in_price(
         self, action: Any, action_name: str
@@ -13420,7 +13451,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     observer.emit('optimizer', {'event': 'optimizer_action_result', 'outcome': outcome,
                         'trace_id': getattr(self, '_decision_diagnostic_trace_id', None) or getattr(self, '_last_diagnostic_plan_trace_id', None),
                         'planned_action': getattr(action, 'action', None),
-                        'reported_action': getattr(self, '_last_executed_action', None)})
+                        'reported_action': getattr(self, '_last_executed_action', None),
+                        'execution_trigger': execution_trigger})
             except Exception:
                 pass
 
@@ -14564,6 +14596,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     pass
 
             if effective_action in ("discharge", "export") and self._should_block_export_for_demand():
+                self._record_dispatch_check('demand_protection', execution_trigger=execution_trigger)
                 _LOGGER.info(
                     "Optimizer: Overriding EXPORT → self_consumption "
                     "near demand charge window (preserving battery)"
@@ -14747,6 +14780,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 ):
                     late_sigenergy_start = self.battery_system == "sigenergy"
                     if not late_sigenergy_start or not self._sigenergy_late_poll_force_allowed(action, effective_action):
+                        if not late_sigenergy_start:
+                            self._record_dispatch_check('late_poll_deferred', execution_trigger=execution_trigger,
+                                slot_start=slot_start.isoformat(), slot_end=slot_end.isoformat(),
+                                remaining_seconds=(slot_end - now).total_seconds())
                         _LOGGER.info(
                             "Optimizer: deferring periodic mid-slot %s after cached %s "
                             "until boundary %s",
@@ -20263,6 +20300,28 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except Exception as err:
             _LOGGER.debug("Optimizer: EV forecast refresh skipped: %s", err)
 
+    def _record_historical_ev_invalidation(self, event, old, new) -> None:
+        """Record loss of a published EV allocation without persisting entity IDs."""
+        try:
+            from ..decision_diagnostics import emit_decision_check
+
+            def numeric_soc(state):
+                try:
+                    value = float(getattr(state, 'state', None))
+                    return value if 0 <= value <= 100 else None
+                except (TypeError, ValueError):
+                    return None
+
+            at = getattr(event, 'time_fired', None)
+            emit_decision_check(self.hass, self.entry_id, 'optimizer', 'historical_ev_input',
+                'forecast_inputs_changed', event_at=at.isoformat() if isinstance(at, datetime) else None,
+                trigger_plan_trace_id=getattr(self, '_last_diagnostic_plan_trace_id', None),
+                had_live_allocation=bool(self._last_ev_charge_by_vehicle_w),
+                previous_soc=numeric_soc(old), current_soc=numeric_soc(new),
+                generation=getattr(self, '_historical_ev_generation', 0) + 1)
+        except Exception:
+            pass
+
     async def _refresh_historical_ev_forecasts(self) -> None:
         """Build detached, forecast-only EV inputs from local recorded trips."""
         self._historical_ev_forecasts = {}
@@ -20320,6 +20379,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     new = _event.data.get("new_state")
                     if old is not None and new is not None and old.state == new.state:
                         return  # Attribute-only telemetry refreshes do not change the trip.
+                    self._record_historical_ev_invalidation(_event, old, new)
                     self._historical_ev_generation = getattr(self, "_historical_ev_generation", 0) + 1
                     self._historical_ev_forecasts = {}
                     self._historical_ev_plans = {}

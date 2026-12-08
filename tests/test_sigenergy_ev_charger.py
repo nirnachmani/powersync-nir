@@ -93,6 +93,25 @@ def test_evac_start_sets_output_current_before_start(charger_module):
     ]
 
 
+@pytest.mark.parametrize('authorized, expected', [
+    (False, ['authority_revoked']), (True, ['submitted', 'acknowledged']),
+])
+def test_native_write_evidence_distinguishes_fence_from_ack(charger_module, authorized, expected):
+    controller = charger_module.SigenergyEVChargerController(host='192.0.2.10', charger_type='evac')
+    observed, requests = [], []
+
+    async def write(**kwargs):
+        requests.append(kwargs)
+        return types.SimpleNamespace(isError=lambda: False)
+
+    controller._client = types.SimpleNamespace(connected=True, write_registers=write)
+    controller._shared_write_authorized = lambda: authorized
+    controller._write_diagnostic = lambda kind, reason: observed.append((kind, reason))
+    assert asyncio.run(controller._write_holding_registers(controller.REG_EVAC_OUTPUT_CURRENT, [0, 900])) is authorized
+    assert observed == [('current_limit', reason) for reason in expected]
+    assert len(requests) == int(authorized)
+
+
 @pytest.mark.parametrize('reply, expected', [([0, 2000], 20), ([0, 3200], None), ([], None), (None, None)])
 def test_active_evac_rate_confirms_clamped_limit_from_holding_register(charger_module, reply, expected):
     controller = charger_module.SigenergyEVChargerController(host='192.0.2.10', charger_type='evac')

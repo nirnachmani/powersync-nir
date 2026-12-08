@@ -3693,6 +3693,31 @@ def _new_sigenergy_charger(config: dict):
     return SigenergyEVChargerController(**config)
 
 
+def _diagnostic_iso(at):
+    return at.isoformat() if isinstance(at, datetime) else None
+
+
+def _trace_ev_check(hass, entry, params, check, reason, **evidence):
+    try:
+        from ..decision_diagnostics import emit_decision_check
+
+        params = params or {}
+        emit_decision_check(hass, entry.entry_id, 'ev', check, reason,
+            trace_id=_current_decision_trace(),
+            profile=params.get('active_logical_vehicle_id') or params.get('logical_vehicle_id'),
+            owner_mode=params.get('owner_mode'),
+            opportunity_generation=params.get('_opportunity_generation'), **evidence)
+    except Exception:
+        pass
+
+
+def _attach_evac_write_diagnostics(controller, hass, entry, params):
+    if hasattr(controller, '_write_diagnostic'):
+        controller._write_diagnostic = lambda kind, reason: _trace_ev_check(
+            hass, entry, params, 'evac_write', reason, write_kind=kind,
+        )
+
+
 def _shared_positive_write_guard(hass, config_entry, params, *, amps=None):
     """Capture exact shared authority for rechecking at each write boundary."""
     preserve_ready = params.get("_price_preserve_ready", lambda: True)
@@ -3723,37 +3748,63 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None):
         # SoC is required only for Smart Schedule positive commands.
         resolved = resolve_shared_loadpoint_command(hass, config_entry, profile, params)
         current = _dynamic_ev_state.get(config_entry.entry_id, {}).get(physical)
-        return bool(preserve_ready() and solar_ready() and boost_ready() and policy_data_ready() and _shared_callback_authorized(config_entry, physical)
-                    and lease is not None and get_ev_ownership(hass, config_entry, physical)[1] is lease
-                    and current is runtime and (current is None or current.get("session_id") == session)
-                    and (not current or not current.get("_smart_yield_solar_hold")
-                         or params.get("_solar_reduction_only")
-                         or _shared_smart_intent(hass, config_entry, physical, params) is True)
-                    and not (current and current.get("_shared_start_waiting"))
-                    and not (physical == "generic_ev" and generic_start_waiting(hass, config_entry, entry, current))
-                    and not is_shared_stop_fenced(hass, config_entry, physical)
-                    and resolved and resolved.get("vehicle_id") == physical
-                    and (params.get('_shared_idle_free_grid') is not _SHARED_IDLE_FREE_GRID
-                         or _shared_free_grid_authorized(hass, config_entry, physical, params))
-                    and (not params.get("_optimizer_smart_start") or
-                         _shared_smart_handover_adopted(hass, config_entry, physical, params))
-                    and ("_opportunity_generation" not in params or
-                         _shared_opportunity_handover_adopted(hass, config_entry, physical, params))
-                    and _shared_economic_request_for(entry, config_entry, params) is paired
-                    and _nonpositive_shared_price_requires_grant(entry, params) == nonpositive_price
-                    and (not (paired or nonpositive_price)
-                         or getattr(coordinator, '_adopted_shared_opportunity', None) is adopted_pair)
-                    and (not (paired or nonpositive_price) or amps is None or amps <= (
-                        _shared_opportunity_ceiling_amps(hass, config_entry, physical, params) or 0))
-                    and (not nonpositive_price or (params.get('_opportunity_generation')
-                         and _shared_opportunity_handover_adopted(hass, config_entry, physical, params)))
-                    and _shared_economic_write_allowed(hass, config_entry, physical, params)
-                    and not _shared_solar_target_reason(
-                        hass, config_entry, profile,
-                        _solar_surplus_target_soc(hass, config_entry, profile, params),
-                    )
-                    and ((params.get("owner_mode") or params.get("dynamic_mode")) != "smart_schedule"
-                         or resolve_shared_profile_soc(hass, config_entry, profile) is not None))
+        def denied(reason):
+            _trace_ev_check(hass, config_entry, params, 'positive_ev_write', reason, requested_amps=amps)
+            return False
+
+        if not preserve_ready():
+            return denied('price_preserve_not_ready')
+        if not solar_ready():
+            return denied('solar_trial_not_authorized')
+        if not boost_ready():
+            return denied('boost_not_authorized')
+        if not policy_data_ready():
+            return denied('policy_input_missing')
+        if not _shared_callback_authorized(config_entry, physical):
+            return denied('callback_superseded')
+        if not (lease is not None):
+            return denied('lease_changed')
+        if not (get_ev_ownership(hass, config_entry, physical)[1] is lease):
+            return denied('lease_changed')
+        if not (current is runtime):
+            return denied('runtime_changed')
+        if not (current is None or current.get('session_id') == session):
+            return denied('runtime_changed')
+        if not (not current or not current.get('_smart_yield_solar_hold') or params.get('_solar_reduction_only') or (_shared_smart_intent(hass, config_entry, physical, params) is True)):
+            return denied('solar_yield_hold')
+        if current and current.get('_shared_start_waiting'):
+            return denied('physical_start_pending')
+        if physical == 'generic_ev' and generic_start_waiting(hass, config_entry, entry, current):
+            return denied('generic_start_pending')
+        if is_shared_stop_fenced(hass, config_entry, physical):
+            return denied('stop_pending')
+        if not resolved:
+            return denied('selector_or_binding_rejected')
+        if not (resolved.get('vehicle_id') == physical):
+            return denied('selector_or_binding_rejected')
+        if not (params.get('_shared_idle_free_grid') is not _SHARED_IDLE_FREE_GRID or _shared_free_grid_authorized(hass, config_entry, physical, params)):
+            return denied('free_grid_authority_lost')
+        if not (not params.get('_optimizer_smart_start') or _shared_smart_handover_adopted(hass, config_entry, physical, params)):
+            return denied('smart_handover_rejected')
+        if not ('_opportunity_generation' not in params or _shared_opportunity_handover_adopted(hass, config_entry, physical, params)):
+            return denied('opportunity_not_adopted')
+        if not (_shared_economic_request_for(entry, config_entry, params) is paired):
+            return denied('arbitration_changed')
+        if not (_nonpositive_shared_price_requires_grant(entry, params) == nonpositive_price):
+            return denied('price_class_changed')
+        if not (not (paired or nonpositive_price) or getattr(coordinator, '_adopted_shared_opportunity', None) is adopted_pair):
+            return denied('opportunity_replaced')
+        if not (not (paired or nonpositive_price) or amps is None or amps <= (_shared_opportunity_ceiling_amps(hass, config_entry, physical, params) or 0)):
+            return denied('opportunity_rate_exceeded')
+        if not (not nonpositive_price or (params.get('_opportunity_generation') and _shared_opportunity_handover_adopted(hass, config_entry, physical, params))):
+            return denied('free_grid_grant_missing')
+        if not _shared_economic_write_allowed(hass, config_entry, physical, params):
+            return denied('economic_write_blocked')
+        if _shared_solar_target_reason(hass, config_entry, profile, _solar_surplus_target_soc(hass, config_entry, profile, params)):
+            return denied('solar_target_reached')
+        if not ((params.get('owner_mode') or params.get('dynamic_mode')) != 'smart_schedule' or resolve_shared_profile_soc(hass, config_entry, profile) is not None):
+            return denied('vehicle_soc_unknown')
+        return True
     return checked
 
 
@@ -3782,6 +3833,7 @@ async def _start_sigenergy_charger(
         start_amps = None
 
     controller = _new_sigenergy_charger(config)
+    _attach_evac_write_diagnostics(controller, hass, config_entry, params)
     dispatched = False
     if (hass is not None and params.get("shared_loadpoint_binding")
             and config["charger_type"] == "evac" and start_amps is None):
@@ -3868,6 +3920,7 @@ async def _stop_sigenergy_charger(
         _LOGGER.warning("Shared Sigenergy stop blocked without fenced dispatch")
         return False
     controller = _new_sigenergy_charger(config)
+    _attach_evac_write_diagnostics(controller, hass, config_entry, params)
     if pending is not None:
         from .ev_ownership import get_ev_ownership
         from .shared_loadpoint import canonical_shared_loadpoint_id, resolve_active_shared_profile
@@ -3959,6 +4012,7 @@ async def _set_sigenergy_charger_amps(
     controller = _new_sigenergy_charger(config)
     if params.get("shared_loadpoint_binding") or "_price_preserve_ready" in params or "_unmodeled_solar_write_ready" in params:
         setattr(controller, '_shared_write_authorized', _shared_positive_write_guard(hass, config_entry, params, amps=amps))
+    _attach_evac_write_diagnostics(controller, hass, config_entry, params)
     try:
         return await controller.set_charging_amps(amps)
     finally:
@@ -11334,6 +11388,11 @@ def _optimizer_planned_ev_charge_kw(
 
 def _optimizer_ev_slot(hass, config_entry, vehicle_id, params):
     """Resolve one fresh, adopted interval and its exact logical vehicle."""
+    def missing(reason, **evidence):
+        if (params or {}).get('owner_mode') in ('smart_schedule', 'smart_schedule_solar_surplus'):
+            _trace_ev_check(hass, config_entry, params, 'smart_slot', reason, **evidence)
+        return None
+
     try:
         from ..const import DOMAIN
         from .shared_loadpoint import (
@@ -11346,24 +11405,24 @@ def _optimizer_ev_slot(hass, config_entry, vehicle_id, params):
         ):
             selected = resolve_active_shared_profile(hass, config_entry)
             if not selected:
-                return None
+                return missing('selection_unresolved')
             profile = (params or {}).get("active_logical_vehicle_id") or (params or {}).get("logical_vehicle_id")
             if vehicle_id == physical:
                 if profile != selected:
-                    return None
+                    return missing('profile_mismatch')
                 vehicle_id = selected
             elif vehicle_id != selected:
-                return None
+                return missing('profile_mismatch')
         entry_data = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {})
         coordinator = entry_data.get("optimization_coordinator")
         if not coordinator or not getattr(coordinator, "_enabled", True):
-            return None
+            return missing('optimizer_unavailable')
         get_action = getattr(coordinator, "_get_current_action", None)
         if not callable(get_action):
-            return None
+            return missing('no_current_action')
         action = get_action()
         if action is None or not vehicle_id:
-            return None
+            return missing('no_current_action')
 
         schedule = getattr(coordinator, "_current_schedule", None)
         actions = getattr(schedule, "actions", None) or []
@@ -11372,7 +11431,9 @@ def _optimizer_ev_slot(hass, config_entry, vehicle_id, params):
             coordinator, "_last_ev_charge_schedule_updated", None
         )
         if schedule_updated is None or adopted_updated != schedule_updated:
-            return None
+            return missing('allocation_generation_mismatch', schedule_at=_diagnostic_iso(schedule_updated),
+                           allocation_at=_diagnostic_iso(adopted_updated), slot_start=_diagnostic_iso(getattr(action, 'timestamp', None)),
+                           trigger_plan_trace_id=getattr(coordinator, '_last_diagnostic_plan_trace_id', None))
 
         interval_minutes = max(
             1,
@@ -11395,32 +11456,32 @@ def _optimizer_ev_slot(hass, config_entry, vehicle_id, params):
                 # The battery display can return the first future row. A
                 # fresh Smart snapshot does not make that row executable.
                 if actions and now.timestamp() < actions[0].timestamp.timestamp():
-                    return None
+                    return missing('future_slot', slot_start=_diagnostic_iso(actions[0].timestamp))
         age_seconds = now.timestamp() - inputs_at.timestamp()
         if age_seconds < -60 or age_seconds > interval_minutes * 120:
-            return None
+            return missing('inputs_stale', age_seconds=age_seconds, inputs_at=_diagnostic_iso(inputs_at))
 
         by_vehicle = getattr(coordinator, "_last_ev_charge_by_vehicle_w", None)
         if str(vehicle_id) in (getattr(coordinator, "_historical_ev_plans", {}) or {}):
             # A speculative visit can shape battery planning but never an EV
             # ceiling, even if an older directive is still cached.
-            return None
+            return missing('forecast_only')
         if by_vehicle is None or str(vehicle_id) not in by_vehicle:
-            return None
+            return missing('vehicle_allocation_missing')
         series = by_vehicle[str(vehicle_id)]
         for index, candidate in enumerate(actions):
             if candidate is not action:
                 continue
             if index >= len(series):
-                return None
+                return missing('slot_index_missing')
             planned_w = float(series[index])
             if not math.isfinite(planned_w) or planned_w < 0:
-                return None
+                return missing('invalid_power')
             return coordinator, str(vehicle_id), index, planned_w / 1000.0
-        return None
+        return missing('slot_index_missing')
     except Exception as err:
         _LOGGER.debug("Could not read planned EV charge power: %s", err)
-        return None
+        return missing('lookup_error')
 
 
 def _unmodeled_solar_schedule(hass, entry, vehicle_id, params):
@@ -12166,62 +12227,71 @@ def _shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, params,
     from .shared_opportunity import opportunity_is_in_first_slot, opportunity_is_recent
 
     entry = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {})
-    if _shared_smart_intent(hass, config_entry, vehicle_id, params) is True:
-        return False
     coordinator = entry.get("optimization_coordinator")
+
+    def denied(reason, **evidence):
+        _trace_ev_check(hass, config_entry, params, 'opportunity_grant', reason,
+            trigger_plan_trace_id=getattr(coordinator, '_last_diagnostic_plan_trace_id', None),
+            **evidence)
+        return False
+
+    if _shared_smart_intent(hass, config_entry, vehicle_id, params) is True:
+        return denied('smart_has_priority')
     if coordinator is None or not getattr(coordinator, "_enabled", True):
         return True
     adopted = getattr(coordinator, "_adopted_shared_opportunity", None)
     if not isinstance(adopted, dict):
-        return False
+        return denied('adoption_missing')
     request = adopted.get("request")
     if not isinstance(request, dict) or entry.get("_shared_opportunity_request") is not request:
-        return False
+        return denied('request_replaced')
     schedule = getattr(coordinator, "_current_schedule", None)
     now = dt_util.now()
-    if not opportunity_is_recent(now, request.get("decided_at"), skew_seconds=1) or not opportunity_is_in_first_slot(
-        [getattr(action, "timestamp", None) for action in (getattr(schedule, "actions", None) or ())[:2]],
-        now=now, decided_at=request["decided_at"],
-    ):
-        return False
+    decided_at = request.get('decided_at')
+    if not opportunity_is_recent(now, decided_at, skew_seconds=1):
+        return denied('request_stale', decision_at=_diagnostic_iso(decided_at))
+    slots = [getattr(action, 'timestamp', None) for action in (getattr(schedule, 'actions', None) or ())[:2]]
+    if not opportunity_is_in_first_slot(slots, now=now, decided_at=request['decided_at']):
+        return denied('not_first_slot', decision_at=_diagnostic_iso(decided_at),
+                      slot_start=_diagnostic_iso(slots[0]) if slots else None)
     paired = request.get('economic_solar') is not None
     winner = _shared_economic_opportunity_mode(entry, request) if paired else request.get('mode')
     if paired and (winner is None or {**config_entry.data, **config_entry.options}.get(
             'solar_opportunistic_policy') != 'economic'):
-        return False
+        return denied('economic_policy_changed')
     if str(request.get("mode") or "").startswith("price_level"):
         from ..solar_surplus_config import get_stored_solar_surplus_config
         from .ev_pricing import get_automation_import_price
         options = {**config_entry.data, **config_entry.options}
         if request.get("price_level_timing", "charge_now") != options.get("price_level_timing", "charge_now"):
-            return False
+            return denied('price_or_settings_changed')
         try:
             deferred_until = request.get('solar_deferred_until')
             if (deferred_until is not None
                     and (options.get('solar_opportunistic_policy') != 'economic'
                          or now.timestamp() >= deferred_until.timestamp())):
-                return False
+                return denied('price_or_settings_changed')
             price = get_automation_import_price(entry)
             if price is None or float(price) != request.get("price_cents"):
-                return False
+                return denied('price_or_settings_changed')
         except (AttributeError, TypeError, ValueError, OverflowError, OSError, ImportError):
-            return False
+            return denied('price_or_settings_changed')
         store = entry.get("automation_store")
         stored_data = getattr(store, "_data", {}) or {}
         price_config = stored_data.get("price_level_charging", {})
         if (not isinstance(price_config, dict) or not price_config.get("enabled")
                 or price_config != request.get("price_config")):
-            return False
+            return denied('price_or_settings_changed')
         solar_config = stored_data.get('solar_surplus_config') or {}
         if solar_config != request.get('solar_config', {}):
-            return False
+            return denied('price_or_settings_changed')
         if (price > 0 and get_stored_solar_surplus_config(entry).get("enabled", False)
                 and not request.get('solar_arbitrated')):
-            return False
+            return denied('price_or_settings_changed')
     if request.get('mode') == 'solar_surplus' and 'solar_opportunistic_policy' in request:
         options = {**config_entry.data, **config_entry.options}
         if request['solar_opportunistic_policy'] != options.get('solar_opportunistic_policy', 'surplus'):
-            return False
+            return denied('price_or_settings_changed')
     if request.get('solar_arbitrated') and request.get('mode') == 'solar_surplus':
         from .ev_pricing import get_automation_import_price
         store = entry.get('automation_store')
@@ -12231,9 +12301,9 @@ def _shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, params,
             if (price is None or float(price) != request.get('price_cents')
                     or stored.get('solar_surplus_config', {}) != request.get('solar_config')
                     or stored.get('price_level_charging', {}) != request.get('price_config')):
-                return False
+                return denied('price_or_settings_changed')
         except (TypeError, ValueError, OverflowError, ImportError):
-            return False
+            return denied('price_or_settings_changed')
     profile = params.get("active_logical_vehicle_id")
     binding = binding_for_entry(config_entry)
     selected = resolve_active_shared_profile(hass, config_entry)
@@ -12241,18 +12311,23 @@ def _shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, params,
     changed = getattr(selector, "last_changed", None)
     if (not profile or selected != profile or request.get("profile") != profile
             or vehicle_id != canonical_shared_loadpoint_id(config_entry, profile)
-            or changed is None or request.get("selection_changed") != changed
-            or not request.get("generation")
-            or request.get("generation") != params.get("_opportunity_generation")
-            or winner != params.get("owner_mode")
-            or adopted.get("schedule_updated") != getattr(schedule, "last_updated", None)):
-        return False
+            or changed is None or request.get("selection_changed") != changed):
+        return denied('selector_episode_changed', selector_at=_diagnostic_iso(changed),
+                      expected_selector_at=_diagnostic_iso(request.get('selection_changed')))
+    if not request.get('generation') or request.get('generation') != params.get('_opportunity_generation'):
+        return denied('request_generation_changed')
+    if winner != params.get('owner_mode'):
+        return denied('mode_not_selected')
+    if adopted.get('schedule_updated') != getattr(schedule, 'last_updated', None):
+        return denied('schedule_generation_mismatch')
     ceiling = _shared_opportunity_ceiling_amps(hass, config_entry, vehicle_id, params)
     if (not allow_zero and (paired or _nonpositive_shared_price_requires_grant(entry, params))
             and params.get('charger_type') == 'generic' and params.get('charger_switch_entity')
             and not params.get('charger_amps_entity') and ceiling != params.get('max_charge_amps', 32)):
-        return False  # A switch cannot enforce a fractional allocation.
-    return ceiling is not None and (allow_zero or ceiling > 0)
+        return denied('switch_only_rate', granted_amps=ceiling)
+    if ceiling is None:
+        return denied('no_executable_slot')
+    return (allow_zero or ceiling > 0) or denied('adopted_zero', granted_amps=ceiling)
 
 
 def _shared_opportunity_ceiling_amps(hass, config_entry, vehicle_id, params):
@@ -12327,10 +12402,14 @@ def _shared_smart_handover_adopted(hass, config_entry, vehicle_id, params):
     """Require a fresh directive for the exact currently selected Smart plan."""
     from ..const import DOMAIN
 
+    def denied(reason, **evidence):
+        _trace_ev_check(hass, config_entry, params, 'smart_handover', reason, **evidence)
+        return False
+
     entry = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {})
     coordinator = entry.get("optimization_coordinator")
     if coordinator is None or not getattr(coordinator, "_enabled", True):
-        return not params.get("_optimizer_smart_start")
+        return not params.get("_optimizer_smart_start") or denied('optimizer_unavailable')
     if params.get('_smart_handover_source') == 'grid_free':
         if params.get('_shared_idle_free_grid') is _SHARED_IDLE_FREE_GRID:
             return _shared_free_grid_authorized(hass, config_entry, vehicle_id, params)
@@ -12348,23 +12427,28 @@ def _shared_smart_handover_adopted(hass, config_entry, vehicle_id, params):
     profile = params.get("active_logical_vehicle_id")
     adopted = (getattr(coordinator, "_adopted_smart_handover", {}) or {}).get(profile)
     if not adopted or adopted.get("plan") is None:
-        return False
+        return denied('projection_missing')
     from .ev_charging_planner import ChargingPlan, get_auto_schedule_executor
 
     if isinstance(adopted.get("input_plan"), ChargingPlan):
         executor = get_auto_schedule_executor()
         if (executor is None or executor.config_entry is not config_entry
                 or executor.get_execution_plan(profile, executor.get_state(profile)) is not adopted["plan"]):
-            return False
+            return denied('execution_projection_changed')
     schedule = getattr(coordinator, "_current_schedule", None)
     slot = _optimizer_ev_slot(hass, config_entry, vehicle_id, params)
     current_source = _adopted_smart_slot_source(adopted, slot[2] if slot else None)
-    if (
-        adopted.get("schedule_updated") != getattr(schedule, "last_updated", None)
-        or params.get("_smart_handover_plan_id") != id(adopted["plan"])
-        or not current_source or params.get("_smart_handover_source") != current_source
-    ):
-        return False
+    actions = getattr(schedule, 'actions', ()) or ()
+    join = {'trigger_plan_trace_id': getattr(coordinator, '_last_diagnostic_plan_trace_id', None),
+            'slot_start': _diagnostic_iso(getattr(actions[slot[2]], 'timestamp', None)) if slot and slot[2] < len(actions) else None}
+    if adopted.get("schedule_updated") != getattr(schedule, "last_updated", None):
+        return denied('schedule_generation_mismatch', **join)
+    if params.get("_smart_handover_plan_id") != id(adopted["plan"]):
+        return denied('projection_replaced', **join)
+    if not current_source:
+        return denied('slot_source_missing', **join)
+    if params.get("_smart_handover_source") != current_source:
+        return denied('slot_source_changed', **join)
     if adopted.get("sources_by_slot") is not None:
         from .shared_loadpoint import binding_for_entry
 
@@ -12375,15 +12459,22 @@ def _shared_smart_handover_adopted(hass, config_entry, vehicle_id, params):
         inputs_at = adopted.get("inputs_at", adopted["schedule_updated"])
         if (changed is None or changed > inputs_at
                 or (selection is not None and changed != selection)):
-            return False
+            return denied('selector_episode_changed', selector_at=_diagnostic_iso(changed),
+                          expected_selector_at=_diagnostic_iso(selection), inputs_at=_diagnostic_iso(inputs_at), **join)
     planned_kw = _optimizer_planned_ev_charge_kw(hass, config_entry, vehicle_id, params)
-    return _optimizer_ev_ceiling_amps(
+    ceiling = _optimizer_ev_ceiling_amps(
         planned_kw,
         voltage=params.get("voltage", 230),
         phases=params.get("phases", 1),
         min_amps=params.get("min_charge_amps", 6),
         max_amps=params.get("max_charge_amps", 32),
-    ) not in (None, 0)
+    )
+    if ceiling in (None, 0):
+        reason = ('allocation_unavailable' if planned_kw is None else
+                  'invalid_current_conversion' if ceiling is None else 'no_executable_current')
+        return denied(reason, planned_kw=planned_kw, granted_amps=ceiling,
+                      min_amps=params.get('min_charge_amps', 6), max_amps=params.get('max_charge_amps', 32), **join)
+    return True
 
 
 def _optimizer_ev_ceiling_amps(
@@ -13988,13 +14079,18 @@ async def _shared_zero_export_idle_trial(
     own = (physical, state, signature)
     probe = headroom.lease
 
+    def note(reason, **evidence):
+        _trace_ev_check(hass, entry, params, 'solar_trial', reason,
+                        discovery_trace_id=headroom.saved.get('discovery_id'), **evidence)
+        return False
+
     def current_policy():
         # This is a bounded physical measurement, not a tariff-based grant.
         # Revalidate ordinary charging separately once the sources settle.
         latest_site = getattr(site, "data", {}) or {}
         soc = latest_site.get("battery_level")
         production = data.get("solar_production_stop") or {}
-        return bool(hass.data.get(DOMAIN, {}).get(entry.entry_id) is data
+        if not (hass.data.get(DOMAIN, {}).get(entry.entry_id) is data
             and _dynamic_ev_state.get(entry.entry_id, {}).get(physical) is state
             and state.get("params") is params and state.get("active") and not state.get("paused")
             and candidate_token(state) == signature and get_ev_ownership(hass, entry, physical)[1] is lease
@@ -14003,27 +14099,42 @@ async def _shared_zero_export_idle_trial(
             and not state.get("external_manual_override") and not state.get("transport_recovery_pending")
             and _shared_stop_binding_snapshot(entry) == charger_binding
             and resolve_active_shared_profile(hass, entry) == profile
-            and getattr(hass.states.get(binding.connected_vehicle_entity), "last_changed", None) == selector
-            and (smart_trial or (settings.get("enabled", False) and get_stored_solar_surplus_config(data) == settings))
-            and not production.get("restore_required")
+            and getattr(hass.states.get(binding.connected_vehicle_entity), "last_changed", None) == selector):
+            return note('ownership_or_selection_changed')
+        if not (smart_trial or (settings.get("enabled", False) and get_stored_solar_surplus_config(data) == settings)):
+            return note('admission_policy_revoked')
+        if not (not production.get("restore_required")
             and production.get("state", "normal") not in {"stop_pending", "limit_confirmed", "external_control", "control_error"}
-            and data.get("inverter_last_state") != "curtailed" and not live.get("ac_production_curtailed")
-            and not params.get("no_grid_import") and not params.get("no_battery_discharge")
-            and getattr(site, "last_update_success", False) and _native_zero_export(latest_site)
-            and isinstance(soc, (float, int)) and not isinstance(soc, bool) and min_soc <= soc <= 100
-            and is_current_ev_power_observation(latest_site.get("evac_plant_observed_at"), max_age=timedelta(seconds=30))
-            and not manual_stop_hold_reason(hass, entry, physical) and not is_shared_stop_fenced(hass, entry, physical)
-            and ((_smart_solar_discovery_grant(hass, entry, physical, params,
-                  coordinator_data_to_ev_live_status(latest_site), require_intent=True) is not None)
-                 if smart_trial else (_shared_smart_intent(hass, entry, physical, params) is not True
-                                      and _shared_solar_discovery_allowed_at_zero(hass, entry, physical, params)))
-            and not data.get("_shared_solar_rollover"))
+            and data.get("inverter_last_state") != "curtailed" and not live.get("ac_production_curtailed")):
+            return note('production_blocked')
+        if params.get("no_grid_import") or params.get("no_battery_discharge"):
+            return note('source_policy_blocked')
+        if not (getattr(site, "last_update_success", False) and _native_zero_export(latest_site)):
+            return note('zero_export_or_telemetry_lost')
+        if not (isinstance(soc, (float, int)) and not isinstance(soc, bool) and min_soc <= soc <= 100):
+            return note('battery_floor_or_soc_invalid', battery_soc=soc, battery_floor_soc=min_soc)
+        sample_at = latest_site.get('evac_plant_observed_at')
+        if not is_current_ev_power_observation(sample_at, max_age=timedelta(seconds=30)):
+            return note('plant_sample_stale', sample_at=_diagnostic_iso(sample_at))
+        if manual_stop_hold_reason(hass, entry, physical) or is_shared_stop_fenced(hass, entry, physical):
+            return note('stop_or_manual_hold')
+        if smart_trial:
+            if _smart_solar_discovery_grant(hass, entry, physical, params,
+                    coordinator_data_to_ev_live_status(latest_site), require_intent=True) is None:
+                return note('smart_grant_lost')
+        elif _shared_smart_intent(hass, entry, physical, params) is True:
+            return note('smart_has_priority')
+        elif not _shared_solar_discovery_allowed_at_zero(hass, entry, physical, params):
+            return note('solar_discovery_not_authorized')
+        return not data.get('_shared_solar_rollover') or note('rollover_pending')
 
     if probe and probe.get("load_only"):
         if probe["candidate"][0] != physical or probe["candidate"][1] is not state:
             return
-        if (not headroom.trial_is_current() or not probe.get("policy", lambda: False)()
-                or not current_policy() or live.get("native_zero_export") is not True):
+        if (not (headroom.trial_is_current() or note('trial_not_current'))
+                or not probe.get("policy", lambda: note('admission_policy_revoked'))()
+                or not current_policy()
+                or not (live.get("native_zero_export") is True or note('zero_export_or_telemetry_lost'))):
             await headroom.expire(probe)
             return
         if not probe.get("attempt_finished"):
@@ -14033,6 +14144,7 @@ async def _shared_zero_export_idle_trial(
         at = live.get("evac_plant_observed_at")
         if (not isinstance(last_write, datetime) or not isinstance(at, datetime)
                 or at < last_write + timedelta(seconds=15) or not owned_power_available):
+            note('settling_or_missing_draw', sample_at=_diagnostic_iso(at), command_at=_diagnostic_iso(last_write))
             return
         if params.get("charger_type") == "generic":
             paired = _generic_evac_boost_observation(hass, entry, params, after=last_write)
@@ -14042,17 +14154,24 @@ async def _shared_zero_export_idle_trial(
         from ..solar_ev_headroom import active_load_retest_sample
         sample = active_load_retest_sample(live, at, datetime.now(dt_timezone.utc), paired_w, owned_power_kw)
         if sample is None:
+            note('paired_sample_unusable', sample_at=_diagnostic_iso(at), command_at=_diagnostic_iso(last_write), paired_ev_w=paired_w)
             return  # Unknown/no uptake is not proof of hidden PV; timer bounds the trial.
         _, draw_w, pv_w, home_w = sample
         battery_w, grid_w = live.get("battery_power"), live.get("grid_power")
         if any(type(w) not in (float, int) or not math.isfinite(w) for w in (battery_w, grid_w)):
+            note('site_power_invalid', sample_at=_diagnostic_iso(at))
             return
         planned_kw = _optimizer_planned_battery_charge_kw(hass, entry) or 0
         protected_w = max(probe["protected_battery_w"], reserve_kw * 1000, planned_kw * 1000)
         deficit_w = max(0, protected_w + battery_w)
         buffer_w = 1000 * get_household_buffer_kw(params)
         sustainable_w = pv_w - home_w - max(protected_w, -battery_w) - buffer_w
+        balance = dict(sample_at=_diagnostic_iso(at), command_at=_diagnostic_iso(last_write),
+                       ev_power_kw=draw_w / 1000, solar_power_kw=pv_w / 1000, home_load_kw=home_w / 1000,
+                       battery_power_kw=battery_w / 1000, grid_power_kw=grid_w / 1000,
+                       protected_battery_kw=protected_w / 1000, sustainable_kw=sustainable_w / 1000)
         if probe.get("reduced_at") and (deficit_w > 50 or battery_w > 50):
+            note('battery_reserve_shortfall', **balance)
             await headroom.expire(probe)
             return
         # The initial trial credits no more solar than was actually exposed.
@@ -14065,6 +14184,7 @@ async def _shared_zero_export_idle_trial(
         else:
             safe_amps = min(state["current_amps"], math.floor(max(0, min(draw_w, sustainable_w)) / watts_per_amp))
         if safe_amps < minimum:
+            note('below_charger_minimum', safe_amps=safe_amps, min_amps=minimum, **balance)
             await headroom.expire(probe)
             return
         state["charging_started"] = True  # Only the paired, advancing physical observation.
@@ -14078,6 +14198,7 @@ async def _shared_zero_export_idle_trial(
 
         granted = settlement_cap()
         if smart_trial and (granted is None or granted < minimum):
+            note('ordinary_grant_below_minimum', granted_amps=granted, min_amps=minimum, **balance)
             await headroom.expire(probe)
             return
         if granted is not None and granted >= minimum:
@@ -14092,8 +14213,10 @@ async def _shared_zero_export_idle_trial(
                 probe["reduced_at"] = datetime.now(dt_timezone.utc)
                 # A single reduced-rate verification window; never renew it.
                 if not probe.get("load_settling") and not await headroom.await_load_settlement(probe, current_policy):
+                    note('settlement_not_authorized', **balance)
                     await headroom.expire(probe)
             else:
+                note('reduction_not_confirmed', safe_amps=safe_amps, **balance)
                 await headroom.expire(probe)
             return  # Verify the new operating point before turning a trial into normal charging.
 
@@ -14103,6 +14226,7 @@ async def _shared_zero_export_idle_trial(
                     and (smart_trial or _shared_opportunity_handover_adopted(hass, entry, physical, bound_params))
                     and minimum <= state["current_amps"] <= min(grant, safe_amps))
         if not balanced:
+            note('site_balance_unsupported', **balance)
             await headroom.expire(probe)
             return
         if await headroom.accept_load_trial(probe, ordinary_solar_ready):
@@ -14114,6 +14238,7 @@ async def _shared_zero_export_idle_trial(
         elif current_policy():
             if (granted is not None and granted < minimum
                     and _shared_opportunity_handover_adopted(hass, entry, physical, bound_params, allow_zero=True)):
+                note('ordinary_grant_below_minimum', granted_amps=granted, min_amps=minimum, **balance)
                 await headroom.expire(probe)
             else:
                 await headroom.await_load_plan(probe, lambda: current_policy() and balanced)
@@ -14152,6 +14277,7 @@ async def _shared_zero_export_idle_trial(
     # count the battery's previous allocation as newly discovered solar.
     probe["protected_battery_w"] = protected_battery_w
     if not await headroom.command_started(own, amps * watts_per_amp / 1000):
+        note('command_not_armed')
         await headroom.expire(probe)
         return
 
@@ -14168,6 +14294,7 @@ async def _shared_zero_export_idle_trial(
     if success and authorize():
         state["current_amps"] = state["target_amps"] = _phase_applied_amps(experimental, amps)
     else:
+        note('start_not_confirmed', safe_amps=amps)
         await headroom.expire(probe)
 
 
@@ -17579,6 +17706,8 @@ async def _dynamic_ev_update(
                 if headroom is not None and lease and lease["candidate"][0] == vehicle_id:
                     eligible = headroom.load_eligible if lease.get("load_only") else headroom.eligible
                     if not await eligible(lease["candidate"]) and headroom.lease is lease:
+                        if lease.get('load_only'):
+                            _trace_ev_check(hass, config_entry, params, 'solar_trial', 'admission_policy_revoked')
                         await headroom.expire(lease)
         return
 
@@ -18085,6 +18214,8 @@ async def _dynamic_ev_update(
             vehicle_id,
         )
         planned_ev_charge_kw = None
+    raw_optimizer_ev_kw = planned_ev_charge_kw
+    live_solar_kw = live_battery_kw = share_kw = None
     params["_enforce_smart_paid_rate"] = share is not None
     if share is not None and not mixed:
         other_kw = sum(
@@ -18262,7 +18393,14 @@ async def _dynamic_ev_update(
                 'solar_power_kw': solar_power_kw, 'home_load_kw': home_load_kw,
                 'ev_power_kw': observed_ev_power_kw, 'available_power_kw': available_power_kw,
                 'planned_ev_kw': planned_ev_charge_kw, 'current_amps': current_amps,
+                'raw_optimizer_ev_kw': raw_optimizer_ev_kw,
                 'smart_paid_grid_ceiling_kw': share[0] if share is not None else None,
+                'smart_paid_solar_ceiling_kw': share[1] if share is not None else None,
+                'smart_paid_battery_ceiling_kw': share[2] if share is not None else None,
+                'usable_solar_kw': live_solar_kw, 'usable_battery_kw': live_battery_kw,
+                'planned_source_budget_kw': share_kw, 'paired_ev_kw': paired_evac_kw,
+                'plant_sample_at': _diagnostic_iso(live_status.get('evac_plant_observed_at')),
+                'paired_site_sample_at': _diagnostic_iso(live_status.get('evac_site_observed_at')) if paired_evac_kw is not None else None,
                 'requested_amps': new_amps, 'min_amps': min_amps, 'max_amps': max_amps,
             })
     except Exception:

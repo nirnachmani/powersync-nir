@@ -168,15 +168,16 @@ def test_return_or_setting_change_during_solve_cannot_publish_old_visit(changed)
     tree = ast.parse((ROOT / 'coordinator.py').read_text())
     run = next(node for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef)
                and node.name == '_run_optimization')
-    guard = next(node for node in ast.walk(run) if isinstance(node, ast.If)
-                 and {'historical_ev_generation', 'smart_availability_generation'}
-                 <= {sub.id for sub in ast.walk(node.test) if isinstance(sub, ast.Name)})
+    guards = [next(node for node in ast.walk(run) if isinstance(node, ast.If)
+                   and generation in {sub.id for sub in ast.walk(node.test) if isinstance(sub, ast.Name)})
+              for generation in ('historical_ev_generation', 'smart_availability_generation')]
     commit = next(node for node in ast.walk(run) if isinstance(node, ast.Assign)
                   and any(isinstance(target, ast.Attribute) and target.attr == '_current_schedule'
                           for target in node.targets))
     probe = ast.parse('async def probe(self, historical_ev_generation, smart_availability_generation, reserve_inputs, result):\n    pass\n').body[0]
-    probe.body = [guard, commit, ast.Return(value=ast.Constant(True))]
-    namespace = {}
+    probe.body = [*guards, commit, ast.Return(value=ast.Constant(True))]
+    discarded = []
+    namespace = {'_discard_plan': lambda reason: discarded.append(reason) or False}
     exec(compile(ast.fix_missing_locations(ast.Module(body=[probe], type_ignores=[])), '<solve publication>', 'exec'), namespace)
     queued = []
     coordinator = types.SimpleNamespace(_historical_ev_generation=int(changed == 'historical'),
@@ -186,6 +187,8 @@ def test_return_or_setting_change_during_solve_cannot_publish_old_visit(changed)
     assert result is (not changed)
     assert coordinator._current_schedule == ('previous' if changed else 'candidate')
     assert queued == ([True] if changed else [])
+    assert discarded == ({None: [], 'historical': ['historical_ev_changed'],
+                          'owner_answer': ['smart_availability_changed']}[changed])
 
 
 @pytest.mark.parametrize('value', ['75', '74'])
@@ -197,6 +200,8 @@ def test_trip_listener_ignores_attribute_refreshes_but_invalidates_new_soc(value
     coordinator = types.SimpleNamespace(_use_historical_ev_data=True, _enabled=True,
         _historical_ev_generation=0, _historical_ev_forecasts={'car': 1}, _historical_ev_plans={'car': 1},
         _schedule_settings_reoptimization=lambda: queued.append(True))
+    observed = []
+    coordinator._record_historical_ev_invalidation = lambda event, old, new: observed.append((old.state, new.state))
     namespace = {'self': coordinator}
     exec(compile(ast.Module(body=[callback], type_ignores=[]), '<trip listener>', 'exec'), namespace)
     event = types.SimpleNamespace(data={'old_state': state(75), 'new_state': state(value)})
@@ -205,3 +210,4 @@ def test_trip_listener_ignores_attribute_refreshes_but_invalidates_new_soc(value
     assert coordinator._historical_ev_generation == int(changed)
     assert bool(coordinator._historical_ev_plans) is (not changed)
     assert queued == ([True] if changed else [])
+    assert observed == ([('75', value)] if changed else [])

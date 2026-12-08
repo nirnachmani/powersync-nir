@@ -310,6 +310,7 @@ class SigenergyEVChargerController:
         self.charger_type = str(charger_type or SIGENERGY_CHARGER_EVAC).lower()
         self._client: Optional[AsyncModbusTcpClient] = None
         self._shared_write_authorized: Callable[[], bool] | None = None
+        self._write_diagnostic: Callable[[str, str], None] | None = None
         self._connected = False
         self._lock = asyncio.Lock()
 
@@ -530,22 +531,37 @@ class SigenergyEVChargerController:
         return min(candidates) if candidates else None
 
     async def _write_holding_registers(self, address: int, values: list[int]) -> bool:
+        def observe(reason):
+            if self._write_diagnostic is None:
+                return
+            try:
+                kind = ('current_limit' if address == self.REG_EVAC_OUTPUT_CURRENT else
+                        'start' if address == self.REG_EVAC_START_STOP and values == [self.EVAC_COMMAND_START] else
+                        'stop' if address == self.REG_EVAC_START_STOP and values == [self.EVAC_COMMAND_STOP] else 'other')
+                self._write_diagnostic(kind, reason)
+            except Exception:
+                pass
+
         if not self._client or not self._client.connected:
             if not await self.connect():
+                observe('connection_failed')
                 return False
 
         # Shared-loadpoint authority can change while connecting or reading
         # the current limit. Recheck immediately before each physical write.
         guard = getattr(self, "_shared_write_authorized", None)
         if guard is not None and not guard():
+            observe('authority_revoked')
             return False
         try:
+            observe('submitted')
             result = await self._client.write_registers(
                 address=address,
                 values=values,
                 **{_SLAVE_PARAM: self.slave_id},
             )
             if result.isError():
+                observe('device_rejected')
                 _LOGGER.error(
                     "Sigenergy charger Modbus write error at %s [slave=%s]: %s",
                     address,
@@ -553,11 +569,14 @@ class SigenergyEVChargerController:
                     result,
                 )
                 return False
+            observe('acknowledged')
             return True
         except ModbusException as err:
+            observe('transport_exception')
             _LOGGER.error("Sigenergy charger Modbus exception writing %s: %s", address, err)
             return False
         except Exception as err:
+            observe('transport_exception')
             _LOGGER.error("Error writing Sigenergy charger register %s: %s", address, err)
             return False
 

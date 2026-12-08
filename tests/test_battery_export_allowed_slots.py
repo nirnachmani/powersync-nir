@@ -7520,6 +7520,8 @@ def test_sigenergy_late_poll_dispatches_only_a_still_usable_slot(
     current = [] if value is None else [{"type": "CurrentInterval", "channelType": channel,
         "nemTime": end.isoformat(), "perKwh": value if channel == "general" else -value}]
     c.price_coordinator = SimpleNamespace(data={"current": current})
+    notes = []
+    c._record_dispatch_check = lambda reason, **evidence: notes.append((reason, evidence))
     if not safe:
         if action_name == "charge":
             c._grid_charge_blackout_active_now = lambda: True
@@ -7530,6 +7532,16 @@ def test_sigenergy_late_poll_dispatches_only_a_still_usable_slot(
 
     assert bool(battery.force_charge_calls or battery.force_discharge_calls) is expected
     assert c._last_executed_action == (action_name if expected else "self_consumption")
+    if not safe and action_name == 'export':
+        assert notes[0][0] == 'demand_protection'
+        return
+    reason = ('insufficient_slot_time' if elapsed == 181 else 'settled_price_missing' if value is None
+              else 'settled_price_worse' if observed_price == 5 else 'late_poll_allowed')
+    matching = [evidence for check, evidence in notes if check == reason]
+    assert matching and matching[0]['remaining_seconds'] == (end - now).total_seconds()
+    if observed_price == 5:
+        assert matching[0]['actual_price_cents'] == value
+        assert matching[0]['planned_price_cents'] == 10
 
 
 def test_periodic_slow_solve_defers_new_force_until_next_boundary(opt_module):

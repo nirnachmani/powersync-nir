@@ -2816,6 +2816,8 @@ def test_smart_solar_load_trial_uses_same_session_without_opening_export(monkeyp
         reconcile=reconcile, abort=abort, schedule=lambda *_: lambda: None,
         current=lambda: True, utcnow=lambda: clock[0], clock=lambda: clock[0].timestamp())
     data['solar_ev_headroom'] = headroom
+    notes = []
+    monkeypatch.setattr(actions, '_trace_ev_check', lambda *args, **kwargs: notes.append((args[-2:], kwargs)))
 
     async def tick():
         await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
@@ -2871,6 +2873,7 @@ def test_smart_solar_load_trial_uses_same_session_without_opening_export(monkeyp
         if outcome == 'withdrawn':
             coordinator._last_ev_charge_by_vehicle_w[profile][1] = 0.
             await tick()
+            assert [ev for ev, _ in notes if ev[0] == 'solar_trial'][-1] == ('solar_trial', 'smart_grant_lost')
             assert actions.is_shared_stop_fenced(hass, entry, physical)
             assert not headroom.permits()
             if backend == 'sigenergy':
