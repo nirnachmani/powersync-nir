@@ -1,3 +1,11 @@
+<!-- release: v2.12.2001-nir.6 -->
+
+## Keep fresh Smart Schedule allocations usable across tariff boundaries
+
+- Shared Smart Schedule now checks the age of the optimizer inputs without changing the tariff rows. It still requires the same vehicle-selection episode and only uses the current allocation.
+- Local optimizer diagnostics record the first final publication guard that rejected a plan, together with its trace and solve and tariff timestamps.
+- No settings or tariff policies changed. Previous release: `v2.12.2001-nir.5`.
+
 <!-- release: v2.12.2001-nir.5 -->
 
 ## Respect battery export permissions in joint EV plans

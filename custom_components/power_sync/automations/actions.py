@@ -11386,7 +11386,17 @@ def _optimizer_ev_slot(hass, config_entry, vehicle_id, params):
             ),
         )
         now = dt_util.now()
-        age_seconds = now.timestamp() - schedule_updated.timestamp()
+        inputs_at = schedule_updated
+        if ((params or {}).get("owner_mode") in ("smart_schedule", "smart_schedule_solar_surplus")
+                or (params or {}).get("_smart_handover_plan_id") is not None):
+            adopted = (getattr(coordinator, "_adopted_smart_handover", None) or {}).get(vehicle_id) or {}
+            if adopted.get("schedule_updated") == adopted_updated:
+                inputs_at = adopted.get("inputs_at", schedule_updated)
+                # The battery display can return the first future row. A
+                # fresh Smart snapshot does not make that row executable.
+                if actions and now.timestamp() < actions[0].timestamp.timestamp():
+                    return None
+        age_seconds = now.timestamp() - inputs_at.timestamp()
         if age_seconds < -60 or age_seconds > interval_minutes * 120:
             return None
 
@@ -11586,7 +11596,10 @@ def _smart_paid_grid_share(hass, config_entry, vehicle_id, params, *, starting=F
         binding = binding_for_entry(config_entry)
         selector = hass.states.get(binding.connected_vehicle_entity) if binding else None
         changed = getattr(selector, "last_changed", None)
-        if changed is None or changed > adopted["schedule_updated"]:
+        inputs_at = adopted.get("inputs_at", adopted["schedule_updated"])
+        selection = adopted.get("selector_changed")
+        if (changed is None or changed > inputs_at
+                or (selection is not None and changed != selection)):
             return held
     sources = (getattr(coordinator, "_last_ev_source_by_vehicle_w", None) or {}).get(profile) or {}
     try:
@@ -12288,7 +12301,8 @@ def _shared_smart_handover_adopted(hass, config_entry, vehicle_id, params):
         selector = hass.states.get(binding.connected_vehicle_entity) if binding else None
         changed = getattr(selector, "last_changed", None)
         selection = adopted.get("selector_changed")
-        if (changed is None or changed > adopted["schedule_updated"]
+        inputs_at = adopted.get("inputs_at", adopted["schedule_updated"])
+        if (changed is None or changed > inputs_at
                 or (selection is not None and changed != selection)):
             return False
     planned_kw = _optimizer_planned_ev_charge_kw(hass, config_entry, vehicle_id, params)

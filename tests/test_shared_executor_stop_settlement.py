@@ -2505,6 +2505,7 @@ def test_adopted_solar_can_fence_price_runtime(monkeypatch):
 @pytest.mark.parametrize('live_gate,expected_amps', [
     ('clear', 16), ('limited_headroom', 8), ('demand', 0), ('site_full', 0),
     ('selector_changed', 0),
+    ('slot_before_selection', 16), ('new_selection_episode', 0),
 ])
 def test_time_critical_adopted_above_cap_still_obeys_live_limits(
     monkeypatch, backend, live_gate, expected_amps,
@@ -2528,7 +2529,9 @@ def test_time_critical_adopted_above_cap_still_obeys_live_limits(
         profile = 'shared_ev_profile_a'
         now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
         stamps = [now + timedelta(minutes=5 * i) for i in range(8)]
-        changed = now - timedelta(minutes=1)
+        shifted_clock = live_gate in ('slot_before_selection', 'new_selection_episode')
+        changed = now + timedelta(minutes=3) if shifted_clock else now - timedelta(minutes=1)
+        inputs_at = now + timedelta(minutes=4) if shifted_clock else now
         hass.states.get('sensor.connected_vehicle').last_changed = changed
         monkeypatch.setattr(actions.dt_util, 'now', lambda: now)
         monkeypatch.setattr(actions.dt_util, 'UTC', timezone.utc, raising=False)
@@ -2583,16 +2586,19 @@ def test_time_critical_adopted_above_cap_still_obeys_live_limits(
         coordinator._current_schedule = result.schedule
         coordinator._get_current_action = lambda: result.schedule.actions[1]
         coordinator._pending_ev_charge_plan = (intent,)
-        _extract_coordinator_method('_adopt_solved_ev_series')(coordinator, result)
+        _extract_coordinator_method('_adopt_solved_ev_series')(coordinator, result, inputs_at=inputs_at)
+        assert coordinator._adopted_smart_handover[profile]['inputs_at'] == inputs_at
         data['optimization_coordinator'] = coordinator
+        now = stamps[1]
         adopted = executor.get_execution_plan(profile, state)
         assert adopted is not draft and adopted.windows[0].price_cents_kwh == 60
-        now = stamps[1]
         if live_gate == 'demand':
             data['demand_charge_coordinator'] = SimpleNamespace(enabled=True, _is_in_peak_period=lambda _: True)
-        if live_gate == 'selector_changed':
+        if live_gate in ('selector_changed', 'new_selection_episode'):
             # Even the same selected name cannot revive an earlier episode.
-            hass.states.get('sensor.connected_vehicle').last_changed = now
+            hass.states.get('sensor.connected_vehicle').last_changed = (
+                inputs_at - timedelta(seconds=1) if shifted_clock else now
+            )
         actions._begin_automated_shared_loadpoint_cycle(hass, entry)
         await executor._evaluate_vehicle(profile, settings, live, 60)
 
@@ -2615,7 +2621,7 @@ def test_time_critical_adopted_above_cap_still_obeys_live_limits(
 
 
 def _adopt_solved_smart_overlap(monkeypatch, hass, entry, *, battery_only=False, solar_only=False,
-                               slot_kw=2., draft_factory=None):
+                               slot_kw=2., draft_factory=None, input_offset=None):
     import importlib
     from test_ev_load_profile_bucketing import _extract_coordinator_method
 
@@ -2623,7 +2629,8 @@ def _adopt_solved_smart_overlap(monkeypatch, hass, entry, *, battery_only=False,
     now = datetime.now(timezone.utc).replace(microsecond=0)
     begin = now - timedelta(minutes=5)
     stamps = [begin, now, now + timedelta(minutes=5)]
-    changed = begin - timedelta(seconds=1)
+    inputs_at = begin + input_offset if input_offset is not None else begin
+    changed = inputs_at - timedelta(seconds=1)
     hass.states.get('sensor.connected_vehicle').last_changed = changed
     monkeypatch.setattr(actions.dt_util, 'now', lambda: now, raising=False)
     monkeypatch.setattr(actions.dt_util, 'UTC', timezone.utc, raising=False)
@@ -2659,7 +2666,7 @@ def _adopt_solved_smart_overlap(monkeypatch, hass, entry, *, battery_only=False,
         _pending_smart_plan_refs={profile: draft}, _last_display_import_prices=imports,
         _pending_smart_selector=(profile, 'sensor.connected_vehicle', changed),
         _last_planned_ev_load_forecast_w=None, _last_effective_ev_load_forecast_w=None)
-    _extract_coordinator_method('_adopt_solved_ev_series')(coordinator, result)
+    _extract_coordinator_method('_adopt_solved_ev_series')(coordinator, result, inputs_at=inputs_at)
     hass.data['power_sync'][entry.entry_id]['optimization_coordinator'] = coordinator
     executor = ev_planner.AutoScheduleExecutor(hass, entry, planner=SimpleNamespace())
     executor.get_state(profile).current_plan = draft
@@ -2667,6 +2674,52 @@ def _adopt_solved_smart_overlap(monkeypatch, hass, entry, *, battery_only=False,
     adopted = coordinator._adopted_smart_handover[profile]
     assert adopted['optimizer_only_starts'] == frozenset({now})
     return coordinator, adopted, now
+
+
+def test_smart_input_clock_preserves_tariffs_and_does_not_extend_expired_rows(monkeypatch):
+    from test_ev_load_profile_bucketing import _extract_coordinator_method
+
+    hass, entry = _Hass(profile_a_soc='14'), _Entry()
+    profile = 'shared_ev_profile_a'
+    coordinator, adopted, now = _adopt_solved_smart_overlap(
+        monkeypatch, hass, entry, input_offset=timedelta(minutes=4),
+    )
+    executor = ev_planner.get_auto_schedule_executor()
+    state = executor.get_state(profile)
+    solver_clock = adopted['inputs_at']
+    schedule = coordinator._current_schedule
+    assert schedule.last_updated == schedule.actions[0].timestamp == now - timedelta(minutes=5)
+    assert schedule.last_updated < adopted['selector_changed'] < solver_clock < now
+    actual_current_action = _extract_coordinator_method('_get_current_action')
+    coordinator._get_current_action = lambda: actual_current_action(coordinator)
+    monkeypatch.setattr(actions.dt_util, 'now', lambda: now)
+    params = dict(owner_mode='smart_schedule', active_logical_vehicle_id=profile,
+                  shared_loadpoint_binding=True, _smart_handover_plan_id=id(adopted['plan']),
+                  _smart_handover_source=adopted['sources_by_slot'][1])
+
+    # Paid grid receives only the accepted mixed-source allocation for row 1.
+    assert actions._smart_paid_grid_share(hass, entry, profile, params, starting=True) == pytest.approx((1.5, .5, 0.))
+    hass.states.get('sensor.connected_vehicle').last_changed = solver_clock
+    params.pop('_smart_paid_grid_share')
+    assert actions._smart_paid_grid_share(hass, entry, profile, params, starting=True) is None
+    hass.states.get('sensor.connected_vehicle').last_changed = adopted['selector_changed']
+
+    # The old cutoff is past, but the snapshot is still fresh. Use the
+    # current (zero-power) row, never the preceding positive row.
+    now = schedule.actions[2].timestamp + timedelta(seconds=1)
+    assert executor.get_execution_plan(profile, state) is adopted['plan']
+    assert actions._optimizer_ev_slot(hass, entry, profile, params)[2:] == (2, 0.)
+    assert actions._optimizer_ev_slot(hass, entry, profile, {'owner_mode': 'solar_surplus'}) is None
+
+    now = solver_clock + timedelta(minutes=10, seconds=1)
+    assert coordinator._get_current_action() is schedule.actions[2]
+    assert executor.get_execution_plan(profile, state) is state.current_plan
+    assert actions._optimizer_ev_slot(hass, entry, profile, params) is None
+
+    now = schedule.actions[0].timestamp - timedelta(seconds=30)
+    adopted['inputs_at'] = now
+    assert coordinator._get_current_action() is schedule.actions[0]
+    assert actions._optimizer_ev_slot(hass, entry, profile, params) is None
 
 
 @pytest.mark.parametrize('backend', ['generic', 'sigenergy'])

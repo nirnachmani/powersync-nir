@@ -254,6 +254,7 @@ def _publication_pipeline(*, rerun=True, rollover_prepared=None, rollover_result
                      solve_timestamp=None, historical_ev_generation=0, smart_availability_generation=0,
                      lifecycle_generation=0, cost_neutral_status={},
                      planning_run=SimpleNamespace(check_current=lambda: None),
+                     OptimizerPlanSuperseded=type('OptimizerPlanSuperseded', (Exception,), {}),
                      _LOGGER=logging.getLogger(__name__),
                      rollover_prepared=rollover_prepared, rollover_results=rollover_results or {},
                      joint_selector=joint_selector, joint_forecast_settings=None,
@@ -543,6 +544,7 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
         resource_allocation, resource_ledger = object(), object()
         resource_commits = []
         capture_calls = []
+        publication_events = []
         recorder = SimpleNamespace(
             record_stage=lambda stage, schedule, **data: capture_calls.append((stage, schedule, data['result'])),
             finish_cycle=lambda outcome: capture_calls.append(outcome),
@@ -595,6 +597,9 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
                           'adjusted_solar_forecast': [2., 3.],
                           'solver_solar_forecast': [2., 3.],
                           'regression_recorder': recorder, 'joint_forecast_settings': joint_forecast_settings,
+                          'diagnostic_observer': SimpleNamespace(
+                              emit=lambda stream, event: publication_events.append((stream, event)),
+                          ),
                           'dt_util': SimpleNamespace(now=lambda: now)},
             rollover_results={id(final): (final, None if failure_stage == 'rollover_unproven' else 'price')})
         if failure_stage in ('rollover_stale', 'rollover_unproven'):
@@ -641,5 +646,17 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
         assert resource_commits == ([(resource_allocation, resource_ledger)] if adopted else [])
         assert observed_buyback == adopted
         assert reserve_writes == ([0.45] if adopted and rerun and final.feasible else [])
+        expected_reason = {
+            'rollover_stale': 'solar_rollover_commit_rejected',
+            'continuation_waiting': 'price_continuation_waiting',
+            'smart_change': 'smart_availability_changed',
+            'smart_selector_changed': 'selector_episode_changed',
+            'single_price_slot_expired': 'opportunity_slot_expired',
+            'joint_forecast_price_disabled': 'joint_forecast_settings_changed',
+        }.get(failure_stage)
+        if expected_reason or adopted:
+            assert [event['reason'] for stream, event in publication_events
+                    if stream == 'optimizer' and event['event'] == 'optimizer_plan_discarded'] == (
+                        [expected_reason] if expected_reason else [])
 
     asyncio.run(run())

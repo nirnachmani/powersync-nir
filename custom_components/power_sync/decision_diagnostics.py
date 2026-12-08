@@ -144,7 +144,10 @@ class AsyncDecisionWriter:
         if self._closing or self._task is None:
             self.dropped += 1
             return False
-        if stream not in {'ev', 'optimizer'} or event.get('event') not in {'shared_opportunity_timing', 'solar_headroom', 'shared_opportunity_adoption', 'shared_opportunity_decision', 'shared_opportunity_execution', 'shared_stop_dispatched', 'shared_start_dispatched', 'shared_start_observation', 'smart_schedule_plan', 'pause', 'solve', 'first', 'lost', 'shared_pause_requested', 'battery_target_decision', 'solar_export_slot', 'solar_export_budget', 'solar_battery_floor', 'solar_rate_decision', 'dynamic_stop_requested', 'dynamic_stop_result', 'stop_observation', 'price_level_decision', 'smart_schedule_decision', 'ownership_claimed', 'ownership_released', 'ev_command', 'ownership_blocked', 'shared_policy_decision', 'shared_observation', 'optimizer_action', 'optimizer_action_result', 'optimizer_dispatch_hold', 'command_handler_requested', 'command_handler_result', 'price_level_result', 'smart_schedule_policy', 'solar_production_state', 'sigenergy_curtailment_decision', 'sigenergy_curtailment_result', 'scheduled_policy', 'scheduled_price', 'solar_export_summary', 'smart_schedule_window', 'ownership_stop_blocked'}:
+        plan_discard = event.get('event') == 'optimizer_plan_discarded'
+        if (plan_discard and stream != 'optimizer') or (not plan_discard and (
+            stream not in {'ev', 'optimizer'} or event.get('event') not in {'shared_opportunity_timing', 'solar_headroom', 'shared_opportunity_adoption', 'shared_opportunity_decision', 'shared_opportunity_execution', 'shared_stop_dispatched', 'shared_start_dispatched', 'shared_start_observation', 'smart_schedule_plan', 'pause', 'solve', 'first', 'lost', 'shared_pause_requested', 'battery_target_decision', 'solar_export_slot', 'solar_export_budget', 'solar_battery_floor', 'solar_rate_decision', 'dynamic_stop_requested', 'dynamic_stop_result', 'stop_observation', 'price_level_decision', 'smart_schedule_decision', 'ownership_claimed', 'ownership_released', 'ev_command', 'ownership_blocked', 'shared_policy_decision', 'shared_observation', 'optimizer_action', 'optimizer_action_result', 'optimizer_dispatch_hold', 'command_handler_requested', 'command_handler_result', 'price_level_result', 'smart_schedule_policy', 'solar_production_state', 'sigenergy_curtailment_decision', 'sigenergy_curtailment_result', 'scheduled_policy', 'scheduled_price', 'solar_export_summary', 'smart_schedule_window', 'ownership_stop_blocked'}
+        )):
             self.dropped += 1
             self._warn_health()
             return False
@@ -270,6 +273,19 @@ class AsyncDecisionWriter:
                 else:
                     snapshot[key] = value
         date_fields = ('window_start', 'window_end', 'target_time', 'stop_dispatched_at')
+        if plan_discard:
+            date_fields += ('slot_start', 'decision_at')
+            if event.get('reason') in (
+                'historical_ev_changed', 'smart_availability_changed', 'reserve_inputs_changed',
+                'joint_forecast_settings_changed', 'selector_episode_changed', 'opportunity_replaced',
+                'opportunity_selector_changed', 'opportunity_not_recent', 'opportunity_slot_expired',
+                'opportunity_arbitration_changed', 'opportunity_paired_policy_changed',
+                'opportunity_price_timing_changed', 'opportunity_price_changed',
+                'opportunity_price_or_solar_settings_changed', 'opportunity_solar_deferral_invalid',
+                'opportunity_solar_policy_or_settings_changed', 'price_continuation_waiting',
+                'optimizer_lifecycle_changed', 'planning_run_superseded', 'solar_rollover_commit_rejected',
+            ):
+                snapshot['reason'] = event['reason']
         if event['event'] == 'shared_opportunity_timing':
             date_fields += ('slot_start', 'slot_end', 'decision_at')
         if event['event'] == 'optimizer_dispatch_hold':

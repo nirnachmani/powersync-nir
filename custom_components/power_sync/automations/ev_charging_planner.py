@@ -6659,6 +6659,7 @@ class AutoScheduleExecutor:
             return None  # Wait for a unified-planner input after enabling it.
         record = (getattr(coordinator, "_adopted_smart_handover", None) or {}).get(vehicle_id) or {}
         updated = record.get("schedule_updated")
+        inputs_at = record.get("inputs_at", updated)
         original = record.get("input_plan")
         same_request = original is draft
         if isinstance(original, ChargingPlan) and isinstance(draft, ChargingPlan):
@@ -6672,9 +6673,9 @@ class AutoScheduleExecutor:
                                      and draft.current_soc is not None
                                      and 0 <= original.current_soc < original.target_soc
                                      and 0 <= draft.current_soc < draft.target_soc)))
-        if (updated is not None and same_request
+        if (updated is not None and inputs_at is not None and same_request
                 and updated == getattr(getattr(coordinator, "_current_schedule", None), "last_updated", None)
-                and -60 <= (dt_util.now() - updated).total_seconds()
+                and -60 <= dt_util.now().timestamp() - inputs_at.timestamp()
                 <= 120 * getattr(getattr(coordinator, "_config", None), "interval_minutes", 5)):
             if record.get("optimizer_only_starts") or record.get("selector_changed") is not None:
                 from .shared_loadpoint import binding_for_entry, resolve_active_shared_profile

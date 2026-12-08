@@ -8783,6 +8783,22 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 ]
             used_reference_override = solve_reserve_override is not None
 
+            def _discard_plan(reason: str) -> bool:
+                # Observation must not affect what gets published.
+                _LOGGER.debug("Optimizer plan discarded before publication: %s", reason)
+                if diagnostic_observer is not None:
+                    try:
+                        diagnostic_observer.emit('optimizer', {
+                            'event': 'optimizer_plan_discarded',
+                            'reason': reason,
+                            'trace_id': getattr(self, '_decision_diagnostic_trace_id', None),
+                            'decision_at': solve_timestamp.isoformat() if solve_timestamp else None,
+                            'slot_start': schedule_timestamps[0].isoformat() if schedule_timestamps else None,
+                        })
+                    except Exception:
+                        pass
+                return False
+
             def _prepare_schedule(
                 result: OptimizerResult, reserve_floor: float,
             ) -> tuple[OptimizerResult, list[tuple[int, int, str]]]:
@@ -8984,11 +9000,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 avoided_import_prices=cost_neutral_import_prices,
                 now=solve_timestamp,
             )
-            if (historical_ev_generation != getattr(self, "_historical_ev_generation", 0)
-                    or smart_availability_generation != getattr(self, "_smart_availability_generation", 0)
-                    or reserve_inputs != self._auto_reserve_inputs()):
+            if historical_ev_generation != getattr(self, "_historical_ev_generation", 0):
                 self._schedule_settings_reoptimization()
-                return False
+                return _discard_plan('historical_ev_changed')
+            if smart_availability_generation != getattr(self, "_smart_availability_generation", 0):
+                self._schedule_settings_reoptimization()
+                return _discard_plan('smart_availability_changed')
+            if reserve_inputs != self._auto_reserve_inputs():
+                self._schedule_settings_reoptimization()
+                return _discard_plan('reserve_inputs_changed')
             # Future-only opportunities can affect today's battery action
             # even without a current EV directive or a Smart plan.
             if joint_forecast_settings is not None:
@@ -8998,7 +9018,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 live = self.hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
                 if shared_forecast_settings_snapshot(entry, live) != joint_forecast_settings:
                     self._schedule_settings_reoptimization()
-                    return False
+                    return _discard_plan('joint_forecast_settings_changed')
             for selector_episode in (getattr(self, "_pending_smart_selector", None), joint_selector):
                 if selector_episode is None:
                     continue
@@ -9010,7 +9030,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         or resolve_active_shared_profile(self.hass, self.config_entry) != profile
                         or getattr(self.hass.states.get(entity), "last_changed", None) != changed):
                     self._schedule_settings_reoptimization()
-                    return False
+                    return _discard_plan('selector_episode_changed')
             request = getattr(self, '_pending_shared_opportunity', None)
             if rollover_prepared is None and isinstance(request, dict):
                 from ..automations.ev_pricing import get_automation_import_price
@@ -9040,45 +9060,60 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 solar_policy = options.get('solar_opportunistic_policy', 'surplus')
                 price_timing = options.get('price_level_timing', 'charge_now')
                 deferred_until = request.get('solar_deferred_until')
-                if (live.get('_shared_opportunity_request') is not request
-                        or selected is None or changed is None
-                        or request.get('profile') != selected or request.get('selection_changed') != changed
-                        or not opportunity_is_recent(now, request.get('decided_at'), skew_seconds=1)
-                        or not opportunity_is_in_first_slot(
-                            schedule_timestamps, now=now, decided_at=request['decided_at'],
-                        )
-                        or (arbitrated and not shared_arbitration_request_matches(
-                            request, now=now, profile=selected, selection_changed=changed,
-                            price=price, stored=stored,
-                        ))
-                        or (paired and (not arbitrated or solar_policy != 'economic'
-                                        or price_timing != 'optimize_timing'))
-                        or (price_mode and not paired and (
-                            request.get('price_level_timing', 'charge_now') != price_timing
-                            or price is None or price != request.get('price_cents')
-                            or request.get('price_config') != (stored.get('price_level_charging') or {})
-                            or request.get('solar_config') != (stored.get('solar_surplus_config') or {})
-                            or (deferred_until is not None and (
-                                solar_policy != 'economic' or now.timestamp() >= deferred_until.timestamp()))
-                        ))
-                        or (mode == 'solar_surplus' and (
-                            request.get('solar_opportunistic_policy', solar_policy) != solar_policy
-                            or request.get('solar_config', {}) != (stored.get('solar_surplus_config') or {})
-                        ))):
+                rejection = None
+                if live.get('_shared_opportunity_request') is not request:
+                    rejection = 'opportunity_replaced'
+                elif (selected is None or changed is None or request.get('profile') != selected
+                        or request.get('selection_changed') != changed):
+                    rejection = 'opportunity_selector_changed'
+                elif not opportunity_is_recent(now, request.get('decided_at'), skew_seconds=1):
+                    rejection = 'opportunity_not_recent'
+                elif not opportunity_is_in_first_slot(
+                    schedule_timestamps, now=now, decided_at=request['decided_at'],
+                ):
+                    rejection = 'opportunity_slot_expired'
+                elif arbitrated and not shared_arbitration_request_matches(
+                    request, now=now, profile=selected, selection_changed=changed,
+                    price=price, stored=stored,
+                ):
+                    rejection = 'opportunity_arbitration_changed'
+                elif paired and (not arbitrated or solar_policy != 'economic' or price_timing != 'optimize_timing'):
+                    rejection = 'opportunity_paired_policy_changed'
+                elif price_mode and not paired:
+                    if request.get('price_level_timing', 'charge_now') != price_timing:
+                        rejection = 'opportunity_price_timing_changed'
+                    elif price is None or price != request.get('price_cents'):
+                        rejection = 'opportunity_price_changed'
+                    elif (request.get('price_config') != (stored.get('price_level_charging') or {})
+                          or request.get('solar_config') != (stored.get('solar_surplus_config') or {})):
+                        rejection = 'opportunity_price_or_solar_settings_changed'
+                    elif deferred_until is not None and (
+                        solar_policy != 'economic' or now.timestamp() >= deferred_until.timestamp()
+                    ):
+                        rejection = 'opportunity_solar_deferral_invalid'
+                elif mode == 'solar_surplus' and (
+                    request.get('solar_opportunistic_policy', solar_policy) != solar_policy
+                    or request.get('solar_config', {}) != (stored.get('solar_surplus_config') or {})
+                ):
+                    rejection = 'opportunity_solar_policy_or_settings_changed'
+                if rejection is not None:
                     # Reject the battery schedule too; it assumes this exact
                     # current-slot EV load, not just a forecast for the car.
                     self._schedule_settings_reoptimization()
-                    return False
+                    return _discard_plan(rejection)
             if (rollover_prepared is None and not manual_control_payload and not any(external_ev_load_w or ())
                     and getattr(self, '_adopted_shared_price_continuation', None)
                     and self._shared_price_continuation_waiting()):
                 # The boundary poll can beat the EV evaluator. A forecast
                 # solve without a fresh mode decision cannot replace the
                 # still-bounded joint battery/EV schedule during that gap.
-                return False
+                return _discard_plan('price_continuation_waiting')
             if not self._enabled or lifecycle_generation != getattr(self, "_lifecycle_generation", 0):
-                return False
-            planning_run.check_current()
+                return _discard_plan('optimizer_lifecycle_changed')
+            try:
+                planning_run.check_current()
+            except OptimizerPlanSuperseded:
+                return _discard_plan('planning_run_superseded')
             provenance = derive_solar_forecast_provenance(
                 raw_solar_forecast,
                 adjusted_solar_forecast,
@@ -9090,7 +9125,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if not self._commit_shared_solar_rollover(rollover_prepared, winner, result):
                     # Don't expose the losing or unproven Solar preview to
                     # the still-active Price controller or the battery.
-                    return False
+                    return _discard_plan('solar_rollover_commit_rejected')
             if staged_reserve is not None and result.feasible and not result.degraded:
                 self._apply_auto_reserve_recommendation(reserve_reference_result)
             self._current_schedule = result.schedule
@@ -9119,7 +9154,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._last_smart_schedule_ev_load_w = smart_schedule_ev_load_w
             self._last_price_level_expected_ev_load_w = price_level_expected_ev_load_w
             self._last_price_level_projection = price_level_projection_payload
-            self._adopt_solved_ev_series(result, fixed_ev_load_w=fixed_ev_load_w)
+            self._adopt_solved_ev_series(result, fixed_ev_load_w=fixed_ev_load_w, inputs_at=solve_timestamp)
             timing_request = getattr(self, '_pending_shared_opportunity', None)
             if diagnostic_observer is not None and isinstance(timing_request, dict) and len(schedule_timestamps) >= 2:
                 try:
@@ -10102,7 +10137,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Return True when no-idle mode should replace optimizer IDLE."""
         return bool(self._config.disable_idle_enabled)
 
-    def _adopt_solved_ev_series(self, result: Any, *, fixed_ev_load_w=None) -> None:
+    def _adopt_solved_ev_series(
+        self, result: Any, *, fixed_ev_load_w=None, inputs_at: datetime | None = None,
+    ) -> None:
         """Publish the accepted site EV total separately from executable directives."""
         speculative = {
             plan.vehicle_id for plan in (getattr(self, "_pending_ev_charge_plan", None) or ())
@@ -10261,6 +10298,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         self._adopted_smart_handover[vehicle_id] = {
                             "plan": executable, "input_plan": plan, "sources_by_slot": sources_by_slot,
                             "schedule_updated": self._last_ev_charge_schedule_updated,
+                            # This is the solve's input clock, not the first tariff row
+                            # and not the time the solve finally finished.
+                            "inputs_at": inputs_at if inputs_at is not None else self._last_ev_charge_schedule_updated,
                             "selector_changed": selector_changed,
                             "optimizer_only_starts": extra_starts,
                         }

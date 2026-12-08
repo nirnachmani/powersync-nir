@@ -581,13 +581,33 @@ def test_joint_ev_export_permission_admits_only_reviewed_optimizer():
     assert _before_native_smart_departure(mutated, BATTERY_OPTIMIZER) == mutated
 
 
+_SMART_INPUT_CLOCK_SOURCES = {
+    COORDINATOR: '1ebabdedf255307958f0db28140b5a36d1f5bfeb493c04a30ada39f9e071c028',
+    COORDINATOR.parent.parent / 'automations/actions.py': 'ec29b7e7fa156ec07b6223ee30702676d11afe4d6b6027133ce5bbe4574f7ece',
+    COORDINATOR.parent.parent / 'automations/ev_charging_planner.py': '0344686964d3410dd0af05fe2a7e0ba8037f4868d6cf4898525a6c87a34823f4',
+}
+
+
 def _before_native_smart_departure(actual: str, path: Path) -> str:
+    # Peel only the exact Smart input-clock and discard diagnostics change.
+    if path in _SMART_INPUT_CLOCK_SOURCES and hashlib.sha256(actual.encode('utf-8')).hexdigest() == _SMART_INPUT_CLOCK_SOURCES[path]:
+        actual = _git_show('90b04ad99ca81687057017397cef2f10e51077a1', path)
     # Peel only the reviewed joint-EV renderer; never normalize additional edits.
     if path == BATTERY_OPTIMIZER and actual == _git_show("140a36568679dca7f23f85e04657b084f7862d27", path):
         actual = _git_show("ba2cb755779c6b7e7dfb8a9a53efea87578c7fb5", path)
     if path in _NATIVE_SMART_DEPARTURE_PATHS and actual == _git_show(_NATIVE_SMART_DEPARTURE_REVIEWED, path):
         return _git_show(_NATIVE_SMART_DEPARTURE_PREVIOUS, path)
     return actual
+
+
+def test_publication_diagnostics_do_not_admit_a_bypassed_slot_guard():
+    source = (ROOT / COORDINATOR).read_text(encoding='utf-8')
+    assert _before_native_smart_departure(source, COORDINATOR) == _git_show(
+        _NATIVE_SMART_DEPARTURE_PREVIOUS, COORDINATOR,
+    )
+    mutated = source.replace('elif not opportunity_is_in_first_slot(', 'elif False and not opportunity_is_in_first_slot(', 1)
+    assert mutated != source
+    assert _before_native_smart_departure(mutated, COORDINATOR) == mutated
 
 
 @pytest.mark.parametrize("path, needle", _NATIVE_SMART_DEPARTURE_MUTATIONS)
