@@ -5967,3 +5967,25 @@ def test_solar_disposal_tie_respects_tariff_and_export_limit(battery_optimizer_m
     assert result.solar_curtailment_w == pytest.approx([curtailed_w] * n, abs=1)
     assert max(result.grid_export_w) <= export_limit * 1000 + 1
     assert max(result.battery_to_grid_w) <= 1
+
+
+@pytest.mark.parametrize(
+    "allowed, manual, expected",
+    [(False, None, "self_consumption"), (True, None, "export"), (False, "export", "export")],
+)
+def test_joint_projection_requires_permission_for_automatic_export(
+    battery_optimizer_module, allowed, manual, expected,
+):
+    optimizer = battery_optimizer_module.BatteryOptimizer(
+        capacity_wh=20_000, max_charge_w=10_000, max_discharge_w=10_000,
+        backup_reserve=0.05, interval_minutes=5, horizon_hours=1,
+    )
+
+    action = optimizer._build_schedule(
+        1, grid_import=[0.0], grid_export=[9.0], battery_charge=[0.0],
+        battery_discharge=[4.0], solar=[8.0], load=[1.0], soc_0=0.8,
+        ev_charge_kw=[2.0], manual_control_slots=[manual], battery_export_permission=[allowed],
+    ).actions[0]
+    assert action.action == expected
+    if expected == "self_consumption":
+        assert action.battery_discharge_w == 0.0

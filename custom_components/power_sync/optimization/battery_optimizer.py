@@ -8837,6 +8837,9 @@ class BatteryOptimizer:
             boost_slot_grid_kw=boost_slot_grid_kw,
             projection_discharge_w=projection_discharge_w,
             grid_ev_hold_slots=grid_ev_hold_slots,
+            battery_export_permission=(
+                allow_battery_export if ev_charge_active and not cost_neutral_active else None
+            ),
         )
 
         provisional_grid_import, _ = self._grid_flows_from_schedule(
@@ -11394,6 +11397,7 @@ class BatteryOptimizer:
         boost_slot_grid_kw: list[float] | None = None,
         projection_discharge_w: list[float] | None = None,
         grid_ev_hold_slots: list[bool] | None = None,
+        battery_export_permission: list[bool] | None = None,
     ) -> OptimizationSchedule:
         """
         Map LP solution to battery actions.
@@ -11810,8 +11814,13 @@ class BatteryOptimizer:
                 # as grid charging rather than self-consumption.
                 action = "charge"
                 power_w = charge_kw * 1000
-            elif export_kw > threshold_kw and discharge_kw > threshold_kw:
-                # Battery discharging AND power going to grid → exporting
+            elif (
+                export_kw > threshold_kw
+                and discharge_kw > threshold_kw
+                and (battery_export_permission is None or battery_export_permission[t])
+            ):
+                # In a joint plan, PV can export while the battery serves local
+                # load. Those gross flows alone do not authorize forced export.
                 action = "export"
                 power_w = export_kw * 1000
             elif (
