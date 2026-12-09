@@ -2428,6 +2428,35 @@ def test_strategy_uses_native_inverter_controls():
     assert out['inverter']['config']['entities']['inverter'] == 'sensor.power_sync_inverter_status'
 
 
+def test_solar_detail_lists_live_and_recorded_pv_strings():
+    out = _run_board(r"""
+      const a = 'sensor.power_sync_pv1_power', b = 'sensor.power_sync_pv2_power', c = 'sensor.power_sync_pv3_power';
+      const p = (n, unit) => ({state: String(n), attributes: {unit_of_measurement: unit}});
+      const dialog = new (context.customElements.get('ps-detail-dialog'))();
+      dialog._metric = 'solar';
+      dialog._config = {entities: {solar: 'sensor.total', strings: [a, b, c]}};
+      dialog._hass = {
+        config: {time_zone: 'UTC'}, states: {[a]: p(1250, 'W'), [b]: p(0, 'kW'), [c]: p(0, 'W')},
+        callApi: async (_method, path) => {
+          if (!path.includes(encodeURIComponent([a, b, c].join(',')))) return null;
+          return [[{entity_id: b, state: '2', last_changed: '2026-12-01T08:00:00Z'},
+                   {state: 'unavailable', last_changed: '2026-12-01T10:00:00Z'}]];
+        },
+      };
+      (async () => {
+        const live = dialog._stringsHtml();
+        const hist = await dialog._fetch('day', '2026-12-01');
+        const past = dialog._stringsHtml(hist.strings);
+        dialog._metric = 'home';
+        console.log(JSON.stringify({live, past, kwh: hist.strings[b], home: dialog._stringsHtml()}));
+      })();
+    """)
+    assert 'PV1</dt><dd>1.25 kW' in out['live'] and 'PV2' not in out['live']
+    assert 'PV2</dt><dd>0.00 kW' in out['past'] and 'kWh on selected day' in out['past']
+    assert 'PV3' not in out['past'] and out['kwh'] == pytest.approx(4)
+    assert out['home'] == ''
+
+
 def test_strategy_uses_curtailment_card_without_button_card():
     script = _strategy_script(board_missing=False).replace(
         "'sensor.power_sync_battery_level': s(69,",

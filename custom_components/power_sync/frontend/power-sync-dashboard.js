@@ -2460,6 +2460,7 @@ class PsDetailDialog extends PsCardBase {
     this.innerHTML = `<dialog class="settings-dialog detail-dialog" aria-labelledby="ps-detail-title">
       <header><h2 id="ps-detail-title">${cfg.title}</h2><button type="button" class="btn quiet" data-close autofocus aria-label="Close details">×</button></header>
       <div data-live></div><div data-history></div>
+      ${metric === 'solar' ? '<div data-strings></div>' : ''}
       <div class="detail-links">${cards.filter(c => cfg.links.includes(c.key)).map(c => `<button type="button" class="btn quiet" data-link="${c.key}">${psEsc(c.title || c.key)}</button>`).join('')}</div>
     </dialog>`;
     const dialog = this.querySelector('dialog');
@@ -2522,6 +2523,8 @@ class PsDetailDialog extends PsCardBase {
     this.querySelector('[data-live]').textContent = `Now: ${live.join(' · ')}`;
     const key = `${this._period}|${this._date}`;
     const hist = this._hist?.key === key ? this._hist : null;
+    const strings = this.querySelector('[data-strings]');
+    if (strings) strings.innerHTML = this._stringsHtml(hist?.strings);
     if (this._request?.key !== key && (!hist || (hist.refreshAt && Date.now() >= hist.refreshAt))) this._load(key, !!hist);
     const sig = `${key}|${hist?.revision || 0}`;
     if (this._shown === sig) return;
@@ -2583,6 +2586,24 @@ class PsDetailDialog extends PsCardBase {
       ? result.history_message || 'Home Assistant has no long-term statistics for some of this period.' : '' };
   }
 
+  _stringLabel(id) {
+    const pv = /pv_?(?:power_?)?([1-6])(?!\d)/i.exec(id);
+    return pv ? `PV${pv[1]}` : psState(this._hass, id)?.attributes?.friendly_name || id;
+  }
+
+  _stringsHtml(totals = {}) {
+    if (this._metric !== 'solar') return '';
+    this._seenStrings ||= new Set();
+    const rows = [];
+    for (const id of this.ents.strings || []) {
+      const kw = psKw(this._hass, id), kwh = totals[id];
+      if (kw > 0.025 || kwh > 0.05) this._seenStrings.add(id);
+      if (this._seenStrings.has(id)) rows.push(`<dt>${psEsc(this._stringLabel(id))}</dt><dd>${
+        Number.isFinite(kw) ? `${kw.toFixed(2)} kW` : 'Unavailable'}${kwh > 0.05 ? ` · ${psFix(kwh)} kWh on selected day` : ''}</dd>`);
+    }
+    return rows.length ? `<h3>Solar strings</h3><dl class="kv">${rows.join('')}</dl>` : '';
+  }
+
   async _dayPower(date, ttl, force) {
     const hass = this._hass, id = this.ents[this._metric];
     const start = psDetailMidnight(hass, date), end = psDetailMidnight(hass, psDetailShift(date, 'day', 1));
@@ -2591,6 +2612,12 @@ class PsDetailDialog extends PsCardBase {
     const raw = await psApi(hass, `history/period/${new Date(start).toISOString()}?end_time=${new Date(end).toISOString()}&filter_entity_id=${encodeURIComponent(id)}&minimal_response&no_attributes`, ttl, force);
     if (!Array.isArray(raw)) return { ...result, failed: true };
     const series = raw.find(s => Array.isArray(s) && s[0]?.entity_id === id);
+    return this._integrateDayPower(id, series, result);
+  }
+
+  _integrateDayPower(id, series, result, chart = true) {
+    const { start, hours } = result, end = start + hours * 3_600_000;
+    const hass = this._hass;
     const unit = String(psState(hass, id)?.attributes?.unit_of_measurement || '').toLowerCase();
     const scale = unit === 'w' ? 0.001 : unit === 'mw' ? 1000 : 1;
     const points = (series || []).map(row => [
@@ -2607,21 +2634,39 @@ class PsDetailDialog extends PsCardBase {
       if (!Number.isFinite(kw) || b <= a) continue;
       const kwh = kw * (b - a) / 3_600_000;
       imported += Math.max(kwh, 0); exported += Math.max(-kwh, 0);
-      for (let x = a; x < b;) {
+      for (let x = a; chart && x < b;) {
         const key = Math.floor((x - start) / bucketMs), edge = Math.min(b, start + (key + 1) * bucketMs);
         const [sum, ms] = sums.get(key) || [0, 0];
         sums.set(key, [sum + kw * (edge - x), ms + edge - x]);
         x = edge;
       }
     }
+    if (!chart) return imported;
     result.points = [...sums].map(([i, [sum, ms]]) => [i / 12, sum / ms]);
     result.fallbackTotals = sums.size ? { up: imported, down: PS_DETAIL[this._metric].fields.length > 1 ? exported : 0 } : null;
     return result;
   }
 
+  async _dayStrings(date, ttl, force) {
+    const ids = this._metric === 'solar' ? this.ents.strings || [] : [];
+    if (!ids.length) return {};
+    const hass = this._hass, start = psDetailMidnight(hass, date);
+    const end = psDetailMidnight(hass, psDetailShift(date, 'day', 1));
+    if (start >= end) return {};
+    const raw = await psApi(hass, `history/period/${new Date(start).toISOString()}?end_time=${new Date(end).toISOString()}&filter_entity_id=${encodeURIComponent(ids.join(','))}&minimal_response&no_attributes`, ttl, force);
+    if (!Array.isArray(raw)) return {};
+    return Object.fromEntries(ids.flatMap(id => {
+      const series = raw.find(s => Array.isArray(s) && s[0]?.entity_id === id);
+      if (!series) return [];
+      const kwh = this._integrateDayPower(id, series, {start, hours: (end - start) / 3_600_000}, false);
+      return [[id, kwh]];
+    }));
+  }
+
   async _fetch(period, date, force = false) {
     const hass = this._hass, ttl = date >= psWxDay(hass, Date.now()) ? PS_HISTORY_TTL_MS : 3_600_000;
     const { start, ends } = psDetailRange(period, date), power = period === 'day' ? this._dayPower(date, ttl, force) : null;
+    const stringPower = period === 'day' ? this._dayStrings(date, ttl, force).catch(() => ({})) : {};
     const parts = await Promise.all(ends.map(end => this._calendar(period, end, ttl, force)));
     const groups = new Map(), [up, down] = PS_DETAIL[this._metric].fields;
     const missing = parts.some(p => !p);
@@ -2642,8 +2687,9 @@ class PsDetailDialog extends PsCardBase {
       ? buckets.reduce((a, b) => ({ up: a.up + b.up, down: a.down + b.down }), { up: 0, down: 0 }) : null;
     const limited = useRecorder ? '' : limitedText;
     const partial = missing || !!measured?.failed;
-    if (!totals && !measured?.points.length) return { error: partial ? 'History is unavailable right now.' : limited || 'No history for this period.', retry: partial };
-    return { ...measured, buckets, totals, partial, limited };
+    const strings = await stringPower;
+    if (!totals && !measured?.points.length) return { error: partial ? 'History is unavailable right now.' : limited || 'No history for this period.', retry: partial, strings };
+    return { ...measured, buckets, totals, partial, limited, strings };
   }
 
   _draw() {

@@ -9451,6 +9451,7 @@ function _boardCards(ctx) {
         backup: se('backup_time_remaining'), energyLeft: se('energy_left'), capacity: se('total_pack_energy'),
         mode: se('battery_mode'), monitoring: reg('switch', 'monitoring_mode'),
         optimizer: reg('switch', 'optimization_enabled'), dailySolar: se('daily_solar_energy'),
+        strings: _pvStringPowerEntities(e, hass, findSensor),
       } },
     });
   }
@@ -11243,6 +11244,16 @@ function _acInverterControls(e) {
   };
 }
 
+function _pvStringPowerEntity(e, findSensor, idx) {
+  return findSensor?.([`pv${idx}_power`, `pv_${idx}_power`, `pv_power_${idx}`, `ppv${idx}`]) || e(`pv${idx}_power`);
+}
+
+function _pvStringPowerEntities(e, hass, findSensor) {
+  const ids = Array.from({length: 6}, (_, i) => _pvStringPowerEntity(e, findSensor, i + 1));
+  return [...new Set(ids.filter(id => ['w', 'kw', 'mw'].includes(
+    String(hass.states?.[id]?.attributes?.unit_of_measurement || '').toLowerCase())))];
+}
+
 function _pvStringSensors(e, hass, findSensor) {
   const pvStringEntities = [];
   const extraEntities = [];
@@ -11296,7 +11307,7 @@ function _pvStringSensors(e, hass, findSensor) {
 
   for (let idx = 1; idx <= 6; idx += 1) {
     addString(
-      resolveSensor([`pv${idx}_power`, `pv_${idx}_power`, `pv_power_${idx}`, `ppv${idx}`], `pv${idx}_power`),
+      _pvStringPowerEntity(e, findSensor, idx),
       resolveSensor([`pv${idx}_voltage`, `pv_${idx}_voltage`, `pv_voltage_${idx}`, `vpv${idx}`], `pv${idx}_voltage`),
       resolveSensor([`pv${idx}_current`, `pv_${idx}_current`, `pv_current_${idx}`, `ipv${idx}`], `pv${idx}_current`),
       `PV${idx}`,
