@@ -1527,8 +1527,11 @@ def test_live_priority_credits_current_delivery_before_planning_smart_departure(
     assert subject._adopted_shared_opportunity['request'] is request
 
 
-@pytest.mark.parametrize(('policy', 'expected'), [('economic', [0, 4, 0]), ('surplus', [4, 0, 0])])
-def test_solar_only_uses_full_soc_headroom_and_never_buys_cheap_grid(monkeypatch, policy, expected):
+@pytest.mark.parametrize(('policy', 'expected', 'ceiling'), [
+    ('economic', [0, 4, 0], None), ('surplus', [4, 0, 0], None),
+    ('economic', [0, 0, 4], 5), ('surplus', [0, 0, 4], 5),
+])
+def test_solar_only_uses_full_soc_headroom_and_never_buys_cheap_grid(monkeypatch, policy, expected, ceiling):
     from test_ev_price_level_ownership import ev_planner
     from test_shared_loadpoint_action_guard import _Hass, _Entry
     from unittest.mock import AsyncMock
@@ -1564,11 +1567,29 @@ def test_solar_only_uses_full_soc_headroom_and_never_buys_cheap_grid(monkeypatch
         _last_display_import_prices=prices, _price_timestamps=lambda _: timestamps,
         _config=SimpleNamespace(interval_minutes=60), _last_planned_ev_load_forecast_w=None,
         _last_effective_ev_load_forecast_w=None)
+    if ceiling is not None:
+        data['automation_store']._data['solar_surplus_config']['max_export_price_cents'] = ceiling
+        coordinator._last_display_export_prices = [.50, .10, .05] + [.0] * 5
     projection = asyncio.run(build(coordinator, 8))
     assert not projection.joint_price_plans
     plan, = projection.joint_solar_plans
     assert plan.max_power_kw[0] == 0  # Forecast alone cannot start the charger.
     assert plan.optional_capacity_kwh == pytest.approx(3.6)
+    if ceiling is not None:
+        assert plan.max_power_kw[:3] == (0., 0., 4.)
+        coordinator._pending_ev_charge_plan = [plan]
+        result = optimizer_module.BatteryOptimizer(interval_minutes=60, horizon_hours=8).optimize(
+            import_prices=prices, export_prices=coordinator._last_display_export_prices,
+            solar_forecast=[4., 4., 4.] + [0.] * 5, load_forecast=[0.] * 8, current_soc=1.,
+            allow_grid_charge=False, allow_battery_export=False, ev_plan=[plan],
+            schedule_timestamps=timestamps,
+        )
+        assert result.feasible and not result.degraded
+        assert result.ev_charge_by_vehicle_w[vehicle][:3] == pytest.approx([1000 * x for x in expected], abs=1)
+        assert result.ev_source_by_vehicle_w[vehicle]['grid'] == pytest.approx([0.] * 8)
+        adopt(coordinator, result)
+        assert coordinator._adopted_shared_opportunity is None
+        return
     request = {'profile': vehicle, 'mode': 'solar_surplus', 'generation': object(),
                'selection_changed': selector.last_changed, 'decided_at': now,
                'allow_grid': False, 'allow_battery': False, 'power_kw': 4., 'min_power_kw': 1.4}

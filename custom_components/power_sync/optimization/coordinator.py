@@ -21168,7 +21168,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             PROFILE_A_ID, PROFILE_B_ID, binding_for_entry,
             canonical_shared_loadpoint_id, resolve_active_shared_profile,
         )
-        from ..solar_surplus_config import get_stored_solar_surplus_config
+        from ..solar_surplus_config import (
+            get_solar_surplus_max_export_price_cents, get_stored_solar_surplus_config,
+        )
         from .ev_load_plan import EVChargePlan, EVOpportunisticValue
         from .price_level_projection import (
             CHARGING_EFFICIENCY, opportunistic_headroom_kwh, price_level_joint_envelope,
@@ -21324,7 +21326,16 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if envelope is None and not solar_enabled:
                 return projection
             capability, gates, recovery, _ = envelope or ((0.0,) * n_intervals, (0,) * n_intervals, 0.0, remaining)
-            solar_slots = [not power and solar_enabled for power in capability]
+            export_prices = getattr(self, "_last_display_export_prices", None) or ()
+            export_ceiling = get_solar_surplus_max_export_price_cents(solar_config) / 100
+            solar_eligible = [
+                solar_enabled and not (
+                    idx < len(export_prices) and isinstance(price := export_prices[idx], (int, float))
+                    and not isinstance(price, bool) and math.isfinite(price) and price > export_ceiling
+                )
+                for idx in range(n_intervals)
+            ]
+            solar_slots = [not power and eligible for power, eligible in zip(capability, solar_eligible)]
             solar_floor = solar_config["home_battery_minimum"] / 100
             solar_parallel = bool(solar_config["allow_parallel_charging"])
             solar_buffer = max(0.0, float(solar_config["household_buffer_kw"]))
@@ -21349,14 +21360,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 optional_capacity_kwh=remaining, optional_value_per_ac_kwh=curve.fixed_cents / 100,
                 opportunistic_value_bands=bands,
                 recovery_threshold_kwh=recovery, price_soc_gate=(0, *gates[1:]),
-                solar_fallback_slots=(False, *(bool(power) for power in capability[1:]))
+                solar_fallback_slots=(False, *(bool(power and eligible) for power, eligible
+                                              in zip(capability[1:], solar_eligible[1:])))
                 if solar_enabled else (),
                 solar_fallback_policy=(solar_floor, max(0., solar_floor - .1), solar_buffer,
                                        solar_parallel, solar_reserve) if solar_enabled else None,
                 solar_economic_alternative=both_economic and envelope is not None,
                 solar_priority_recovery_slots=(False, *(
-                    gate == -1 and price is not None and price > 0
-                    for gate, price in zip(gates[1:], prices_cents[1:])
+                    eligible and gate == -1 and price is not None and price > 0
+                    for eligible, gate, price in zip(solar_eligible[1:], gates[1:], prices_cents[1:])
                 )) if solar_priority and envelope is not None else (),
             )
             return replace(
