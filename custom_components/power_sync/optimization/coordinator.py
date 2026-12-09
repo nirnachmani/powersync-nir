@@ -724,6 +724,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Cached forecast data (populated each optimization run)
         self._last_solar_forecast: list[float] | None = None    # kW values
         self._last_raw_solar_forecast: list[float] | None = None
+        self._solar_discovery_forecast = None
         self._last_planned_solar_forecast: list[float] | None = None
         self._last_solar_curtailment_forecast: list[float] | None = None
         self._has_solar_forecast: bool | None = None  # None until the first forecast attempt
@@ -9148,6 +9149,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._last_solar_forecast = solar_forecast
             self._last_load_forecast = load_forecast
             self._last_raw_solar_forecast = provenance.raw_forecast_values_kw if provenance else None
+            # Publish the potential-PV readings and the exact solver slot
+            # boundaries together. Keep only values with both bounds known.
+            self._solar_discovery_forecast = (
+                dt_util.now(), tuple(schedule_timestamps), tuple(raw_solar_forecast[:-1]),
+            ) if len(schedule_timestamps) == len(raw_solar_forecast) and len(schedule_timestamps) > 1 else None
             self._last_planned_solar_forecast = provenance.planned_forecast_values_kw if provenance else None
             self._last_solar_curtailment_forecast = provenance.curtailment_values_kw if provenance else None
             # Publish EV overlays and diagnostics with the same accepted schedule.

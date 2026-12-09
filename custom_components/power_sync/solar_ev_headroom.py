@@ -118,6 +118,35 @@ def active_load_retest_supported(baseline, sample, *, deficit_kw):
                 and abs(house - old_house) <= 150 and pv - old_pv >= ev - old_ev - 80)
 
 
+def solar_retry_forecast(snapshot, now):
+    """Average potential PV (watts) over two consecutive absolute 5-min windows."""
+    if snapshot is None:
+        return None
+    issued, edges, values = snapshot
+    if not timedelta(0) <= now - issued <= timedelta(minutes=30) or len(edges) != len(values) + 1:
+        return None
+    offset = now.timestamp()
+    periods = [(left.timestamp(), right.timestamp(), value)
+               for left, right, value in zip(edges, edges[1:], values)
+               if right.timestamp() > offset and left.timestamp() < offset + 600]
+    result = []
+    for left in (offset, offset + 300):
+        end = left
+        weighted = 0.
+        for a, b, kw in periods:
+            lo, hi = max(a, left), min(b, left + 300)
+            if hi <= lo:
+                continue
+            if lo != end or type(kw) not in (int, float) or not math.isfinite(kw) or kw < 0:
+                return None
+            weighted += (hi - lo) * kw
+            end = hi
+        if end != left + 300:
+            return None
+        result.append(weighted * 1000 / 300)
+    return tuple(result)
+
+
 def idle_load_probe(entry_data, vehicle_id, state, status, *, eligible,
                     min_amps, power_kw, power_available, clock, utcnow, schedule):
     """Bound the legacy zero-export load trial separately from measured surplus.
@@ -209,6 +238,9 @@ class SolarEVHeadroom:
         self.error = None
         self._abort_running = False
         self.diagnose = None
+        self._load_retry_log = None
+        self._load_retry_samples = {}
+        self._load_export_open = False
         self.receipt = lambda saved: bool(saved.get('ev_abort_id') and
             saved.get('ev_abort_verified') == saved.get('ev_abort_id'))
 
@@ -245,15 +277,118 @@ class SolarEVHeadroom:
         value = self.saved.get("load_not_before" if load_only else "legacy_not_before")
         return datetime.fromisoformat(value) if value is not None else None
 
+    def _trace_load_retry(self, reason, operands, *, allowed=False):
+        key = (reason, operands.get('recent_starts'), self.saved.get('discovery_id'))
+        if not allowed and self._load_retry_log == key:
+            return
+        self._load_retry_log = key
+        if self.diagnose is not None:
+            try:
+                self.diagnose({'event': 'decision_check', 'check': 'solar_retry', 'reason': reason,
+                               'discovery_trace_id': self.saved.get('discovery_id'),
+                               'allowed': allowed, **operands})
+            except Exception:
+                pass
+
+    def observe_open_export(self):
+        """A verified open cap starts a new episode, not a new physical budget."""
+        self._load_export_open = True
+        self._load_retry_samples.clear()
+
+    def _load_retry_decision(self, status, evidence):
+        memo = self.saved.get('load_retry') or {}
+        now = self.utcnow()
+        recent = [ts for ts in memo.get('starts', ()) if 0 <= now.timestamp() - ts < 900]
+        last = memo.get('last') or {}
+        obs = evidence['sample_at']
+        home, reserve, buffer, minimum = (evidence[key] for key in ('home_w', 'reserve_w', 'buffer_w', 'minimum_w'))
+        forecast = evidence.get('forecast')
+        pv = status.get('solar_power')
+        operands = {'recent_starts': len(recent), 'minimum_w': minimum, 'home_w': home,
+                    'protected_w': reserve, 'solar_w': pv, 'grid_w': status.get('grid_power'),
+                    'battery_w': status.get('battery_power'),
+                    'sample_at': obs.isoformat() if isinstance(obs, datetime) else None}
+        if (not isinstance(obs, datetime) or obs.tzinfo is None
+                or not timedelta(0) <= now - obs <= timedelta(seconds=30)
+                or any(type(v) not in (int, float) or not math.isfinite(v) or v < 0
+                       for v in (home, reserve, buffer, minimum, pv))):
+            self._load_retry_samples.clear()
+            return 'idle_sample_invalid', operands, None
+        if abs(status['grid_power']) > 100 or status['battery_power'] > 50 or pv + 100 < home:
+            self._load_retry_samples.clear()
+            return 'house_not_solar_supplied', operands, None
+        net = pv - home - reserve - buffer
+        slope = forecast[1] - forecast[0] if forecast else None
+        rising = slope is not None and slope >= 200
+        best_net = max(forecast) - home - reserve - buffer if forecast else None
+        operands.update(visible_w=net, forecast_first_w=forecast[0] if forecast else None,
+                        forecast_second_w=forecast[1] if forecast else None, forecast_change_w=slope,
+                        forecast_best_net_w=best_net)
+        closed = last.get('closed')
+        tracking = self._load_retry_samples
+        if tracking.get('closed') != closed or self.saved.get('pending'):
+            tracking.clear()
+            tracking['closed'] = closed
+        if closed is not None and obs.timestamp() <= closed:
+            return 'waiting_post_stop_sample', operands, None
+        if closed is not None:
+            tracking.setdefault('idle_net', net)
+        gain = net - tracking.get('idle_net', net)
+        if slope is not None and not rising:
+            tracking['observed_non_rising'] = True
+        prior_forecast = last.get('forecast_first_w')
+        new_rise = rising and (tracking.get('observed_non_rising') or not last.get('rising')
+                               or (prior_forecast is not None and forecast[0] >= prior_forecast + 200))
+        shortfall = last.get('shortfall')
+        gap = minimum - shortfall[1] if shortfall else None
+        drop = shortfall[0] - home if shortfall else None
+
+        def sustained(key, condition):
+            if not condition:
+                tracking.pop(key, None)
+                return False
+            first, latest = tracking.get(key, (obs, obs))
+            if obs < latest or obs - latest > timedelta(seconds=90):
+                first = latest = obs
+            tracking[key] = (first, max(latest, obs))
+            return obs - first >= timedelta(seconds=30)
+
+        load_trigger = sustained('load', not self._load_export_open and drop is not None and gap is not None and drop >= gap)
+        visible_trigger = sustained('visible', gain >= 300)
+        operands.update(last_home_w=shortfall[0] if shortfall else None, last_net_w=shortfall[1] if shortfall else None,
+                        shortfall_w=gap, load_drop_w=drop, visible_gain_w=gain, load_sustained=load_trigger,
+                        visible_sustained=visible_trigger, stop_age_seconds=now.timestamp()-closed if closed is not None else None)
+        if len(recent) >= 3 or (len(recent) == 2 and not load_trigger):
+            return 'rolling_budget', operands, None
+        if closed is not None and now.timestamp() - closed < 120:
+            return 'after_stop_cooldown', operands, None
+        unknowns = last.get('unknown_count', 0)
+        if not last or self._load_export_open:
+            if forecast and not rising and best_net < minimum - 400:
+                return 'first_forecast_short', operands, None
+            reason = 'first_no_forecast' if not forecast else 'first_rising' if rising else 'first_near_minimum'
+        elif load_trigger:
+            reason = 'load_drop'
+        elif visible_trigger:
+            reason = 'visible_improvement'
+        elif new_rise:
+            reason = 'forecast_rising'
+        elif unknowns == 1 and closed is not None and now.timestamp() - closed >= 300:
+            reason = 'inconclusive_followup'
+        else:
+            return 'awaiting_change' if forecast else 'awaiting_forecast_or_live_change', operands, None
+        return reason, operands, {'starts': recent, 'last': {} if self._load_export_open else last,
+                                 'next': {'rising': rising, 'forecast_first_w': forecast[0] if forecast else None}}
+
     async def request(self, candidate, status, *, sustained_seconds=0, baseline_amps=0, baseline_power_kw=0,
-                      load_only=False, load_min_soc: float = 99):
+                      load_only=False, load_min_soc: float = 99, retry_inputs=None):
         """Only the EV decision loop may request a lease; price polling cannot."""
         async with self.lock:
             if not self.current() or self.lease or self.saved.get("pending"):
                 self._diagnostic('headroom_busy')
                 return False
             try:
-                not_before = self._retry_deadline(load_only)
+                not_before = None if load_only and retry_inputs is not None else self._retry_deadline(load_only)
                 if not_before is not None and self.utcnow() < not_before:
                     self._diagnostic('headroom_cooldown')
                     return False
@@ -268,8 +403,19 @@ class SolarEVHeadroom:
                 self.saved = {}
             min_soc = load_min_soc if load_only else 99
             if not usable_discovery_sample(status, now=self.utcnow(), min_soc=min_soc):
+                if load_only and retry_inputs is not None:
+                    self._load_retry_samples.clear()
+                    self._trace_load_retry('idle_site_ineligible', {})
+                    return False
                 self._diagnostic('headroom_sample_ineligible')
                 return False
+            admission = None
+            if load_only and retry_inputs is not None:
+                retry_reason, retry_operands, retry = self._load_retry_decision(status, retry_inputs)
+                if retry is None:
+                    self._trace_load_retry(retry_reason, retry_operands)
+                    return False
+                admission = (retry_reason, retry_operands, retry)
             eligible = self.load_eligible if load_only else self.eligible
             if not await eligible(candidate) or not self.current():
                 self._diagnostic('headroom_policy_ineligible')
@@ -285,7 +431,7 @@ class SolarEVHeadroom:
             if not math.isfinite(duration) or not 0 < duration <= 3600:
                 return False
             record = {
-                **{key: self.saved[key] for key in ("legacy_not_before", "load_not_before", "load_misses")
+                **{key: self.saved[key] for key in ("legacy_not_before", "load_not_before", "load_misses", "load_retry")
                    if key in self.saved},
                 "identity": self.identity, "pending": True,
                 "vehicle_id": candidate[0], "owner_token": list(candidate[2]),
@@ -318,6 +464,8 @@ class SolarEVHeadroom:
                 "load_only": load_only,
             }
             self.phase = "discovery"
+            if admission is not None:
+                self.lease['load_retry_admission'] = admission
             admitted_lease = self.lease
             deadline = admitted_lease['deadline']
             self.cancel = self.schedule(duration, lambda: self.expire(admitted_lease, deadline=deadline))
@@ -357,13 +505,20 @@ class SolarEVHeadroom:
         """Persist trial cleanup before the existing EV executor may submit."""
         async with self.lock:
             lease = self.lease
-            if lease is None or not self.trial_is_current() or lease["candidate"] is not candidate:
+            if (lease is None or lease['ev_commanded'] or not self.trial_is_current()
+                    or lease["candidate"] is not candidate):
                 return False
             eligible = self.load_eligible if lease.get("load_only") else self.eligible
             if not await eligible(candidate):
                 return False
             record = {**self.saved, "ev_abort_pending": True,
                       "ev_abort_id": self.saved.get("ev_abort_id") or uuid4().hex}
+            admission = lease.get('load_retry_admission')
+            if admission is not None:
+                memo = admission[2]
+                started = self.utcnow().timestamp()
+                record['load_retry'] = {'starts': [*memo['starts'], started], 'last': memo['last'],
+                                        'pending_start': memo['next']}
             try:
                 await self.persist(record)
             except Exception:
@@ -373,6 +528,12 @@ class SolarEVHeadroom:
             if not self.trial_is_current() or not await eligible(candidate):
                 return False
             lease["ev_commanded"] = True
+            if admission is not None:
+                reason, operands, _ = admission
+                self._trace_load_retry(reason, {**operands, 'recent_starts': len(record['load_retry']['starts'])},
+                                       allowed=True)
+                self._load_retry_samples.clear()
+                self._load_export_open = False
             self._diagnostic('headroom_commanded')
             lease["commanded_at"] = self.utcnow()
             lease["target_power_kw"] = target_power_kw
@@ -543,6 +704,7 @@ class SolarEVHeadroom:
         if not abort_ok:
             return
         record = {**self.saved, "pending": False, "ev_abort_pending": False}
+        result = None
         if record.get("load_only"):
             attempted = bool(self.saved.get("ev_abort_pending"))
             verified = bool((self.lease or {}).get("load_verified"))
@@ -555,6 +717,18 @@ class SolarEVHeadroom:
             delay = (300 if misses >= 3 else 120) if abort and attempted else 0
             until = (self.utcnow() + timedelta(seconds=delay)).isoformat()
             record.update(load_misses=misses, load_not_before=until, not_before=until)
+            memo = record.get('load_retry') or {}
+            if attempted and 'pending_start' in memo:
+                shortfall = (self.lease or {}).get('load_retry_shortfall')
+                last = {} if not abort else {**memo['pending_start'], 'closed': self.utcnow().timestamp(),
+                    'shortfall': shortfall, 'unknown_count': 0 if shortfall else
+                    min(2, (memo.get('last') or {}).get('unknown_count', 0) + 1)}
+                record['load_retry'] = {'starts': memo['starts'], 'last': last}
+                measurement = (self.lease or {}).get('load_retry_measurement') or shortfall
+                result = ('result_supported' if not abort else 'result_below_minimum' if shortfall else 'result_inconclusive',
+                          {'confirmed_closed_at': self.utcnow().isoformat(),
+                           'last_home_w': measurement[0] if measurement else None,
+                           'last_net_w': measurement[1] if measurement else None})
         try:
             await self.persist(record)
         except Exception:
@@ -564,4 +738,6 @@ class SolarEVHeadroom:
         self.lease = None
         self.phase = "cooldown"
         self.error = None
+        if result is not None:
+            self._trace_load_retry(*result, allowed=not abort)
         self._diagnostic('headroom_closed')

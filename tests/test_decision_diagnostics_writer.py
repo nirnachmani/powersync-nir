@@ -89,6 +89,34 @@ def test_headroom_lifecycle_reaches_real_writer(tmp_path, expiry_trigger):
     assert len(trace_ids) == 1
 
 
+def test_retry_admission_and_measured_shortfall_share_the_persisted_discovery_id(tmp_path):
+    from test_solar_ev_headroom import Site
+
+    async def exercise():
+        writer = load_writer().AsyncDecisionWriter(tmp_path)
+        writer.start()
+        site = Site()
+        site.runtime.diagnose = lambda event: writer.emit('ev', event)
+        evidence = dict(sample_at=site.utcnow(), home_w=1200, reserve_w=0, buffer_w=300,
+                        minimum_w=1380, forecast=(2000, 2300))
+        assert await site.runtime.request(site.candidate, site.status(), load_only=True, retry_inputs=evidence)
+        assert await site.runtime.command_started(site.candidate)
+        site.runtime.lease['load_retry_shortfall'] = (1200, 331)
+        site.seconds = 60
+        await site.runtime.expire()
+        await writer.close()
+
+    asyncio.run(exercise())
+    rows = [json.loads(line) for line in next(tmp_path.glob('ev-*.jsonl')).read_text().splitlines()]
+    checks = [r for r in rows if r.get('check') == 'solar_retry']
+    start, result = checks
+    assert start['reason'] == 'first_rising' and start['allowed']
+    assert start['forecast_change_w'] == 300 and start['recent_starts'] == 1
+    assert result['reason'] == 'result_below_minimum' and result['last_net_w'] == 331
+    assert start['discovery_trace_id'] == result['discovery_trace_id']
+    assert any(r.get('trace_id') == start['discovery_trace_id'] and r.get('reason') == 'headroom_closed' for r in rows)
+
+
 def test_entry_diagnostics_use_nas_directory(tmp_path):
     from types import SimpleNamespace
     module = load_writer()

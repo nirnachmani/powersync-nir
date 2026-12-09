@@ -279,7 +279,7 @@ class SigenergyEVChargerController:
         0x07: "e",
     }
     EVAC_CONNECTED_STATES = {0x02, 0x03, 0x04, 0x05}
-    EVAC_CHARGING_STATES = {0x04, 0x05}
+    EVAC_CHARGING_STATES = {0x05}
 
     EVDC_STATES = {
         0x00: "idle",

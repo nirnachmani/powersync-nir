@@ -157,7 +157,7 @@ def test_strict_generic_stop_validation(value, unit, reported, charging, expecte
 
 @pytest.mark.parametrize("raw_state,watts,expected", [
     (1, 0, False), (2, 50, False), (3, 0, False),
-    (1, 51, True), (4, 0, True), (5, 0, True),
+    (1, 51, True), (4, 0, False), (4, 51, True), (5, 0, True),
     (0, 0, None), (6, 0, None), (7, 0, None), (8, 0, None),
     (2, -1, None),
 ])

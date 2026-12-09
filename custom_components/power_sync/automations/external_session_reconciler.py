@@ -379,7 +379,7 @@ async def evac_stop_observation_from_reader(
     if raw_power & 0x80000000:
         return unknown
     power = raw_power / 1000
-    active = raw_state in (4, 5) or power > GENERIC_ACTIVE_POWER_EPSILON_KW
+    active = raw_state == 5 or power > GENERIC_ACTIVE_POWER_EPSILON_KW
     return _stop_observation(binding_id, active, power, finished,
                              "observed_evac_active" if active else "observed_evac_low_power")
 
@@ -797,7 +797,7 @@ async def reconcile_selected_shared_loadpoint_cycle(
                         if math.isfinite(numeric_power) and numeric_power >= 0:
                             start_observed_at = started
                             fresh_start_power = charging and numeric_power > GENERIC_ACTIVE_POWER_EPSILON_KW
-                            trusted_active = numeric_power > 0 or (raw_state in (4, 5) and charging)
+                            trusted_active = numeric_power > GENERIC_ACTIVE_POWER_EPSILON_KW or raw_state == 5
                     except (TypeError, ValueError, OverflowError):
                         pass
                 if waiting_native or evac_continuation:

@@ -595,8 +595,33 @@ _NATIVE_EVAC_SMART_FLOOR_SOURCES = {
 }
 
 
+_SOLAR_RETRY_AND_DEADLINE_BASE = 'c3c798a95040c33808b8ed1b3c20a359e6e78a69'
+_SOLAR_RETRY_AND_DEADLINE_SOURCES = {
+    COORDINATOR.parent.parent / 'automations/actions.py': 'e8fdc8d922773e4abeb3f972f1f7ab2fffbb5a9b66f54af3a1e2d38b326bcf5e',
+    BATTERY_OPTIMIZER: '14adfc0f471200aa15fdfe7498ef535e146b86a8a1868bed0eca853b974f9c6c',
+    COORDINATOR: '7544146a7edb8828123ffd88aa7986c5b5f1fda6ef80ea1568e2f5b867010d6f',
+    OPTIMIZATION / 'ev_load_plan.py': '2d21fe5ea74ef70361dc0eea4214a4d4af53702251888db6bf9455f7cd8d9403',
+}
+
+
+def _before_solar_retry_and_deadline(actual: str, path: Path) -> str:
+    """Peel only these exact sources before checking the earlier invariants."""
+    if hashlib.sha256(actual.encode()).hexdigest() == _SOLAR_RETRY_AND_DEADLINE_SOURCES.get(path):
+        return _git_show(_SOLAR_RETRY_AND_DEADLINE_BASE, path)
+    return actual
+
+
+@pytest.mark.parametrize('path', _SOLAR_RETRY_AND_DEADLINE_SOURCES)
+def test_solar_retry_and_deadline_accepts_only_the_reviewed_sources(path):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_solar_retry_and_deadline(actual, path) == _git_show(_SOLAR_RETRY_AND_DEADLINE_BASE, path)
+    edited = actual + '\n# additional runtime edit\n'
+    assert _before_solar_retry_and_deadline(edited, path) == edited
+
+
 def _before_native_evac_smart_floor(actual: str, path: Path) -> str:
     """Allow only the reviewed draft and solver use of the native actuator floor."""
+    actual = _before_solar_retry_and_deadline(actual, path)
     if hashlib.sha256(actual.encode()).hexdigest() == _NATIVE_EVAC_SMART_FLOOR_SOURCES.get(path):
         return _git_show(_NATIVE_EVAC_SMART_FLOOR_BASE, path)
     return actual
@@ -627,6 +652,7 @@ _DECISION_CHECK_LOGGING_SOURCES = {
 
 def _before_decision_check_logging(actual: str, path: Path) -> str:
     """Peel the reviewed diagnostics and SoC refresh fix, never additional edits."""
+    actual = _before_solar_retry_and_deadline(actual, path)
     if (path == COORDINATOR.parent.parent / 'automations/actions.py'
             and hashlib.sha256(actual.encode()).hexdigest() == _SMART_SOLAR_PRIORITY_SHA256):
         actual = _git_show(_SMART_SOLAR_PRIORITY_BASE, path)
@@ -959,6 +985,7 @@ _EV_NATIVE_REUSE_DELTAS = {
 
 
 def _before_ev_native_reuse(actual: str, path: Path) -> str:
+    actual = _before_solar_retry_and_deadline(actual, path)
     actual = _before_early_held_retry(actual, path)
     if path not in _EV_NATIVE_REUSE_DELTAS:
         return actual

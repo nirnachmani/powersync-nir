@@ -41,6 +41,7 @@ from .ev_load_plan import (
     EV_SHORTFALL_PENALTY_PER_KWH,
     EVChargePlan,
     ev_charge_bounds_kw,
+    ev_slot_usable_hours,
     expected_ev_load_kw,
     expected_ev_policy_profile,
     normalize_ev_charge_plan,
@@ -5362,11 +5363,9 @@ class BatteryOptimizer:
             inside = max(0, min(period.end, stage_slot + 1) - period.start)
             if inside <= 0:
                 return 0.0
-            hours = p_dt[t] * inside / span
-            if plan.partial_departure_slot is not None:
-                slot, usable_hours = plan.partial_departure_slot
-                if slot == stage_slot and period.start <= slot < period.end:
-                    hours -= max(0.0, p_dt[t] / span - usable_hours)
+            nominal = p_dt[t] / span
+            hours = sum(ev_slot_usable_hours(plan, slot, nominal)
+                        for slot in range(period.start, period.start + inside))
             return hours * plan.charge_efficiency
 
         def ev_delivered_per_kw(plan: EVChargePlan, lane: int, t: int) -> float:
@@ -5374,10 +5373,10 @@ class BatteryOptimizer:
             # at the executable rate, but account for usable time in EV kWh.
             period = periods[t]
             hours = p_dt[t]
-            if plan.partial_departure_slot is not None and not is_opportunistic_period(lane, t):
-                slot, usable_hours = plan.partial_departure_slot
-                if period.start <= slot < period.end:
-                    hours -= max(0.0, hours / period.slot_count - usable_hours)
+            if not is_opportunistic_period(lane, t):
+                nominal = hours / period.slot_count
+                hours = sum(ev_slot_usable_hours(plan, slot, nominal)
+                            for slot in range(period.start, period.end))
             return hours * plan.charge_efficiency
 
         # === Objective function: cost minimization ===

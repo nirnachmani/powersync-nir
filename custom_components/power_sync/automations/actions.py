@@ -14081,7 +14081,7 @@ async def _shared_zero_export_idle_trial(
     from .ev_ownership import get_ev_ownership, manual_stop_hold_reason
     from .live_status import _native_zero_export, coordinator_data_to_ev_live_status
     from .shared_loadpoint import binding_for_entry, resolve_active_shared_profile
-    from ..solar_ev_headroom import candidate_token, usable_discovery_sample
+    from ..solar_ev_headroom import candidate_token, solar_retry_forecast, usable_discovery_sample
     from ..solar_surplus_config import get_stored_solar_surplus_config
 
     data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
@@ -14191,6 +14191,7 @@ async def _shared_zero_export_idle_trial(
         deficit_w = max(0, protected_w + battery_w)
         buffer_w = 1000 * get_household_buffer_kw(params)
         sustainable_w = pv_w - home_w - max(protected_w, -battery_w) - buffer_w
+        probe['load_retry_measurement'] = (home_w, sustainable_w)
         balance = dict(sample_at=_diagnostic_iso(at), command_at=_diagnostic_iso(last_write),
                        ev_power_kw=draw_w / 1000, solar_power_kw=pv_w / 1000, home_load_kw=home_w / 1000,
                        battery_power_kw=battery_w / 1000, grid_power_kw=grid_w / 1000,
@@ -14209,6 +14210,8 @@ async def _shared_zero_export_idle_trial(
         else:
             safe_amps = min(state["current_amps"], math.floor(max(0, min(draw_w, sustainable_w)) / watts_per_amp))
         if safe_amps < minimum:
+            if sustainable_w < minimum * watts_per_amp:
+                probe['load_retry_shortfall'] = (home_w, sustainable_w)
             note('below_charger_minimum', safe_amps=safe_amps, min_amps=minimum, **balance)
             await headroom.expire(probe)
             return
@@ -14291,7 +14294,17 @@ async def _shared_zero_export_idle_trial(
     amps = min(maximum, math.floor(max(0, import_kw * 1000 - max(0, live["grid_power"])) / watts_per_amp))
     protected_battery_w = max(-live["battery_power"], reserve_kw * 1000,
                               (_optimizer_planned_battery_charge_kw(hass, entry) or 0) * 1000)
-    if amps < minimum or not await headroom.request(own, live, load_only=True, load_min_soc=min_soc):
+    # Forecast can qualify a measurement, never become a charging grant.
+    optimizer = data.get('optimization_coordinator')
+    forecast = solar_retry_forecast(getattr(optimizer, '_solar_discovery_forecast', None), dt_util.utcnow())
+    home_w = live.get('site_load_power')
+    if home_w is None and live.get('home_load_basis', 'includes_ev') == 'includes_ev':
+        home_w = live.get('load_power')
+    retry = dict(sample_at=live.get('evac_plant_observed_at'), home_w=home_w,
+                 reserve_w=protected_battery_w, buffer_w=1000 * get_household_buffer_kw(params),
+                 minimum_w=minimum * watts_per_amp, forecast=forecast)
+    if amps < minimum or not await headroom.request(own, live, load_only=True, load_min_soc=min_soc,
+                                                  retry_inputs=retry):
         return
     probe = headroom.lease
     if probe is None or not current_policy():
@@ -15899,6 +15912,13 @@ async def _dynamic_ev_update_surplus_impl(
         load_first = (params.get("shared_loadpoint_binding") and owner in {"solar_surplus", "smart_schedule_solar_surplus"}
                       and (params.get("charger_type") == "generic" or params.get("sigenergy_charger_type") == "evac")
                       and entry_data.get("sigenergy_coordinator") is not None)
+        if load_first and not lease and live_status.get('native_zero_export') is not True:
+            site = getattr(entry_data.get('sigenergy_coordinator'), 'data', {}) or {}
+            export_kw = site.get('export_limit_kw')
+            if (type(export_kw) in (int, float) and math.isfinite(export_kw) and export_kw > .1
+                    and is_current_ev_power_observation(site.get('evac_plant_observed_at'),
+                                                        max_age=timedelta(seconds=30))):
+                headroom.observe_open_export()
         if ((lease and lease.get("load_only")) or (load_first and not lease and effective_current_amps == 0
               and live_status.get("native_zero_export") is True and gap_reason is None
               and battery_soc is not None and (executable_available_amps < min_amps))):
@@ -20556,6 +20576,25 @@ async def _action_start_ev_charging_dynamic_locked(
             paid_share = _smart_paid_grid_share(hass, config_entry, vehicle_id, params, starting=True)
             if paid_share is not None:
                 live_sources = _smart_grid_share_live_sources_kw(live_status, initial_reserve_kw, starting=True)
+                # The exact idle EVAC can use solar that the ESS is only
+                # absorbing in the absence of EV demand, just as when running.
+                # An absent battery plan is not permission to redirect it.
+                planned_reserve = _optimizer_planned_battery_charge_kw(hass, config_entry)
+                if (params.get('shared_loadpoint_binding') and paid_share[1] > 0
+                        and planned_reserve is not None
+                        and _exact_smart_grid_share(hass, config_entry, vehicle_id, params) == paid_share):
+                    if charger_type == 'generic':
+                        pair = _generic_evac_boost_observation(hass, config_entry, params)
+                        idle_site = pair[0] if pair is not None and 0 <= pair[1] <= .05 else None
+                    else:
+                        idle_site = (live_status if charger_type == 'sigenergy'
+                                     and params.get('sigenergy_charger_type') == 'evac' and live_status
+                                     and _evac_meter_kw_at_site_sample(live_status, allow_idle=True) == 0. else None)
+                    if idle_site is not None:
+                        live_sources = _smart_grid_share_live_sources_kw(
+                            idle_site, max(initial_reserve_kw, planned_reserve), starting=True,
+                            redirect_incidental_charge=True,
+                        )
                 min_start_kw = min_charge_amps * voltage * resolved_phases / 1000
                 generic_boost = charger_type == "generic"
                 cutoff_getter = _generic_evac_boost_cutoff if generic_boost else _evac_battery_boost_cutoff

@@ -78,6 +78,58 @@ class Site:
         )
 
 
+def test_shared_idle_discovery_retries_only_with_evidence_and_saves_physical_budget():
+    async def scenario():
+        site = Site()
+
+        async def probe(house, forecast, *, grid=0):
+            return await site.runtime.request(site.candidate, site.status(solar_power=house, grid_power=grid),
+                load_only=True, retry_inputs=dict(sample_at=site.utcnow(), home_w=house,
+                    reserve_w=0, buffer_w=300, minimum_w=1380, forecast=forecast))
+
+        async def fail(home, net):
+            assert await site.runtime.command_started(site.candidate)
+            site.runtime.lease['load_retry_shortfall'] = (home, net)
+            site.seconds += 60
+            await site.runtime.expire(site.runtime.lease)
+            assert not site.runtime.saved['pending']
+
+        assert not await probe(2500, (3200, 3200))  # 400 W forecast net; flat.
+        assert not await probe(2500, (3200, 3700), grid=200)
+        assert await probe(2500, (3200, 3700))
+        await fail(2500, 300)
+        site.seconds = 179
+        assert not await probe(2500, (3800, 4050))  # Wait from confirmed Stop.
+        site.seconds = 180
+        assert not await probe(2500, (3200, 3700))  # Same rise, no progress.
+        site.seconds = 210
+        assert not await probe(2500, (3300, 3000))  # Falling and no load relief.
+        site.seconds = 240
+        assert await probe(2500, (3800, 4400))
+        await fail(2500, 600)
+        site.runtime = site.make_runtime()
+        site.seconds = 420
+        assert not await probe(2500, (4200, 4800))  # Forecast cannot use third.
+        assert not await probe(1650, (2800, 2600))  # Drop must be sustained.
+        site.seconds = 450
+        assert await probe(1650, (2800, 2600))
+        await fail(1650, 600)
+        site.seconds = 630
+        assert not await probe(800, (2800, 2600))
+        site.seconds = 660
+        assert not await probe(800, (2800, 2600))  # No fourth, even via load drop.
+
+    asyncio.run(scenario())
+
+
+def test_solar_retry_forecast_weights_absolute_windows_and_rejects_stale_data():
+    start = datetime(2026, 11, 9, tzinfo=timezone.utc)
+    ends = tuple(start + timedelta(minutes=5*i) for i in range(4))
+    snapshot = (start, ends, (1., 2., 3.))
+    assert module.solar_retry_forecast(snapshot, start+timedelta(minutes=2, seconds=30)) == (1500., 2500.)
+    assert module.solar_retry_forecast(snapshot, start+timedelta(minutes=32)) is None
+
+
 def test_dashboard_discovery_follows_current_lease_through_handoff():
     async def scenario():
         site = Site()

@@ -3293,7 +3293,7 @@ def test_smart_above_forecast_only_credits_measured_additional_solar(solar, batt
 
 @pytest.mark.parametrize('settlement', ['solar_fallback', 'battery_follows', 'cutoff', 'withdrawn', 'stale',
                                         'site_limit', 'reserve', 'phase_limit', 'same_sample', 'subminimum', 'incidental_charge',
-                                        'verified_excess', 'hidden_solar', 'hidden_import'])
+                                        'verified_excess', 'hidden_solar', 'hidden_import', 'idle_incidental', 'idle_reserved'])
 @pytest.mark.parametrize('backend', ['sigenergy', 'generic'])
 def test_mixed_smart_tries_recommended_rate_before_solar_fallback(monkeypatch, settlement, backend):
     from test_shared_loadpoint_action_guard import _generic_params
@@ -3317,7 +3317,8 @@ def test_mixed_smart_tries_recommended_rate_before_solar_fallback(monkeypatch, s
             monkeypatch, hass, entry, battery_only=True, slot_kw=5.52, trial_pv_kw=2.)
         assert [optimizer._last_ev_source_by_vehicle_w[profile][key][1] for key in ('grid','solar','battery')] == pytest.approx([0,2000,3520])
         hidden = settlement in ('hidden_solar', 'hidden_import')
-        solar_only = hidden or settlement in ('incidental_charge', 'verified_excess')
+        idle_case = settlement in ('idle_incidental', 'idle_reserved')
+        solar_only = hidden or idle_case or settlement in ('incidental_charge', 'verified_excess')
         if solar_only:
             kw = 4.0155 if settlement == 'incidental_charge' else 1.61
             optimizer._last_ev_charge_by_vehicle_w[profile][1] = kw * 1000
@@ -3327,6 +3328,10 @@ def test_mixed_smart_tries_recommended_rate_before_solar_fallback(monkeypatch, s
         monkeypatch.setattr(actions.dt_util, 'now', lambda: now)
         monkeypatch.setattr(actions.dt_util, 'utcnow', lambda: now, raising=False)
         physical_sample = {'pv_power_kw': 3.4, 'grid_power_kw': -2.5 if solar_only else 0., 'battery_power_kw': 0. if solar_only else 2.5, 'battery_soc': 98.}
+        if idle_case:
+            physical_sample.update(grid_power_kw=0., battery_power_kw=2.5)
+        if settlement == 'idle_reserved':
+            optimizer._current_schedule.actions[1].battery_charge_w = 1250.
         draw = 0.
         native, update = _sigenergy_grid_coordinator(physical_sample, timestamps=lambda: now, hass=hass)
         async def sample(*_):
@@ -3353,7 +3358,8 @@ def test_mixed_smart_tries_recommended_rate_before_solar_fallback(monkeypatch, s
                     meter.last_reported = datetime.now(timezone.utc)
 
             hass.services.async_call.side_effect = service
-        monkeypatch.setattr(actions, '_get_initial_smart_schedule_live_status', AsyncMock(return_value={
+        from power_sync.automations.live_status import coordinator_data_to_ev_live_status
+        monkeypatch.setattr(actions, '_get_initial_smart_schedule_live_status', AsyncMock(return_value=coordinator_data_to_ev_live_status(native.data) if idle_case else {
             'solar_power': 3400, 'load_power': 900, 'grid_power': -2500 if solar_only else 0,
             'battery_power': 0 if solar_only else -2500,
             'battery_soc': 98, 'site_observed_at': now, 'evac_plant_observed_at': now,
@@ -3368,8 +3374,19 @@ def test_mixed_smart_tries_recommended_rate_before_solar_fallback(monkeypatch, s
         actions._begin_automated_shared_loadpoint_cycle(hass, entry)
         actions._record_automated_shared_loadpoint_decision(
             hass, entry, allowed=True, responsible_mode='smart_schedule', reason='', source='grid')
-        assert await actions._action_start_ev_charging_dynamic(hass, entry, params)
+        assert await actions._action_start_ev_charging_dynamic(hass, entry, params) is (settlement != 'idle_reserved')
+        if settlement == 'idle_reserved':
+            assert not writes and not switches
+            controller.start_charging.assert_not_awaited()
+            return
         runtime = actions._dynamic_ev_state[entry.entry_id][physical]
+        if settlement == 'idle_incidental':
+            assert runtime['current_amps'] == 7
+            if backend == 'generic':
+                assert writes == [7]
+            else:
+                controller.set_charging_amps.assert_awaited_once_with(7)
+            return
         if solar_only:
             minimum_case = settlement == 'incidental_charge'
             assert runtime['current_amps'] == (6 if minimum_case else 7)

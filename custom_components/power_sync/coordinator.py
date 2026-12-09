@@ -6009,12 +6009,12 @@ class SigenergyEnergyCoordinator(DataUpdateCoordinator):
             if (evac_state is not None and evac_state.charger_type == "evac"
                     and timedelta(0) <= dt_util.utcnow() - battery_observed_at <= timedelta(seconds=15)):
                 power = _finite_float(evac_state.power_kw)
-                # C1/C2 with positive draw serves active verification; B1/B2
-                # with measured near-zero serves idle discovery. A charging
-                # state at zero or an unreadable meter proves neither.
+                # Positive metered draw remains evidence even in C1 (EV Ready).
+                # B1/B2/C1 near zero can serve idle discovery; C2 at zero is
+                # conflicting evidence and cannot be used as an idle sample.
                 if power is not None and (
                     (evac_state.raw_state in (0x04, 0x05) and power > 0.05)
-                    or (evac_state.raw_state in (0x02, 0x03) and 0 <= power <= 0.05)
+                    or (evac_state.raw_state in (0x02, 0x03, 0x04) and 0 <= power <= 0.05)
                 ):
                     evac_power_kw = power
 

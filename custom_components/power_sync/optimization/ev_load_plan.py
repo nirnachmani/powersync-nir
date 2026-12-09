@@ -242,6 +242,7 @@ class EVChargePlan:
     # (slot, usable hours) for a departure inside a base slot. Rate limits
     # are instantaneous and must not be scaled down to a slot average.
     partial_departure_slot: tuple[int, float] | None = None
+    first_slot_remaining_hours: float | None = None
     # Shared Generic EVAC, paid Smart starts; None keeps ordinary EV policy.
     smart_boost_cutoff_soc: float | None = None
     # Confirmed selected shared Smart Solar owner at the time of the solve.
@@ -367,6 +368,8 @@ def normalize_ev_charge_plan(
         initially_charging=bool(plan.initially_charging),
         deadline_requirements=tuple(stages),
         partial_departure_slot=partial,
+        first_slot_remaining_hours=(None if plan.first_slot_remaining_hours is None
+                                    else max(0., _finite(plan.first_slot_remaining_hours))),
         opportunity_power_kw=max(0.0, _finite(plan.opportunity_power_kw)),
         opportunity_min_power_kw=max(0.0, _finite(plan.opportunity_min_power_kw)),
         optional_capacity_kwh=max(0.0, _finite(plan.optional_capacity_kwh)),
@@ -745,6 +748,7 @@ def ev_plan_from_demand(
     instants = [ts.astimezone(timezone.utc) if ts.tzinfo else ts for ts in schedule_timestamps]
     requirements = ()
     partial_departure_slot = None
+    first_slot_remaining_hours = None
     if deadline is not None:
         if decision_time is not None and deadline <= decision_time:
             return None
@@ -757,6 +761,10 @@ def ev_plan_from_demand(
         if required_in_horizon <= 1e-6:
             return None
         requirements = ((last_usable_slot, required_in_horizon),)
+        if decision_time is not None and decision_time > instants[0]:
+            first_end = instants[1] if len(instants) > 1 else horizon_end
+            if first_end is not None:
+                first_slot_remaining_hours = max(0., (first_end - decision_time).total_seconds() / 3600)
         end = instants[last_usable_slot + 1] if last_usable_slot + 1 < len(instants) else horizon_end
         slot_start = instants[last_usable_slot]
         usable_start = max(slot_start, decision_time) if decision_time is not None else slot_start
@@ -806,6 +814,7 @@ def ev_plan_from_demand(
             smart_solar_continuity=smart_solar_continuity,
             deadline_requirements=requirements,
             partial_departure_slot=partial_departure_slot,
+            first_slot_remaining_hours=first_slot_remaining_hours,
             physical_energy_cap_kwh=physical_energy_cap_kwh,
             smart_solar_preference_per_kwh=tuple(smart_solar_preference_per_kwh),
             smart_optimizer_only_slots=tuple(smart_optimizer_only_slots),
@@ -846,6 +855,16 @@ def _legacy_smart_view(plan: EVChargePlan) -> EVChargePlan:
     return plan
 
 
+def ev_slot_usable_hours(plan: EVChargePlan, index: int, nominal: float, *, include_departure: bool = True) -> float:
+    """Clip Smart energy credit, not the executable charger power."""
+    hours = nominal
+    if index == 0 and plan.first_slot_remaining_hours is not None:
+        hours = min(hours, plan.first_slot_remaining_hours)
+    if include_departure and (partial := plan.partial_departure_slot) is not None and index == partial[0]:
+        hours = min(hours, partial[1])
+    return hours
+
+
 def expected_ev_load_kw(
     plan,
     n_slots: int,
@@ -878,9 +897,9 @@ def expected_ev_load_kw(
             if available_kw <= 1e-9:
                 continue
             # Grid-side kW needed to land ``remaining_kwh`` in the pack.
-            usable_hours = dt_hours
-            if (partial := normalized.partial_departure_slot) is not None and index == partial[0]:
-                usable_hours = min(usable_hours, partial[1])
+            usable_hours = ev_slot_usable_hours(normalized, index, dt_hours)
+            if usable_hours <= 0:
+                continue
             needed_kw = remaining_kwh / (usable_hours * normalized.charge_efficiency)
             draw_kw = min(available_kw, needed_kw)
             if draw_kw + 1e-9 < normalized.min_power_kw:

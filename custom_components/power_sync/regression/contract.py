@@ -84,6 +84,7 @@ CLASS_FIELDS = {
         "forecast_opportunity_min_power_kw",
         "current_economic_solar",
         "partial_departure_slot",
+        "first_slot_remaining_hours",
         "smart_boost_cutoff_soc",
         "smart_solar_continuity",
     ),

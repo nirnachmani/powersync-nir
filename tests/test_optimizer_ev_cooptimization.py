@@ -64,6 +64,26 @@ def optimizer_module():
                 sys.modules[name] = value
 
 
+@pytest.mark.parametrize('departure_minute, expected_shortfall', [(10, .49), (15, 1.0 - .51)])
+def test_smart_deadline_never_credits_elapsed_first_slot(optimizer_module, departure_minute, expected_shortfall):
+    mod = optimizer_module
+    planner = importlib.import_module('power_sync.optimization.ev_load_plan')
+    start = datetime(2026, 12, 9, 8, 5, tzinfo=timezone.utc)
+    now = start + timedelta(minutes=4, seconds=54)
+    stamps = [start + timedelta(minutes=5 * i) for i in range(12)]
+    target = .5 if departure_minute == 10 else 1.
+    plan = planner.ev_plan_from_demand(vehicle_id='ev', energy_needed_kwh=target,
+        charger_power_kw=6., schedule_timestamps=stamps, deadline=start.replace(minute=departure_minute),
+        horizon_end=start+timedelta(hours=1), decision_time=now, charge_efficiency=1.,
+        window_source=('grid_cheapest',)*12, allow_battery=(False,)*12)
+    optimizer = mod.BatteryOptimizer(interval_minutes=5, horizon_hours=1, max_grid_import_w=7000)
+    result = optimizer.optimize(import_prices=[.2]*12, export_prices=[0.]*12,
+        solar_forecast=[0.]*12, load_forecast=[0.]*12, current_soc=.5,
+        schedule_timestamps=stamps, ev_plan=plan)
+    assert result.feasible
+    assert result.ev_solver_deadlines['ev'][0][2] == pytest.approx(expected_shortfall)
+
+
 # 16.1 kW site import limit, 14.7 kW battery charge capability: the battery
 # alone can nearly saturate the connection.
 def _optimizer(module, *, max_grid_import_w=16_100):

@@ -1,3 +1,12 @@
+<!-- release: v2.12.2001-nir.12 -->
+
+## Improve idle solar discovery and Smart departure planning
+
+- Sigenergy EVAC's EV Ready state no longer counts as charging by itself. Fresh measured power remains separate evidence of physical draw.
+- Smart Schedule and Solar Surplus now use forecast and measured changes to decide when to retry idle solar discovery under zero export. Normal attempts are limited to two in 15 minutes; a sustained household load drop that closes the last measured shortfall can permit a third. Local EV decision logs record the reason, inputs, and verified or inconclusive outcome.
+- When a connected shared EV is idle, an approved Smart solar start can use solar the home battery is only absorbing incidentally. Planned battery charging remains protected.
+- Smart departure planning credits only the time left in the current slot, without reducing the charger's executable power limit.
+
 <!-- release: v2.12.2001-nir.11 -->
 
 ## Use live solar in Smart Schedule on shared EVAC chargers
