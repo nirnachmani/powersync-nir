@@ -105,11 +105,15 @@ async def test_device_preferences_filter_expo_after_restart(monkeypatch, notific
     restarted = SimpleNamespace(data=hass.data.copy(), saved=hass.saved, drop_write=False)
     del restarted.data[notifications.DATA_KEY]
     sends = []
+    collapse_ids = []
     response = SimpleNamespace(status=200, text=AsyncMock(return_value="{}"),
                                json=AsyncMock(return_value={}))
 
     def post(_url, *, json, **_kwargs):
         sends.append([(message["to"], message["channelId"]) for message in json])
+        ids = {message["collapseId"] for message in json}
+        assert len(ids) == 1 and ids == {message["tag"] for message in json}
+        collapse_ids.extend(ids)
         return _context(response)
 
     aiohttp = ModuleType("aiohttp")
@@ -122,6 +126,7 @@ async def test_device_preferences_filter_expo_after_restart(monkeypatch, notific
     await sender(restarted, "PowerSync Test", "Test")
     assert sends == [[(ACTIVE, "default")], [(MUTED, "default"), (ACTIVE, "default")],
                      [(MUTED, "default"), (ACTIVE, "default")]]
+    assert len(set(collapse_ids)) == len(sends)
     sends.clear()
 
     view = _registration(restarted)

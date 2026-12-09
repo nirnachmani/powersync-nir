@@ -4588,6 +4588,7 @@ async def _send_expo_push(
 ) -> None:
     """Send Expo pushes to devices that accept this notification type."""
     from ..const import DOMAIN
+    from uuid import uuid4
     import aiohttp
 
     _LOGGER.info(f"📱 PUSH DEBUG: Attempting to send notification - Title: '{title}', Message: '{message}'")
@@ -4607,6 +4608,7 @@ async def _send_expo_push(
         preferences = await async_get_notification_preferences(hass)
 
     # Prepare messages for Expo Push API
+    collapse_id = uuid4().hex
     messages = []
     skipped_tokens = 0
     for _device_id, token_data in push_tokens.items():
@@ -4634,6 +4636,8 @@ async def _send_expo_push(
                 "sound": "default",
                 "priority": "high",
                 "channelId": "default",  # Android channel ID
+                "collapseId": collapse_id,
+                "tag": collapse_id,
             })
             _LOGGER.info(f"📱 PUSH DEBUG: Including token for {device} ({platform})")
         else:
