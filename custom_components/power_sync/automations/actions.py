@@ -9015,6 +9015,36 @@ def _site_sample_predates_ev_rate_change(live_status: dict, state: dict) -> bool
             and measured_at < changed_at + timedelta(seconds=15))
 
 
+def _dynamic_ev_rate_meter(hass, entry, physical, params):
+    """Return positive draw from the exact physical meter, never the site sum."""
+    if physical == "generic_ev" and params.get("charger_type") == "generic":
+        from ..const import CONF_GENERIC_CHARGER_POWER_ENTITY
+
+        entity = entry.options.get(CONF_GENERIC_CHARGER_POWER_ENTITY, entry.data.get(CONF_GENERIC_CHARGER_POWER_ENTITY))
+        reading = hass.states.get(entity) if entity else None
+        unit = str((getattr(reading, "attributes", {}) or {}).get("unit_of_measurement") or "").lower()
+        power, valid = _power_state_kw_reading(reading)
+        observed = getattr(reading, "last_reported", None)
+        if not valid or unit not in {"w", "kw"}:
+            return None
+    elif (physical == "sigenergy_charger" and params.get("charger_type") == "sigenergy"
+          and params.get("sigenergy_charger_type") == "evac"):
+        runtime = hass.data.get("power_sync", {}).get(entry.entry_id, {})
+        reading = runtime.get("observed_sigenergy_charger_state")
+        if (getattr(reading, "charger_type", None) != "evac" or getattr(reading, "status", None) not in {"c1", "c2"}
+                or getattr(reading, "is_charging", None) is not True):
+            return None
+        power = getattr(reading, "power_kw", None)
+        observed = runtime.get("observed_sigenergy_charger_state_at")
+    else:
+        return None
+    if (type(power) in (float, int) and math.isfinite(power) and power > _ACTIVE_EV_POWER_EPSILON_KW
+            and isinstance(observed, datetime) and observed.tzinfo is not None
+            and is_current_ev_power_observation(observed, max_age=timedelta(seconds=30))):
+        return power, observed
+    return None
+
+
 def _ev_power_drift_since_site_sample_kw(live_status: dict) -> float:
     """Return how far the EV draw has moved since the site aggregate was measured.
 
@@ -18217,6 +18247,33 @@ async def _dynamic_ev_update(
     # battery_power: Positive = discharging, Negative = charging
     battery_power_kw = (live_status.get("battery_power", 0) or 0) / 1000
     grid_power_kw = (live_status.get("grid_power", 0) or 0) / 1000
+    site_at = live_status.get("site_measured_at") or live_status.get("site_observed_at")
+    rate_meter = _dynamic_ev_rate_meter(hass, config_entry, vehicle_id, params)
+    cut = state.get("_ev_rate_cut")
+    cut_credit_kw = 0.0
+    if (cut and rate_meter and _session_still_owns_vehicle() and cut["params"] is params
+            and cut["profile"] == params.get("active_logical_vehicle_id")
+            and cut["lease"] is expected_ownership and cut["amps"] == current_amps
+            and site_at == cut["site_at"] and _datetime_is_after(rate_meter[1], cut["changed_at"])
+            and is_current_ev_power_observation(site_at, at=dt_util.utcnow(), max_age=timedelta(seconds=30))):
+        cut_credit_kw = max(0.0, min(cut["cap_kw"], cut["draw_kw"] - rate_meter[0]))
+
+    def note_applied_rate(applied: int) -> None:
+        if applied == current_amps:
+            return
+        changed_at = datetime.now(dt_timezone.utc)
+        state["_ev_rate_changed_at"] = changed_at
+        state.pop("_ev_rate_cut", None)
+        if (0 < applied < current_amps and rate_meter and isinstance(site_at, datetime)
+                and site_at.tzinfo is not None and abs(site_at - rate_meter[1]) <= timedelta(seconds=5)
+                and _session_still_owns_vehicle() and not _has_pending_sigen_limit(state)):
+            state["_ev_rate_cut"] = {
+                "params": params, "profile": params.get("active_logical_vehicle_id"),
+                "lease": expected_ownership, "amps": applied, "site_at": site_at,
+                "changed_at": changed_at, "draw_kw": rate_meter[0],
+                "cap_kw": (current_amps - applied) * voltage * phases / 1000,
+            }
+
     site_ev_power_kw = _live_status_power_kw(live_status, "ev_power")
     observed_ev_power_kw = site_ev_power_kw
     paired_evac_kw = None
@@ -18280,6 +18337,8 @@ async def _dynamic_ev_update(
 
     # Grid headroom: How much more we could import before hitting limit
     grid_headroom_kw = max_grid_import_kw - grid_power_kw
+    if cut_credit_kw > 0 and grid_headroom_kw < 0:
+        grid_headroom_kw = min(0.0, grid_headroom_kw + cut_credit_kw)
     acceptance_learner = state.setdefault("_battery_acceptance_learner", {})
     effective_battery_target_kw, acceptance_learned = (
         _effective_battery_charge_reserve_kw(
@@ -18293,6 +18352,8 @@ async def _dynamic_ev_update(
 
     battery_charging_kw = max(0.0, -battery_power_kw)  # positive when battery is charging
     ev_relevant_grid_kw = grid_power_kw - battery_charging_kw
+    if cut_credit_kw > 0 and ev_relevant_grid_kw > grid_import_tolerance_kw:
+        ev_relevant_grid_kw = max(0.0, ev_relevant_grid_kw - cut_credit_kw)
     if prioritise_ev:
         # Leave battery taper to the inverter and budget only measured grid headroom.
         available_power_kw = grid_headroom_kw
@@ -18589,6 +18650,9 @@ async def _dynamic_ev_update(
                     and new_amps >= current_amps else 0)
     if missing_site_status or nonpositive_waiting:
         new_amps = min(new_amps, current_amps)
+    if cut_credit_kw > 0:
+        # Stale site data can only avoid repeating a cut, never raise a rate.
+        new_amps = min(new_amps, current_amps)
     if rate_control_unsupported:
         # One-shot EVDC sessions must pause instead of issuing a down-rate.
         new_amps = 0 if optimizer_ceiling_amps is not None and optimizer_ceiling_amps < current_amps else current_amps
@@ -18676,7 +18740,7 @@ async def _dynamic_ev_update(
                     state.pop('_zero_export_active_retest', None)
         elif probe:
             state.pop('_zero_export_active_retest', None)
-        elif (sample is not None and sample_safe and new_amps == current_amps < max_amps
+        elif (sample is not None and sample_safe and cut_credit_kw <= 0 and new_amps == current_amps < max_amps
               and not _has_pending_sigen_limit(state)
               and grid_headroom_kw >= voltage * phases / 1000
               and home_load_kw + (current_amps + 1) * voltage * phases / 1000 <= max_inverter_kw
@@ -18729,8 +18793,7 @@ async def _dynamic_ev_update(
                 return
             if success:
                 applied = _phase_applied_amps(params, new_amps)
-                if applied != current_amps:
-                    state["_ev_rate_changed_at"] = datetime.now(dt_timezone.utc)
+                note_applied_rate(applied)
                 state["current_amps"] = applied
             return
 
@@ -18855,8 +18918,7 @@ async def _dynamic_ev_update(
                     applied_amps,
                 )
         if success:
-            if applied_amps != current_amps:
-                state["_ev_rate_changed_at"] = datetime.now(dt_timezone.utc)
+            note_applied_rate(applied_amps)
             state["current_amps"] = applied_amps
             state["target_amps"] = applied_amps
             if tesla_restart_required:

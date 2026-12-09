@@ -4789,6 +4789,49 @@ def test_standalone_smart_battery_window_recovers_rate_within_plan(
     assert [call.args[3] for call in amps.await_args_list] == ([] if expected == 6 else [expected])
 
 
+@pytest.mark.parametrize("backend,vehicle", [("generic", "generic_ev"), ("sigenergy", "sigenergy_charger")])
+@pytest.mark.parametrize("evidence,after_second", [("followed", 14), ("unchanged", 10), ("fresh_site", 10)])
+def test_dynamic_ev_does_not_repeat_cut_without_new_site_evidence(monkeypatch, backend, vehicle, evidence, after_second):
+    hass, entry = _Hass([]), _Entry()
+    before = datetime.now(actions.dt_timezone.utc) - timedelta(seconds=1)
+    sample = {"grid_power": 9600, "battery_power": 0, "solar_power": 0,
+              "ev_power": 4320, "load_power": 5280, "home_load_basis": "excludes_ev",
+              "battery_soc": 60, "site_measured_at": before}
+    power_entity = "sensor.physical_ev_power"
+    entry.options = {"generic_charger_power_entity": power_entity}
+
+    def update_meter(power_kw, observed_at):
+        hass.states = _States([_State(power_entity, str(power_kw * 1000), {"unit_of_measurement": "W"},
+                                      last_reported=observed_at)])
+        hass.data["power_sync"][entry.entry_id].update(
+            observed_sigenergy_charger_state=SimpleNamespace(charger_type="evac", status="c2",
+                                                             is_charging=True, power_kw=power_kw),
+            observed_sigenergy_charger_state_at=observed_at,
+        )
+
+    update_meter(4.32, before)
+    monkeypatch.setattr(actions, "_clear_ble_dynamic_session_if_unplugged", AsyncMock(return_value=False))
+    monkeypatch.setattr(actions, "_get_tesla_live_status", AsyncMock(return_value=sample))
+    monkeypatch.setattr(actions, "_resolve_max_grid_import_kw", AsyncMock(return_value=8.74))
+    monkeypatch.setattr(actions, "_set_vehicle_amps", AsyncMock(return_value=True))
+    monkeypatch.setattr(actions.dt_util, "utcnow", lambda: datetime.now(actions.dt_timezone.utc))
+    state = {"active": True, "current_amps": 18, "target_amps": 18,
+             "params": {"dynamic_mode": "battery_target", "owner_mode": "smart_schedule",
+                        "charger_type": backend, "sigenergy_charger_type": "evac",
+                        "charger_amps_entity": "number.ev_current", "target_battery_charge_kw": 0,
+                        "min_charge_amps": 6, "max_charge_amps": 32, "voltage": 240}}
+    monkeypatch.setitem(actions._dynamic_ev_state, entry.entry_id, {vehicle: state})
+
+    asyncio.run(actions._dynamic_ev_update(hass, entry, entry.entry_id, vehicle))
+    assert state["current_amps"] == 14
+    after = datetime.now(actions.dt_timezone.utc)
+    update_meter(4.32 if evidence == "unchanged" else 3.36, after)
+    if evidence == "fresh_site":
+        sample["site_measured_at"] = after
+    asyncio.run(actions._dynamic_ev_update(hass, entry, entry.entry_id, vehicle))
+    assert state["current_amps"] == after_second
+
+
 @pytest.mark.parametrize("no_grid", [False, True])
 @pytest.mark.parametrize("amps_entity,shared,physical_entity,grid_allowed_amps", [
     (None, False, None, 0), ("number.ev_current", False, None, 5),
