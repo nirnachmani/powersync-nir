@@ -2568,6 +2568,18 @@ def test_smart_solar_holds_live_rate_only_for_an_availability_zero(
     start.assert_not_awaited()
 
 
+@pytest.mark.parametrize("load_basis,solar_w,load_w,draw_kw,expected", [
+    ("includes_ev", 0, 1100, 1.92, 0.0),
+    ("includes_ev", 5000, 4000, 1.92, 2.62),
+    ("excludes_ev", 5000, 4000, 1.92, 0.7),
+])
+def test_direct_surplus_cannot_turn_ev_draw_into_extra_solar(load_basis, solar_w, load_w, draw_kw, expected):
+    live = {"solar_power": solar_w, "grid_power": 0, "battery_power": 0,
+            "load_power": load_w, "home_load_basis": load_basis}
+    config = {"surplus_calculation": "direct", "household_buffer_kw": 0.3}
+    assert actions._calculate_solar_surplus(live, draw_kw, config) == pytest.approx(expected)
+
+
 def test_solar_surplus_parallel_reserve_blocks_sigenergy_battery_charge_surplus():
     surplus_kw = actions._calculate_solar_surplus(
         {

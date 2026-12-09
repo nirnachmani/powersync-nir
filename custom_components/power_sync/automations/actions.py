@@ -9160,12 +9160,13 @@ def _calculate_solar_surplus(
     else:  # direct method
         # Direct calculation: what solar is producing minus what's being used
         # IMPORTANT: If load sensor includes EV power (e.g., mobile connector), we need to
-        # subtract it to get the "real" household load, then calculate true surplus
-        real_household_load_kw = (
+        # subtract it to get the household load. An EV stand-in cannot make
+        # household demand negative or create solar that was not produced.
+        real_household_load_kw = max(0.0, (
             load_kw
             if live_status.get("home_load_basis") == "excludes_ev"
             else load_kw - current_ev_power_kw
-        )
+        ))
         surplus = solar_kw - real_household_load_kw - battery_charge_kw
         available_kw = max(0, surplus - buffer_kw - battery_reserve_kw)
         _LOGGER.debug(
