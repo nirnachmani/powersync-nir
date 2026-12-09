@@ -9342,7 +9342,8 @@ class PowerSyncStrategy {
           type: 'panel',
           cards: [{
             type: 'custom:power-sync-board',
-            cards: _boardCards({ hass, e, hasE, hasEntityE, findSensor, registryRows, missing, optionalMissing }),
+            cards: _boardCards({ hass, e, hasE, hasEntityE, findSensor, registryRows, optionalMissing,
+              missing: missing.filter(c => c.element !== 'button-card') }),
           }],
         }],
       };
@@ -9592,7 +9593,8 @@ function _boardCards(ctx) {
 
   const hasDC = hasE('solar_curtailment');
   const hasAC = hasE('inverter_status');
-  if (hasDC || hasAC) add({ key: 'curtail', title: 'Solar curtailment', card: _curtailmentStatus(e, hasDC, hasAC) });
+  if (hasDC || hasAC) add({ key: 'curtail', title: 'Solar curtailment', native: 'ps-curtailment-card',
+    config: { entities: { dc: hasDC ? e('solar_curtailment') : null, inverter: hasAC ? e('inverter_status') : null } } });
   if (hasAC) add({ key: 'acinv', title: 'AC inverter', native: 'ps-inverter-controls-card',
     config: { entities: { inverter: e('inverter_status') } } });
   add(_boardEntry('pv', 'Solar strings', _pvStringSensors(e, hass, findSensor)));

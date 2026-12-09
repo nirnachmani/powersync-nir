@@ -2428,6 +2428,38 @@ def test_strategy_uses_native_inverter_controls():
     assert out['inverter']['config']['entities']['inverter'] == 'sensor.power_sync_inverter_status'
 
 
+def test_strategy_uses_curtailment_card_without_button_card():
+    script = _strategy_script(board_missing=False).replace(
+        "'sensor.power_sync_battery_level': s(69,",
+        "'sensor.power_sync_solar_curtailment': s('Active'), 'sensor.power_sync_battery_level': s(69,",
+    ).replace("type: top.type,", "curtail: cards.find(c => c.key === 'curtail'), all: JSON.stringify(cards), type: top.type,")
+    result = subprocess.run(['node', '-e', script, str(STRATEGY_PATH)], check=True, capture_output=True, text=True)
+    out = json.loads(result.stdout.strip().splitlines()[-1])
+    assert out['curtail']['native'] == 'ps-curtailment-card'
+    assert out['curtail']['config']['entities'] == {'dc': 'sensor.power_sync_solar_curtailment', 'inverter': None}
+    assert 'button-card' not in out['all']
+
+
+def test_curtailment_card_distinguishes_accepted_and_measured_effect():
+    out = _run_board(r"""
+        const render = (dc, confirmed, ac) => {
+          const card = new (context.customElements.get('ps-curtailment-card'))();
+          card._config = {entities: {dc: 'sensor.dc', inverter: 'sensor.ac'}};
+          card._hass = {states: {
+            'sensor.dc': {state: dc, attributes: {effect_confirmed: confirmed}},
+            'sensor.ac': {state: ac, attributes: {power_limit_percent: 15}},
+          }};
+          card._render();
+          return card.innerHTML;
+        };
+        console.log(JSON.stringify({requested: render('Active', false, 'Normal'),
+          confirmed: render('Active', true, 'Normal'), offline: render('unavailable', false, 'Offline')}));
+    """)
+    assert 'Curtailment requested' in out['requested'] and 'Effect not confirmed' in out['requested']
+    assert '>Curtailed<' in out['confirmed'] and '>15%<' in out['confirmed']
+    assert '>Unavailable<' in out['offline'] and '>Offline<' in out['offline'] and '%' not in out['offline']
+
+
 def test_native_inverter_controls_serialize_requests_and_report_failure():
     out = _run_board(r"""
       (async () => {

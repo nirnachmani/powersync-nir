@@ -2673,6 +2673,36 @@ class PsDetailDialog extends PsCardBase {
   }
 }
 
+// Read-only curtailment status, with no frontend card dependency.
+class PsCurtailmentCard extends PsCardBase {
+  _render() {
+    const rows = [];
+    const dc = psState(this._hass, this.ents.dc);
+    if (dc) {
+      const active = dc.state === 'Active', pending = dc.state === 'Pending';
+      const confirmed = dc.attributes?.effect_confirmed === true;
+      const available = !['unknown', 'unavailable'].includes(dc.state);
+      rows.push(['Solar export', active ? (confirmed ? 'Curtailed' : 'Curtailment requested')
+        : pending ? 'Pending' : available ? 'Normal' : 'Unavailable',
+        active || pending ? 'warn' : available ? 'ok' : '']);
+      if (active && !confirmed) rows.push(['Measured export', 'Effect not confirmed', 'warn']);
+    }
+    const ac = psState(this._hass, this.ents.inverter);
+    if (ac) {
+      const raw = String(ac.state), attrs = ac.attributes || {};
+      const missing = ['unknown', 'unavailable'].includes(raw.toLowerCase());
+      const bad = missing || ['offline', 'error', 'disabled', 'not configured'].includes(raw.toLowerCase());
+      rows.push(['AC inverter', missing ? 'Unavailable' : raw, bad ? '' : raw === 'Normal' ? 'ok' : 'warn']);
+      const limit = Number(attrs.power_limit_percent ?? NaN);
+      if (!bad && Number.isFinite(limit)) rows.push(['AC inverter power limit', `${limit}%`, '']);
+      if (attrs.ac_power_complete === false) rows.push(['Telemetry', 'Incomplete', 'warn']);
+    }
+    this.innerHTML = rows.length
+      ? `<dl class="kv">${rows.map(([name, value, cls]) => `<dt>${psEsc(name)}</dt><dd class="txt ${cls}">${psEsc(value)}</dd>`).join('')}</dl>`
+      : '<p class="empty">Waiting for data.</p>';
+  }
+}
+
 // Manual AC inverter controls use the same services as the classic dashboard.
 // Keep them native so they remain available without a HACS button-card.
 class PsInverterControlsCard extends PsCardBase {
@@ -3992,6 +4022,7 @@ const PS_ELEMENTS = {
   'ps-detail-dialog': PsDetailDialog,
   'ps-controls-card': PsControlsCard,
   'ps-inverter-controls-card': PsInverterControlsCard,
+  'ps-curtailment-card': PsCurtailmentCard,
   'ps-plan-card': PsPlanCard,
   'ps-tariff-card': PsTariffCard,
   'ps-prices-card': PsPricesCard,
