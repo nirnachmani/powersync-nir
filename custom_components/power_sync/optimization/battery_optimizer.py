@@ -3282,7 +3282,11 @@ class BatteryOptimizer:
         current_soc: float,
         charge_pinned: list[bool] | None = None,
     ) -> list[float | None]:
-        """Return SOC upper bounds that leave room for forecast solar."""
+        """Reserve forecast solar headroom against full capacity, not the target.
+
+        Charge By Time sets a minimum. Using it as the storage ceiling
+        strands usable capacity even when more charging would pay off.
+        """
         p_n = len(solar)
         ceilings: list[float | None] = [None] * (p_n + 1)
         credited_remaining = self._pre_window_credited_solar_kwh(
@@ -3321,7 +3325,7 @@ class BatteryOptimizer:
             if remaining_soc <= 1e-6:
                 continue
 
-            ceiling = target_soc - remaining_soc + buffer_soc
+            ceiling = 1.0 - remaining_soc + buffer_soc
             # Never force a discharge just to make room. This only limits
             # additional prefill above the current SOC.
             ceiling = max(

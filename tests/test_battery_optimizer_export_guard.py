@@ -4215,10 +4215,36 @@ def test_pre_export_fill_target_leaves_room_for_forecast_solar(
     )
 
     assert result.feasible is True
-    assert max(action.soc for action in result.schedule.actions[:2]) <= 0.62
+    assert max(action.soc for action in result.schedule.actions[:2]) <= 0.72
     assert result.schedule.actions[3].soc >= 0.895
     early_grid_import_kwh = sum(result.grid_import_w[:2]) / 1000
-    assert early_grid_import_kwh <= 1.2
+    assert early_grid_import_kwh <= 2.2
+
+
+@pytest.mark.parametrize("target", [0.5, 0.8])
+def test_charge_by_time_target_does_not_cap_profitable_charging(battery_optimizer_module, target):
+    optimizer = battery_optimizer_module.BatteryOptimizer(
+        capacity_wh=10_000, max_charge_w=5_000, max_discharge_w=10_000,
+        efficiency=1.0, backup_reserve=0.05, interval_minutes=60,
+        horizon_hours=5, terminal_weight=0.0,
+    )
+    optimizer.pre_window_slot = 4
+    optimizer.pre_window_soc_target = target
+    optimizer.pre_window_solar_credit_factor = 0.8
+    optimizer.pre_window_solar_buffer_soc = 0.03
+
+    result = optimizer.optimize(
+        import_prices=[0.05, 0.05, 0.30, 0.30, 0.30],
+        export_prices=[0.0, 0.0, 0.0, 0.0, 0.50],
+        solar_forecast=[0.0, 0.0, 2.0, 2.0, 0.0], load_forecast=[0.0] * 5,
+        current_soc=0.50, allow_battery_export=[False] * 4 + [True],
+        grid_charge_allowed=[True, True, False, False, False],
+    )
+    assert result.feasible and result.solver_used == "highs"
+    assert result.schedule.actions[3].soc >= 0.99
+    # Buy only the missing 1 kWh early; leave room for the full 4 kWh forecast.
+    assert max(action.soc for action in result.schedule.actions[:2]) == pytest.approx(0.60)
+    assert not any(result.grid_import_w[2:4])
 
 
 @pytest.mark.parametrize("starting_soc", [0.45, 0.99])
@@ -4362,9 +4388,9 @@ def test_pre_export_fill_uses_learned_kwh_shortfall_when_confident(
     )
 
     # Four kWh expected minus a learned 0.5 kWh shortfall leaves room down to
-    # 55% SOC, instead of the legacy 61% ceiling (80% credit + 3% buffer).
-    assert ceilings[1] == pytest.approx(0.55)
-    assert ceilings[2] == pytest.approx(0.55)
+    # 65% SOC, instead of 71% with 80% credit and a 3% buffer.
+    assert ceilings[1] == pytest.approx(0.65)
+    assert ceilings[2] == pytest.approx(0.65)
 
     result = optimizer.optimize(
         import_prices=[0.05] * 5,
