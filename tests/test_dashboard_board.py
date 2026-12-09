@@ -3016,6 +3016,40 @@ def test_plan_car_band_renders_recorded_charging_without_using_old_plan_as_histo
     assert out["readouts"] == ["None", "2.9 kW measured", "No measurement", "2.4 kW measured", "None", "4.7 kW planned"]
 
 
+def test_plan_reserve_details_stay_open_across_refreshes():
+    out = _run_board(r"""
+  const card = new T.PsPlanCard();
+  let details = null;
+  Object.defineProperty(card, 'innerHTML', {set: value => {
+    const tag = value.match(/<details class="res"([^>]*)>/);
+    details = tag ? {open: /\bopen\b/.test(tag[1])} : null;
+  }});
+  const svg = {addEventListener() {}};
+  card.querySelector = sel => sel === 'details.res' ? details : sel === 'svg.dayline' ? svg : null;
+  card._hass = {config: {currency: 'AUD', time_zone: 'UTC'}, states: {}};
+  card._config = {entities: {}};
+  card._loadHistory = () => {};
+  const t = Date.now();
+  const plan = {enabled: true, schedule: {
+    timestamps: [0, 1, 2].map(i => new Date(t + i * 300000).toISOString()),
+  }, reserve_visibility: {manual_minimum_percent: 20}};
+  let data = plan;
+  card._api = () => data;
+  const step = () => { card._render(); return details?.open ?? null; };
+  const seen = [step()];
+  details.open = true;
+  seen.push(step(), step());
+  data = null;
+  seen.push(step());
+  data = plan;
+  seen.push(step());
+  details.open = false;
+  seen.push(step());
+  console.log(JSON.stringify(seen));
+""")
+    assert out == [False, True, True, None, True, False]
+
+
 def test_plan_card_keeps_measured_charging_visible_without_an_optimizer_plan():
     out = _run_board(PLAN_CAR_SVG + r"""
       card._hist = {'sensor.site_car_power': [[+time(27), 1.5], [+time(34), 0]]};

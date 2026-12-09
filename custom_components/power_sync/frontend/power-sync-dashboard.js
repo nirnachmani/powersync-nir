@@ -3189,6 +3189,8 @@ class PsPlanCard extends PsCardBase {
 
   _render() {
     const hass = this._hass;
+    const reserve = this.querySelector('details.res');
+    if (reserve) this._reserveOpen = reserve.open;
     const response = this._api('power_sync/optimization');
     const data = response || {};
     this._loadHistory();
@@ -3316,7 +3318,7 @@ class PsPlanCard extends PsCardBase {
       ${efficiencySummary ? `<p class="hint">${psEsc(efficiencySummary)}</p>` : ''}
       <div class="plan-foot">
         <div class="windows">${winHtml}</div>
-        ${resRows.length ? `<details class="res"><summary>Reserve details</summary><dl class="kv">${resRows.map(([k, v]) => `<dt>${psEsc(k)}</dt><dd>${psEsc(v)}</dd>`).join('')}</dl></details>` : ''}
+        ${resRows.length ? `<details class="res"${this._reserveOpen ? ' open' : ''}><summary>Reserve details</summary><dl class="kv">${resRows.map(([k, v]) => `<dt>${psEsc(k)}</dt><dd>${psEsc(v)}</dd>`).join('')}</dl></details>` : ''}
       </div>`;
     const svg = this.querySelector('svg.dayline');
     svg.addEventListener('pointermove', e => {
