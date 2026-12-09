@@ -1607,6 +1607,65 @@ def test_solar_only_uses_full_soc_headroom_and_never_buys_cheap_grid(monkeypatch
     assert coordinator._adopted_shared_opportunity['request'] is request
 
 
+@pytest.mark.parametrize(('backend', 'loadpoint'), [('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger')])
+@pytest.mark.parametrize('blocked', [None, 'manual_stop', 'battery_floor', 'unplugged', 'price_level'])
+def test_unshared_solar_surplus_forecast_never_grants_dispatch(monkeypatch, backend, loadpoint, blocked):
+    from test_ev_price_level_ownership import ev_planner
+    from test_shared_loadpoint_action_guard import _Hass, _Entry
+    from unittest.mock import AsyncMock
+
+    optimizer_module = importlib.import_module('power_sync.optimization.battery_optimizer')
+    projection_module = importlib.import_module('power_sync.optimization.price_level_projection')
+    shared_module = importlib.import_module('power_sync.automations.shared_loadpoint')
+    build = _extract_coordinator_method('_build_price_level_projection')
+    monkeypatch.setitem(build.__globals__, 'build_price_level_projection', projection_module.build_price_level_projection)
+    monkeypatch.setattr(shared_module, 'binding_for_entry', lambda _: None)
+    hass, entry = _Hass(), _Entry()
+    entry.options = {**entry.options, 'sigenergy_charger_type': 'evac'}
+    data = hass.data['power_sync'][entry.entry_id]
+    data['automation_store'] = SimpleNamespace(_data={'solar_surplus_config': {
+        'enabled': True, 'home_battery_minimum': 30, 'household_buffer_kw': 0,
+        'max_export_price_cents': 5,
+    }})
+    snapshot = projection_module.PriceLevelVehicleSnapshot(
+        loadpoint, loadpoint, 'Car', 25 if blocked == 'price_level' else 94, 'home', blocked != 'unplugged',
+        20 if blocked == 'battery_floor' else 90, 4000, True, 60,
+        options=(('min_power_w', 1400), ('charger_type', backend)),
+        blocked_by='manual_stop' if blocked == 'manual_stop' else None,
+    )
+    monkeypatch.setattr(ev_planner, 'get_price_level_executor', lambda: SimpleNamespace(
+        _get_settings=lambda: {'enabled': blocked == 'price_level', 'opportunity_price_cents': 20},
+        collect_projection_snapshots=AsyncMock(return_value=[snapshot]),
+        is_grid_charging_blocked_at=lambda _: False,
+    ))
+    timestamps = [datetime(2026, 8, 21, tzinfo=timezone.utc) + timedelta(hours=i) for i in range(4)]
+    imports, exports = [.40, .40, .10, .40], [.02, .10, .05, .02]
+    subject = SimpleNamespace(hass=hass, config_entry=entry, _ev_integration_enabled=True,
+        _last_display_import_prices=imports, _last_display_export_prices=exports,
+        _config=SimpleNamespace(interval_minutes=60), _price_timestamps=lambda _: timestamps,
+        _last_planned_ev_load_forecast_w=None, _last_effective_ev_load_forecast_w=None)
+    projection = asyncio.run(build(subject, 4))
+    assert projection.joint_selector is None and not projection.joint_price_plans
+    if blocked:
+        assert not projection.joint_solar_plans
+        if blocked == 'price_level':
+            assert any(projection.expected_by_loadpoint[loadpoint])
+        return
+    plan, = projection.joint_solar_plans
+    assert plan.forecast_only and plan.max_power_kw == (0., 0., 4., 4.)
+    subject._pending_ev_charge_plan = [plan]
+    result = optimizer_module.BatteryOptimizer(interval_minutes=60, horizon_hours=4).optimize(
+        import_prices=imports, export_prices=exports, solar_forecast=[4., 4., 4., 0.],
+        load_forecast=[0.] * 4, current_soc=1., allow_grid_charge=True,
+        allow_battery_export=False, ev_plan=[plan], schedule_timestamps=timestamps,
+    )
+    assert result.feasible and result.ev_charge_by_vehicle_w[loadpoint] == pytest.approx([0., 0., 4000., 0.])
+    assert result.ev_source_by_vehicle_w[loadpoint]['grid'] == pytest.approx([0.] * 4)
+    assert result.ev_source_by_vehicle_w[loadpoint]['battery'] == pytest.approx([0.] * 4)
+    _extract_coordinator_method('_adopt_solved_ev_series')(subject, result)
+    assert subject._last_ev_charge_by_vehicle_w is None and subject._adopted_shared_opportunity is None
+
+
 @pytest.mark.parametrize('price_change_phase', [
     'none', 'number', 'confirm', 'slot_rollover', 'five_min_rollover', 'dst_fold_rollover', 'optimize_recovery',
 ])

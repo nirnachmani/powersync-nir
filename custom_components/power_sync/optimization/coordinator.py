@@ -21168,13 +21168,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             PROFILE_A_ID, PROFILE_B_ID, binding_for_entry,
             canonical_shared_loadpoint_id, resolve_active_shared_profile,
         )
-        from ..solar_surplus_config import (
-            get_solar_surplus_max_export_price_cents, get_stored_solar_surplus_config,
-        )
+        from ..solar_surplus_config import get_stored_solar_surplus_config
         from .ev_load_plan import EVChargePlan, EVOpportunisticValue
         from .price_level_projection import (
             CHARGING_EFFICIENCY, opportunistic_headroom_kwh, price_level_joint_envelope,
-            shared_forecast_settings_snapshot,
+            shared_forecast_settings_snapshot, solar_surplus_forecast_slots, standalone_solar_surplus_forecast,
         )
         from dataclasses import replace
 
@@ -21276,6 +21274,20 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             # Forecasts do not grant current authority. Slot zero stays off
             # until the regular shared arbiter supplies live intent.
+            if (entry is not None and binding is None and solar_enabled
+                    and getattr(self, "_ev_integration_enabled", False)):
+                eligible = [item for item in snapshots if (
+                    (item.loadpoint_id == "generic_ev" and dict(item.options).get("charger_type") == "generic")
+                    or (item.loadpoint_id == "sigenergy_charger" and dict(item.options).get("charger_type") == "sigenergy"
+                        and entry.options.get("sigenergy_charger_type", entry.data.get("sigenergy_charger_type", "evac")) == "evac")
+                )]
+                if len(eligible) == 1 and not any(projection.expected_by_loadpoint.get(eligible[0].loadpoint_id, ())):
+                    config = get_stored_solar_surplus_config(entry_data)
+                    exports = getattr(self, "_last_display_export_prices", None) or ()
+                    slots = solar_surplus_forecast_slots(config, exports, n_intervals)
+                    forecast = standalone_solar_surplus_forecast(eligible[0], config, slots, display_prices, exports)
+                    if forecast is not None:
+                        return replace(projection, joint_solar_plans=(forecast,))
             if entry is None or not selector_current or not (binding and selected and selection_changed):
                 return projection
             projection = replace(projection, shared_forecast_settings=forecast_settings)
@@ -21327,14 +21339,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return projection
             capability, gates, recovery, _ = envelope or ((0.0,) * n_intervals, (0,) * n_intervals, 0.0, remaining)
             export_prices = getattr(self, "_last_display_export_prices", None) or ()
-            export_ceiling = get_solar_surplus_max_export_price_cents(solar_config) / 100
-            solar_eligible = [
-                solar_enabled and not (
-                    idx < len(export_prices) and isinstance(price := export_prices[idx], (int, float))
-                    and not isinstance(price, bool) and math.isfinite(price) and price > export_ceiling
-                )
-                for idx in range(n_intervals)
-            ]
+            solar_eligible = tuple(solar_enabled and slot for slot in
+                                   solar_surplus_forecast_slots(solar_config, export_prices, n_intervals))
             solar_slots = [not power and eligible for power, eligible in zip(capability, solar_eligible)]
             solar_floor = solar_config["home_battery_minimum"] / 100
             solar_parallel = bool(solar_config["allow_parallel_charging"])

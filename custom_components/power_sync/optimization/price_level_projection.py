@@ -366,6 +366,62 @@ def opportunistic_headroom_kwh(vehicle: PriceLevelVehicleSnapshot) -> float | No
     return capacity * (FULL_EV_SOC - soc) / 100
 
 
+def solar_surplus_forecast_slots(config: dict, export_prices: Sequence[float], n_slots: int) -> tuple[bool, ...]:
+    """An advisory forecast can survive a tariff gap, but not a known high export price."""
+    from ..solar_surplus_config import get_solar_surplus_max_export_price_cents
+
+    if not config.get("enabled"):
+        return (False,) * n_slots
+    ceiling = get_solar_surplus_max_export_price_cents(config) / 100
+    return tuple(not (idx < len(export_prices) and isinstance(price := export_prices[idx], (int, float))
+                      and not isinstance(price, bool) and math.isfinite(price) and price > ceiling)
+                 for idx in range(n_slots))
+
+
+def standalone_solar_surplus_forecast(
+    vehicle: PriceLevelVehicleSnapshot, config: dict, eligible: Sequence[bool],
+    import_prices: Sequence[float], export_prices: Sequence[float],
+) -> EVChargePlan | None:
+    """Model conditional spare solar, never a dispatch directive or purchased target."""
+    from .ev_load_plan import EVChargePlan
+
+    options = dict(vehicle.options)
+    if options.get("solar_charging_enabled") is False or vehicle.plugged_in is not True:
+        return None
+    if vehicle.blocked_by == "solar_surplus":
+        vehicle = replace(vehicle, blocked_by=None, blocking_reason=None)
+        running = True
+    else:
+        running = False
+    remaining = opportunistic_headroom_kwh(vehicle)
+    maximum = vehicle.charger_power_w or 0
+    minimum = options.get("min_power_w")
+    floor = max(0., config["home_battery_minimum"] - (10 if running else 0))
+    parallel = bool(config["allow_parallel_charging"])
+    if (remaining is None or remaining <= 0 or not isinstance(minimum, (int, float))
+            or not 0 < minimum <= maximum or not eligible or not any(eligible[1:])
+            or vehicle.home_battery_soc_percent is None
+            or (not parallel and vehicle.home_battery_soc_percent < floor)):
+        return None
+
+    # Do not introduce a battery SoC target or penalize missed EV energy.
+    # A later solve can include the vehicle when its observed battery floor is met.
+    best_export = max((p for i, p in enumerate(export_prices) if 0 < i < len(eligible)
+                       and eligible[i] and isinstance(p, (int, float)) and math.isfinite(p)), default=0.)
+    cheapest_import = min((p for p in import_prices if isinstance(p, (int, float))
+                           and math.isfinite(p) and p > 0), default=math.inf)
+    value = max(0., min(max(0., best_export) + .05, cheapest_import))
+    slots = len(eligible)
+    return EVChargePlan(
+        vehicle_id=vehicle.vehicle_id, max_power_kw=(0., *(maximum / 1000 if slot else 0. for slot in eligible[1:])),
+        energy_needed_kwh=0., min_power_kw=minimum / 1000, charge_efficiency=CHARGING_EFFICIENCY,
+        allow_grid=(False,) * slots, allow_battery=(False,) * slots, allow_solar=(True,) * slots,
+        solar_household_buffer_kw=(float(config["household_buffer_kw"]),) * slots,
+        solar_battery_reserve_kw=(float(config["max_battery_charge_rate_kw"]) if parallel else 0.,) * slots,
+        optional_capacity_kwh=remaining, optional_value_per_ac_kwh=value, forecast_only=True,
+    )
+
+
 def price_level_joint_envelope(
     vehicle: PriceLevelVehicleSnapshot,
     *,
