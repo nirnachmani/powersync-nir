@@ -1,3 +1,12 @@
+<!-- release: v2.12.2061-nir.1 -->
+
+## Refine battery and EV scheduling
+
+- No Idle can recover lower-cost battery charging slots and prefer a cheaper verified schedule if command-mode projection cycles. Charge By Time still sets a minimum, not a capacity limit. Profit Max now accounts for clipped solar when valuing an export hold, and confirmed EPEX day-ahead rates retain their objective value through the published window.
+- Smart Schedule previews account for the battery's actual planned charging intervals. Solar Surplus forecasts respect the configured export price ceiling. An eligible standalone Generic or Sigenergy EVAC car can contribute a solar-only forecast, without granting permission to start charging.
+- Sigenergy can hold rather than discharge a scheduled battery charge slot when fresh readings show that household demand fits the mains limit but leaves no charging headroom. Home Assistant Actions report confirmed Sigenergy force and restore results.
+- The dashboard exposes more optimizer settings, solar details and longer manual battery presets. Existing Android charging endpoints and shared EV safeguards remain in place; the site name is optional and cosmetic.
+
 <!-- release: v2.12.2001-nir.12 -->
 
 ## Improve idle solar discovery and Smart departure planning
