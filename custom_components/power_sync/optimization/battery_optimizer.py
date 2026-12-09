@@ -72,6 +72,7 @@ PRE_WINDOW_REACHABILITY_MARGIN_SOC = 1e-6
 # slots, so keep a small bounded allowance before using the projected plan.
 MODE_PROJECTION_MAX_ITERATIONS = 8
 NO_IDLE_CHARGE_EXPANSION_PASSES = 3
+NO_IDLE_EV_CHARGE_PREFERENCE_PER_KWH = 1e-3
 MODE_PROJECTION_DEADLINE_TOLERANCE_SOC = 0.0001
 MODE_PROJECTION_SELF_USE_REL_TOL = 1e-4
 # Coarse-period floor projection can move less than 20 Wh per contiguous
@@ -5593,6 +5594,21 @@ class BatteryOptimizer:
             # not a degradation-cost model.
             if not free_charge_tiebreak_slot:
                 c[charge_var(t)] += 1e-5 * p_dt[t]
+            if (
+                disable_idle and ev_charge_active and allow_grid_charge
+                and p_grid_charge_allowed[t] and p_price_valid_slots[t] and not p_block_charge[t]
+                and not cost_neutral_active
+                and p_import[t] > NO_IDLE_EV_CHARGE_PREFERENCE_PER_KWH
+                and any(
+                    p_ev_max_by_vehicle[vehicle][t] > 1e-9
+                    and p_ev_allow_grid[vehicle][t] and p_ev_allow_battery[vehicle][t]
+                    and not p_ev_preserve_battery[vehicle][t]
+                    for vehicle in range(n_ev_vehicles)
+                )
+            ):
+                # With No Idle, tie-break in favour of charging while the EV
+                # can draw rather than depleting the ESS before later charging.
+                c[charge_var(t)] -= NO_IDLE_EV_CHARGE_PREFERENCE_PER_KWH * p_dt[t]
             c[discharge_var(t)] += 1e-5 * p_dt[t]
             if economic_adjustment_active:
                 physical_rte = max(self.physical_round_trip_efficiency, 1e-9)
