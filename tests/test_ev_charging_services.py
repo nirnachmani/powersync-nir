@@ -44,6 +44,60 @@ def runtime():
     return hass, entry, store, data
 
 
+def _charging_action(actions, hass, entry, mode):
+    registered = {}
+    hass.services = SimpleNamespace(
+        has_service=lambda domain, name: name in registered,
+        async_register=lambda domain, name, handler, **kw: registered.update(
+            {name: (handler, kw["schema"])}),
+    )
+    hass.config_entries = SimpleNamespace(async_get_entry=lambda eid: entry)
+    actions.register_services(hass)
+    handler, schema = registered[f"set_{mode}_charging"]
+    return lambda **data: asyncio.run(handler(SimpleNamespace(data=schema({"entry_id": "one", **data}))))
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_price_level_action_updates_thresholds_without_toggling(actions, enabled):
+    hass, entry, store, data = runtime()
+    store._data["price_level_charging"] = {"enabled": enabled, "preserve_home_battery": True}
+    refresh = Mock()
+    data["optimization_coordinator"] = SimpleNamespace(_schedule_settings_reoptimization=refresh)
+    call = _charging_action(actions, hass, entry, "price_level")
+    saved = call(recovery_soc=55, recovery_price_cents=18.5, opportunity_price_cents=-2)
+    assert saved["enabled"] is enabled and saved["preserve_home_battery"] is True
+    assert (saved["recovery_soc"], saved["recovery_price_cents"], saved["opportunity_price_cents"]) == (55, 18.5, -2)
+    assert store._data["price_level_charging"] == saved
+    refresh.assert_called_once_with()
+    with pytest.raises(RuntimeError, match="finite number"):
+        call(recovery_price_cents=float("nan"))
+    with pytest.raises(RuntimeError, match="at least one"):
+        call()
+    store.async_save.assert_awaited_once()
+
+
+def test_solar_surplus_action_routes_only_supplied_settings(actions):
+    hass, entry, store, _ = runtime()
+    call = _charging_action(actions, hass, entry, "solar_surplus")
+    call(household_buffer_kw=1.5, home_battery_minimum=60)
+    actions.async_update_solar_surplus_config.assert_awaited_once_with(
+        hass, entry, store, {"household_buffer_kw": 1.5, "home_battery_minimum": 60}
+    )
+    for bad in ({"household_buffer_kw": 6}, {"stop_delay_minutes": 0}, {"recovery_soc": 40}):
+        with pytest.raises(vol.Invalid):
+            call(**bad)
+
+
+def test_threshold_action_descriptions_match_validated_fields(actions):
+    import yaml
+
+    described = yaml.safe_load((ROOT / "services.yaml").read_text())
+    for mode, rules in actions.ACTION_SETTINGS.items():
+        fields = described[f"set_{mode}_charging"]["fields"]
+        assert set(fields) == {"entry_id", "enabled", *rules}
+        assert all(not fields[key]["required"] for key in ("enabled", *rules))
+
+
 @pytest.mark.parametrize("mode", ["scheduled", "price_level"])
 def test_mode_action_preserves_settings_and_other_modes(actions, mode):
     hass, entry, store, data = runtime()

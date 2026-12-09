@@ -21,6 +21,29 @@ ACTION_MODES = ("solar_surplus", "scheduled", "price_level", "smart_schedule")
 EV_RETURN_SERVICE = "set_ev_return"
 
 
+def _number(kind, minimum, maximum):
+    return vol.All(vol.Coerce(kind), vol.Range(min=minimum, max=maximum))
+
+
+ACTION_SETTINGS = {
+    "solar_surplus": {
+        "household_buffer_kw": _number(float, 0, 5),
+        "max_export_price_cents": _number(float, 0, 200),
+        "home_battery_minimum": _number(int, 0, 100),
+        "sustained_surplus_minutes": _number(int, 1, 30),
+        "stop_delay_minutes": _number(int, 1, 30),
+    },
+    "price_level": {
+        "recovery_soc": _number(int, 0, 100),
+        "recovery_price_cents": vol.Coerce(float),
+        "opportunity_price_cents": vol.Coerce(float),
+        "home_battery_minimum": _number(int, 0, 100),
+        "preserve_home_battery": cv.boolean,
+        "no_grid_import": cv.boolean,
+    },
+}
+
+
 async def async_set_ev_return(hass, entry, vehicle_id, mode, when=None):
     """Persist a forecast input for one exact vehicle, not a charger command."""
     from homeassistant.util import dt as dt_util
@@ -83,17 +106,22 @@ async def async_update_charging_config(hass, entry, store, mode, updates):
         return settings
 
 
-async def async_set_charging_mode(hass, entry, mode, enabled, vehicle_id=None):
-    """Persist an explicit desired state; normal EV evaluation retains ownership."""
+async def async_set_charging_mode(hass, entry, mode, enabled=None, vehicle_id=None, *, settings=None):
+    """Persist explicit settings; normal EV evaluation retains ownership."""
     entry_data = hass.data[DOMAIN][entry.entry_id]
+    updates = dict(settings or {})
+    if enabled is not None:
+        updates["enabled"] = enabled
+    if not updates:
+        raise HomeAssistantError("Set Enabled or at least one charging setting")
     if mode == "solar_surplus":
         return await async_update_solar_surplus_config(
-            hass, entry, entry_data.get("automation_store"), {"enabled": enabled}
+            hass, entry, entry_data.get("automation_store"), updates
         )
     if mode != "smart_schedule":
         return await async_update_charging_config(
             hass, entry, entry_data.get("automation_store"), f"{mode}_charging",
-            {"enabled": enabled},
+            updates,
         )
     executor = entry_data.get("auto_schedule_executor")
     store = entry_data.get("store")
@@ -130,15 +158,20 @@ def register_services(hass):
                 raise HomeAssistantError("Select a loaded PowerSync integration")
             try:
                 return await async_set_charging_mode(
-                    hass, entry, selected_mode, call.data["enabled"],
+                    hass, entry, selected_mode, call.data.get("enabled"),
                     call.data.get("vehicle_id"),
+                    settings={key: call.data[key] for key in ACTION_SETTINGS.get(selected_mode, {})
+                              if key in call.data},
                 )
             except HomeAssistantError:
                 raise
             except Exception as err:
                 raise HomeAssistantError(f"EV charging setting could not be saved: {err}") from err
 
-        fields = {vol.Required("entry_id"): cv.string, vol.Required("enabled"): cv.boolean}
+        settings_fields = ACTION_SETTINGS.get(mode, {})
+        enabled_key = vol.Optional if settings_fields else vol.Required
+        fields = {vol.Required("entry_id"): cv.string, enabled_key("enabled"): cv.boolean}
+        fields.update({vol.Optional(key): rule for key, rule in settings_fields.items()})
         if mode == "smart_schedule":
             fields[vol.Required("vehicle_id")] = cv.string
         hass.services.async_register(

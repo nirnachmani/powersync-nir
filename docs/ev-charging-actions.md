@@ -4,12 +4,12 @@ Use these PowerSync actions in Home Assistant automations or Developer Tools →
 
 | Action | Setting controlled |
 | --- | --- |
-| `power_sync.set_solar_surplus_charging` | Solar Surplus enabled |
+| `power_sync.set_solar_surplus_charging` | Solar Surplus enabled, household buffer, export price, battery minimum and start/stop delays |
 | `power_sync.set_scheduled_charging` | Scheduled Charging enabled |
-| `power_sync.set_price_level_charging` | Price Level enabled |
+| `power_sync.set_price_level_charging` | Price Level enabled, recovery charge level, price thresholds, battery minimum and grid/battery policy |
 | `power_sync.set_smart_schedule_charging` | Smart Schedule enabled for one configured vehicle |
 
-Select your PowerSync integration and set **Enabled** to true or false. Smart Schedule also requires the exact configured vehicle ID. These actions set a desired state rather than toggling it, so retrying an automation does not reverse the setting. They preserve the other charging options shown in the PowerSync app.
+Select your PowerSync integration. Set **Enabled** to true or false unless you only want to update Solar Surplus or Price Level thresholds. Those two actions keep the existing enabled state when **Enabled** is omitted. Smart Schedule also requires the exact configured vehicle ID. These actions set a desired state rather than toggling it, so retrying an automation does not reverse the setting. Omitted options are retained, except that selecting one of the mutually exclusive Price Level battery/grid policies turns the other off.
 
 New setups use actions rather than adding EV mode switches to the integration screen. Existing Solar Surplus EV Charging switches retain their entity IDs and visibility, so current automations keep working, including device- or area-targeted switch actions. They are not automatically hidden or removed. You can migrate switch-based automations to `power_sync.set_solar_surplus_charging` at your convenience. Only hide an old entity after updating indirect automation targets too. Saved charging settings and the app's charging controls are preserved.
 
