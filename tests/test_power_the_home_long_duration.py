@@ -29,13 +29,13 @@ def _duration_resolver(handler):
     resolver = ast.parse("def resolve(call, source): pass").body[0]
     assert isinstance(resolver, ast.FunctionDef)
     resolver.body = [*fn.body[start:end + 1], ast.Return(value=ast.Name(id="duration", ctx=ast.Load()))]
-    ns: dict[str, Any] = {"_LOGGER": logging.getLogger(__name__)}
+    ns: dict[str, Any] = {"_LOGGER": logging.getLogger(__name__), "_control_call_source": lambda call: call.source}
     exec(compile(ast.fix_missing_locations(ast.Module(body=[*nodes, resolver], type_ignores=[])), "duration", "exec"), ns)
     return ns["resolve"]
 
 
 def _resolve(handler, source, duration):
-    return _duration_resolver(handler)(SimpleNamespace(data={"duration": duration}), source)
+    return _duration_resolver(handler)(SimpleNamespace(data={"duration": duration}, source=source), source)
 
 
 @pytest.mark.parametrize("source,value,expected", [("user", "720", 720), ("user", "300", 300),
@@ -51,14 +51,25 @@ def test_self_consumption_action_offers_manual_long_presets():
     assert all(_resolve("handle_set_self_consumption", "user", item["value"]) == int(item["value"]) for item in options)
 
 
-def test_dashboard_long_preset_scope():
+def test_hold_long_preset_keeps_optimizer_duration_limit():
+    assert _resolve("handle_hold_battery_soc", "user", "720") == 720
+    assert _resolve("handle_hold_battery_soc", "optimizer", "720") == 30
+
+
+def test_dashboard_long_presets_use_existing_control_services():
     result = _run_board(r"""
       const card = new T.PsControlsCard();
       card._config = {entities: {}};
-      card._hass = {states: {}};
-      card._duration = 720;
-      card._customOn = () => false;
-      console.log(JSON.stringify({last: card._durations().slice(-2),
-        blocked: ['self', 'hold', 'charge', 'discharge', 'restore'].map(kind => card._longPresetBlocks(kind))}));
+      const calls = [];
+      card._hass = {states: {}, config: {}, callService: async (_domain, service, data) => calls.push([service, data])};
+      card._toast = () => {};
+      card._onClick({target: {closest: sel => sel === 'button[data-min]' ? {dataset: {min: '720'}} : null}});
+      for (const kind of ['self', 'hold', 'charge', 'discharge']) {
+        const event = {target: {closest: sel => sel === 'button[data-kind]' ? {dataset: {kind}} : null}};
+        card._onClick(event); card._onClick(event);
+      }
+      console.log(JSON.stringify({last: card._durations().slice(-2), calls}));
     """)
-    assert result == {"last": [480, 720], "blocked": [False, True, True, True, False]}
+    assert result == {"last": [480, 720], "calls": [[service, {"duration": "720"}] for service in (
+        "set_self_consumption", "hold_battery_soc", "force_charge", "force_discharge",
+    )]}

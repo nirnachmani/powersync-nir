@@ -2918,7 +2918,7 @@ class PsControlsCard extends PsCardBase {
     const btn = (kind, cls) => {
       const k = PS_CONTROL_KINDS[kind];
       const confirming = this._confirm === kind;
-      return `<button type="button" class="btn ${cls}${confirming ? ' confirming' : ''}" data-kind="${kind}"${this._longPresetBlocks(kind) ? ' disabled' : ''}>${starting && mode === `force_${kind}` ? `Starting ${kind}…` : confirming ? `Confirm ${k.label.toLowerCase()}` : k.label}</button>`;
+      return `<button type="button" class="btn ${cls}${confirming ? ' confirming' : ''}" data-kind="${kind}">${starting && mode === `force_${kind}` ? `Starting ${kind}…` : confirming ? `Confirm ${k.label.toLowerCase()}` : k.label}</button>`;
     };
     this.innerHTML = `
       ${monitoring ? '<div class="callout cyan"><b>Monitoring mode is on.</b><span>The optimizer won\'t act on its plan, but these controls still change the battery.</span></div>' : ''}
@@ -2935,7 +2935,7 @@ class PsControlsCard extends PsCardBase {
         ${active ? `<button type="button" class="btn danger full${this._confirm === 'restore' ? ' confirming' : ''}" data-kind="restore">${restoring ? 'Restoring…' : this._confirm === 'restore' ? 'Confirm restore normal' : 'Restore normal'}</button>` : ''}
       </div>
       ${power ? `<label class="power-limit"><span class="row2"><span class="lab">Power limit<small>0 = Max · fastest rate allowed</small></span><output class="num" data-power-readout>${powerLabel}</output></span><input type="range" data-power-limit min="${Number(power.attributes?.min ?? 0)}" max="${Number(power.attributes?.max ?? 100)}" step="${Number(power.attributes?.step) || 1}" value="${Number.isFinite(powerKw) ? powerKw : 0}" aria-label="Power limit" aria-valuetext="${powerLabel}" ${Number.isFinite(powerKw) ? '' : 'disabled'}></label>` : ''}
-      <p class="hint">Tap a button twice to confirm. The 8h and 12h presets apply to Power the home only.</p>`;
+      <p class="hint">Tap a button twice to confirm. Run for presets can reach 12 hours; battery and tariff limits still apply.</p>`;
     if (focus) {
       const input = this.querySelector(`[data-timing-input="${focus.key}"]`);
       input?.focus({ preventScroll: true });
@@ -3062,11 +3062,6 @@ class PsControlsCard extends PsCardBase {
     return [...(list.length ? list : PS_DURATIONS), ...PS_LONG_DURATIONS];
   }
 
-  _longPresetBlocks(kind) {
-    return PS_LONG_DURATIONS.includes(this._duration)
-      && (kind === 'hold' || (['charge', 'discharge'].includes(kind) && !this._customOn()));
-  }
-
   _armConfirm(kind, token) {
     this._confirm = kind;
     this._confirmToken = token;
@@ -3105,7 +3100,6 @@ class PsControlsCard extends PsCardBase {
     const b = e.target.closest('button[data-kind]');
     if (!b) return;
     const kind = b.dataset.kind;
-    if (this._longPresetBlocks(kind)) return;
     const customKind = kind === 'charge' || kind === 'discharge';
     const timing = customKind ? this._timingRequest() : { data: { duration: String(this._duration) }, label: `for ${psDuration(this._duration)}` };
     if (kind !== 'restore' && timing.error) { this._clearConfirm(); this._toast(timing.error); this._invalidate(); return; }
