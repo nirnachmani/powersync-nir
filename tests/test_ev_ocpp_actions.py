@@ -12689,31 +12689,38 @@ def test_sigenergy_evdc_solar_surplus_uses_dynamic_rate_when_entity_detected(mon
 
 
 @pytest.mark.parametrize("stop_result", [True, False, None])
+@pytest.mark.parametrize("waiting,manual,uncertain", [
+    (False, False, False), (True, False, False), (True, True, False), (True, False, True),
+])
 def test_dynamic_stop_notification_requires_physical_confirmation(
-    monkeypatch, stop_result
+    monkeypatch, stop_result, waiting, manual, uncertain,
 ):
     """Controller teardown must not announce a stop before its actuator result."""
-    vehicle_id = "5YJTEST00000000A1"
+    vehicle_id = "generic_ev"
     events: list[object] = []
 
     async def physical_stop(*_args, **_kwargs):
         events.append("physical_stop")
         return stop_result
 
-    async def push(_hass, _title, message):
+    async def push(_hass, _title, message, **_kwargs):
         events.append(("push", message))
 
-    monkeypatch.setattr(actions, "_action_stop_ev_charging", physical_stop)
+    monkeypatch.setattr(actions, "_set_vehicle_amps", physical_stop)
     monkeypatch.setattr(actions, "_send_expo_push", push)
     actions._dynamic_ev_state.clear()
     actions._dynamic_ev_state["entry-1"] = {
         vehicle_id: {
             "active": True,
+            "charging_started": not waiting,
+            "current_amps": 0 if waiting else 11,
+            "target_amps": 0 if waiting else 11,
+            "transport_recovery_pending": uncertain,
             "cancel_timer": lambda: events.append("cancel_timer"),
             "params": {
-                "owner_mode": "manual",
+                "owner_mode": "smart_schedule",
                 "dynamic_mode": "battery_target",
-                "charger_type": "tesla",
+                "charger_type": "generic",
                 "vehicle_vin": vehicle_id,
                 "vehicle_name": "donkey",
                 "notify_on_complete": True,
@@ -12729,6 +12736,7 @@ def test_dynamic_stop_notification_requires_physical_confirmation(
                 "vehicle_id": vehicle_id,
                 "stop_charging": True,
                 "stop_reason": "stopped",
+                "manual_stop": manual,
             },
         )
     )
@@ -12736,7 +12744,7 @@ def test_dynamic_stop_notification_requires_physical_confirmation(
     assert result is (True if stop_result else False)
     assert events.index("physical_stop") > events.index("cancel_timer")
     pushes = [event for event in events if isinstance(event, tuple)]
-    assert bool(pushes) is bool(stop_result)
+    assert bool(pushes) is bool(stop_result and (not waiting or manual or uncertain))
     if pushes:
         assert events.index(pushes[0]) > events.index("physical_stop")
 

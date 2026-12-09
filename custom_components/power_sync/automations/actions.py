@@ -22639,7 +22639,15 @@ async def _action_stop_ev_charging_dynamic_locked(
             # A dynamic session is controller state, not physical stop
             # confirmation. Delay the user-facing stopped notification until
             # the downstream charger command has returned success.
-            notify_after_physical_stop[vid] = state.get("params", {})
+            no_draw_to_announce = (
+                state.get("charging_started") is False
+                and state.get("current_amps") == state.get("target_amps") == 0
+                and not any(state.get(key) for key in (
+                    "transport_recovery_pending", "stop_outcome", "external_manual_override",
+                ))
+            )
+            if params.get("manual_stop") or not no_draw_to_announce:
+                notify_after_physical_stop[vid] = state.get("params", {})
 
             if vehicles.get(vid) is not state:
                 replaced_vehicle_ids.add(vid)
@@ -22736,9 +22744,8 @@ async def _action_stop_ev_charging_dynamic_locked(
                     vid_to_stop,
                 )
             elif (
-                notify_after_physical_stop.get(vid_to_stop, {}).get(
-                    "notify_on_complete", True
-                )
+                vid_to_stop in notify_after_physical_stop
+                and notify_after_physical_stop[vid_to_stop].get("notify_on_complete", True)
             ):
                 try:
                     # Look up vehicle name from VIN, fallback to param or truncated VIN
