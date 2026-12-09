@@ -37498,16 +37498,22 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
         return tariff, actual_expiry
 
-    async def handle_restore_normal(call: ServiceCall) -> None:
+    async def handle_restore_normal(call: ServiceCall) -> dict[str, Any] | None:
         """Restore normal operation - restore saved tariff or trigger Amber sync."""
+        confirm_restore = bool(call.data.get("_confirm_restore"))
+        response_requested = bool(getattr(call, "return_response", False))
+
+        def _restore_result(error: str | None = None) -> dict[str, Any] | None:
+            if confirm_restore or response_requested:
+                return {"success": error is None, "error": error}
+            return None
+
         # Log call context for debugging (helps identify if called by automation)
         context = call.context
         source = _control_call_source(call)
         if source == "optimizer" and hold_soc_state.get("active"):
             _LOGGER.info("Optimizer restore skipped while manual Hold SoC owns battery control")
-            if call.data.get("_confirm_restore") or getattr(call, "return_response", False):
-                return {"success": False, "error": "manual Hold SoC is active"}
-            return
+            return _restore_result("manual Hold SoC is active")
 
         solaredge_restore_coordinator = (
             hass.data.get(DOMAIN, {}).get(entry.entry_id, {}).get("solaredge_coordinator")
@@ -37521,7 +37527,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         _LOGGER.info(f"🔄 Restore normal service called (context: user_id={context.user_id}, parent_id={context.parent_id}, source={source})")
         _LOGGER.info("🔄 RESTORE NORMAL: Restoring normal operation")
         force_restore = bool(call.data.get("_force_restore"))
-        confirm_restore = bool(call.data.get("_confirm_restore"))
         monitoring_handoff_restore = bool(
             force_restore and source == "manual" and call.data.get("_monitoring_handoff_restore")
             and monitoring_owns_restore(hass, entry)
@@ -37560,7 +37565,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 "[MONITORING] Would restore normal operation (source=%s) — blocked by monitoring mode",
                 source,
             )
-            return
+            return _restore_result("blocked by monitoring mode")
         if _is_monitoring_mode() and sigenergy_native_control:
             _LOGGER.info(
                 "[MONITORING] Allowing Sigenergy native/VPP restore so Remote EMS is released"
@@ -37932,7 +37937,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         raise HomeAssistantError(
                             "Sigenergy restore failed: Modbus host not configured"
                         )
-                    return
+                    return _restore_result("Sigenergy Modbus host not configured")
                 else:
                     modbus_port = entry.options.get(
                         CONF_SIGENERGY_MODBUS_PORT,
@@ -38006,10 +38011,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                             raise HomeAssistantError(
                                 "Sigenergy hardware restore returned false"
                             )
-                        return
+                        return _restore_result("battery did not confirm restore_normal")
 
                 if _restore_superseded("Sigenergy restore"):
-                    return
+                    return _restore_result("restoration superseded")
 
                 # Clear state
                 force_discharge_state["active"] = False
@@ -38057,7 +38062,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 if restore_was_force_discharging and force_discharge_state.get("source") != "optimizer":
                     entry_data["sigenergy_export_limit_owner"] = "normal"
                     await handle_sigenergy_curtailment()
-                return
+                return _restore_result()
             except HomeAssistantError:
                 raise
             except Exception as e:
@@ -38067,7 +38072,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     raise HomeAssistantError(
                         "Sigenergy restore_normal failed"
                     ) from e
-                return
+                return _restore_result("battery did not confirm restore_normal")
 
         # Check if this is a FoxESS system
         is_foxess = bool(entry.data.get(CONF_BATTERY_SYSTEM) == BATTERY_SYSTEM_FOXESS or entry.data.get(CONF_FOXESS_HOST) or entry.data.get(CONF_FOXESS_SERIAL_PORT))

@@ -725,6 +725,56 @@ def test_sigenergy_restore_normal_uses_context_aware_native_control():
     assert "native_control=native_control" in restore_source
 
 
+@pytest.mark.parametrize(("request_reply", "case", "error"), [
+    (True, "completed", None), (False, "completed", None),
+    (True, "no_host", "Sigenergy Modbus host not configured"),
+    (True, "unconfirmed", "battery did not confirm restore_normal"),
+    (True, "superseded", "restoration superseded"),
+])
+def test_sigenergy_restore_service_response(request_reply, case, error):
+    from typing import Any
+    from unittest.mock import AsyncMock, Mock
+
+    handler = _find_function(ast.parse(INIT_PATH.read_text()), "handle_restore_normal")
+    branch = next(node for node in handler.body if isinstance(node, ast.If)
+                  and isinstance(node.test, ast.Name) and node.test.id == "is_sigenergy")
+    # Execute the installed handler branch, using a fake transport instead of
+    # its relative import. All responses and state edits are production code.
+    branch_body = copy.deepcopy(branch.body)
+    restore_try = branch_body[0]
+    assert isinstance(restore_try, ast.Try)
+    assert isinstance(restore_try.body[0], ast.ImportFrom)
+    restore_try.body.pop(0)
+    prefix = [node for node in handler.body if isinstance(node, ast.FunctionDef) and node.name == "_restore_result"]
+    invoke = ast.parse("async def invoke(): pass").body[0]
+    assert isinstance(invoke, ast.AsyncFunctionDef)
+    invoke.body = [*prefix, *branch_body]
+    controller = SimpleNamespace(restore_normal=AsyncMock(return_value=case != "unconfirmed"), disconnect=AsyncMock())
+    force_charge, force_discharge = {"active": True}, {"active": False}
+    state = {"sigenergy_export_limit_owner": "dc_zero"}
+    names = {node.id for node in ast.walk(branch) if isinstance(node, ast.Name) and node.id.startswith("CONF_")}
+    env: dict[str, Any] = {key: key for key in names}
+    env.update(
+        Any=object, response_requested=request_reply, confirm_restore=False, HomeAssistantError=RuntimeError,
+        SigenergyController=Mock(return_value=controller), _LOGGER=Mock(),
+        hass=object(), entry=SimpleNamespace(data={}, options={} if case == "no_host" else {"CONF_SIGENERGY_MODBUS_HOST": "offline"}),
+        source="user", monitoring_handoff_restore=False, sigenergy_native_control=False,
+        entry_data=state, restore_was_force_discharging=False, restore_was_force_charging=True,
+        restore_was_hold_soc=False, restore_was_self_consumption=False,
+        suppress_notification=True, force_charge_state=force_charge, force_discharge_state=force_discharge,
+        async_dispatcher_send=Mock(), DOMAIN="power_sync", persist_force_mode_state=AsyncMock(),
+        _schedule_sigenergy_restore_retry=Mock(), _restore_superseded=lambda _: case == "superseded",
+    )
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[invoke], type_ignores=[])), "sigenergy_restore_branch", "exec"), env)
+    reply = asyncio.run(env["invoke"]())
+
+    assert reply == ({"success": error is None, "error": error} if request_reply else None)
+    assert force_charge["active"] is (case != "completed")
+    assert state["sigenergy_export_limit_owner"] == "dc_zero"
+    if case != "no_host":
+        controller.restore_normal.assert_awaited_once_with(native_control=False, preserve_export_limit=True)
+
+
 def test_provider_config_monitoring_enable_forces_restore_normal():
     source = INIT_PATH.read_text()
     tree = ast.parse(source)
