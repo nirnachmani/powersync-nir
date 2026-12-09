@@ -986,6 +986,21 @@ def test_committed_clipped_recharge_is_not_itself_held(coordinator_methods):
     }
 
 
+@pytest.mark.parametrize("site_cap_w,slot_caps", [(4500, None), (None, [4500] * 24)])
+def test_profit_max_values_only_exportable_solar_in_its_hold(coordinator_methods, site_cap_w, slot_caps):
+    n = 24
+    coordinator = _fake_coordinator(export_limit_kw=18.0)
+    coordinator._config.max_grid_export_w = site_cap_w
+    select = coordinator_methods["_profit_max_solar_export_slots"]
+    imports, flat = [0.3212] * n, [0.03] * n
+    tail = ([0.5] * n, 0.27, [False] * n, [False] * n, slot_caps)
+    assert select(coordinator, imports, flat, [7.0] * n, *tail) == [False] * n
+    assert coordinator._solar_export_capability_status["current_slot"]["reason"] == "insufficient_cheaper_replenishment"
+    assert select(coordinator, imports, flat, [4.0] + [9.0] * (n - 1), *tail) == [True] + [False] * (n - 1)
+    assert select(coordinator, imports, [0.33] + flat[1:], [7.0] * n, *tail)[0] is True
+    assert select(coordinator, imports, [0.04] + flat[1:], [7.0] * n, *tail)[0] is False
+
+
 def test_clipping_aware_holds_preserve_headroom_in_full_plan(
     optimizer_module, coordinator_methods,
 ):
