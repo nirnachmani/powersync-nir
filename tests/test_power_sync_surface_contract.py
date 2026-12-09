@@ -104,6 +104,7 @@ def test_home_tonight_allowlist_preserves_exact_profile_and_detached_forecast():
 
 
 def _ev_return_projection_diff_is_allowlisted(actual: str) -> bool:
+    actual = _before_2061_ports(actual, _EV_RETURN_PROJECTION)
     expected = _git_show(_EV_RETURN_BASE, _EV_RETURN_PROJECTION)
     diff = "\n".join(difflib.unified_diff(
         expected.splitlines(), actual.splitlines(), fromfile="before", tofile="after", lineterm="",
@@ -604,8 +605,46 @@ _SOLAR_RETRY_AND_DEADLINE_SOURCES = {
 }
 
 
+# The published predecessor passes the earlier continuity chain. Admit only
+# the exact reviewed 2061 ports of these five sources before running that chain.
+_UPSTREAM_2061_PREVIOUS = 'b9f18198dbd036f6e727c3e63a9c47d66d7f65bf'
+_UPSTREAM_2061_REVIEWED = '6103994dc72ab96d5c00fdb09e2deaddbf9b561c'
+_UPSTREAM_2061_MUTATIONS = [
+    (BATTERY_OPTIMIZER, 'and self._verify_retained_deadline_plan(trial, solar, load)', 'and True'),
+    (BATTERY_OPTIMIZER, 'and retains_ev_energy(plan, last)', 'and True'),
+    (COORDINATOR, 'if require_load_fits and load_w > limit_w:', 'if False:'),
+    (COORDINATOR, 'if entry is None or not selector_current or not (binding and selected and selection_changed):',
+     'if entry is None:'),
+    (COORDINATOR.parent.parent / 'automations/actions.py', 'or (battery_ramp and new_amps > current_amps and not battery_window_is_current())',
+     'or False'),
+    (COORDINATOR.parent.parent / 'automations/ev_charging_planner.py',
+     '_planned_battery_power_at(battery_power_schedule, hour, start) > 0', 'False'),
+    (_EV_RETURN_PROJECTION, 'allow_grid=(False,) * slots, allow_battery=(False,) * slots',
+     'allow_grid=(True,) * slots, allow_battery=(True,) * slots'),
+    (_EV_RETURN_PROJECTION, 'forecast_only=True,', 'forecast_only=False,'),
+]
+_UPSTREAM_2061_PATHS = {path for path, _, _ in _UPSTREAM_2061_MUTATIONS}
+
+
+def _before_2061_ports(actual: str, path: Path) -> str:
+    if path in _UPSTREAM_2061_PATHS and actual == _git_show(_UPSTREAM_2061_REVIEWED, path):
+        return _git_show(_UPSTREAM_2061_PREVIOUS, path)
+    return actual
+
+
+@pytest.mark.parametrize('path, old, new', _UPSTREAM_2061_MUTATIONS)
+def test_2061_ports_reject_unreviewed_source_or_guard_changes(path, old, new):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_2061_ports(actual, path) == _git_show(_UPSTREAM_2061_PREVIOUS, path)
+    mutated = actual.replace(old, new, 1)
+    assert mutated != actual
+    assert _before_2061_ports(mutated, path) == mutated
+    assert _before_2061_ports(actual + '\n# extra edit\n', path) != _git_show(_UPSTREAM_2061_PREVIOUS, path)
+
+
 def _before_solar_retry_and_deadline(actual: str, path: Path) -> str:
     """Peel only these exact sources before checking the earlier invariants."""
+    actual = _before_2061_ports(actual, path)
     if hashlib.sha256(actual.encode()).hexdigest() == _SOLAR_RETRY_AND_DEADLINE_SOURCES.get(path):
         return _git_show(_SOLAR_RETRY_AND_DEADLINE_BASE, path)
     return actual
