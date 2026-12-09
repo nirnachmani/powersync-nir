@@ -484,6 +484,7 @@ from .const import (
     INVERTER_CONTROL_MODES,
     DISCHARGE_DURATIONS,
     DEFAULT_DISCHARGE_DURATION,
+    SELF_CONSUMPTION_DURATIONS,
     TESLEMETRY_API_BASE_URL,
     FLEET_API_BASE_URL,
     CONF_FLEET_API_BASE_URL,
@@ -39701,11 +39702,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 DEFAULT_DISCHARGE_DURATION,
             )
             duration = DEFAULT_DISCHARGE_DURATION
-        if duration not in DISCHARGE_DURATIONS:
+        allowed_durations = DISCHARGE_DURATIONS if source == "optimizer" else SELF_CONSUMPTION_DURATIONS
+        if duration not in allowed_durations:
             _LOGGER.warning(
                 "Self-consumption duration %s not in allowed values %s, using default %d",
                 duration,
-                DISCHARGE_DURATIONS,
+                allowed_durations,
                 DEFAULT_DISCHARGE_DURATION,
             )
             duration = DEFAULT_DISCHARGE_DURATION

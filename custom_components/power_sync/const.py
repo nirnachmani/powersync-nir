@@ -1610,6 +1610,7 @@ DEFAULT_DISCHARGE_DURATION = 30
 # Manual Sigenergy discharge only; charge and hold keep their original options.
 FORCE_DISCHARGE_DURATIONS = [*DISCHARGE_DURATIONS, *range(255, 361, 15)]
 CONF_HOLD_SELF_DURATION = "hold_self_duration"
+SELF_CONSUMPTION_DURATIONS = [*DISCHARGE_DURATIONS, *range(300, 721, 60)]
 
 # Duration dropdown entity option keys (stored in ConfigEntry.options)
 CONF_FORCE_CHARGE_DURATION = "force_charge_duration"
