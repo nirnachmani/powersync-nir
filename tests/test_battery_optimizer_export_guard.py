@@ -343,6 +343,41 @@ def test_no_idle_fills_battery_while_the_logical_ev_charges(battery_optimizer_mo
     assert all(i in ev_slots or w == 0 for i, w in enumerate(draw))
 
 
+@pytest.mark.parametrize("earlier", ["valid", "unverified", "over_limit", "later_ev"])
+def test_no_idle_cycle_only_keeps_cheaper_verified_projection(battery_optimizer_module, monkeypatch, earlier):
+    mod = battery_optimizer_module
+    optimizer = mod.BatteryOptimizer(interval_minutes=60, horizon_hours=2, max_grid_import_w=2500)
+    now = datetime(2026, 12, 8, 12, tzinfo=timezone.utc)
+    vehicle = "shared_ev_profile_a"
+
+    def result(grid, draw, *, verified=True):
+        actions = [mod.ScheduleAction(timestamp=now + timedelta(hours=i), action="self_consumption",
+                   power_w=0, soc=0.5, ev_charge_w=w) for i, w in enumerate(draw)]
+        return mod.OptimizerResult(
+            schedule=mod.OptimizationSchedule(actions=actions, predicted_cost=0,
+                                              predicted_savings=0, last_updated=now),
+            solver_used="highs", grid_import_w=grid, grid_export_w=[0, 0],
+            ev_charge_by_vehicle_w={vehicle: draw},
+            ev_source_by_vehicle_w={vehicle: {"grid": list(draw)}} if verified else {},
+            ev_grid_reallocation_allowed={vehicle: [True, True]} if verified else {},
+        )
+
+    last = result([1000, 2000], [1000, 0])
+    prior = result([3000 if earlier == "over_limit" else 1000, 0],
+                   [0, 1000] if earlier == "later_ev" else [1000, 0],
+                   verified=earlier != "unverified")
+    passes = iter([prior] + [last] * (mod.MODE_PROJECTION_MAX_ITERATIONS - 1))
+    monkeypatch.setattr(optimizer, "_solve_lp_inner", lambda *_a, **_kw: next(passes))
+    monkeypatch.setattr(optimizer, "_mode_constraints_match", lambda *_: False)
+
+    chosen = optimizer._solve_lp(2, [0.05, 0.50], [0., 0.], [0., 0.], [0., 0.],
+                                 .5, "cost", disable_idle=True)
+
+    assert chosen is (prior if earlier == "valid" else last)
+    assert chosen.lp_stats["mode_converged"] is False
+    assert chosen.ev_charge_by_vehicle_w[vehicle] == [1000, 0]
+
+
 def test_highs_result_retains_solved_solar_curtailment_in_watts(
     battery_optimizer_module,
 ):

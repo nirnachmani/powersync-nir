@@ -3663,6 +3663,49 @@ class BatteryOptimizer:
             projected_deadline_soc_limit: float | None = None
             deadline_limit_plan: OptimizerResult | None = None
             rejected_solar_result: OptimizerResult | None = None
+            can_rank_projections = (
+                disable_idle and cost_neutral_earnings_cap is None and cost_neutral_plan is None
+                and not any(import_bonus_prices) and not any(export_bonus_prices or ())
+                and not any(mode is not None for mode in fixed_manual_modes)
+                and (price_valid_slots is None or all(price_valid_slots[:n]))
+            )
+            projections: list[OptimizerResult] = []
+
+            def retains_ev_energy(prior: OptimizerResult, last: OptimizerResult) -> bool:
+                # Do not defer a selected car's energy past any deadline.
+                for vehicle, old in last.ev_charge_by_vehicle_w.items():
+                    balance = 0.0
+                    new = prior.ev_charge_by_vehicle_w.get(vehicle, [0.0] * n)
+                    for earlier, later in zip(new, old, strict=True):
+                        balance += (earlier - later) * self.dt_hours / 1000
+                        if balance < -0.001:
+                            return False
+                return True
+
+            def cheaper_verified_projection(last: OptimizerResult) -> OptimizerResult:
+                if not can_rank_projections or projected_deadline_soc_limit is not None:
+                    return last
+
+                def cost(plan: OptimizerResult) -> float:
+                    return math.fsum(
+                        buy * imp - sell * exp
+                        for buy, sell, imp, exp in zip(
+                            import_prices, export_prices, plan.grid_import_w, plan.grid_export_w, strict=True,
+                        )
+                    ) * self.dt_hours / 1000
+
+                best, best_cost = last, cost(last) - 0.005
+                for plan in projections:
+                    if (
+                        plan is not last and plan.feasible and not plan.degraded
+                        and plan.schedule.actions[-1].soc >= last.schedule.actions[-1].soc - 0.001
+                        and self._schedule_meets_effective_deadline(plan.schedule, last.lp_stats)
+                        and retains_ev_energy(plan, last)
+                        and (plan_cost := cost(plan)) < best_cost
+                        and self._verify_retained_deadline_plan(plan, solar, load)
+                    ):
+                        best, best_cost = plan, plan_cost
+                return best
 
             def finish_projection(result: OptimizerResult) -> OptimizerResult:
                 if (
@@ -3873,6 +3916,8 @@ class BatteryOptimizer:
                 mode_slots = next_modes
                 required_self_use_kw = next_required
                 last_result = result
+                if can_rank_projections:
+                    projections.append(result)
 
             if last_result is None and rejected_solar_result is not None:
                 # This is internal diagnostic data, not EV authority. The
@@ -3885,12 +3930,12 @@ class BatteryOptimizer:
                 return rejected_solar_result
             # Every pass is rendered through _build_schedule(), which caps the
             # chronological trajectory to the physical and export floors. If
-            # the command projection cycles, retain that last feasible projected
+            # the command projection cycles, retain a verified projected
             # HiGHS plan instead of replacing a valuable 48-hour plan with the
             # much less capable emergency greedy heuristic.
             _LOGGER.warning(
                 "Optimizer command-mode projection did not converge after %d passes; "
-                "using the last physically projected HiGHS plan",
+                "selecting a physically projected HiGHS plan",
                 MODE_PROJECTION_MAX_ITERATIONS,
             )
             if last_result is None:
@@ -3920,6 +3965,7 @@ class BatteryOptimizer:
                     manual_required_discharge_kw,
                     ev_plan,
                 )
+            last_result = cheaper_verified_projection(last_result)
             last_result.lp_stats = {
                 **last_result.lp_stats,
                 "mode_iterations": MODE_PROJECTION_MAX_ITERATIONS,
