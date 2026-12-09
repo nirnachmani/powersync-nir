@@ -1809,6 +1809,21 @@ def test_settings_save_requires_successful_write_and_matching_readback():
     assert len(out["rejected"]["calls"]) == 1
 
 
+def test_optimizer_price_controls_pass_minor_currency_units_to_existing_endpoint():
+    out = _run_board(r"""
+      const dialog = new T.PsSettingsDialog();
+      dialog._fields = T.PS_SETTING_EDITORS.optimizer.fields.filter(key => key.endsWith('_price'));
+      dialog._values = {max_grid_charge_price: 18, min_export_price: 5};
+      dialog._tariffUnit = 'p/kWh';
+      dialog.querySelector = sel => ({value: sel.includes('max_grid_charge_price') ? '150' : '7.5'});
+      console.log(JSON.stringify({path: T.PS_SETTING_EDITORS.optimizer.path, patch: dialog._changes().patch,
+        fields: dialog._fields}));
+    """)
+    assert out == {"path": "power_sync/optimization/settings",
+                   "patch": {"max_grid_charge_price": 150, "min_export_price": 7.5},
+                   "fields": ["max_grid_charge_price", "min_export_price"]}
+
+
 def test_settings_save_accepts_unset_grid_import_limit():
     out = _run_board(r"""
   (async () => {

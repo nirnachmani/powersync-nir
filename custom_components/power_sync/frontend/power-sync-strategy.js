@@ -9526,7 +9526,7 @@ function _boardCards(ctx) {
     add({
       key: 'optset', title: 'Optimiser settings', native: 'ps-optimizer-card',
       config: { entities, rows: [
-        { group: 'main', kind: 'switch', entity: entities.enabled, label: 'Smart Optimization', editor: 'optimizer', help: 'Plans the battery around prices and forecasts' },
+        { group: 'main', kind: 'switch', entity: entities.enabled, label: 'Smart Optimization', editor: 'optimizer', tariffUnit: _priceMeta(hass, e('current_import_price')).minorPriceUnit, help: 'Plans the battery around prices and forecasts' },
         { group: 'main', kind: 'switch', entity: entities.monitoring, label: 'Monitoring only', help: 'Plans without sending battery commands' },
         { group: 'goal', kind: 'link', entity: entities.costNeutral, label: 'Daily supply charge', editor: 'cost_neutral', help: 'Counted in the Cost Neutral target' },
         { group: 'goal', kind: 'switch', entity: entities.chargeByTime, label: 'Charge by time', editor: 'charge_by_time', help: 'Reaches a target charge by a set time, whatever the goal' },
@@ -10239,7 +10239,7 @@ function _teslaEnergySiteControls(findEntity, findVppSwitches) {
     toggles.push({
       type: 'tile',
       entity: gridCharging,
-      name: 'Grid Charging',
+      name: 'Powerwall Grid Charging',
       icon: 'mdi:transmission-tower-import',
       vertical: false,
     });
