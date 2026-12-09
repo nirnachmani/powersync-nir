@@ -137,10 +137,15 @@ def test_grouped_optimizer_setup_renders_and_saves_the_same_settings(flow_namesp
     schema = asyncio.run(flow.async_step_ml_options())["data_schema"].schema
     groups = {marker.schema: section for marker, section in schema.items()}
     assert list(groups) == ["core_goals", "reserve_controls", "battery_forecast_inputs",
-                            "grid_site_constraints", "dispatch_behaviour"]
+                            "backup_v2x", "grid_site_constraints", "dispatch_behaviour"]
     assert [name for name, section in groups.items() if not section.collapsed] == ["core_goals"]
     fields = {name: {marker.schema for marker in group.schema.schema}
               for name, group in groups.items()}
+    assert fields["backup_v2x"] == {
+        "optimization_backup_energy_wh", "optimization_backup_energy_max_power_w",
+        "optimization_backup_energy_start", "optimization_backup_energy_end",
+    }
+    assert all(isinstance(marker, vol.Optional) for marker in groups["backup_v2x"].schema.schema)
     assert ("optimization_spread_export_enabled" in fields["dispatch_behaviour"]) == (battery == "sigenergy")
     assert ("amber_forecast_confidence_enabled" in fields["battery_forecast_inputs"]) == (retailer == "amber")
     for path in (COMPONENT / "strings.json", COMPONENT / "translations" / "en.json"):

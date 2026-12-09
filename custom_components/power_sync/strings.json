@@ -554,10 +554,6 @@
               "optimization_battery_capacity_wh": "Battery capacity",
               "optimization_max_charge_w": "Maximum charge power",
               "optimization_max_discharge_w": "Maximum discharge power",
-              "optimization_backup_energy_wh": "Backup / V2X energy allowance",
-              "optimization_backup_energy_max_power_w": "Backup / V2X maximum power",
-              "optimization_backup_energy_start": "Backup / V2X window start",
-              "optimization_backup_energy_end": "Backup / V2X window end",
               "optimization_battery_efficiency_learning": "Learn battery efficiency",
               "amber_forecast_confidence_enabled": "Amber Forecast Confidence"
             },
@@ -569,12 +565,24 @@
               "optimization_battery_capacity_wh": "Usable battery capacity in kWh.",
               "optimization_max_charge_w": "Maximum grid charging power in kW.",
               "optimization_max_discharge_w": "Maximum battery discharge power in kW for house loads and export.",
-              "optimization_backup_energy_wh": "Planning-only household energy offset. Does not control a vehicle, charger, transfer switch or generator. Set 0 to disable.",
-              "optimization_backup_energy_max_power_w": "Maximum planning-only power offset.",
-              "optimization_backup_energy_start": "Local start time (HH:MM).",
-              "optimization_backup_energy_end": "Local end time (HH:MM). An earlier end time creates an overnight window.",
               "optimization_battery_efficiency_learning": "Learn efficiency for physical SOC planning. Economic export keeps the conservative efficiency limit.",
               "amber_forecast_confidence_enabled": "Reduce reliance on uncertain Amber export spikes. May favor earlier exports; does not change tariffs or safety limits."
+            }
+          },
+          "backup_v2x": {
+            "name": "Backup / V2X planning allowance",
+            "description": "Offsets forecast home import without commanding external equipment. Leave the energy allowance at 0 when unused.",
+            "data": {
+              "optimization_backup_energy_wh": "Backup / V2X energy allowance",
+              "optimization_backup_energy_max_power_w": "Backup / V2X maximum power",
+              "optimization_backup_energy_start": "Backup / V2X window start",
+              "optimization_backup_energy_end": "Backup / V2X window end"
+            },
+            "data_description": {
+              "optimization_backup_energy_wh": "Daily energy offset; 0 disables it.",
+              "optimization_backup_energy_max_power_w": "Maximum planning-only power offset.",
+              "optimization_backup_energy_start": "Local start time (HH:MM).",
+              "optimization_backup_energy_end": "Local end time (HH:MM). Overnight windows are supported."
             }
           },
           "grid_site_constraints": {
@@ -1936,11 +1944,7 @@
               "optimization_load_entity": "Historical load sensor",
               "optimization_ev_integration": "PowerSync EV charger plans",
               "optimization_use_historical_ev_data": "Use historical EV data",
-              "optimization_planned_ev_load_entity": "Planned EV load forecast sensor",
-              "optimization_backup_energy_wh": "Backup / V2X energy allowance",
-              "optimization_backup_energy_max_power_w": "Backup / V2X maximum power",
-              "optimization_backup_energy_start": "Backup / V2X window start",
-              "optimization_backup_energy_end": "Backup / V2X window end"
+              "optimization_planned_ev_load_entity": "Planned EV load forecast sensor"
             },
             "data_description": {
               "optimization_battery_capacity_wh": "Total usable battery capacity in kWh. This should match the battery specs shown in the mobile app.",
@@ -1951,7 +1955,19 @@
               "optimization_load_entity": "Optional recorder-backed live household load sensor for Smart Optimization history. Use a no-EV load sensor here if your home load history includes EV charging and you also add planned EV load separately.",
               "optimization_ev_integration": "Adds EV demand from PowerSync-managed charger schedules to Smart Optimization. Leave this off when the planned EV load forecast sensor already represents the same charging demand.",
               "optimization_use_historical_ev_data": "Learn weekday return times and remaining driving consumption while the car is away. Actual battery data takes over on return. Needs recorded vehicle SOC and home presence; your EV charging rules still apply.",
-              "optimization_planned_ev_load_entity": "Optional sensor with a planned_load attribute for forecast-only EV demand. PowerSync always adds this sensor to the load forecast when selected, but does not control the charger.",
+              "optimization_planned_ev_load_entity": "Optional sensor with a planned_load attribute for forecast-only EV demand. PowerSync always adds this sensor to the load forecast when selected, but does not control the charger."
+            }
+          },
+          "backup_v2x": {
+            "name": "Backup / V2X planning allowance",
+            "description": "Offsets forecast home import without commanding external equipment. Leave the energy allowance at 0 when unused.",
+            "data": {
+              "optimization_backup_energy_wh": "Backup / V2X energy allowance",
+              "optimization_backup_energy_max_power_w": "Backup / V2X maximum power",
+              "optimization_backup_energy_start": "Backup / V2X window start",
+              "optimization_backup_energy_end": "Backup / V2X window end"
+            },
+            "data_description": {
               "optimization_backup_energy_wh": "Optional daily planning-only energy allowance supplied by a backup or V2X source during the configured window. It offsets forecast household grid import without commanding external hardware. Set 0 to disable.",
               "optimization_backup_energy_max_power_w": "Maximum planning offset power available from the external backup or V2X source.",
               "optimization_backup_energy_start": "Local HH:MM start of the recurring backup / V2X availability window.",
