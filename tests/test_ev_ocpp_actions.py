@@ -12771,7 +12771,7 @@ def test_dynamic_stop_notification_requires_physical_confirmation(
             {
                 "vehicle_id": vehicle_id,
                 "stop_charging": True,
-                "stop_reason": "stopped",
+                "stop_reason": "EV reached target 80%",
                 "manual_stop": manual,
             },
         )
@@ -12782,6 +12782,7 @@ def test_dynamic_stop_notification_requires_physical_confirmation(
     pushes = [event for event in events if isinstance(event, tuple)]
     assert bool(pushes) is bool(stop_result and (not waiting or manual or uncertain))
     if pushes:
+        assert pushes == [("push", "donkey reached target 80%")]
         assert events.index(pushes[0]) > events.index("physical_stop")
 
 

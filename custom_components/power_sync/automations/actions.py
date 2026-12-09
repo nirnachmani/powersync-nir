@@ -22770,7 +22770,9 @@ async def _action_stop_ev_charging_dynamic_locked(
                             if len(vid_to_stop) > 8
                             else vid_to_stop
                         )
-                    reason = params.get("stop_reason", "stopped")
+                    reason = str(params.get("stop_reason") or "stopped").strip() or "stopped"
+                    if reason.startswith("EV "):
+                        reason = reason[3:].lstrip()
                     await _send_expo_push(
                         hass,
                         "EV Charging",
