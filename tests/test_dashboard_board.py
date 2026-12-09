@@ -1824,6 +1824,20 @@ def test_optimizer_price_controls_pass_minor_currency_units_to_existing_endpoint
                    "fields": ["max_grid_charge_price", "min_export_price"]}
 
 
+def test_dashboard_settings_render_server_groups_and_keep_older_fields():
+    out = _run_board(r"""
+      const grouped = vm.runInContext('psGroupedSettingFields', context);
+      const fields = ['allow_grid_charge', 'backup_reserve', 'unmapped'];
+      const render = key => `<input name="${key}">`;
+      const schema = {groups: [{key: 'reserve', title: 'Reserve <controls>'}, {key: 'grid', title: 'Grid'}],
+        fields: {allow_grid_charge: {group: 'grid'}, backup_reserve: {group: 'reserve'}}};
+      console.log(JSON.stringify({html: grouped(fields, schema, render), legacy: grouped(fields, null, render)}));
+    """)
+    assert 'Reserve &lt;controls&gt;' in out['html']
+    assert out['html'].index('backup_reserve') < out['html'].index('allow_grid_charge') < out['html'].index('unmapped')
+    assert out['legacy'] == '<input name="allow_grid_charge"><input name="backup_reserve"><input name="unmapped">'
+
+
 def test_settings_save_accepts_unset_grid_import_limit():
     out = _run_board(r"""
   (async () => {

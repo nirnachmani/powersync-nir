@@ -1564,6 +1564,18 @@ function psSettingValues(data) {
   return values;
 }
 
+function psGroupedSettingFields(fields, schema, fieldHtml) {
+  const remaining = new Set(fields);
+  const sections = [];
+  for (const group of Array.isArray(schema?.groups) ? schema.groups : []) {
+    const keys = [...remaining].filter(key => schema.fields?.[key]?.group === group.key);
+    if (!keys.length) continue;
+    keys.forEach(key => remaining.delete(key));
+    sections.push(`<fieldset class="settings-fields"><legend>${psEsc(group.title)}</legend>${keys.map(fieldHtml).join('')}</fieldset>`);
+  }
+  return sections.join('') + [...remaining].map(fieldHtml).join('');
+}
+
 class PsSettingsDialog extends HTMLElement {
   async open(hass, row, opener) {
     this._hass = hass;
@@ -1602,7 +1614,7 @@ class PsSettingsDialog extends HTMLElement {
       this._fields = fields;
       const hint = hidden ? '<p class="hint">Car charging settings appear here once a vehicle or charger is set up.</p>' : '';
       this.querySelector('[data-body]').innerHTML = this._fields.length
-        ? `<form id="ps-settings-form" class="settings-fields">${this._fields.map(key => this._fieldHtml(key)).join('')}${hint}</form>`
+        ? `<form id="ps-settings-form" class="settings-fields">${psGroupedSettingFields(this._fields, data.settings_schema, key => this._fieldHtml(key))}${hint}</form>`
         : hint || '<p class="hint">No configurable options are available for this system.</p>';
       this.querySelector('[data-body]').removeAttribute('role');
       this.querySelector('form')?.addEventListener('submit', e => { e.preventDefault(); this._save(); });
