@@ -1227,6 +1227,43 @@ def test_epex_import_price_sensor_timestamped_price_values_align_to_slots(opt_mo
     assert coordinator._last_display_import_prices == pytest.approx(import_prices)
 
 
+@pytest.mark.parametrize("profit_max", [False, True])
+def test_epex_published_evening_peak_is_not_decayed_ticket_477(
+    opt_module, monkeypatch, profit_max
+):
+    now = datetime(2026, 5, 3, 8, 30, tzinfo=timezone.utc)
+    monkeypatch.setattr(opt_module.dt_util, "now", lambda *a, **k: now)
+    values = {
+        (now + timedelta(hours=h)).isoformat(): 50.0 if h in (13, 25) else 20.0
+        for h in range(30)
+    }
+    coordinator = _coordinator_with_epex_provider(
+        opt_module,
+        [_State("sensor.actual_import_price", "20", unit="ct/kWh",
+                attributes={"price_values": values})],
+    )
+    coordinator._config = opt_module.OptimizationConfig(horizon_hours=30)
+    coordinator._config.profit_max_enabled = profit_max
+    coordinator.__dict__.pop("_apply_confidence_decay", None)
+
+    imports, _ = asyncio.run(coordinator._get_price_forecast())
+
+    assert imports[13 * 12] == pytest.approx(0.50)
+    assert 0.20 < imports[25 * 12] < 0.50
+    assert coordinator._last_display_import_prices[25 * 12] == pytest.approx(0.50)
+
+
+@pytest.mark.parametrize(
+    ("hour_utc", "month", "day", "hours"),
+    [(7, 12, 6, 16), (12, 12, 6, 11), (13, 12, 6, 34), (13, 3, 28, 33)],
+)
+def test_day_ahead_firm_steps_follow_market_publication_ticket_477(
+    opt_module, hour_utc, month, day, hours
+):
+    start = datetime(2026, month, day, hour_utc, tzinfo=timezone.utc)
+    assert opt_module.OptimizationCoordinator._day_ahead_firm_steps(start, 5) == hours * 12
+
+
 def test_epex_export_price_sensor_price_values_override_and_pad(opt_module):
     coordinator = _coordinator_with_epex_provider(
         opt_module,
