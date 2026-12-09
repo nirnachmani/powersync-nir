@@ -2588,6 +2588,31 @@ def test_full_home_battery_frees_grid_hours_for_generic_preview(monkeypatch, as_
     assert battery == {now.replace(tzinfo=None).isoformat(): 12}
 
 
+@pytest.mark.parametrize("early_deadline", [False, True])
+def test_preview_uses_free_grid_only_after_mid_hour_battery_fill(monkeypatch, early_deadline):
+    local = timezone(timedelta(hours=9, minutes=30))
+    now = datetime(2026, 7, 24, 13, tzinfo=local)
+    monkeypatch.setattr(ev_planner.dt_util, "now", lambda: now)
+    monkeypatch.setattr(ev_planner.dt_util, "as_local", lambda value: value.astimezone(local), raising=False)
+    rows = [{"timestamp": now + timedelta(minutes=5 * i), "action": "charge", "power_w": 12_000,
+             "battery_charge_w": 12_000 if i < 3 else 0} for i in range(13)]
+    planner = ev_planner.ChargingPlanner(_FakeHass(), _PriceLevelGenericEntry(), battery_schedule_getter=lambda: rows)
+    monkeypatch.setattr(planner, "_get_grid_capacity_kw", lambda: 12)
+    battery = asyncio.run(planner._get_battery_power_schedule())
+    deadline = now + timedelta(minutes=15 if early_deadline else 60)
+    plan = asyncio.run(planner._plan_cost_optimized(
+        "shared_ev_profile_a", 40, 70, deadline, 9.6, 4.8, [],
+        [ev_planner.PriceForecast(now.isoformat(), 0, 0, "offpeak", (now + timedelta(hours=1)).isoformat())],
+        battery_power_schedule=battery, max_grid_price_cents=0,
+    ))
+    if early_deadline:
+        assert not plan.windows and plan.estimated_grid_kwh == 0
+    else:
+        assert plan.estimated_grid_kwh == pytest.approx(3.6)
+        assert len(plan.windows) == 1
+        assert ev_planner._forecast_instant(plan.windows[0].start_time) == now + timedelta(minutes=15)
+
+
 def test_time_critical_deadline_does_not_apply_charging_efficiency_twice(monkeypatch):
     now = datetime(2026, 7, 24, 4, 0, tzinfo=timezone.utc)
     monkeypatch.setattr(ev_planner.dt_util, "now", lambda: now)

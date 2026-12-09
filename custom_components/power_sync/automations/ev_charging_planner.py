@@ -898,6 +898,40 @@ class _EVPowerReservations:
         return self.powers_kw[index] if index >= 0 else 0.0
 
 
+class _BatteryPowerSchedule(dict[str, float]):
+    """Hourly fallback plus known base-slot ESS reservations for previews."""
+
+    def __init__(self, hourly: dict[str, float], slots: dict[datetime, float]):
+        super().__init__(hourly)
+        ordered = sorted(slots)
+        cadence = min((b - a for a, b in zip(ordered, ordered[1:])), default=None)
+        segments: list[tuple[datetime, datetime, float]] = []
+        if cadence is not None:
+            for start in ordered:
+                end, power = start + cadence, slots[start]
+                if segments and segments[-1][1] == start and segments[-1][2] == power:
+                    segments[-1] = (segments[-1][0], end, power)
+                else:
+                    segments.append((start, end, power))
+        self._segments = tuple(segments)
+        self._starts = tuple(start for start, _, _ in segments)
+        self.boundaries = tuple(edge for start, end, _ in segments for edge in (start, end))
+
+    def power_at(self, hour: str, instant: datetime | None) -> float:
+        if instant is not None and self._starts:
+            now = _forecast_instant(instant.isoformat())
+            index = bisect_right(self._starts, now) - 1
+            if index >= 0 and now < self._segments[index][1]:
+                return self._segments[index][2]
+        return self.get(hour, 0.0)
+
+
+def _planned_battery_power_at(schedule: dict[str, float], hour: str, instant: datetime | None) -> float:
+    if isinstance(schedule, _BatteryPowerSchedule):
+        return schedule.power_at(hour, instant)
+    return schedule.get(hour, 0.0)
+
+
 @dataclass
 class PlannedChargingWindow:
     """A planned charging window."""
@@ -3230,7 +3264,7 @@ class ChargingPlanner:
                 for left, right in zip(points, points[1:])]
 
     def _planning_price_intervals(self, prices, reservations, *, now=None, departure=None,
-                                  minimum_hours=0.0, extra_boundaries=()):
+                                  minimum_hours=0.0, extra_boundaries=(), battery_power_schedule=None):
         """Split tariff intervals at local hours, demand and EV reservations."""
         zone = getattr(dt_util.now(), "tzinfo", None) or timezone.utc
         local_minutes = set(range(0, 1440, 60))
@@ -3248,6 +3282,8 @@ class ChargingPlanner:
         cuts = set(extra_boundaries)
         if isinstance(reservations, _EVPowerReservations):
             cuts.update(reservations.times)
+        if isinstance(battery_power_schedule, _BatteryPowerSchedule):
+            cuts.update(battery_power_schedule.boundaries)
         days = set()
         source_intervals = []
         for index, price in enumerate(prices):
@@ -3300,7 +3336,8 @@ class ChargingPlanner:
                 result.append(replace(price, hour=left.isoformat(), end_time=right.isoformat()))
         return result
 
-    def _solar_planning_intervals(self, forecast, following, reservations, now, departure, export_prices):
+    def _solar_planning_intervals(self, forecast, following, reservations, now, departure,
+                                  export_prices, battery_power_schedule):
         """Split a surplus estimate at tariff changes as well as capacity changes."""
         try:
             start = _forecast_instant(forecast.hour)
@@ -3319,6 +3356,7 @@ class ChargingPlanner:
         for interval in self._planning_price_intervals(
             [row], reservations, now=now, departure=departure, minimum_hours=0.1,
             extra_boundaries=(edge for left, right, _ in covering for edge in (left, right)),
+            battery_power_schedule=battery_power_schedule,
         ):
             left = _forecast_instant(interval.hour)
             right = _forecast_instant(interval.end_time)
@@ -3357,8 +3395,8 @@ class ChargingPlanner:
             if not schedule:
                 return {}
 
-            # Build hour -> power mapping
             battery_power = {}
+            slots = {}
 
             for action in schedule:
                 if isinstance(action, dict):
@@ -3372,7 +3410,7 @@ class ChargingPlanner:
                     power_w = getattr(action, "power_w", 0)
                     planned_w = getattr(action, "battery_charge_w", None)
 
-                if not ts_str or action_type != "charge":
+                if not ts_str:
                     continue
 
                 # Parse timestamp and round to hour
@@ -3386,23 +3424,22 @@ class ChargingPlanner:
                     second=0,
                     microsecond=0,
                 ).isoformat()
-                if (isinstance(planned_w, (int, float)) and not isinstance(planned_w, bool)
+                if action_type != "charge":
+                    power_kw = 0.0
+                elif (isinstance(planned_w, (int, float)) and not isinstance(planned_w, bool)
                         and math.isfinite(planned_w) and planned_w >= 0):
                     # Command power persists for the block even when the ESS
                     # has reached full. Reserve the actual planned allocation.
                     power_kw = planned_w / 1000
                 else:
                     power_kw = power_w / 1000 if power_w > 100 else power_w  # Legacy W or kW
-                if power_kw <= 0:
-                    continue
+                if math.isfinite(power_kw) and power_kw >= 0:
+                    instant = _forecast_instant(ts.isoformat())
+                    slots[instant] = max(slots.get(instant, 0.0), power_kw)
+                    if power_kw:
+                        battery_power[hour_key] = max(battery_power.get(hour_key, 0.0), power_kw)
 
-                # Take max power for each hour (conservative estimate)
-                if hour_key in battery_power:
-                    battery_power[hour_key] = max(battery_power[hour_key], power_kw)
-                else:
-                    battery_power[hour_key] = power_kw
-
-            return battery_power
+            return _BatteryPowerSchedule(battery_power, slots)
 
         except Exception as e:
             _LOGGER.debug(f"Error getting battery schedule: {e}")
@@ -3493,7 +3530,7 @@ class ChargingPlanner:
         Returns:
             Available power for EV in kW
         """
-        battery_power = battery_power_schedule.get(hour, 0)
+        battery_power = _planned_battery_power_at(battery_power_schedule, hour, interval_start)
         reserved_ev_power = (
             reserved_ev_power_schedule.power_at(interval_start or datetime.fromisoformat(hour))
             if isinstance(reserved_ev_power_schedule, _EVPowerReservations)
@@ -3734,6 +3771,7 @@ class ChargingPlanner:
             intervals = self._planning_price_intervals(
                 price_forecast, reserved_ev_power_schedule, now=earliest, departure=target_time,
                 extra_boundaries=tuple(edge for span in solar_spans for edge in span),
+                battery_power_schedule=battery_power_schedule,
             )
             chronological = sorted(intervals, key=lambda p: _forecast_instant(p.hour))
 
@@ -3765,7 +3803,7 @@ class ChargingPlanner:
                         minimum_charging_power_kw=minimum_charging_power_kw,
                         charging_power_step_kw=charging_power_step_kw,
                     )
-                    if available_kw <= 0 or battery_power_schedule.get(hour, 0) > 0:
+                    if available_kw <= 0 or _planned_battery_power_at(battery_power_schedule, hour, start) > 0:
                         continue
                     energy = min(remaining, battery_left, available_kw * (end - start).total_seconds() / 3600)
                     duration = timedelta(hours=energy / available_kw)
@@ -3917,6 +3955,7 @@ class ChargingPlanner:
                 following = surplus_forecast[index + 1] if index + 1 < len(surplus_forecast) else None
                 intervals = self._solar_planning_intervals(
                     forecast, following, reserved_ev_power_schedule, planning_now, target_time, export_prices,
+                    battery_power_schedule,
                 )
                 row = diagnostic_rows[index]
                 row['solar_reason'] = 'outside_window'
@@ -4032,6 +4071,7 @@ class ChargingPlanner:
                 following = surplus_forecast[rank] if rank < len(surplus_forecast) else None
                 intervals = self._solar_planning_intervals(
                     forecast, following, reserved_ev_power_schedule, planning_now, target_time, export_prices,
+                    battery_power_schedule,
                 )
                 row['solar_reason'] = 'outside_window'
                 for start, end, export_value in intervals:
@@ -4077,6 +4117,7 @@ class ChargingPlanner:
             intervals = self._planning_price_intervals(
                 price_forecast, reserved_ev_power_schedule, now=planning_now,
                 departure=target_time, minimum_hours=0.1,
+                battery_power_schedule=battery_power_schedule,
                 extra_boundaries=(
                     _forecast_instant(edge) for window in windows
                     for edge in (window.start_time, window.end_time)
@@ -4271,6 +4312,7 @@ class ChargingPlanner:
         intervals = self._planning_price_intervals(
             price_forecast, reserved_ev_power_schedule, now=planning_now,
             departure=target_time, minimum_hours=0.1,
+            battery_power_schedule=battery_power_schedule,
         )
         for price in intervals:
             start = _forecast_instant(price.hour)
@@ -4683,6 +4725,7 @@ class ChargingPlanner:
         )
         intervals = self._planning_price_intervals(
             price_forecast, reserved_ev_power_schedule, now=planning_now, departure=target_time,
+            battery_power_schedule=battery_power_schedule,
         )
         combined = [
             (surplus_by_hour.get(_forecast_hour_key(price.hour)), price)
