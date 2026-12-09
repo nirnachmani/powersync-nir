@@ -4749,6 +4749,46 @@ def test_smart_no_grid_ceiling_sheds_ev_import_even_with_battery_target(
     assert [call.args[3] for call in setter.await_args_list] == [expected]
 
 
+@pytest.mark.parametrize("backend,vehicle", [("generic", "generic_ev"), ("sigenergy", "sigenergy_charger")])
+@pytest.mark.parametrize("case,expected", [
+    ("battery", 12), ("near_floor", 6), ("expired", 6), ("importing", 0),
+    ("cooldown", 6), ("stale_sample", 6), ("idle_ess", 6), ("optimizer_enabled", 6),
+])
+def test_standalone_smart_battery_window_recovers_rate_within_plan(
+    monkeypatch, backend, vehicle, case, expected,
+):
+    hass, entry = _Hass([]), _Entry()
+    entry_data = hass.data.setdefault("power_sync", {}).setdefault(entry.entry_id, {})
+    if case == "optimizer_enabled":
+        entry_data["optimization_coordinator"] = SimpleNamespace(_enabled=True)
+    now = datetime.now(actions.dt_timezone.utc)
+    monkeypatch.setattr(actions.dt_util, "utcnow", lambda: now)
+    clock = actions.time.monotonic()
+    sample = {"grid_power": 2000 if case == "importing" else 0,
+              "battery_power": 0 if case == "idle_ess" else 1940,
+              "solar_power": 0, "load_power": 500, "ev_power": 1440,
+              "home_load_basis": "excludes_ev",
+              "battery_soc": 36 if case == "near_floor" else 60,
+              "site_measured_at": now - timedelta(seconds=90 if case == "stale_sample" else 0)}
+    monkeypatch.setattr(actions, "_get_tesla_live_status", AsyncMock(return_value=sample))
+    monkeypatch.setattr(actions, "_optimizer_planned_ev_charge_kw", lambda *_: None)
+    amps = AsyncMock(return_value=True)
+    monkeypatch.setattr(actions, "_set_vehicle_amps", amps)
+    state = {"active": True, "current_amps": 6, "target_amps": 6,
+             "params": {"dynamic_mode": "battery_target", "owner_mode": "smart_schedule",
+                        "charger_type": backend, "sigenergy_charger_type": "evac",
+                        "charger_amps_entity": "number.ev_current", "no_grid_import": True,
+                        "min_charge_amps": 6, "max_charge_amps": 32, "voltage": 240,
+                        "target_battery_charge_kw": 0, "pause_below_soc": 35,
+                        "_smart_home_battery_window": (clock + (-1 if case == "expired" else 90), 3.0, 35)}}
+    if case == "cooldown":
+        state["no_grid_battery_ramp_blocked_until"] = clock + 60
+    monkeypatch.setitem(actions._dynamic_ev_state, entry.entry_id, {vehicle: state})
+    asyncio.run(actions._dynamic_ev_update(hass, entry, entry.entry_id, vehicle))
+    assert state["current_amps"] == expected
+    assert [call.args[3] for call in amps.await_args_list] == ([] if expected == 6 else [expected])
+
+
 @pytest.mark.parametrize("no_grid", [False, True])
 @pytest.mark.parametrize("amps_entity,shared,physical_entity,grid_allowed_amps", [
     (None, False, None, 0), ("number.ev_current", False, None, 5),

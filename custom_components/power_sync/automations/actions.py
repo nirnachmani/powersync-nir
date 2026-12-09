@@ -7129,6 +7129,8 @@ _BATTERY_ACCEPTANCE_STABLE_SAMPLES = 2
 _BATTERY_ACCEPTANCE_EMA_ALPHA = 0.35
 _ACTIVE_EV_POWER_EPSILON_KW = 0.05
 _BATTERY_FLOOR_STOP_RETRY_SECONDS = 30
+_SMART_BATTERY_RAMP_STEP_KW = 2.0
+_SMART_BATTERY_RAMP_COOLDOWN_SECONDS = 300
 
 # Lock to prevent duplicate dynamic EV charging sessions from concurrent triggers
 _start_dynamic_lock = asyncio.Lock()
@@ -17962,10 +17964,25 @@ async def _dynamic_ev_update(
     prioritise_ev = _prioritise_switch_only_price_level(hass, config_entry, params)
     # The current optimizer interval outranks the battery target at session start.
     planned_battery_charge_kw = _optimizer_planned_battery_charge_kw(hass, config_entry)
+    battery_window = params.get("_smart_home_battery_window")
+    entry_data = hass.data.get("power_sync", {}).get(entry_id, {})
+
+    def battery_window_is_current() -> bool:
+        return bool(
+            battery_window and params.get("_smart_home_battery_window") == battery_window
+            and time.monotonic() < battery_window[0]
+            and params.get("no_grid_import") and params.get("owner_mode") == "smart_schedule"
+            and (params.get("charger_type") == "generic" or (
+                params.get("charger_type") == "sigenergy" and params.get("sigenergy_charger_type") == "evac"
+            ))
+            and not getattr(entry_data.get("optimization_coordinator"), "_enabled", False)
+        )
+
+    home_battery_window = battery_window_is_current()
     target_battery_charge_kw = _resolve_battery_reservation_kw(
         session_target_kw=params.get("target_battery_charge_kw", 5.0),
         reserve_battery_charge=(
-            not prioritise_ev and params.get("reserve_battery_charge", True)
+            not prioritise_ev and not home_battery_window and params.get("reserve_battery_charge", True)
         ),
         planned_charge_kw=planned_battery_charge_kw,
         max_battery_charge_rate_kw=params.get("max_battery_charge_rate_kw"),
@@ -18141,7 +18158,6 @@ async def _dynamic_ev_update(
                 _LOGGER.warning(f"Dynamic EV: Failed to set fixed amps to {fixed_amps}A")
         return
 
-    entry_data = hass.data.get('power_sync', {}).get(entry_id, {})
     optimizer = entry_data.get('optimization_coordinator')
     continuation = getattr(optimizer, '_adopted_shared_price_continuation', None) or {}
     action_lookup = getattr(optimizer, '_get_current_action', None)
@@ -18317,6 +18333,7 @@ async def _dynamic_ev_update(
     # battery's own grid-charging draw, which is not spare capacity. The
     # scheduled minimum-rate floor below still overrides this at amp level.
     available_power_kw = min(available_power_kw, grid_headroom_kw)
+    battery_ramp = False
     if no_grid_import:
         # An idle ESS does not authorize grid use. Apply the ceiling even when
         # the battery target already computed a smaller site power budget.
@@ -18326,6 +18343,30 @@ async def _dynamic_ev_update(
             0.0 if abs(ev_relevant_grid_kw) <= grid_import_tolerance_kw
             else -(ev_relevant_grid_kw + grid_import_tolerance_kw)
         )
+        if home_battery_window and battery_window_is_current():
+            from .live_status import known_home_battery_soc
+
+            clock = time.monotonic()
+            soc = known_home_battery_soc(live_status)
+            sample_at = live_status.get("site_measured_at") or live_status.get("site_observed_at")
+            if ev_relevant_grid_kw > grid_import_tolerance_kw:
+                state["no_grid_battery_ramp_blocked_until"] = clock + _SMART_BATTERY_RAMP_COOLDOWN_SECONDS
+            elif (
+                current_amps >= min_amps and not physical_restart_required
+                and battery_power_kw > _SITE_HEADROOM_EPSILON_KW
+                and soc is not None and soc > battery_window[2] + 2
+                and all(type(live_status.get(key)) in (int, float) and math.isfinite(live_status[key])
+                        for key in ("grid_power", "battery_power"))
+                and is_current_ev_power_observation(sample_at, at=dt_util.utcnow(), max_age=timedelta(seconds=45))
+                and not _site_sample_predates_ev_rate_change(live_status, state)
+                and clock >= state.get("no_grid_battery_ramp_blocked_until", 0)
+            ):
+                # A balanced meter hides spare ESS capacity. Test a bounded
+                # increase on the already-running EV, not a new start.
+                extra_kw = min(_SMART_BATTERY_RAMP_STEP_KW, battery_window[1] - current_ev_power_kw)
+                if extra_kw > grid_reactive_kw:
+                    grid_reactive_kw = extra_kw
+                    battery_ramp = True
         available_power_kw = min(
             available_power_kw,
             max_inverter_kw - max(0, home_load_kw) - site_ev_power_kw,
@@ -18504,6 +18545,8 @@ async def _dynamic_ev_update(
         new_amps = 0
     else:
         new_amps = int(round(max(min_amps, min(max_amps, raw_new_amps))))
+        if battery_ramp and new_amps > current_amps:
+            new_amps = min(new_amps, math.floor(raw_new_amps + 1e-9))
         if params.get("charger_type") in ("generic", "sigenergy"):
             # Rounding must not grant an extra amp beyond live site headroom.
             site_ceiling_amps = max(0, math.floor(
@@ -18724,7 +18767,8 @@ async def _dynamic_ev_update(
             and not _tesla_dynamic_restart_due(state)
         ):
             return
-        if not _session_still_owns_vehicle():
+        if (not _session_still_owns_vehicle()
+                or (battery_ramp and new_amps > current_amps and not battery_window_is_current())):
             _LOGGER.debug(
                 "Dynamic EV: Session changed before applying %sA to %s",
                 new_amps,
@@ -20538,7 +20582,7 @@ async def _action_start_ev_charging_dynamic_locked(
             return False
         initial_reserve_kw = _resolve_battery_reservation_kw(
             session_target_kw=mode_params.get("target_battery_charge_kw", 0.0),
-            reserve_battery_charge=params.get("reserve_battery_charge", True),
+            reserve_battery_charge=not standalone_battery and params.get("reserve_battery_charge", True),
             planned_charge_kw=_optimizer_planned_battery_charge_kw(hass, config_entry),
             max_battery_charge_rate_kw=params.get("max_battery_charge_rate_kw"),
         )

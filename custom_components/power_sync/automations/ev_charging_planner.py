@@ -8642,6 +8642,7 @@ class AutoScheduleExecutor:
 
         # Find current window (if in one)
         current_window = None
+        battery_window = None
         for window in execution_plan.windows:
             try:
                 window_start, window_end, comparison_now = (
@@ -8656,6 +8657,12 @@ class AutoScheduleExecutor:
                         current_window = window
                     if window.source == source:
                         current_window = window
+                        if should_charge and source == "home_battery" and not data_hold:
+                            battery_window = (
+                                time.monotonic() + (window_end - comparison_now).total_seconds(),
+                                window.estimated_power_kw,
+                                effective_consume_level,
+                            )
                         break
             except (TypeError, ValueError):
                 continue
@@ -8689,6 +8696,7 @@ class AutoScheduleExecutor:
                 runtime_params["no_grid_import"] = effective_limit_grid and grid_after_floor_pct is None
                 runtime_params["_smart_grid_after_floor_pct"] = grid_after_floor_pct
                 runtime_params["_smart_grid_after_floor_at"] = time.monotonic()
+                runtime_params["_smart_home_battery_window"] = battery_window
 
         try:
             observer = self.hass.data.get('power_sync', {}).get(self.config_entry.entry_id, {}).get('decision_diagnostics')
