@@ -13079,7 +13079,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         current_charge_w = max(0.0, -battery_w)
         return max(0.0, min(max_charge_w, max_grid_import_w - grid_w + current_charge_w))
 
-    def _home_power_mains_charge_limit_w(self) -> float | None:
+    def _home_power_mains_charge_limit_w(self, *, require_load_fits: bool = False) -> float | None:
         """Return live charge headroom at the configured Home Power connection."""
         from ..automations.ev_phase_allocator import normalize_home_power_settings, required_phases
         from ..automations.live_status import coordinator_snapshot_is_usable
@@ -13095,11 +13095,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not math.isfinite(amps) or amps <= 0:
             return None
         if not math.isfinite(voltage) or voltage <= 0:
-            return 0.0
+            return None if require_load_fits else 0.0
         if settings["phase_load_management_enabled"]:
             margin = settings["phase_current_safety_margin_amps"]
             if not math.isfinite(margin) or not 0 <= margin < amps:
-                return 0.0
+                return None if require_load_fits else 0.0
             amps -= margin
         limit_w = amps * voltage * len(required_phases(settings))
         optimizer_limit_w = self._normalize_optional_power_w(self._config.max_grid_import_w)
@@ -13107,13 +13107,34 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             limit_w = min(limit_w, optimizer_limit_w)
         coordinator = self.energy_coordinator
         if not coordinator_snapshot_is_usable(coordinator, dt_util.utcnow()):
-            return 0.0
+            return None if require_load_fits else 0.0
         data = coordinator.data
         # Net grid plus signed battery output gives the import before battery
         # dispatch. It includes EV draw regardless of Home Load normalization.
         load_w = 1000 * (data["grid_power"] + data["battery_power"])
+        if require_load_fits and load_w > limit_w:
+            return None
         headroom = max(0.0, limit_w - load_w)
         return math.floor(headroom / 250.0) * 250.0
+
+    def _mains_limited_hold_allowed(self) -> bool:
+        return (self.battery_system == "sigenergy" and not self._should_disable_idle_schedule()
+                and self._home_power_mains_charge_limit_w(require_load_fits=True) == 0.0)
+
+    async def _hold_for_mains_limited_charge(self, battery, action) -> bool:
+        if not self._mains_limited_hold_allowed():
+            return False
+        if await self._set_idle_hold_mode(battery, preserve_charge=True, ev_grid_hold=True) is not True:
+            if getattr(self, "_idle_no_discharge_active", False):
+                if not await self._restore_idle_no_discharge_mode("unconfirmed mains-limit hold"):
+                    # Keep recovery ownership and retry; do not claim IDLE.
+                    return True
+            return False
+        self._mains_limit_charge_hold = True
+        self._idle_ev_grid_hold_applied = True
+        self._last_executed_planned_action = action.action
+        self._last_executed_action = "idle"
+        return True
 
     def _charge_command_power_w(self, action: Any) -> float:
         """Return a safe charge command power for the scheduled action."""
@@ -13966,6 +13987,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             self._clear_optimizer_force_state()
                         elif self._force_state_clearer:
                             self._force_state_clearer()
+                        if await self._hold_for_mains_limited_charge(battery, action):
+                            return
                         self._last_executed_planned_action = action.action
                         self._last_executed_action = "self_consumption"
                         return
@@ -14660,6 +14683,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 effective_action == "idle"
                 and getattr(action, "reason", None) == EV_GRID_BATTERY_HOLD_REASON
             )
+            if (effective_action == "charge" and getattr(self, "_mains_limit_charge_hold", False)
+                    and getattr(self, "_idle_no_discharge_active", False) and self._mains_limited_hold_allowed()):
+                return
+            self._mains_limit_charge_hold = False
             released_idle_cap = False
             if not ev_grid_hold and getattr(self, "_idle_no_discharge_active", False):
                 if not await self._restore_idle_no_discharge_mode("optimizer action transition"):
@@ -14873,6 +14900,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     charge_power_w = self._charge_command_power_w(action)
                     mains_blocked = (charge_power_w == 0 and self._supports_target_charge_power()
                                      and self._home_power_mains_charge_limit_w() is not None)
+                    if mains_blocked and await self._hold_for_mains_limited_charge(battery, action):
+                        return
                     if mains_blocked or self._tesla_force_charge_should_yield_to_live_solar(action):
                         effective_action = "self_consumption"
                         restored = False

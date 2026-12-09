@@ -7933,6 +7933,38 @@ def test_sigenergy_battery_charge_shares_home_power_mains_with_ev(opt_module, pr
     assert coordinator._optimizer_force_state["active"] is False
 
 
+@pytest.mark.parametrize("site_kw,expected", [(11.4, "idle"), (12.5, "self_consumption")])
+def test_sigenergy_mains_block_holds_only_when_site_load_fits(opt_module, site_kw, expected):
+    battery = _FakeBattery()
+    coordinator = _execution_coordinator(opt_module, battery, soc=0.25)
+    coordinator.battery_system = "sigenergy"
+    coordinator._enabled = True
+    coordinator._config.max_grid_import_w = None
+    coordinator._last_import_prices = [0.12]
+    entry = coordinator.hass.data.setdefault(opt_module.DOMAIN, {}).setdefault(coordinator.entry_id, {})
+    entry["automation_store"] = SimpleNamespace(_data={"home_power_settings": {
+        "phase_type": "three", "max_grid_import_amps": 16, "default_voltage": 240,
+    }})
+    holds = []
+
+    async def hold(*, authorized):
+        assert authorized()
+        holds.append(True)
+        return True
+
+    coordinator.energy_coordinator = SimpleNamespace(
+        last_update_success=True, set_no_discharge_mode=hold,
+        data={"grid_power": site_kw, "battery_power": 0.0, "solar_power": 0.0,
+              "last_update": opt_module.dt_util.utcnow()},
+    )
+    action = SimpleNamespace(action="charge", power_w=5000)
+    asyncio.run(coordinator._execute_optimizer_action(action))
+    asyncio.run(coordinator._execute_optimizer_action(action))
+    assert coordinator._last_executed_action == expected
+    assert holds == ([True] if expected == "idle" else [])
+    assert battery.force_charge_calls == []
+
+
 def test_sigenergy_spread_import_keeps_scheduled_free_charge_target(opt_module):
     """Spread Import must not be widened back to free-window headroom."""
     battery = _FakeBattery()
