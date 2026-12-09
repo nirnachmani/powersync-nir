@@ -616,6 +616,8 @@ def test_native_evac_smart_floor_rejects_unreviewed_planning_changes():
 
 _SIGENERGY_FORCE_BOUNDARY_BASE = '56469190ab0dcb8d0537647d97201bb51fd57da7'
 _SIGENERGY_FORCE_BOUNDARY_SHA256 = '0d53434974cba8236e11a0f08ca715f79058f1b40f62d5a8f2d796739aee243b'
+_SMART_SOLAR_PRIORITY_BASE = 'bc11b8eaef329d7f7ae8915a6da7810c5a6c7ae5'
+_SMART_SOLAR_PRIORITY_SHA256 = 'c9e86ae83ea811f4c302215cb62845d94004a5a85681620eac91be5e826f10d3'
 _DECISION_CHECK_LOGGING_BASE = '6a4efd6eb34083a089782ea49dea6571ce8b6466'
 _DECISION_CHECK_LOGGING_SOURCES = {
     COORDINATOR: 'd48669a2797ca163fc56f816991b8410229585f2507961f92b0f54b1b10b8052',
@@ -625,9 +627,21 @@ _DECISION_CHECK_LOGGING_SOURCES = {
 
 def _before_decision_check_logging(actual: str, path: Path) -> str:
     """Peel the reviewed diagnostics and SoC refresh fix, never additional edits."""
+    if (path == COORDINATOR.parent.parent / 'automations/actions.py'
+            and hashlib.sha256(actual.encode()).hexdigest() == _SMART_SOLAR_PRIORITY_SHA256):
+        actual = _git_show(_SMART_SOLAR_PRIORITY_BASE, path)
     if hashlib.sha256(actual.encode()).hexdigest() == _DECISION_CHECK_LOGGING_SOURCES.get(path):
         return _git_show(_DECISION_CHECK_LOGGING_BASE, path)
     return actual
+
+
+def test_smart_solar_priority_does_not_admit_a_probe_above_paid_authority():
+    path = COORDINATOR.parent.parent / 'automations/actions.py'
+    source = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_decision_check_logging(source, path) == _git_show(_DECISION_CHECK_LOGGING_BASE, path)
+    mutated = source.replace('share[0] <= 1e-6 and share[1] > 0', 'share[1] > 0', 1)
+    assert mutated != source
+    assert _before_decision_check_logging(mutated, path) == mutated
 
 
 def _before_sigenergy_force_boundary(actual: str, path: Path) -> str:

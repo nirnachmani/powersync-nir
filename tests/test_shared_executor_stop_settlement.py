@@ -2723,7 +2723,9 @@ def test_smart_input_clock_preserves_tariffs_and_does_not_extend_expired_rows(mo
 
 
 @pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
-@pytest.mark.parametrize('outcome', ['settle', 'withdrawn', 'zero_at_start', 'active_step', 'active_expired_no_site'])
+@pytest.mark.parametrize('outcome', ['settle', 'withdrawn', 'zero_at_start', 'active_step', 'active_expired_no_site',
+                                    'active_above_plan', 'active_above_plan_no_pv', 'active_above_plan_zero',
+                                    'active_above_plan_visible', 'active_above_plan_expired'])
 def test_smart_solar_load_trial_uses_same_session_without_opening_export(monkeypatch, backend, outcome):
     from homeassistant.helpers import entity_registry
     from power_sync import ev_load
@@ -2737,7 +2739,10 @@ def test_smart_solar_load_trial_uses_same_session_without_opening_export(monkeyp
     meter_name = 'sensor.shared_ev_power'
     entry.options = {**entry.options, 'shared_loadpoint_profile_a_soc_entity': 'sensor.tank_soc',
                      'generic_charger_power_entity': meter_name}
-    coordinator, adopted, _ = _adopt_solved_smart_overlap(monkeypatch, hass, entry, solar_only=True)
+    above_plan = outcome.startswith('active_above_plan')
+    coordinator, adopted, _ = _adopt_solved_smart_overlap(
+        monkeypatch, hass, entry, solar_only=True, slot_kw=1.61 if above_plan else 2.,
+    )
     executor = ev_planner.get_auto_schedule_executor()
     executor.planner = ev_planner.ChargingPlanner(hass, entry)
     executor.get_settings(profile).enabled = True
@@ -2827,11 +2832,19 @@ def test_smart_solar_load_trial_uses_same_session_without_opening_export(monkeyp
             runtime.update(current_amps=7, target_amps=7, charging_started=True)
             switch.state, limit.state, limit.last_reported = 'on', '7', clock[0]
             sample(1610, 2710, 0)
+            if outcome == 'active_above_plan_visible':
+                sample(1610, 4090, -1380)
+                site.data['export_limit_kw'] = 10.
+                await tick()
+                assert runtime['current_amps'] == 13
+                assert '_zero_export_active_retest' not in runtime
+                assert runtime['session_id'] == 'same-session'
+                return
             await tick()
             assert runtime['current_amps'] == 8
             assert runtime['_zero_export_active_retest']['amps'] == 7
             assert headroom.lease is None
-            if outcome == 'active_expired_no_site':
+            if outcome in ('active_expired_no_site', 'active_above_plan_expired'):
                 site.data.clear()
                 runtime['_zero_export_active_retest']['deadline'] = actions.time.monotonic() - 1
                 await tick()
@@ -2844,8 +2857,28 @@ def test_smart_solar_load_trial_uses_same_session_without_opening_export(monkeyp
                     assert ('switch', 'turn_off') in [c.args[:2] for c in hass.services.async_call.await_args_list]
                 return
             clock[0] += timedelta(seconds=16)
-            sample(1840, 2940, 0)
+            if outcome == 'active_above_plan_zero':
+                coordinator._last_ev_charge_by_vehicle_w[profile][1] = 0.
+            sample(1840, 2710 if outcome == 'active_above_plan_no_pv' else 2940,
+                   230 if outcome == 'active_above_plan_no_pv' else 0)
             await tick()
+            if outcome == 'active_above_plan_zero':
+                assert actions.is_shared_stop_fenced(hass, entry, physical)
+                return
+            if outcome == 'active_above_plan_no_pv':
+                assert runtime['current_amps'] == 7
+                assert '_zero_export_active_retest' not in runtime
+                return
+            if outcome == 'active_above_plan':
+                assert runtime['current_amps'] == 8
+                assert '_zero_export_active_retest' not in runtime
+                clock[0] += timedelta(seconds=5)
+                sample(1840, 2940, 0)
+                await tick()
+                assert runtime['current_amps'] == 9  # Only the next independently bounded step.
+                assert runtime['_zero_export_active_retest']['amps'] == 8
+                assert runtime['session_id'] == 'same-session'
+                return
             assert '_zero_export_active_retest' not in runtime
             assert runtime['current_amps'] == 8
             assert ownership.get_ev_ownership(hass, entry, physical)[1] is lease
@@ -3235,17 +3268,43 @@ def test_adopted_battery_only_smart_start(monkeypatch, backend, cutoff, soc, pre
         actions._dynamic_ev_state.clear()
 
 
+@pytest.mark.parametrize('reserve, expected', [(0., 2.947), (.8, 2.147), (1.76, 1.187)])
+def test_smart_can_use_measured_pv_absorbed_by_ess_without_spending_its_reserve(reserve, expected):
+    sample = {'solar_power': 3650, 'grid_power': 60, 'battery_power': -1760}
+    available = actions._smart_grid_share_live_sources_kw(
+        sample, reserve, ev_kw_at_sample=1.247, redirect_incidental_charge=True,
+    )
+    assert available == pytest.approx((expected, 0.))
+    assert actions._smart_grid_share_live_sources_kw(sample, reserve, ev_kw_at_sample=1.247) == pytest.approx((1.187, 0.))
+    sample.update(solar_power=0, grid_power=2500, battery_power=-1760)
+    assert actions._smart_grid_share_live_sources_kw(
+        sample, reserve, ev_kw_at_sample=0, redirect_incidental_charge=True,
+    ) == (0., 0.)  # Grid-funded ESS charging cannot become solar credit.
+
+
+@pytest.mark.parametrize('solar, battery, expected', [(3., .5, 4.5), (3., 0., 4.), (.8, 4., 2.3)])
+def test_smart_above_forecast_only_credits_measured_additional_solar(solar, battery, expected):
+    # The published budgets are 1 kW grid, 1 kW solar, and .5 kW battery.
+    total, used_solar, used_battery = actions._smart_grid_share_rate_kw(
+        None, None, (1., 1., .5), (solar, battery), replan=False, allow_extra_solar=True,
+    )
+    assert (total, used_solar, used_battery) == pytest.approx((expected, solar, min(.5, battery)))
+
+
 @pytest.mark.parametrize('settlement', ['solar_fallback', 'battery_follows', 'cutoff', 'withdrawn', 'stale',
-                                        'site_limit', 'reserve', 'phase_limit', 'same_sample', 'subminimum'])
-def test_native_mixed_smart_tries_recommended_rate_before_solar_fallback(monkeypatch, settlement):
+                                        'site_limit', 'reserve', 'phase_limit', 'same_sample', 'subminimum', 'incidental_charge',
+                                        'verified_excess', 'hidden_solar', 'hidden_import'])
+@pytest.mark.parametrize('backend', ['sigenergy', 'generic'])
+def test_mixed_smart_tries_recommended_rate_before_solar_fallback(monkeypatch, settlement, backend):
+    from test_shared_loadpoint_action_guard import _generic_params
     from test_shared_pause_evac_behavior import FakeEvac
     from test_sigenergy_controller import _sigenergy_grid_coordinator
 
     async def scenario():
         hass, entry = _Hass(profile_a_soc='14'), _Entry()
-        entry.options = dict(entry.options, generic_charger_enabled=False, sigenergy_charger_enabled=True,
+        entry.options = dict(entry.options, generic_charger_enabled=backend == 'generic', sigenergy_charger_enabled=backend == 'sigenergy',
             sigenergy_charger_type='evac', sigenergy_charger_host='charger.invalid',
-            shared_loadpoint_profile_a_soc_entity='sensor.tank_soc', sigenergy_evac_battery_boost_cutoff_soc=40)
+            shared_loadpoint_profile_a_soc_entity='sensor.tank_soc', sigenergy_evac_battery_boost_cutoff_soc=40, generic_charger_evac_boost_cutoff_soc=40)
         controller = FakeEvac()
         monkeypatch.setattr(actions, '_new_sigenergy_charger', lambda _: controller)
         monkeypatch.setattr(hass, 'config_entries', SimpleNamespace(async_get_entry=lambda _: entry), raising=False)
@@ -3253,14 +3312,21 @@ def test_native_mixed_smart_tries_recommended_rate_before_solar_fallback(monkeyp
         data = hass.data['power_sync'][entry.entry_id]
         data['automation_store'] = Store()
         data['amber_coordinator'] = SimpleNamespace(data={'current': [{'channelType': 'general', 'perKwh': 25}]})
-        profile, physical = 'shared_ev_profile_a', 'sigenergy_charger'
+        profile, physical = 'shared_ev_profile_a', 'generic_ev' if backend == 'generic' else 'sigenergy_charger'
         optimizer, adopted, slot_at = _adopt_solved_smart_overlap(
             monkeypatch, hass, entry, battery_only=True, slot_kw=5.52, trial_pv_kw=2.)
         assert [optimizer._last_ev_source_by_vehicle_w[profile][key][1] for key in ('grid','solar','battery')] == pytest.approx([0,2000,3520])
+        hidden = settlement in ('hidden_solar', 'hidden_import')
+        solar_only = hidden or settlement in ('incidental_charge', 'verified_excess')
+        if solar_only:
+            kw = 4.0155 if settlement == 'incidental_charge' else 1.61
+            optimizer._last_ev_charge_by_vehicle_w[profile][1] = kw * 1000
+            for key in ('solar', 'grid', 'battery'):
+                optimizer._last_ev_source_by_vehicle_w[profile][key][1] = kw * 1000 if key == 'solar' else 0.
         now = slot_at + timedelta(seconds=8)
         monkeypatch.setattr(actions.dt_util, 'now', lambda: now)
         monkeypatch.setattr(actions.dt_util, 'utcnow', lambda: now, raising=False)
-        physical_sample = {'pv_power_kw': 3.4, 'grid_power_kw': 0., 'battery_power_kw': 2.5, 'battery_soc': 98.}
+        physical_sample = {'pv_power_kw': 3.4, 'grid_power_kw': -2.5 if solar_only else 0., 'battery_power_kw': 0. if solar_only else 2.5, 'battery_soc': 98.}
         draw = 0.
         native, update = _sigenergy_grid_coordinator(physical_sample, timestamps=lambda: now, hass=hass)
         async def sample(*_):
@@ -3268,22 +3334,88 @@ def test_native_mixed_smart_tries_recommended_rate_before_solar_fallback(monkeyp
         monkeypatch.setattr(sys.modules['power_sync'], '_read_sigenergy_charger_state_for_entry', sample, raising=False)
         native.data, native.last_update_success = await update(native), True
         data['sigenergy_coordinator'] = native
+        writes, switches = [], []
+        meter = None
+        if backend == 'generic':
+            get = hass.states.get
+            switch = get('switch.shared_ev')
+            switch.state = 'off'
+            meter = SimpleNamespace(state='0', attributes={'unit_of_measurement': 'W'}, last_reported=now)
+            hass.states.get = lambda entity: meter if entity == 'sensor.shared_ev_power' else get(entity)
+
+            async def service(domain, method, payload, **kwargs):
+                if (domain, method) == ('number', 'set_value'):
+                    writes.append(payload['value'])
+                if domain == 'switch':
+                    switches.append(method)
+                    switch.state = 'on' if method == 'turn_on' else 'off'
+                    meter.state = '5450' if method == 'turn_on' else '0'
+                    meter.last_reported = datetime.now(timezone.utc)
+
+            hass.services.async_call.side_effect = service
         monkeypatch.setattr(actions, '_get_initial_smart_schedule_live_status', AsyncMock(return_value={
-            'solar_power': 3400, 'load_power': 900, 'grid_power': 0, 'battery_power': -2500,
+            'solar_power': 3400, 'load_power': 900, 'grid_power': -2500 if solar_only else 0,
+            'battery_power': 0 if solar_only else -2500,
             'battery_soc': 98, 'site_observed_at': now, 'evac_plant_observed_at': now,
         }))
-        params = dict(charger_type='sigenergy', vehicle_id=profile, dynamic_mode='battery_target',
+        params = dict(_generic_params() if backend == 'generic' else {}, charger_type=backend, vehicle_id=profile, dynamic_mode='battery_target',
             owner_mode='smart_schedule', voltage=230, min_charge_amps=6, max_charge_amps=32,
             notify_on_start=False, preserve_home_battery=False, max_grid_import_kw=12.5,
             _smart_max_grid_price_cents=30, _optimizer_smart_start=True,
             _smart_handover_plan_id=id(adopted['plan']), _smart_handover_source='grid_offpeak')
+        if solar_only:
+            params['max_charge_amps'] = 6 if settlement == 'incidental_charge' else 7
         actions._begin_automated_shared_loadpoint_cycle(hass, entry)
         actions._record_automated_shared_loadpoint_decision(
             hass, entry, allowed=True, responsible_mode='smart_schedule', reason='', source='grid')
         assert await actions._action_start_ev_charging_dynamic(hass, entry, params)
-        controller.set_charging_amps.assert_awaited_once_with(24)
-        controller.start_charging.assert_awaited_once()
         runtime = actions._dynamic_ev_state[entry.entry_id][physical]
+        if solar_only:
+            minimum_case = settlement == 'incidental_charge'
+            assert runtime['current_amps'] == (6 if minimum_case else 7)
+            runtime['params']['max_charge_amps'] = 32
+            now = slot_at + timedelta(seconds=35)
+            draw = 1.247 if minimum_case else 1.61
+            physical_sample.update(pv_power_kw=2.71 if hidden else 3.65, grid_power_kw=0 if hidden else .06,
+                                   battery_power_kw=0 if hidden else 1.76)
+            if meter is not None:
+                meter.state, meter.last_reported = str(draw * 1000), now
+            native.data = await update(native)
+            if hidden:
+                native.data['export_limit_kw'] = 0.
+            # Exercise the established-session rate controller, not receipt promotion.
+            runtime.pop('_shared_start_waiting', None)
+            runtime['charging_started'] = True
+            actions.record_smart_schedule_effective_authorization(entry, profile, allowed=True, source='grid', hass=hass)
+            if not minimum_case:
+                monkeypatch.setattr(actions, '_active_solar_retest_rate_verifiable', lambda *_: True)
+            await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
+            if hidden:
+                assert runtime['current_amps'] == 8
+                trial = runtime['_zero_export_active_retest']
+                trial['settled_after'] = now + timedelta(seconds=15)
+                now += timedelta(seconds=20)
+                draw = 1.84
+                physical_sample.update(pv_power_kw=2.94 if settlement == 'hidden_solar' else 2.71,
+                                       grid_power_kw=0 if settlement == 'hidden_solar' else .23)
+                if meter is not None:
+                    meter.state, meter.last_reported = str(draw * 1000), now
+                native.data = await update(native)
+                native.data['export_limit_kw'] = 0.
+                await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
+                assert runtime['current_amps'] == (8 if settlement == 'hidden_solar' else 7)
+                assert '_zero_export_active_retest' not in runtime
+                assert 'turn_off' not in switches
+                return
+            assert runtime['current_amps'] == (12 if minimum_case else 14)
+            assert 'turn_off' not in switches
+            controller.stop_charging.assert_not_awaited()
+            return
+        if backend == 'generic':
+            assert writes == [24] and switches == ['turn_on']
+        else:
+            controller.set_charging_amps.assert_awaited_once_with(24)
+            controller.start_charging.assert_awaited_once()
         async def tick(seconds, ev, *, good=False, soc=98., fresh=True, grid=None, surplus=2.5):
             nonlocal now, draw
             now = slot_at + timedelta(seconds=8 + seconds)
@@ -3292,6 +3424,9 @@ def test_native_mixed_smart_tries_recommended_rate_before_solar_fallback(monkeyp
                                    battery_power_kw=surplus-ev if good else max(0.,surplus-ev), battery_soc=soc)
             if fresh:
                 native.data = await update(native)
+                if meter is not None:
+                    meter.state = str(ev * 1000)
+                    meter.last_reported = now
             await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
         await tick(18, 5.45)
         assert runtime['current_amps'] == 24
@@ -3300,7 +3435,10 @@ def test_native_mixed_smart_tries_recommended_rate_before_solar_fallback(monkeyp
                 await tick(second, 5.45, good=True)
             await tick(80, 5.45, good=True)
             assert runtime['current_amps'] == 24
-            controller.set_charging_amps.assert_awaited_once_with(24)
+            if backend == 'generic':
+                assert writes == [24]
+            else:
+                controller.set_charging_amps.assert_awaited_once_with(24)
         elif settlement == 'solar_fallback':
             await tick(77, 5.45)
             assert runtime['current_amps'] == 24
@@ -3308,7 +3446,7 @@ def test_native_mixed_smart_tries_recommended_rate_before_solar_fallback(monkeyp
             assert runtime['current_amps'] == 10
             await tick(83, 2.28)
             assert runtime['current_amps'] == 10
-            assert [c.args[0] for c in controller.set_charging_amps.await_args_list] == [24, 10]
+            assert (writes if backend == 'generic' else [c.args[0] for c in controller.set_charging_amps.await_args_list]) == [24, 10]
         elif settlement == 'cutoff':
             await tick(23, 5.45, soc=40.)
             assert runtime['current_amps'] == 10
@@ -3334,9 +3472,14 @@ def test_native_mixed_smart_tries_recommended_rate_before_solar_fallback(monkeyp
             else:
                 await tick(50 if settlement == 'stale' else 23, 5.45, fresh=settlement != 'stale',
                            grid=13. if settlement == 'site_limit' else None)
-            controller.stop_charging.assert_awaited_once()
+            if backend == 'generic':
+                assert switches == ['turn_on', 'turn_off']
+            else:
+                controller.stop_charging.assert_awaited_once()
             return
         controller.stop_charging.assert_not_awaited()
+        if backend == 'generic':
+            assert switches == ['turn_on']
 
     try:
         asyncio.run(scenario())

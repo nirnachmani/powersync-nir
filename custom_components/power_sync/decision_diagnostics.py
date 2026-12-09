@@ -52,6 +52,8 @@ _CHECK_CONTRACT = {
         'economic_write_blocked', 'solar_target_reached', 'vehicle_soc_unknown'}, {'requested_amps'}, set(), set()),
     'evac_write': ('ev', {'connection_failed', 'authority_revoked', 'submitted', 'device_rejected',
         'acknowledged', 'transport_exception'}, set(), set(), set()),
+    'smart_solar_step': ('ev', {'attempted', 'verified', 'rollback', 'telemetry_timeout'},
+        {'baseline_amps', 'requested_amps', 'pv_kw', 'ev_kw'}, set(), {'sample_at'}),
     'solar_trial': ('ev', {'trial_not_current', 'admission_policy_revoked', 'ownership_or_selection_changed',
         'production_blocked', 'source_policy_blocked', 'zero_export_or_telemetry_lost', 'battery_floor_or_soc_invalid',
         'plant_sample_stale', 'stop_or_manual_hold', 'smart_grant_lost', 'smart_has_priority', 'solar_discovery_not_authorized',
