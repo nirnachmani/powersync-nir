@@ -3570,6 +3570,30 @@ def test_dynamic_ev_history_requires_source_evidence(
         assert session.total_cost_cents == session.net_savings_cents == 0
 
 
+@pytest.mark.parametrize("amps,site_ev_w,expected", [(32, 14400, []), (40, 9200, [32])])
+def test_dynamic_plan_cap_uses_commanded_rate_not_total_site_ev_power(monkeypatch, amps, site_ev_w, expected):
+    loadpoint = "generic_ev"
+    hass, entry = _Hass([]), _Entry()
+    rate = AsyncMock(return_value=True)
+    monkeypatch.setattr(actions, "_clear_ble_dynamic_session_if_unplugged", AsyncMock(return_value=False))
+    monkeypatch.setattr(actions, "_get_tesla_live_status", AsyncMock(return_value={
+        "battery_power": -6000, "grid_power": 4770, "solar_power": 9800,
+        "load_power": 0, "ev_power": site_ev_w, "battery_soc": 93,
+    }))
+    monkeypatch.setattr(actions, "_resolve_max_grid_import_kw", AsyncMock(return_value=12.1))
+    monkeypatch.setattr(actions, "_set_vehicle_amps", rate)
+    monkeypatch.setattr(actions, "_optimizer_planned_battery_charge_kw", lambda *a: 3.3)
+    monkeypatch.setattr(actions, "_optimizer_planned_ev_charge_kw", lambda *a, **k: 7.36)
+    state = {"active": True, "charging_started": True, "current_amps": amps, "target_amps": amps,
+             "params": {"vehicle_vin": loadpoint, "vehicle_id": loadpoint, "dynamic_mode": "battery_target",
+                        "owner_mode": "smart_schedule", "charger_type": "generic",
+                        "charger_amps_entity": "number.charger_maximum_current", "min_charge_amps": 6,
+                        "max_charge_amps": 40, "voltage": 230, "phases": 1}}
+    monkeypatch.setattr(actions, "_dynamic_ev_state", {entry.entry_id: {loadpoint: state}})
+    asyncio.run(actions._dynamic_ev_update(hass, entry, entry.entry_id, loadpoint))
+    assert [call.args[3] for call in rate.await_args_list] == expected
+
+
 def test_dynamic_battery_target_learns_early_powerwall_taper(monkeypatch):
     """Two consistent samples can establish taper below a fixed SOC cutoff."""
     set_amps_calls: list[int] = []

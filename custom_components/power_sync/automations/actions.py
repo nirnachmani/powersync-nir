@@ -18523,7 +18523,8 @@ async def _dynamic_ev_update(
         planned_ev_charge_kw = (share_kw if planned_ev_charge_kw is None
                                 else min(planned_ev_charge_kw + extra_solar_kw, share_kw))
         if extra_solar_kw > 0:
-            available_power_kw = min(grid_headroom_kw, max(available_power_kw, planned_ev_charge_kw - current_ev_power_kw))
+            commanded_kw = current_amps * voltage * phases / 1000
+            available_power_kw = min(grid_headroom_kw, max(available_power_kw, planned_ev_charge_kw - commanded_kw))
     mixed_amps = None
     grant = None
     if boost is not None and "phase" in boost:
@@ -18594,10 +18595,14 @@ async def _dynamic_ev_update(
             state.pop("_evac_smart_boost_start", None)
         else:
             planned_ev_charge_kw = 0.0
+    live_power_delta_kw = available_power_kw
     if planned_ev_charge_kw is not None:
+        # The delta adjusts this charger's commanded amps, not the aggregate
+        # site's EV telemetry, which remains an input to the live power budget.
+        commanded_kw = current_amps * voltage * phases / 1000
         available_power_kw = min(
             available_power_kw,
-            planned_ev_charge_kw - current_ev_power_kw,
+            planned_ev_charge_kw - commanded_kw,
         )
 
     # Convert available power to amps (P = V × I × phases for AC charging)
@@ -18635,7 +18640,7 @@ async def _dynamic_ev_update(
             and current_amps == min_amps <= max_amps and optimizer_ceiling_amps == 0
             and paired_evac_kw is not None and 0.05 < paired_evac_kw
             and planned_ev_charge_kw is not None and planned_ev_charge_kw + 1e-6 >= paired_evac_kw
-            and available_power_kw >= -1e-6 and grid_headroom_kw >= -1e-6
+            and live_power_delta_kw >= -1e-6 and grid_headroom_kw >= -1e-6
             and grid_power_kw <= share[0] + grid_import_tolerance_kw
             and not _site_sample_predates_ev_rate_change(live_status, state)):
         optimizer_ceiling_amps = new_amps = min_amps
