@@ -33729,6 +33729,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             }
         return {"success": True}
 
+    def _force_command_response(call: ServiceCall, error: str | None = None) -> dict[str, Any] | None:
+        if not getattr(call, "return_response", False):
+            return None
+        return {"success": error is None, "error": error}
+
     async def handle_force_discharge(call: ServiceCall) -> dict[str, Any] | None:
         """Force discharge mode - switches to autonomous with high export tariff."""
 
@@ -34254,7 +34259,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 if not modbus_host:
                     force_discharge_state["active"] = False
                     _LOGGER.error("Force discharge: Sigenergy Modbus host not configured")
-                    return
+                    return _force_command_response(call, "Sigenergy Modbus host not configured")
 
                 modbus_port = entry.options.get(
                     CONF_SIGENERGY_MODBUS_PORT,
@@ -34341,7 +34346,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 else:
                     force_discharge_state["active"] = False
                     _LOGGER.error("Sigenergy force discharge failed")
-                return
+                return _force_command_response(call, None if result else "battery did not confirm force discharge")
             except Exception as e:
                 if (controller is not None and isinstance(entry_data, dict)
                         and prior_export_owner is not None):
@@ -34355,7 +34360,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 force_discharge_state["active"] = False
                 _LOGGER.error(f"Error in Sigenergy force discharge: {e}", exc_info=True)
                 hass.async_create_task(_notify_api_error(hass, "Force Discharge Failed", "Sigenergy Modbus communication error"))
-                return
+                return _force_command_response(call, "Sigenergy force discharge could not be confirmed")
 
         # Check if this is a FoxESS system
         is_foxess = bool(entry.data.get(CONF_BATTERY_SYSTEM) == BATTERY_SYSTEM_FOXESS or entry.data.get(CONF_FOXESS_HOST) or entry.data.get(CONF_FOXESS_SERIAL_PORT))
@@ -36054,7 +36059,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 if not modbus_host:
                     force_charge_state["active"] = False
                     _LOGGER.error("Force charge: Sigenergy Modbus host not configured")
-                    return
+                    return _force_command_response(call, "Sigenergy Modbus host not configured")
 
                 modbus_port = entry.options.get(
                     CONF_SIGENERGY_MODBUS_PORT,
@@ -36128,12 +36133,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 else:
                     force_charge_state["active"] = False
                     _LOGGER.error("Sigenergy force charge failed")
-                return
+                return _force_command_response(call, None if result else "battery did not confirm force charge")
             except Exception as e:
                 force_charge_state["active"] = False
                 _LOGGER.error(f"Error in Sigenergy force charge: {e}", exc_info=True)
                 hass.async_create_task(_notify_api_error(hass, "Force Charge Failed", "Sigenergy Modbus communication error"))
-                return
+                return _force_command_response(call, "Sigenergy force charge could not be confirmed")
 
         # Check if this is a FoxESS system
         is_foxess = bool(entry.data.get(CONF_BATTERY_SYSTEM) == BATTERY_SYSTEM_FOXESS or entry.data.get(CONF_FOXESS_HOST) or entry.data.get(CONF_FOXESS_SERIAL_PORT))

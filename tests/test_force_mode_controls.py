@@ -3220,6 +3220,61 @@ def test_optimization_coordinator_exposes_optimizer_force_state():
     assert "return self._get_active_force_state()" in method_source
 
 
+@pytest.mark.parametrize("mode", ["charge", "discharge"])
+@pytest.mark.parametrize("has_host,confirmed,wants_response", [
+    (True, True, True), (True, False, True), (False, False, True), (True, True, False),
+])
+def test_sigenergy_force_actions_respond_to_their_own_write(mode, has_host, confirmed, wants_response):
+    from typing import Any
+    from unittest.mock import AsyncMock, Mock
+
+    tree = ast.parse(INIT_PATH.read_text())
+    handler = _find_function(tree, f"handle_force_{mode}")
+    helper = _find_function(tree, "_force_command_response")
+    branch = next(node for node in handler.body if isinstance(node, ast.If)
+                  and isinstance(node.test, ast.Name) and node.test.id == "is_sigenergy")
+    body = copy.deepcopy(branch.body)
+    write_try = next(node for node in body if isinstance(node, ast.Try))
+    assert isinstance(write_try.body[0], ast.ImportFrom)
+    write_try.body.pop(0)
+    invoke = ast.parse("async def invoke(): pass").body[0]
+    assert isinstance(invoke, ast.AsyncFunctionDef)
+    invoke.body = body
+    controller = SimpleNamespace(force_charge=AsyncMock(return_value=confirmed),
+                                 force_discharge=AsyncMock(return_value=confirmed), disconnect=AsyncMock())
+    old_expiry = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    charge, discharge = {"active": False, "expires_at": old_expiry}, {"active": False, "expires_at": old_expiry}
+    site = {"sigenergy_export_limit_owner": "dc_zero"}
+
+    async def guarded(write):
+        return await write(2400)
+
+    async def reconcile(_controller, runtime, previous):
+        runtime["sigenergy_export_limit_owner"] = previous
+
+    env: dict[str, Any] = {node.id: node.id for node in ast.walk(branch)
+                           if isinstance(node, ast.Name) and node.id.startswith("CONF_")}
+    env.update(
+        ServiceCall=object, Any=object, call=SimpleNamespace(return_response=wants_response),
+        SigenergyController=Mock(return_value=controller), _LOGGER=Mock(),
+        hass=SimpleNamespace(data={"power_sync": {"test-entry": site}}), DOMAIN="power_sync",
+        entry=SimpleNamespace(entry_id="test-entry", data={}, options={"CONF_SIGENERGY_MODBUS_HOST": "offline"} if has_host else {}),
+        _guarded_force_discharge_write=guarded, _reconcile_sigenergy_failed_force_owner=reconcile,
+        command_power_w=2400, requested_battery_discharge_w=0, source="user", duration=20,
+        force_charge_state=charge, force_discharge_state=discharge,
+        dt_util=SimpleNamespace(utcnow=lambda: old_expiry), timedelta=timedelta,
+        async_dispatcher_send=Mock(), async_track_point_in_utc_time=Mock(), persist_force_mode_state=AsyncMock(),
+    )
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[helper, invoke], type_ignores=[])), "sigenergy_force_branch", "exec"), env)
+    response = asyncio.run(env["invoke"]())
+    error = ("Sigenergy Modbus host not configured" if not has_host else
+             f"battery did not confirm force {mode}" if not confirmed else None)
+
+    assert response == ({"success": error is None, "error": error} if wants_response else None)
+    assert (charge if mode == "charge" else discharge)["active"] is (has_host and confirmed)
+    assert site["sigenergy_export_limit_owner"] == ("manual_force" if mode == "discharge" and confirmed else "dc_zero")
+
+
 def test_sigenergy_optimizer_discharge_rejects_unconfirmed_hardware_write():
     source = INIT_PATH.read_text()
     tree = ast.parse(source)
