@@ -1477,6 +1477,7 @@ def test_ev_panel_charge_source_preset_is_one_guarded_policy():
         }};
         (async () => {
           assert.match(panel._chargeSourceHtml(id, opened), /Custom/);
+          assert.match(panel._chargeSourceHtml(id, opened), /value="cheapest"[^>]*>Any source</);
           assert.equal(await panel._saveChargeSource(id, opened, 'solar_battery', 30.5), false);
           saved.departure_stop_at_battery_floor['4'] = false;
           assert.equal(await panel._saveChargeSource(id, opened, 'solar_battery', 30), false);

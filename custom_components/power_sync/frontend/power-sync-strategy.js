@@ -5267,7 +5267,7 @@ const EV_SMART_STRATEGIES = {
   solar_only: 'Solar Only', solar_preferred: 'Prefer Solar', cost_optimized: 'Cheapest', time_critical: 'Meet Deadline',
 };
 const EV_CANONICAL_SMART_SOURCES = {
-  cheapest: ['Cheapest', 'Uses the cheapest available power, including grid within your price limit.'],
+  cheapest: ['Any source', 'Can use spare solar, grid at or below your price limit, and the home battery.'],
   solar_battery: ['Solar + home battery', 'Uses spare solar and the home battery above its floor.'],
   solar_only: ['Solar only', 'Uses spare solar without drawing from the home battery.'],
 };
@@ -7093,7 +7093,7 @@ class PowerSyncEVPanel extends HTMLElement {
   _chargeSourceHtml(vehicleId, vehicle) {
     const source = this._chargeSource(vehicle);
     const disabled = this._savingKey ? 'disabled' : '';
-    const choices = {cheapest: 'Cheapest', solar_battery: 'Solar + home battery only', solar_only: 'Solar only'};
+    const choices = {cheapest: EV_CANONICAL_SMART_SOURCES.cheapest[0], solar_battery: 'Solar + home battery only', solar_only: 'Solar only'};
     return `<div class="planned-window" data-charge-source-row="${this._escAttr(vehicleId)}">
       <label>Charge from <select data-charge-source ${disabled}>
         ${source === 'custom' ? '<option value="custom" selected disabled>Custom</option>' : ''}
