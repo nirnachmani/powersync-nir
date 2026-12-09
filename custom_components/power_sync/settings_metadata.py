@@ -50,7 +50,29 @@ def submitted_live_settings(
     }
 
 
+OPTIMIZER_SETTINGS_GROUPS = (
+    ("core_goals", "Core goals"),
+    ("reserve_controls", "Reserve controls"),
+    ("battery_forecast_inputs", "Battery & forecast inputs"),
+    ("backup_v2x", "Backup / V2X planning allowance"),
+    ("grid_site_constraints", "Grid & site constraints"),
+    ("dispatch_behaviour", "Dispatch behaviour"),
+)
+_BACKUP_DISPLAY_FIELDS = frozenset({
+    "backup_energy_wh", "backup_energy_max_power_w", "backup_energy_start", "backup_energy_end",
+})
+
+
 def optimizer_settings_schema() -> dict[str, Any]:
+    """Expose display groups without changing legacy field ownership or routes."""
+    schema = _optimizer_settings_schema_v2()
+    for key, meta in schema["fields"].items():
+        meta["group"] = "backup_v2x" if key in _BACKUP_DISPLAY_FIELDS else meta["section"]
+    schema["groups"] = [{"key": key, "title": title} for key, title in OPTIMIZER_SETTINGS_GROUPS]
+    return schema
+
+
+def _optimizer_settings_schema_v2() -> dict[str, Any]:
     """Return cross-client ownership metadata for PowerSync settings.
 
     ``category`` is retained for version-1 mobile clients. New clients should

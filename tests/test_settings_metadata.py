@@ -29,6 +29,10 @@ def test_optimizer_schema_is_versioned_and_legacy_groups_remain_compatible():
     groups = module.optimizer_settings_groups()
 
     assert schema["version"] == 2
+    assert all(field["group"] in {group["key"] for group in schema["groups"]}
+               for field in schema["fields"].values())
+    assert schema["fields"]["backup_energy_wh"]["group"] == "backup_v2x"
+    assert schema["fields"]["backup_energy_wh"]["section"] == "battery_forecast_inputs"
     assert set(groups) == {"optimizer", "advanced_optimizer"}
     assert groups["optimizer"]["collapsed"] is False
     assert groups["advanced_optimizer"]["collapsed"] is True
@@ -56,6 +60,7 @@ def test_optimizer_schema_is_versioned_and_legacy_groups_remain_compatible():
         "category": "advanced",
         "owner": "optimizer",
         "section": "battery_forecast_inputs",
+        "group": "battery_forecast_inputs",
         "order": 83,
     }
     assert (
@@ -66,6 +71,7 @@ def test_optimizer_schema_is_versioned_and_legacy_groups_remain_compatible():
         "category": "core",
         "owner": "optimizer",
         "section": "core_goals",
+        "group": "core_goals",
         "order": 12,
     }
     assert schema["fields"]["ev_integration"]["owner"] == "optimizer"
@@ -218,7 +224,7 @@ def test_amber_confidence_is_optional_provider_scoped_and_owned_by_optimizer():
     schema = module.optimizer_settings_schema()
     assert schema['fields']['amber_forecast_confidence_enabled'] == {
         'category': 'advanced', 'owner': 'optimizer',
-        'section': 'battery_forecast_inputs', 'order': 84,
+        'section': 'battery_forecast_inputs', 'group': 'battery_forecast_inputs', 'order': 84,
         'visible_if': {'electricity_provider': 'amber'},
     }
     assert 'amber_forecast_confidence_enabled' in module.optimizer_settings_groups()['advanced_optimizer']['fields']
