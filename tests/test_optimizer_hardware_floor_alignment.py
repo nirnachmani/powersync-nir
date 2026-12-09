@@ -1452,8 +1452,9 @@ def test_charge_by_time_keeps_plan_when_command_modes_miss_deadline_without_disa
 
 
 @pytest.mark.parametrize("with_ev,unverified_ev", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("converges", [True, False])
 def test_reduced_deadline_projection_drift_uses_a_physically_verified_plan(
-    battery_optimizer_module, monkeypatch, with_ev, unverified_ev,
+    battery_optimizer_module, monkeypatch, with_ev, unverified_ev, converges,
 ):
     import math
 
@@ -1471,6 +1472,8 @@ def test_reduced_deadline_projection_drift_uses_a_physically_verified_plan(
         interval_minutes=5, horizon_hours=24, terminal_weight=0.0,
     )
     optimizer.allow_greedy_fallback = False
+    if not converges:
+        monkeypatch.setattr(optimizer, "_mode_constraints_match", lambda *_: False)
     deadline = 213
     optimizer.pre_window_slot = deadline
     optimizer.pre_window_soc_target = 0.98
@@ -1511,6 +1514,7 @@ def test_reduced_deadline_projection_drift_uses_a_physically_verified_plan(
         return
     assert result.solver_used == "highs" and result.feasible and not result.degraded
     assert result.lp_stats["fallback_reason"] == "mode_projection_deadline_retry_projected_highs"
+    assert (result.lp_stats["mode_iterations"] == module.MODE_PROJECTION_MAX_ITERATIONS) is not converges
     assert result.lp_stats["deadline_unmet_after_mode_projection"] is True
     assert result.lp_stats["pre_window_requested_effective_target"] > 0.97
     actions = result.schedule.actions

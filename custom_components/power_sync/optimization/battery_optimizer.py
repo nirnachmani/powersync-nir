@@ -3677,6 +3677,30 @@ class BatteryOptimizer:
                     result, import_prices, export_prices, solar, load, eligible, solve,
                 )
 
+            def retain_deadline_plan(retry: OptimizerResult, iterations: int) -> OptimizerResult | None:
+                """Retain the rendered limit witness only if it can still run."""
+                retained = deadline_limit_plan
+                if (
+                    retained is None or not retained.feasible or retained.degraded
+                    or projected_deadline_soc_limit is None or deadline_slot is None
+                    or not self._schedule_meets_effective_deadline(
+                        retained.schedule, {"pre_window_effective_target": projected_deadline_soc_limit},
+                    )
+                    or not self._verify_retained_deadline_plan(retained, solar, load)
+                ):
+                    return None
+                retained.lp_stats.update({
+                    "mode_iterations": iterations,
+                    "mode_converged": False,
+                    "fallback_reason": "mode_projection_deadline_retry_projected_highs",
+                    "pre_window_effective_target": projected_deadline_soc_limit,
+                    "pre_window_requested_effective_target": requested_deadline_target,
+                    "pre_window_projected_deadline_soc_limit": projected_deadline_soc_limit,
+                    "deadline_retry_projected_soc": float(retry.schedule.actions[deadline_slot - 1].soc),
+                    "deadline_unmet_after_mode_projection": True,
+                })
+                return retained
+
             for iteration in range(MODE_PROJECTION_MAX_ITERATIONS):
                 solve = partial(
                     self._solve_lp_inner,
@@ -3834,27 +3858,8 @@ class BatteryOptimizer:
                         # The reduced row was feasible, but its base-slot
                         # projection slipped. Keep the earlier rendered plan
                         # only if its site and joint EV draw remain executable.
-                        retained = deadline_limit_plan
-                        if (
-                            retained is not None
-                            and retained.feasible and not retained.degraded
-                            and deadline_slot is not None
-                            and self._schedule_meets_effective_deadline(
-                                retained.schedule,
-                                {"pre_window_effective_target": projected_deadline_soc_limit},
-                            )
-                            and self._verify_retained_deadline_plan(retained, solar, load)
-                        ):
-                            retained.lp_stats.update({
-                                "mode_iterations": iteration + 1,
-                                "mode_converged": False,
-                                "fallback_reason": "mode_projection_deadline_retry_projected_highs",
-                                "pre_window_effective_target": projected_deadline_soc_limit,
-                                "pre_window_requested_effective_target": requested_deadline_target,
-                                "pre_window_projected_deadline_soc_limit": projected_deadline_soc_limit,
-                                "deadline_retry_projected_soc": float(result.schedule.actions[deadline_slot - 1].soc),
-                                "deadline_unmet_after_mode_projection": True,
-                            })
+                        retained = retain_deadline_plan(result, iteration + 1)
+                        if retained is not None:
                             return retained
                         result.feasible = False
                         result.reserve_recommendation = {}
@@ -3920,6 +3925,9 @@ class BatteryOptimizer:
                 last_result.schedule,
                 last_result.lp_stats,
             ):
+                retained = retain_deadline_plan(last_result, MODE_PROJECTION_MAX_ITERATIONS)
+                if retained is not None:
+                    return retained
                 last_result.feasible = False
                 last_result.lp_stats.update(
                     {
