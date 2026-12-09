@@ -21,6 +21,7 @@ import math
 import time
 from array import array
 from collections import deque
+from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import partial, wraps
@@ -70,6 +71,7 @@ PRE_WINDOW_REACHABILITY_MARGIN_SOC = 1e-6
 # can need six as the natural self-use boundary advances across adjacent base
 # slots, so keep a small bounded allowance before using the projected plan.
 MODE_PROJECTION_MAX_ITERATIONS = 8
+NO_IDLE_CHARGE_EXPANSION_PASSES = 3
 MODE_PROJECTION_DEADLINE_TOLERANCE_SOC = 0.0001
 MODE_PROJECTION_SELF_USE_REL_TOL = 1e-4
 # Coarse-period floor projection can move less than 20 Wh per contiguous
@@ -3466,6 +3468,83 @@ class BatteryOptimizer:
             return False
         return projected_soc >= target_soc - MODE_PROJECTION_DEADLINE_TOLERANCE_SOC
 
+    def _expand_no_idle_charge_slots(
+        self,
+        result: OptimizerResult,
+        import_prices: list[float],
+        export_prices: list[float],
+        solar: list[float],
+        load: list[float],
+        eligible: list[bool],
+        solve: Callable[..., OptimizerResult],
+    ) -> OptimizerResult:
+        """Replace expensive imports exposed by projected native self-use."""
+        n = len(import_prices)
+        dt = self.dt_hours
+
+        def cost(plan: OptimizerResult) -> float:
+            return math.fsum(
+                buy * imp - sell * exp
+                for buy, sell, imp, exp in zip(
+                    import_prices, export_prices, plan.grid_import_w, plan.grid_export_w, strict=True,
+                )
+            ) * dt / 1000
+
+        for _ in range(NO_IDLE_CHARGE_EXPANSION_PASSES):
+            if not result.feasible or result.solver_used != "highs":
+                break
+            modes, required = self._schedule_mode_constraints(
+                result.schedule, n, discharge_w=result._projection_discharge_w,
+            )
+            shortfalls = [
+                slot for slot in range(n)
+                if modes[slot] == "self_use" and load[slot] - solar[slot] > 0.05
+                and result.grid_import_w[slot] > ACTION_THRESHOLD_W
+            ]
+            if not shortfalls:
+                break
+            worst = max(shortfalls, key=lambda slot: (import_prices[slot], -slot))
+            limit = import_prices[worst] * self.economic_round_trip_efficiency
+            start, end = worst, worst + 1
+            while start and import_prices[start - 1] > limit:
+                start -= 1
+            while end < n and import_prices[end] > limit:
+                end += 1
+            needed = sum(
+                min(result.grid_import_w[slot] / 1000, load[slot] - solar[slot]) * dt
+                for slot in shortfalls if start <= slot < end
+            ) / self.efficiency**2
+            candidates = sorted(
+                (slot for slot in range(start) if eligible[slot]
+                 and modes[slot] == "self_use" and import_prices[slot] < limit),
+                key=lambda slot: (round(import_prices[slot], 3), -slot),
+            )
+            opened = False
+            for slot in candidates:
+                if needed <= 0:
+                    break
+                capacity = self._charge_limit_kw(load[slot], solar[slot], True)
+                if capacity <= 0:
+                    continue
+                modes[slot] = "charge"
+                needed += (required[slot] - capacity) * dt
+                required[slot] = 0.0
+                opened = True
+            if not opened:
+                break
+            trial = solve(mode_slots=modes, required_self_use_kw=required)
+            if not (
+                trial.feasible and trial.solver_used == "highs" and not trial.degraded
+                and self._schedule_meets_effective_deadline(trial.schedule, result.lp_stats)
+                and trial.schedule.actions[-1].soc >= result.schedule.actions[-1].soc - 0.001
+                and self._verify_retained_deadline_plan(trial, solar, load)
+                and cost(trial) < cost(result) - 0.005
+            ):
+                break
+            trial.lp_stats = {**result.lp_stats, **trial.lp_stats, "no_idle_charge_expanded": True}
+            result = trial
+        return result
+
     @_record_lp_chain
     def _solve_lp(
         self,
@@ -3579,6 +3658,25 @@ class BatteryOptimizer:
             projected_deadline_soc_limit: float | None = None
             deadline_limit_plan: OptimizerResult | None = None
             rejected_solar_result: OptimizerResult | None = None
+
+            def finish_projection(result: OptimizerResult) -> OptimizerResult:
+                if (
+                    not disable_idle or not allow_grid_charge or ev_plan is not None
+                    or cost_neutral_earnings_cap is not None or cost_neutral_plan is not None
+                    or any(import_bonus_prices) or any(export_bonus_prices or ())
+                    or any(mode is not None for mode in fixed_manual_modes)
+                ):
+                    return result
+                eligible = [
+                    allowed and not blocked and (price_valid_slots is None or price_valid_slots[idx])
+                    for idx, (allowed, blocked) in enumerate(zip(
+                        grid_charge_allowed or [True] * n, block_battery_charge or [False] * n, strict=True,
+                    ))
+                ]
+                return self._expand_no_idle_charge_slots(
+                    result, import_prices, export_prices, solar, load, eligible, solve,
+                )
+
             for iteration in range(MODE_PROJECTION_MAX_ITERATIONS):
                 solve = partial(
                     self._solve_lp_inner,
@@ -3693,7 +3791,7 @@ class BatteryOptimizer:
                                 }
                             )
                             last_result.reserve_recommendation = {}
-                        return last_result
+                        return finish_projection(last_result)
                     if rejected_solar_result is not None:
                         break
                     return result
@@ -3760,7 +3858,7 @@ class BatteryOptimizer:
                             return retained
                         result.feasible = False
                         result.reserve_recommendation = {}
-                    return result
+                    return finish_projection(result)
 
                 mode_slots = next_modes
                 required_self_use_kw = next_required
@@ -3832,7 +3930,7 @@ class BatteryOptimizer:
                     }
                 )
                 last_result.reserve_recommendation = {}
-            return last_result
+            return finish_projection(last_result)
         finally:
             if _soc_below_reserve:
                 self._below_reserve_recovery_target = None
