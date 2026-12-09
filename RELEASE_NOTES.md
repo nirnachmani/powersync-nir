@@ -1,3 +1,11 @@
+<!-- release: v2.12.2001-nir.11 -->
+
+## Use live solar in Smart Schedule on shared EVAC chargers
+
+- A Sigenergy EVAC controlled through Generic Charger can now try the planned rate when Smart Schedule calls for both solar and home-battery discharge with no planned grid contribution. If the battery does not supply the required power, charging falls back to the supported solar-only rate where possible.
+- Smart Schedule can use measured surplus above its forecast, including solar absorbed incidentally by the home battery. Household demand, planned battery charging, and the authorized grid share remain protected.
+- Under zero export, a running solar-only Smart session can test hidden surplus in one-amp steps without opening export. Fresh paired measurements must support the step; otherwise the controller rolls it back or stops if it cannot restore a safe rate. Local decision logs record these outcomes.
+
 <!-- release: v2.12.2001-nir.10 -->
 
 ## Keep Smart charging capped during battery percentage updates
