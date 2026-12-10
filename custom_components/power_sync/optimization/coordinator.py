@@ -8598,7 +8598,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     self._battery_provenance_solar_kwh if self._battery_provenance_is_usable() else 0.0,
                     [price < 0 and (demand_slots is None or not demand_slots[i])
                      for i, price in enumerate(import_prices)] if limits_w is not None else None,
-                    native_ac_output_limit_w,
+                    *((native_ac_output_limit_w,) if native_ac_output_limit_w is not None else ()),
                 )
 
             async def _run_optimizer_once(

@@ -92,8 +92,7 @@ def test_native_ac_output_argument_is_last_optimizer_argument_for_every_solve_pa
     returned = next(node.value for node in ast.walk(arguments)
                     if isinstance(node, ast.Return))
     assert isinstance(returned, ast.Tuple)
-    assert isinstance(returned.elts[-1], ast.Name)
-    assert returned.elts[-1].id == "native_ac_output_limit_w"
+    assert ast.unparse(returned.elts[-1]) == '*((native_ac_output_limit_w,) if native_ac_output_limit_w is not None else ())'
     resolver = next(node for node in ast.walk(arguments) if isinstance(node, ast.Call)
                     and isinstance(node.func, ast.Name) and node.func.id == '_native_ac_output_limit_for_solve')
     assert isinstance(resolver.args[1], ast.Name) and resolver.args[1].id == 'plan'

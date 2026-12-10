@@ -1196,6 +1196,8 @@ def test_real_coordinator_closure_records_override_and_restores_on_error(api):
     tree = ast.parse((COMPONENT / "optimization/coordinator.py").read_text())
     method = next(n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == "_run_optimizer_once")
     arguments = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "solve_arguments")
+    native_limit = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
+                        and n.name == '_native_ac_output_limit_for_solve')
     solver_prices = next(
         n for n in ast.walk(tree) if isinstance(n, ast.Assign)
         and any(isinstance(t, ast.Name) and t.id == "solver_import_prices" for t in n.targets)
@@ -1205,6 +1207,10 @@ def test_real_coordinator_closure_records_override_and_restores_on_error(api):
     async def executor(function, *arguments):
         return function(*arguments)
     owner = SimpleNamespace(_optimizer=optimizer, hass=SimpleNamespace(async_add_executor_job=executor),
+        _entry=SimpleNamespace(data={'battery_system': 'sigenergy'}, options={
+            'optimization_native_ac_output_single_hybrid_attested': True,
+            'optimization_native_ac_output_limit_w': 9999,
+        }),
         _config=SimpleNamespace(backup_reserve=0.2, allow_grid_charge=True),
         _cost_function=SimpleNamespace(value="cost"), _last_zerohero_bonus_prices=None,
         _last_zerohero_bonus_cap_kwh=None, _last_zerocharge_bonus_prices=None,
@@ -1223,11 +1229,12 @@ def test_real_coordinator_closure_records_override_and_restores_on_error(api):
         "cost_neutral_forecast_import_cost": 0.0, "cost_neutral_fixed_cost_allowance": None,
         "cost_neutral_plan": None, "profit_max_solar_export_slots": None,
         "manual_control_payload": None, "ev_charge_plan": None, "limits_w": None,
-        "rollover_prepared": None, "demand_slots": None,
+        "rollover_prepared": None, "demand_slots": None, "fixed_ev_load_w": None,
         "demand_import_objective_prices": demand_config.demand_import_objective_prices}
     wrapper = ast.parse("def make_solver():\n    parallel_solar = None\n    parallel_solar_used = False\n    return _run_optimizer_once\n")
     factory = wrapper.body[0]
     assert isinstance(factory, ast.FunctionDef)
+    wrapper.body.insert(0, native_limit)
     factory.body[-1:-1] = [solver_prices, arguments, method]
     exec(compile(wrapper, "coordinator-closure", "exec"), namespace)
     run_optimizer_once = namespace["make_solver"]()
@@ -1248,6 +1255,7 @@ def test_real_coordinator_closure_records_override_and_restores_on_error(api):
     asyncio.run(run())
     attempts = rec.export()["cycles"][0]["attempts"]
     assert [item["state"]["backup_reserve"] for item in attempts] == [0.35, 0.4]
+    assert [item["inputs"]["native_ac_output_limit_w"] for item in attempts] == [9999, 9999]
     assert attempts[1]["outcome"] == "exception"
 
 
