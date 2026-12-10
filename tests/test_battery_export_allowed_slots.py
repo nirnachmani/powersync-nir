@@ -7483,14 +7483,16 @@ def test_cached_no_idle_retries_failed_goodwe_charge_by_time_hold_release(opt_mo
     assert getattr(coordinator, "_boundary_execution", None) is None
 
 
-@pytest.mark.parametrize("elapsed, blocker, expected", [
-    (0, None, True), (210, None, True), (300, None, False),
-    (210, "settled", False), (210, "manual", False),
-    (210, "reserve", False), (210, "revision", False),
-    (210, "settled_during_read", False), (210, "replaced_during_read", False),
+@pytest.mark.parametrize("busy, elapsed, blocker, expected", [
+    (True, 0, None, True), (True, 210, None, True), (True, 300, None, False),
+    (True, 210, "settled", False), (True, 210, "manual", False),
+    (True, 210, "reserve", False), (True, 210, "revision", False),
+    (True, 210, "settled_during_read", False), (True, 210, "replaced_during_read", False),
+    (False, 210, None, True), (False, 210, "unevaluated_settled", False),
+    (False, 210, "evaluated_settled", True),
 ])
 def test_amber_committed_export_can_start_while_price_and_solve_are_pending(
-    opt_module, monkeypatch, elapsed, blocker, expected,
+    opt_module, monkeypatch, busy, elapsed, blocker, expected,
 ):
     class Battery(_FakeBattery):
         async def force_discharge(self, duration_minutes=60, power_w=5000,
@@ -7522,8 +7524,12 @@ def test_amber_committed_export_can_start_while_price_and_solve_are_pending(
         "channelType": "feedIn", "nemTime": slot.isoformat(), "perKwh": 5}]})
     current = {"type": "CurrentInterval", "channelType": "feedIn",
                "nemTime": (slot + timedelta(minutes=5)).isoformat(), "perKwh": 5}
-    if blocker == "settled":
+    if blocker in {"settled", "unevaluated_settled", "evaluated_settled"}:
         c.price_coordinator.data["current"][:] = [current]
+        if blocker != "settled":
+            current["perKwh"] = -14.0
+        if blocker == "evaluated_settled":
+            c._committed_amber_export_input = (slot, 14.0)
     elif blocker == "manual":
         c._force_state_getter = lambda: {"active": True, "source": "user", "type": "discharge"}
     elif blocker == "revision":
@@ -7545,12 +7551,50 @@ def test_amber_committed_export_can_start_while_price_and_solve_are_pending(
     async def dispatch():
         c._execute_lock = asyncio.Lock()
         c._optimization_lock = asyncio.Lock()
-        async with c._optimization_lock:
+        if busy:
+            async with c._optimization_lock:
+                await c._execute_cached_current_action_if_changed()
+                await c._execute_cached_current_action_if_changed()
+        else:
             await c._execute_cached_current_action_if_changed()
             await c._execute_cached_current_action_if_changed()
 
     asyncio.run(dispatch())
     assert len(battery.force_discharge_calls) == int(expected)
+
+
+@pytest.mark.parametrize('feed_in_cents, stops', [(2., True), (14., False)])
+def test_amber_live_hard_export_floor_uses_actual_not_forecast(opt_module, monkeypatch,
+                                                               feed_in_cents, stops):
+    class Battery(_FakeBattery):
+        async def force_discharge(self, duration_minutes=60, power_w=5000,
+                                  _extend_hardware=False, _tariff_duration=None,
+                                  *, battery_discharge_w=None):
+            return await super().force_discharge(
+                duration_minutes, power_w, _extend_hardware, _tariff_duration,
+            )
+
+    battery = Battery()
+    c = _execution_coordinator(opt_module, battery, soc=.7)
+    c.battery_system = 'sigenergy'
+    c._enabled = c._is_dynamic_pricing = True
+    c._entry.options['electricity_provider'] = 'amber'
+    c._config.min_export_price = .05
+    slot = datetime(2026, 12, 8, 10, 5, tzinfo=timezone.utc)
+    now = slot + timedelta(seconds=181)
+    monkeypatch.setattr(opt_module.dt_util, 'now', lambda: now)
+    monkeypatch.setattr(opt_module.dt_util, 'utcnow', lambda: now)
+    action = SimpleNamespace(action='export', timestamp=slot, power_w=2000,
+                             battery_discharge_w=3000)
+    c._current_schedule = SimpleNamespace(actions=[action])
+    c._last_settlement_price_timestamps = [slot]
+    c._last_settlement_export_prices = [.19]
+    c.price_coordinator = SimpleNamespace(data={'current': [{
+        'type': 'CurrentInterval', 'channelType': 'feedIn',
+        'nemTime': (slot + timedelta(minutes=5)).isoformat(), 'perKwh': -feed_in_cents,
+    }]})
+    asyncio.run(c._execute_optimizer_action(action))
+    assert bool(battery.force_discharge_calls) is not stops
 
 
 @pytest.mark.parametrize("action_name", ["export", "charge"])

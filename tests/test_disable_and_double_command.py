@@ -235,6 +235,85 @@ def test_amber_corrects_prices_inside_one_interval_without_duplicate_solves(opt_
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize('force_type, channel, expected', [
+    ('discharge', 'feedIn', True), ('discharge', 'general', False),
+    ('charge', 'feedIn', False),
+])
+def test_exact_amber_feed_in_reprices_running_battery_export(
+    opt_module, monkeypatch, force_type, channel, expected,
+):
+    now = datetime(2026, 9, 4, 9, 48, tzinfo=timezone.utc)
+    monkeypatch.setattr(opt_module.dt_util, 'utcnow', lambda: now)
+    c, scheduled = _price_update_coordinator(opt_module,
+        current_interval_end='2026-09-04T09:50:00+00:00', last_generation=None)
+    c.battery_system = 'sigenergy'
+    c._electricity_provider = lambda: 'amber'
+    slot = datetime(2026, 9, 4, 9, 45, tzinfo=timezone.utc)
+    c._get_current_action = lambda: SimpleNamespace(action='export', timestamp=slot)
+    c._get_active_force_state = lambda: {
+        'active': True, 'source': 'optimizer', 'scope': 'optimizer', 'type': force_type,
+    }
+    c.price_coordinator.data['current'] = [
+        {'type': 'CurrentInterval', 'channelType': channel,
+         'nemTime': '2026-09-04T09:50:00+00:00', 'perKwh': -4.5},
+        {'type': 'CurrentInterval', 'channelType': 'feedIn',
+         'nemTime': '2026-09-04T09:45:00+00:00', 'perKwh': -30},
+    ]
+    c._on_price_update()
+    c._on_price_update()
+    assert bool(scheduled) is expected
+    if expected:
+        assert len(scheduled) == 1
+
+
+def test_latest_amber_feed_in_reaches_locked_planner_during_active_force(opt_module, monkeypatch):
+    async def scenario():
+        now = datetime(2026, 9, 4, 9, 48, tzinfo=timezone.utc)
+        monkeypatch.setattr(opt_module.dt_util, 'utcnow', lambda: now)
+        c, _ = _price_update_coordinator(opt_module,
+            current_interval_end='2026-09-04T09:50:00+00:00', last_generation=None)
+        c.battery_system = 'sigenergy'
+        c._electricity_provider = lambda: 'amber'
+        c._get_active_force_state = lambda: {
+            'active': True, 'source': 'optimizer', 'scope': 'optimizer', 'type': 'discharge',
+        }
+        c._optimization_lock = asyncio.Lock()
+        c._optimizer = SimpleNamespace()
+        c._energy_telemetry_ready = lambda: True
+        c._wait_for_deferred_enable_restore = lambda: asyncio.sleep(0, result=True)
+        c._wait_for_restart_force_restore = _noop_async
+        c._apply_owned_force_boundary = _noop_async
+        tasks, prices_seen = [], []
+
+        def spawn(coro, name):
+            task = asyncio.create_task(coro, name=name)
+            tasks.append(task)
+            return task
+
+        c.hass = SimpleNamespace(async_create_background_task=spawn, data={})
+        superseded = importlib.import_module('power_sync.optimization.planning_run').OptimizerPlanSuperseded
+
+        def read_inputs():
+            prices_seen.append(c._amber_active_export_price(c._get_active_force_state())[1])
+            raise superseded()
+
+        c._profit_max_terminal_weight = read_inputs
+        feed_in = c.price_coordinator.data['current'][1]
+        async with c._optimization_lock:
+            feed_in['perKwh'] = -11.0
+            c._on_price_update()
+            await asyncio.sleep(0)
+            feed_in['perKwh'] = -4.5
+            c._on_price_update()
+            c._on_price_update()
+            assert not prices_seen
+        await asyncio.wait_for(asyncio.gather(*tasks), 1)
+        assert len(tasks) == 1
+        assert prices_seen == [4.5]
+
+    asyncio.run(scenario())
+
+
 # ---------------------------------------------------------------------------
 # OB-10: price-triggered solve survives disable()
 # ---------------------------------------------------------------------------
