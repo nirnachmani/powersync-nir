@@ -264,16 +264,34 @@ def _publication_pipeline(*, rerun=True, rollover_prepared=None, rollover_result
                      price_level_projection_payload=None, regression_recorder=None,
                      diagnostic_observer=None,
                      published_grid_export_limits_w=None,
+                     amber_export_input=None,
                      dt_util=SimpleNamespace(now=lambda: datetime(2026, 1, 1, tzinfo=timezone.utc)))
     namespace.update(solve_inputs or {})
     namespace['derive_solar_forecast_provenance'] = runpy.run_path(
         str(COORDINATOR_PATH.with_name('solar_provenance.py')),
     )['derive_solar_forecast_provenance']
-    exec(compile(ast.fix_missing_locations(ast.Module(body=[function], type_ignores=[])),
+    full_source = ast.parse(COORDINATOR_PATH.read_text(encoding='utf-8'))
+    coordinator = next(node for node in full_source.body if isinstance(node, ast.ClassDef)
+                       and node.name == 'OptimizationCoordinator')
+    amber_methods = [node for node in coordinator.body if isinstance(node, ast.FunctionDef)
+                     and node.name in {'_uses_amber_battery_export_repricing', '_amber_current_export_price'}]
+    assert len(amber_methods) == 2
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[*amber_methods, function], type_ignores=[])),
                  str(COORDINATOR_PATH), "exec"), namespace)
     pipeline = namespace["pipeline"]
     assert callable(pipeline)
-    return cast(Callable[..., Coroutine[Any, Any, bool | None]], pipeline)
+    invoke = cast(Callable[..., Coroutine[Any, Any, bool | None]], pipeline)
+
+    async def call(owner, *args):
+        for method in amber_methods:
+            fn = namespace[method.name]
+            assert callable(fn)
+            from types import MethodType
+
+            setattr(owner, method.name, MethodType(fn, owner))
+        return await invoke(owner, *args)
+
+    return call
 
 
 @pytest.mark.parametrize(("rerun", "failure_stage"), [
