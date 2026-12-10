@@ -626,6 +626,34 @@ _UPSTREAM_2061_MUTATIONS = [
 _UPSTREAM_2061_PATHS = {path for path, _, _ in _UPSTREAM_2061_MUTATIONS}
 
 
+_LIVE_SOLAR_AUTHORITY_BASE = '8522ff0d365062500e4837d9c9d7381b1aa0646e'
+_LIVE_SOLAR_AUTHORITY_SOURCES = {
+    COORDINATOR.parent.parent / 'automations/actions.py': 'd864239e8e815e39c5041df7c1a3a0bcf4ddfc60a8435adfb9e16a71861b40e7',
+    COORDINATOR.parent.parent / 'automations/ev_charging_planner.py': '0b7a613f9ff43469a00ad32151d3e28cda7e72c342a8d700b79b756ac5c436ec',
+}
+
+
+def _before_live_solar_authority(actual: str, path: Path) -> str:
+    if hashlib.sha256(actual.encode()).hexdigest() == _LIVE_SOLAR_AUTHORITY_SOURCES.get(path):
+        return _git_show(_LIVE_SOLAR_AUTHORITY_BASE, path)
+    return actual
+
+
+@pytest.mark.parametrize('path, old, new', [
+    (COORDINATOR.parent.parent / 'automations/actions.py', "request.get('solar_session') == token", 'True'),
+    (COORDINATOR.parent.parent / 'automations/actions.py',
+     'above_plan_available and paired_balance', 'above_plan_available'),
+    (COORDINATOR.parent.parent / 'automations/ev_charging_planner.py',
+     "existing_solar and candidate.get('measured_running_solar') is True", 'existing_solar'),
+])
+def test_live_solar_authority_accepts_only_the_reviewed_source(path, old, new):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_live_solar_authority(actual, path) == _git_show(_LIVE_SOLAR_AUTHORITY_BASE, path)
+    mutated = actual.replace(old, new, 1)
+    assert mutated != actual
+    assert _before_live_solar_authority(mutated, path) == mutated
+
+
 _SOLAR_DISCOVERY_INDEPENDENCE_BASE = '0c67599495af1212631aee173ba88b8157446b54'
 _SOLAR_DISCOVERY_INDEPENDENCE_SOURCES = {
     COORDINATOR.parent.parent / 'automations/actions.py': 'a7014f0459255f15a5e0fcc79bae111f4366b5d4e3378fc100a69f8c9411ab4c',
@@ -635,6 +663,7 @@ _SOLAR_DISCOVERY_INDEPENDENCE_SOURCES = {
 
 
 def _before_solar_discovery_independence(actual: str, path: Path) -> str:
+    actual = _before_live_solar_authority(actual, path)
     if hashlib.sha256(actual.encode()).hexdigest() == _SOLAR_DISCOVERY_INDEPENDENCE_SOURCES.get(path):
         return _git_show(_SOLAR_DISCOVERY_INDEPENDENCE_BASE, path)
     return actual

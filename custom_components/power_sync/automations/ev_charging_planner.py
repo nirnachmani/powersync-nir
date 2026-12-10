@@ -11813,7 +11813,11 @@ async def _shared_live_opportunity_decision(executor, selected, price_decision, 
         tracker['below'] = None
         if tracker['above'] is None:
             tracker['above'] = now
-        if now - tracker['above'] >= start_delay:
+        # The start delay qualifies a new start, not an owned session with
+        # fresh draw and enough live solar. The arbitration clock can go idle
+        # while Price is ineligible, even as Solar keeps charging normally.
+        if (existing_solar and candidate.get('measured_running_solar') is True
+                or now - tracker['above'] >= start_delay):
             tracker['eligible'] = True
     elif 'capacity_kw' not in candidate or not existing_solar:
         # Hard denials and an unowned Solar candidate do not get a stop grace.

@@ -477,6 +477,53 @@ def test_active_full_rate_solar_is_not_evicted_during_boundary_initialization(mo
         actions._dynamic_ev_state.clear()
 
 
+@pytest.mark.parametrize('draw_kw,same_profile,export_allowed,expected', [
+    (6.988, True, True, 'solar_surplus'),
+    (0., True, True, 'price_level'),
+    (6.988, False, True, 'price_level'),
+    (6.988, True, False, 'price_level'),
+])
+def test_recovery_does_not_preempt_measured_solar_after_arbitration_gap(
+    monkeypatch, draw_kw, same_profile, export_allowed, expected,
+):
+    from test_shared_loadpoint_action_guard import _shared_solar_preflight_setup, _generic_params
+    from power_sync.automations.shared_opportunity import SolarBoundary
+
+    hass, entry = _shared_solar_preflight_setup()
+    changed = hass.states.get('sensor.connected_vehicle').last_changed = datetime.now(timezone.utc)
+    profile = 'shared_ev_profile_a'
+    data = hass.data['power_sync'][entry.entry_id]
+    data['automation_store']._data['solar_surplus_config'].update({
+        'min_battery_soc': 80, 'sustained_surplus_minutes': 2, 'stop_delay_minutes': 3,
+        'max_export_price_cents': 2, 'household_buffer_kw': 0,
+    })
+    params = {**_generic_params(), 'vehicle_id': 'generic_ev', 'active_logical_vehicle_id': profile,
+              'voltage': 230, 'phases': 1, 'min_charge_amps': 6, 'max_charge_amps': 32}
+    executor = ev_planner.PriceLevelChargingExecutor(hass, entry)
+    executor._get_settings = lambda: {'opportunity_price_cents': 5.}
+    monkeypatch.setattr(ev_planner, '_build_dynamic_charging_params', lambda *a, **k: params)
+    monkeypatch.setattr(ev_planner, 'is_ev_plugged_in', AsyncMock(return_value=True))
+    monkeypatch.setattr(actions, '_dynamic_ev_full_soc_reason', AsyncMock(return_value=None))
+    monkeypatch.setattr(actions, '_get_current_ev_export_price', lambda *_: 0 if export_allowed else 10.)
+    monkeypatch.setattr(actions, '_get_tesla_live_status', AsyncMock(return_value={
+        'battery_soc': 100, 'solar_power': 8000, 'grid_power': 0, 'battery_power': 0,
+        'load_power': 8000}))
+    monkeypatch.setattr(actions, '_get_observed_ev_power_reading_kw', AsyncMock(return_value=(draw_kw, True)))
+    monkeypatch.setattr(ev_planner.time, 'monotonic', lambda: 200.)
+    data['_shared_solar_boundary'] = {
+        'profile': profile, 'selection_changed': changed, 'boundary_config': (7.36, 1.38, 2, 3),
+        'observed_at': 20., 'boundary': SolarBoundary(), 'above': 5., 'below': None, 'eligible': True,
+    }
+    monkeypatch.setitem(actions._dynamic_ev_state, entry.entry_id, {'generic_ev': {
+        'active': True, 'current_amps': 30, 'charging_started': True,
+        'active_profile_id': profile if same_profile else 'shared_ev_profile_b',
+        'params': {'owner_mode': 'solar_surplus'},
+    }})
+    choice, _ = asyncio.run(ev_planner._shared_live_opportunity_decision(
+        executor, profile, (True, 'recovery', 'price_level_recovery'), 9.85028))
+    assert choice == expected
+
+
 def test_unowned_solar_dip_does_not_trigger_graceful_takeover(monkeypatch):
     from test_ev_price_level_ownership import _FakeHass, _FakeConfigEntry
     hass, entry = _FakeHass(states={'sensor.connected_vehicle': 'tank'}), _FakeConfigEntry()

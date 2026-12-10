@@ -244,7 +244,9 @@ def test_economic_solar_arbiter_and_rate_keep_same_request(rig, monkeypatch):
       for outcome in ('solar', 'grid_deficit', 'battery_diverted', 'battery_plan_unmet', 'no_uptake', 'stale_sample',
                       'grant_expired', 'rollback_unconfirmed', 'site_outage_no_grant',
                       'site_outage_with_grant', 'site_outage_replaced_lease',
-                      'site_outage_replaced_while_stop_waits')),
+                      'site_outage_replaced_while_stop_waits',
+                      'above_plan_solar', 'above_plan_second_miss', 'above_plan_grid_deficit', 'above_plan_zero',
+                      'above_plan_no_grant', 'above_plan_protected_battery')),
     ('generic', 'unverified_actuator'),
 ])
 def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch, backend, outcome, method):
@@ -270,16 +272,41 @@ def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch
     data = rig.hass.data['power_sync'][rig.entry.entry_id]
     data.update(amber_prices={'import_cents': 12},
                 _shared_opportunity_request={'profile': 'shared_ev_profile_a', 'mode': 'solar_surplus',
-                                             'generation': 'current-slot-1'})
+                                             'generation': 'current-slot-1', 'solar_session': 'observed-session'})
     data['automation_store']._data['solar_surplus_config'] = {'enabled': True, 'surplus_calculation': method}
     data['solar_ev_headroom'] = SimpleNamespace(lease=None, request=AsyncMock(return_value=False),
         saved={'not_before': 9999, 'pending': False})
     clock = datetime.now(timezone.utc)
     monotonic = 1000.
     monkeypatch.setattr(actions.time, 'monotonic', lambda: monotonic)
-    monkeypatch.setattr(actions, '_shared_opportunity_ceiling_amps', lambda *a: 32)
-    monkeypatch.setattr(actions, '_shared_opportunity_handover_adopted', lambda *a, **k: True)
-    monkeypatch.setattr(actions, '_optimizer_planned_ev_charge_kw', lambda *a: 7.68)
+    above_plan = outcome.startswith('above_plan_')
+    ev_plan = [1440., 1440.]
+    request = data['_shared_opportunity_request']
+    if above_plan:
+        from power_sync.automations import shared_opportunity
+
+        monkeypatch.setattr(actions.dt_util, 'now', lambda: clock)
+        rig.hass.states.get('sensor.connected_vehicle').last_changed = clock
+        request.update(decided_at=clock, selection_changed=clock,
+                       allow_grid=False, allow_battery=False)
+        action = SimpleNamespace(timestamp=clock - timedelta(seconds=15),
+                                 battery_charge_w=1500. if outcome == 'above_plan_protected_battery' else 0.)
+        schedule = SimpleNamespace(last_updated=clock, actions=[action,
+                                   SimpleNamespace(timestamp=action.timestamp + timedelta(minutes=5))])
+
+        data['optimization_coordinator'] = SimpleNamespace(
+            _enabled=True, _current_schedule=schedule, _get_current_action=lambda: action,
+            _last_ev_charge_schedule_updated=clock, _last_ev_charge_by_vehicle_w={'shared_ev_profile_a': ev_plan},
+            _adopted_shared_opportunity=None if outcome == 'above_plan_no_grant'
+            else {'request': request, 'schedule_updated': clock},
+        )
+        # Keep the exact published request stable; exercise the real adoption
+        # and current-slot readers, including the following zero publication.
+        monkeypatch.setattr(shared_opportunity, 'update_opportunity_request', lambda *_: (request, False))
+    else:
+        monkeypatch.setattr(actions, '_shared_opportunity_ceiling_amps', lambda *a: 32)
+        monkeypatch.setattr(actions, '_shared_opportunity_handover_adopted', lambda *a, **k: True)
+        monkeypatch.setattr(actions, '_optimizer_planned_ev_charge_kw', lambda *a: 7.68)
     if outcome == 'battery_plan_unmet':
         monkeypatch.setattr(actions, '_optimizer_planned_battery_charge_kw', lambda *a: 1.5)
     # Keep the applied-limit adapters and ownership/write seams in the path.
@@ -307,7 +334,7 @@ def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch
         data['sigenergy_coordinator'] = SimpleNamespace(last_update_success=True, data={
             **{key: rig.live[key] / 1000 for key in ('solar_power', 'grid_power', 'battery_power', 'load_power')},
             'last_update': rig.live['site_observed_at'], 'evac_plant_observed_at': rig.live['evac_plant_observed_at'],
-            'battery_level': 85,
+            'battery_level': 85, 'export_limit_kw': 0.,
         })
     refresh_site()
 
@@ -316,8 +343,13 @@ def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch
 
     async def scenario():
         nonlocal monotonic
+        if above_plan and outcome != 'above_plan_no_grant':
+            grant_params = actions._active_solar_retest_grant_params(rig.runtime['params'], request)
+            assert actions._shared_opportunity_ceiling_amps(rig.hass, rig.entry, physical, grant_params) == 6
+            assert actions._shared_opportunity_handover_adopted(rig.hass, rig.entry, physical, grant_params)
         await tick()
-        if outcome in {'unverified_actuator', 'battery_plan_unmet'}:
+        if outcome in {'unverified_actuator', 'battery_plan_unmet', 'above_plan_no_grant',
+                       'above_plan_protected_battery'}:
             rate.assert_not_awaited()
             assert rig.runtime['current_amps'] == 6
             return
@@ -422,25 +454,47 @@ def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch
         if outcome != 'no_uptake':
             rig.power.state = '1680'
             rig.live.update(load_power=2180)
-        if outcome == 'solar':
+        if outcome in {'solar', 'above_plan_solar', 'above_plan_second_miss', 'above_plan_zero'}:
             rig.live['solar_power'] = 3180
-        if outcome == 'grid_deficit':
+        if outcome in {'grid_deficit', 'above_plan_grid_deficit'}:
             rig.live['grid_power'] = 240
         if outcome == 'battery_diverted':
             rig.live.update(battery_power=-930, solar_power=3110)
         refresh_site()
+        if outcome == 'above_plan_zero':
+            ev_plan[0] = 0.
         await tick()
-        assert [call.args[3] for call in rate.await_args_list] == ([7] if outcome == 'solar' else [7, 6])
-        assert rig.runtime['current_amps'] == (7 if outcome == 'solar' else 6)
+        if outcome == 'above_plan_zero':
+            assert [call.args[3] for call in rate.await_args_list] == [7, 0, 0]  # Fenced dispatcher and adapter.
+            assert actions.is_shared_stop_fenced(rig.hass, rig.entry, physical)
+            if backend == 'sigenergy':
+                controller.stop_charging.assert_awaited_once()
+            else:
+                assert [c.args[:2] for c in rig.hass.services.async_call.await_args_list].count(('switch', 'turn_off')) == 1
+            return
+        supported = outcome in {'solar', 'above_plan_solar', 'above_plan_second_miss'}
+        assert [call.args[3] for call in rate.await_args_list] == ([7] if supported else [7, 6])
+        assert rig.runtime['current_amps'] == (7 if supported else 6)
         await tick()
-        assert rate.await_count == (1 if outcome == 'solar' else 2)
-        if outcome == 'solar':
+        assert rate.await_count == (1 if supported else 2)
+        if supported:
             monotonic += 30
             rig.live['evac_plant_observed_at'] = rig.live['site_observed_at'] = datetime.now(timezone.utc)
             rig.power.last_reported = rig.live['site_observed_at']
             refresh_site()
             await tick()
             assert [call.args[3] for call in rate.await_args_list] == [7, 8]
+            if outcome == 'above_plan_second_miss':
+                monotonic += 30
+                measured = datetime.now(timezone.utc)
+                rig.runtime['_zero_export_active_retest']['settled_after'] = measured
+                rig.power.state, rig.power.last_reported = '1920', measured
+                # All extra draw came from the grid; 7 A was already proven.
+                rig.live.update(grid_power=240, load_power=2420,
+                                site_observed_at=measured, evac_plant_observed_at=measured)
+                refresh_site()
+                await tick()
+                assert [call.args[3] for call in rate.await_args_list] == [7, 8, 7]
 
     asyncio.run(scenario())
 

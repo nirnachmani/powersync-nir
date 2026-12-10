@@ -7405,6 +7405,7 @@ async def _evaluate_shared_solar_candidate(hass, config_entry, params):
                 'max_kw': configured_max * voltage * phases / 1000,
                 'min_kw': min_amps * voltage * phases / 1000,
                 'floor_soc': floor / 100, 'parallel': bool(parallel),
+                'measured_running_solar': bool(available and ev_kw > .05 and continuing),
                 'params': solar_params, 'selection_changed': changed}
     except (TypeError, ValueError, OverflowError):
         return None
@@ -15811,7 +15812,8 @@ async def _dynamic_ev_update_surplus_impl(
     retest_offer = None
     visible_solar_scope = None
     retest_rollback = False
-    smart_above_plan = False
+    restore_measured_baseline = False
+    above_plan_available = False
     retest = state.get("_zero_export_active_retest")
 
     def trial_rate_can_be_verified():
@@ -15833,7 +15835,8 @@ async def _dynamic_ev_update_surplus_impl(
             paired_w = paired_kw * 1000 if paired_kw is not None else None
         sample = active_load_retest_sample(paired_status, site_at, now, paired_w,
                                             observed_current_power_kw if current_vehicle_power_available else None)
-        planned_battery_kw = _optimizer_planned_battery_charge_kw(hass, config_entry) or 0
+        battery_plan_kw = _optimizer_planned_battery_charge_kw(hass, config_entry)
+        planned_battery_kw = battery_plan_kw or 0
         # Keep source proof independent of the selected ordinary PV estimate.
         # Apply separate deadbands so one meter cannot mask another source.
         protected_battery_kw = max(planned_battery_kw, retest.get("battery_charge_kw", 0) if retest else 0)
@@ -15841,6 +15844,8 @@ async def _dynamic_ev_update_surplus_impl(
                         and grid_power_kw <= min(0.1, (retest or {}).get("grid_kw", 0) + 0.1)
                         and battery_discharge_kw <= 0.05
                         and battery_charge_kw + 0.05 >= protected_battery_kw)
+        paired_balance = bool(sample is not None and
+            abs((sample[2] - sample[3] - sample[1]) / 1000 + grid_power_kw + battery_power_kw) <= 0.15)
         token = state.get("session_id")
         lease = get_ev_ownership(hass, config_entry, vehicle_id)[1]
         request = entry_data.get("_shared_opportunity_request")
@@ -15851,6 +15856,16 @@ async def _dynamic_ev_update_surplus_impl(
                              "_smart_handover_plan_id": id(adoption.get("plan"))}
         else:
             retest_params = _active_solar_retest_grant_params(params, request)
+
+        def above_plan_key():
+            if smart_retest:
+                plan = ((getattr(coordinator, '_adopted_smart_handover', None) or {}).get(profile) or {}).get('plan')
+                return id(plan) if plan is not None else None
+            if (isinstance(request, dict) and request.get('mode') == 'solar_surplus'
+                    and request.get('solar_session') == token
+                    and not request.get('allow_grid') and not request.get('allow_battery')):
+                return request.get('generation')
+            return None
 
         def active_trial_cap(probe_params):
             if smart_retest:
@@ -15875,34 +15890,43 @@ async def _dynamic_ev_update_surplus_impl(
             and unmodeled_schedule is None and not production.get('restore_required')
             and not live_status.get("ac_production_curtailed")
             and site_at == live_status.get("evac_plant_observed_at") and trial_rate_can_be_verified())
-        # A positive Smart Solar slot authorizes this running session, not a
-        # fixed ceiling on incidental PV. Keep the ordinary cap for fallback
-        # and use the existing one-amp experiment to discover beyond it.
-        smart_above_plan = (smart_retest and allowed and cap is not None and sample is not None
-                            and not live_plan_bridge and gap_reason is None
-                            and planned_ev_charge_kw is not None and planned_ev_charge_kw > 0
-                            and _optimizer_planned_battery_charge_kw(hass, config_entry) is not None)
-        if smart_above_plan:
+        # A matching positive solar grant may qualify this running session
+        # for a measured step, not for extra grid or battery energy. Standalone
+        # only uses this exception under confirmed zero export.
+        trial_key = above_plan_key()
+        above_plan_available = (trial_key is not None and (smart_retest or active_native_test)
+                                and allowed and cap is not None and cap > 0 and sample is not None
+                                and not live_plan_bridge and gap_reason is None
+                                and planned_ev_charge_kw is not None and planned_ev_charge_kw > 0
+                                and battery_plan_kw is not None)
+        if above_plan_available:
             site_limit = await _resolve_max_grid_import_kw(hass, config_entry, params)
-            if _session_was_replaced('Smart Solar active import limit') or state.get('params') is not params:
+            if _session_was_replaced('Solar active import limit') or state.get('params') is not params:
                 return
             unit_kw = voltage * phases / 1000
             site_headroom = (site_limit if site_limit is not None else 12.5) - grid_power_kw
             inverter_headroom = params.get('max_inverter_kw', 10.) - sample[3] / 1000
             site_cap = math.floor(max(0., min(sample[1] / 1000 + site_headroom, inverter_headroom)) / unit_kw + 1e-9)
             cap = min(max_amps, site_cap)
-            smart_above_plan = (active_trial_cap(retest_params) == ordinary_cap
-                                and cap >= ordinary_cap)
-            if not smart_above_plan:
+            above_plan_available = (above_plan_key() == trial_key and active_trial_cap(retest_params) == ordinary_cap
+                                    and cap >= ordinary_cap)
+            if not above_plan_available:
                 cap = ordinary_cap
-            elif (grid_power_kw <= 0.1 and battery_discharge_kw <= 0.05
-                  and battery_charge_kw + 0.05 >= protected_battery_kw
-                  and abs((sample[2] - sample[3] - sample[1]) / 1000 + grid_power_kw + battery_power_kw) <= 0.15):
-                measured = math.floor(max(0., (sample[2] - sample[3]) / 1000 - protected_battery_kw) / unit_kw + 1e-9)
-                # At zero export, follow measured PV only one amp at a time.
-                executable_available_amps = max(executable_available_amps,
-                                                min(cap, measured, current_amps + 1 if active_native_test else max_amps))
-                visible_solar_scope = (lease, sample, retest_params, ordinary_cap, planned_battery_kw)
+            elif (paired_balance and grid_power_kw <= 0.1 and battery_discharge_kw <= 0.05
+                  and battery_charge_kw + 0.05 >= protected_battery_kw):
+                if smart_retest:
+                    measured = math.floor(max(0., (sample[2] - sample[3]) / 1000 - protected_battery_kw)
+                                          / unit_kw + 1e-9)
+                    # At zero export, follow measured PV only one amp at a time.
+                    executable_available_amps = max(executable_available_amps,
+                        min(cap, measured, current_amps + 1 if active_native_test else max_amps))
+                    visible_solar_scope = (lease, sample, retest_params, ordinary_cap, planned_battery_kw)
+                elif (sources_safe and not retest and current_amps <= cap
+                      and not _phase_load_management_applies(hass, config_entry, params)):
+                    # The paired meters already prove the running rate. Do not
+                    # reduce demand until the forecast becomes self-fulfilling.
+                    # Extra current still requires the actual one-amp test.
+                    executable_available_amps = max(executable_available_amps, current_amps)
         if retest and retest["session"] == token and retest["lease"] is lease:
             from ..solar_ev_headroom import active_load_retest_supported
 
@@ -15913,7 +15937,8 @@ async def _dynamic_ev_update_surplus_impl(
                 retest["sample"], sample, deficit_kw=zero_export_deficit_kw,
             )
             if retest.get('above_plan_id') is not None:
-                supported = supported and visible_solar_scope is not None
+                supported = (supported and above_plan_available and paired_balance
+                             and (not smart_retest or visible_solar_scope is not None))
             # A missing next-slot decision is not a refusal. Keep only the
             # already-dispatched increment while its own proof window remains
             # open. Returning here cannot write amps or start a second test.
@@ -15924,8 +15949,8 @@ async def _dynamic_ev_update_surplus_impl(
                 return
             if (not allowed or cap is None or cap < baseline + 1 or expired
                     or (retest.get('above_plan_id') is not None
-                        and (not active_native_test or not smart_above_plan or not retest_params
-                             or retest['above_plan_id'] != retest_params['_smart_handover_plan_id']))):
+                        and (not active_native_test or not above_plan_available
+                             or retest['above_plan_id'] != trial_key))):
                 retest_rollback = True
             elif settled and current_amps == baseline + 1:
                 if supported:
@@ -15936,9 +15961,11 @@ async def _dynamic_ev_update_surplus_impl(
                     entry_data.pop("_active_solar_retest_after", None)
                     if retest.get('above_plan_id') is not None:
                         _trace_smart_solar_step(hass, config_entry, params, 'verified', baseline, current_amps, sample)
+                        if not smart_retest:
+                            executable_available_amps = max(executable_available_amps, min(cap, current_amps))
                 else:
                     retest_rollback = True
-            elif smart_above_plan and sources_safe and retest.get('above_plan_id') is not None:
+            elif above_plan_available and sources_safe and retest.get('above_plan_id') is not None:
                 executable_available_amps = min(cap, current_amps)
             if retest_rollback:
                 if retest.get('above_plan_id') is not None:
@@ -15950,6 +15977,17 @@ async def _dynamic_ev_update_surplus_impl(
                     # A probe's authority is finite. Use the normal authorized
                     # reduction, or fence a Stop of this lease if it cannot be verified.
                     executable_available_amps = min(executable_available_amps, baseline)
+                    if (not smart_retest and above_plan_available and paired_balance and settled
+                            and retest.get('above_plan_id') == trial_key
+                            and ordinary_cap < baseline <= cap
+                            and battery_discharge_kw <= .05 and battery_charge_kw + .05 >= protected_battery_kw
+                            and abs(sample[3] - retest['sample'][3]) <= 150
+                            and grid_power_kw <= max(0., retest['grid_kw']) + .05
+                                + max(0., (sample[1] - retest['sample'][1]) / 1000)):
+                        # Removing the experimental increment covers the whole
+                        # new deficit; keep the already measured baseline.
+                        restore_measured_baseline = True
+                        executable_available_amps = baseline
                     if ((cap is None or cap < min_amps)
                             and (not waiting or executable_available_amps + 1e-9 < min_amps)):
                         state["reason"] = "Active Solar test ended without authority to restore its rate"
@@ -15963,7 +16001,7 @@ async def _dynamic_ev_update_surplus_impl(
               and not _has_pending_sigen_limit(state) and sample and optimizer_ceiling_amps is not None
               and (state.get('_zero_export_last_retest_sample') is None
                    or sample[0] > state['_zero_export_last_retest_sample'])
-              and (optimizer_ceiling_amps >= current_amps + 1 or smart_above_plan)
+              and (optimizer_ceiling_amps >= current_amps + 1 or (above_plan_available and paired_balance))
               and time.monotonic() >= entry_data.get("_active_solar_retest_after", 0)):
             executable_available_amps = max(executable_available_amps, current_amps + 1)
             retest_offer = (lease, sample, retest_params, battery_charge_kw, grid_power_kw)
@@ -16420,6 +16458,18 @@ async def _dynamic_ev_update_surplus_impl(
             ordinary_ready = command_params.get("_unmodeled_solar_write_ready", lambda: True)
             command_params = {**command_params, "_exact_runtime_rate_params": params,
                 "_unmodeled_solar_write_ready": lambda: ordinary_ready() and trial_rate_can_be_verified()}
+            if restore_measured_baseline and new_amps > ordinary_cap:
+                def baseline_restore_ready():
+                    return (not _session_was_replaced('Solar test baseline restore')
+                            and state.get('_zero_export_active_retest') is retest
+                            and get_ev_ownership(hass, config_entry, vehicle_id)[1] is retest['lease']
+                            and above_plan_key() == trial_key and active_trial_cap(retest_params) == ordinary_cap
+                            and _optimizer_planned_battery_charge_kw(hass, config_entry) == battery_plan_kw
+                            and is_current_ev_power_observation(sample[0], max_age=timedelta(seconds=30))
+                            and _sigen_solar_sample_still_current(entry_data, sample[0], zero_export=True)
+                            and trial_rate_can_be_verified())
+
+                command_params.update(_unmodeled_solar_write_ready=baseline_restore_ready, _solar_rate_only=True)
         if retest_offer is None and visible_solar_scope is not None:
             visible_lease, visible_sample, visible_params, visible_cap, visible_reserve = visible_solar_scope
 
@@ -16437,13 +16487,16 @@ async def _dynamic_ev_update_surplus_impl(
                                   '_unmodeled_solar_write_ready': visible_solar_ready, '_solar_rate_only': True}
         if retest_offer is not None and new_amps == effective_current_amps + 1:
             probe_lease, probe_sample, probe_params, baseline_battery_kw, baseline_grid_kw = retest_offer
-            above_plan = smart_above_plan and ordinary_cap is not None and new_amps > ordinary_cap
+            above_plan = above_plan_available and ordinary_cap is not None and new_amps > ordinary_cap
+            armed_retest = None
 
             def probe_ready():
                 return (not _session_was_replaced("active Solar retest")
                         and state.get("params") is params and state.get("current_amps") == effective_current_amps
+                        and (armed_retest is None or (state.get('_zero_export_active_retest') is armed_retest
+                             and time.monotonic() < armed_retest['deadline']))
                         and get_ev_ownership(hass, config_entry, vehicle_id)[1] is probe_lease
-                        and ((active_trial_cap(probe_params) == ordinary_cap and new_amps <= cap
+                        and ((above_plan_key() == trial_key and active_trial_cap(probe_params) == ordinary_cap and new_amps <= cap
                               and _optimizer_planned_battery_charge_kw(hass, config_entry) == planned_battery_kw
                               and _sigen_solar_sample_still_current(entry_data, probe_sample[0], zero_export=True)) if above_plan
                              else (active_trial_cap(probe_params) or 0) >= new_amps)
@@ -16456,8 +16509,9 @@ async def _dynamic_ev_update_surplus_impl(
                 return
             retest = _arm_active_solar_retest(entry_data, state, probe_lease, effective_current_amps,
                                              probe_sample, baseline_battery_kw, baseline_grid_kw)
+            armed_retest = retest
             if above_plan:
-                retest['above_plan_id'] = probe_params['_smart_handover_plan_id']
+                retest['above_plan_id'] = trial_key
                 _trace_smart_solar_step(hass, config_entry, params, 'attempted', effective_current_amps, new_amps, probe_sample)
             command_params = {**probe_params, "_exact_runtime_rate_params": params,
                               "_unmodeled_solar_write_ready": probe_ready}
