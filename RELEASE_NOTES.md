@@ -1,3 +1,10 @@
+<!-- release: v2.12.2061-nir.3 -->
+
+## Discover more solar without interrupting an established charge
+
+- Standalone Solar Surplus can retain a measured solar-supported rate and test one additional amp above a positive solar-only plan under zero export. Keep the increase only when fresh measurements confirm extra PV and EV draw. Restore the proven rate when safe if the test fails, and honour explicit no-charge decisions and battery protection.
+- A confirmed running Solar Surplus session no longer repeats its start delay when the Price Level arbitration record expires. The underlying tariff thresholds are unchanged.
+
 <!-- release: v2.12.2061-nir.2 -->
 
 ## Keep verified Solar Surplus charging independent of optimiser timing
