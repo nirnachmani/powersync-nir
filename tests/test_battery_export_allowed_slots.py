@@ -205,6 +205,12 @@ def _install_power_sync_stubs() -> None:
     const_module.CONF_OPTIMIZATION_MAX_DISCHARGE_W = "max_discharge_w"
     const_module.CONF_OPTIMIZATION_MAX_GRID_IMPORT_W = "max_grid_import_w"
     const_module.CONF_OPTIMIZATION_MAX_GRID_EXPORT_W = "optimization_max_grid_export_w"
+    vars(const_module).update(
+        CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_LIMIT_W="optimization_native_ac_output_limit_w",
+        CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_SINGLE_HYBRID_ATTESTED="optimization_native_ac_output_single_hybrid_attested",
+        CONF_SIGENERGY_CHARGE_RATE_LIMIT_KW="sigenergy_charge_rate_limit_kw",
+        CONF_SIGENERGY_DISCHARGE_RATE_LIMIT_KW="sigenergy_discharge_rate_limit_kw",
+    )
     const_module.CONF_OPTIMIZATION_MAX_GRID_CHARGE_PRICE = "optimization_max_grid_charge_price"
     const_module.CONF_OPTIMIZATION_MIN_EXPORT_PRICE = "optimization_min_export_price"
     const_module.CONF_OPTIMIZATION_BACKUP_ENERGY_WH = "optimization_backup_energy_wh"
@@ -1389,6 +1395,31 @@ def test_set_settings_persists_optimizer_reserve_to_data_and_options(opt_module)
     assert coordinator._entry.options["optimization_backup_reserve"] == 0.2
     assert updates[-1]["data"]["optimization_backup_reserve"] == 0.2
     assert updates[-1]["options"]["optimization_backup_reserve"] == 0.2
+
+
+def test_set_settings_persists_and_disables_native_ac_rating_without_touching_pcc(opt_module):
+    c = _coordinator(opt_module, "amber", max_grid_export_w=7500)
+    c.entry_id = "entry-1"
+    c.battery_system = 'sigenergy'
+    c._entry.data = {'battery_system': 'sigenergy'}
+
+    def update(entry, *, data, options):
+        entry.data, entry.options = data, options
+
+    c.hass = SimpleNamespace(data={'power_sync': {'entry-1': {}}},
+        config_entries=SimpleNamespace(async_update_entry=update))
+    enabled = asyncio.run(c.set_settings({
+        'native_ac_output_single_hybrid_attested': True, 'native_ac_output_limit_w': 9999,
+    }))
+    assert enabled['success']
+    assert opt_module._native_ac_output_limit_for_solve(c._entry, None, None) == 9999
+    assert c._entry.options['max_grid_export_w'] == 7500
+    disabled = asyncio.run(c.set_settings({'native_ac_output_single_hybrid_attested': False}))
+    assert disabled['success']
+    assert opt_module._native_ac_output_limit_for_solve(c._entry, None, None) is None
+    assert 'optimization_native_ac_output_limit_w' not in c._entry.data
+    assert 'optimization_native_ac_output_limit_w' not in c._entry.options
+    assert c._entry.options['max_grid_export_w'] == 7500
 
 
 def test_set_settings_persists_grid_export_cap_zero_and_clear(opt_module):
