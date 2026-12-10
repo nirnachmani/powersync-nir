@@ -236,6 +236,66 @@ def test_stale_schedule_reports_unknown():
     ) is None
 
 
+def test_adopted_shared_solar_reservation_requires_the_owned_session_and_keeps_zero(monkeypatch):
+    hass = _hass()
+    entry = _Entry()
+    state = {"active": True, "charging_started": True, "current_amps": 18,
+             "session_id": "solar-run"}
+    params = {"owner_mode": "solar_surplus", "shared_loadpoint_binding": True,
+              "active_logical_vehicle_id": "shared_ev_profile_a"}
+    request = {"mode": "solar_surplus", "solar_session": "solar-run", "generation": "current"}
+    hass.data["power_sync"][entry.entry_id]["_shared_opportunity_request"] = request
+    scope = (id(state), "solar-run", 0, 1, "solar_surplus", ("shared_ev_profile_a", "selector"))
+
+    hass.data["power_sync"][entry.entry_id]["optimization_coordinator"] = SimpleNamespace(_enabled=True)
+    monkeypatch.setattr(actions, "_running_ev_gap_scope", lambda *args: scope)
+    monkeypatch.setattr(actions, "_shared_opportunity_handover_adopted", lambda *args, **kwargs: True)
+    monkeypatch.setattr(actions, "_optimizer_planned_battery_charge_kw", lambda *args: 0.0)
+    ownership = importlib.import_module("power_sync.automations.ev_ownership")
+    lease = {"session_id": "solar-run"}
+    monkeypatch.setattr(ownership, "get_ev_ownership", lambda *args: ("generic_ev", lease))
+
+    assert actions._adopted_shared_solar_battery_reservation_kw(
+        hass, entry, "generic_ev", params, state,
+    ) == (0.0, scope)
+
+    request["solar_session"] = "previous-run"
+    assert actions._adopted_shared_solar_battery_reservation_kw(
+        hass, entry, "generic_ev", params, state,
+    ) is None
+
+    request["solar_session"] = "solar-run"
+    lease["session_id"] = "previous-run"
+    assert actions._adopted_shared_solar_battery_reservation_kw(
+        hass, entry, "generic_ev", params, state,
+    ) is None
+
+
+@pytest.mark.parametrize("soc,learned,actual,method,expected", [
+    (97.8, 0.1, 0.83, "grid_based", 0.30),
+    (99.2, 0.1, 0.83, "grid_based", 0.30),
+    (97.8, 0.1, 0.05, "direct", 0.25),
+])
+def test_adopted_solar_plan_is_the_reserve_not_a_cap(soc, learned, actual, method, expected):
+    assert actions._parallel_battery_reserve_kw(
+        {"battery_soc": soc, "grid_power": 0.0},
+        {"max_battery_charge_rate_kw": 15.0, "allow_parallel_charging": True},
+        method, actual,
+        site_data={"_solar_parallel_battery_acceptance": {"kw": learned, "soc": soc}},
+        planned_battery_charge_kw=0.30,
+    ) == pytest.approx(expected)
+
+
+def test_adopted_direct_solar_budget_can_reassign_battery_uptake_above_the_plan():
+    assert actions._calculate_solar_surplus(
+        {"solar_power": 6000, "load_power": 1000, "home_load_basis": "excludes_ev",
+         "battery_soc": 98.2, "battery_power": -3500, "grid_power": 0},
+        1.3, {"surplus_calculation": "direct", "household_buffer_kw": 0.3,
+              "max_battery_charge_rate_kw": 15, "allow_parallel_charging": True},
+        planned_battery_charge_kw=0.30,
+    ) == pytest.approx(4.4)
+
+
 # ---------------------------------------------------------------------------
 # Composition with the live acceptance learner
 # ---------------------------------------------------------------------------
