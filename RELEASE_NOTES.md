@@ -1,3 +1,11 @@
+<!-- release: v2.12.2061-nir.2 -->
+
+## Keep verified Solar Surplus charging independent of optimiser timing
+
+- Standalone zero-export discovery measures actual battery charging, not its configured reserve. The initial test stays bounded; a confirmed lower current gets time for a fresh paired charger and site reading.
+- End discovery as soon as the measured charging rate is solar-supported. Continue at that rate without waiting for an optimiser result or opening export. A fresh denial or real loss of supply still applies; an absent or slow plan cannot authorise an increase.
+- Record verified discovery as successful. Recheck repeated inconclusive standalone tests at low frequency when a strong forecast persists, without relaxing the physical attempt budget or retrying a measured shortage on that basis.
+
 <!-- release: v2.12.2061-nir.1 -->
 
 ## Refine battery and EV scheduling
