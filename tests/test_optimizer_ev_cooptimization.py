@@ -3740,3 +3740,152 @@ def test_historical_commute_reaches_real_handoff_and_economic_solver(
     live = method(coordinator, times)
     assert not live[0].forecast_only
     assert live[0].energy_needed_kwh == 13.75
+
+
+def _native_ac_output_optimizer(module, *, grid_export_w=None):
+    return module.BatteryOptimizer(
+        capacity_wh=20_000,
+        max_charge_w=4_000,
+        max_discharge_w=12_000,
+        max_grid_import_w=16_000,
+        max_grid_export_w=grid_export_w,
+        backup_reserve=0.0,
+        interval_minutes=60,
+        horizon_hours=1,
+        allow_greedy_fallback=False,
+    )
+
+
+def _native_ac_output_w(result, house_load_kw, slot=0):
+    return (
+        house_load_kw[slot] * 1000
+        + result.schedule.actions[slot].ev_charge_w
+        + result.grid_export_w[slot]
+        - result.grid_import_w[slot]
+    )
+
+
+def _native_ac_pv_inputs(*, limit_w=None, grid_export_w=None):
+    return dict(
+        import_prices=[.30], export_prices=[.10], solar_forecast=[14.0],
+        load_forecast=[2.0], current_soc=.20, allow_grid_charge=False,
+        manual_control={
+            "mode_slots": ["charge"], "required_charge_kw": [4.0],
+            "required_discharge_kw": [0.0],
+        },
+        native_ac_output_limit_w=limit_w,
+    )
+
+
+def test_native_ac_output_ceiling_keeps_dc_battery_charge_out_of_ac_limit(optimizer_module):
+    """14 kW PV = 4 kW native DC battery + 2 kW house + 8 kW PCC at 10 kW AC."""
+    result = _native_ac_output_optimizer(optimizer_module).optimize(
+        **_native_ac_pv_inputs(limit_w=10_000)
+    )
+
+    assert result.feasible
+    assert result.schedule.actions[0].battery_charge_w == pytest.approx(4_000, abs=1)
+    assert result.grid_export_w[0] == pytest.approx(8_000, abs=1)
+    assert _native_ac_output_w(result, [2.0]) <= 10_000.1
+
+
+def test_native_ac_output_ceiling_adds_only_one_linear_row_per_slot(
+    optimizer_module, monkeypatch,
+):
+    observed = []
+    original = optimizer_module._solve_lp_highs
+
+    def observe(c, A_ub, b_ub, A_eq, b_eq, bounds, time_limit,
+                integer_indices=None, **kwargs):
+        observed.append((len(c), A_ub.shape[0], len(integer_indices or ())))
+        return original(
+            c, A_ub, b_ub, A_eq, b_eq, bounds, time_limit,
+            integer_indices=integer_indices, **kwargs,
+        )
+
+    monkeypatch.setattr(optimizer_module, "_solve_lp_highs", observe)
+    _native_ac_output_optimizer(optimizer_module).optimize(
+        **_native_ac_pv_inputs(limit_w=None)
+    )
+    _native_ac_output_optimizer(optimizer_module).optimize(
+        **_native_ac_pv_inputs(limit_w=10_000)
+    )
+
+    assert len(observed) == 2
+    assert observed[1][0] == observed[0][0]
+    assert observed[1][1] == observed[0][1] + 1
+    assert observed[1][2] == observed[0][2]
+
+
+def test_native_ac_output_ceiling_counts_house_and_ac_ev_together(optimizer_module):
+    plan = optimizer_module.EVChargePlan(
+        vehicle_id="ac_ev", max_power_kw=(4.0,), energy_needed_kwh=4.0,
+        charge_efficiency=1.0, allow_grid=(True,), allow_solar=(True,),
+        allow_battery=(True,),
+    )
+    result = _native_ac_output_optimizer(optimizer_module).optimize(
+        **_native_ac_pv_inputs(limit_w=10_000), ev_plan=plan
+    )
+
+    assert result.feasible
+    assert result.schedule.actions[0].ev_charge_w == pytest.approx(4_000, abs=1)
+    assert result.grid_export_w[0] == pytest.approx(4_000, abs=1)
+    assert _native_ac_output_w(result, [2.0]) <= 10_000.1
+
+
+def test_native_ac_output_ceiling_caps_battery_only_night_export(optimizer_module):
+    result = _native_ac_output_optimizer(optimizer_module).optimize(
+        import_prices=[.30], export_prices=[.50], solar_forecast=[0.0],
+        load_forecast=[0.0], current_soc=1.0, allow_battery_export=True,
+        acquisition_cost_kwh=0.0, acquisition_cost_known_zero=True,
+        manual_control={
+            "mode_slots": ["export"], "required_charge_kw": [0.0],
+            "required_discharge_kw": [8.0],
+        },
+        native_ac_output_limit_w=8_000,
+    )
+
+    assert result.feasible
+    assert result.grid_export_w[0] == pytest.approx(8_000, abs=1)
+    assert _native_ac_output_w(result, [0.0]) <= 8_000.1
+
+
+def test_native_ac_output_ceiling_keeps_lower_pcc_export_cap_independent(optimizer_module):
+    result = _native_ac_output_optimizer(optimizer_module, grid_export_w=5_000).optimize(
+        **_native_ac_pv_inputs(limit_w=10_000)
+    )
+
+    assert result.feasible
+    assert result.grid_export_w[0] <= 5_000.1
+    assert _native_ac_output_w(result, [2.0]) <= 10_000.1
+
+
+@pytest.mark.parametrize("disabled_limit", [None, 0.0, -1.0])
+def test_native_ac_output_ceiling_disabled_or_unsupported_input_changes_nothing(
+    optimizer_module, disabled_limit,
+):
+    baseline = _native_ac_output_optimizer(optimizer_module).optimize(
+        **_native_ac_pv_inputs(limit_w=None)
+    )
+    result = _native_ac_output_optimizer(optimizer_module).optimize(
+        **_native_ac_pv_inputs(limit_w=disabled_limit)
+    )
+
+    assert result.feasible
+    assert result.grid_import_w == pytest.approx(baseline.grid_import_w)
+    assert result.grid_export_w == pytest.approx(baseline.grid_export_w)
+    assert [a.battery_charge_w for a in result.schedule.actions] == pytest.approx(
+        [a.battery_charge_w for a in baseline.schedule.actions]
+    )
+
+
+def test_native_ac_output_ceiling_refuses_unmodeled_greedy_fallback(optimizer_module, monkeypatch):
+    monkeypatch.setattr(optimizer_module, "HIGHS_AVAILABLE", False)
+    result = _native_ac_output_optimizer(optimizer_module).optimize(
+        **_native_ac_pv_inputs(limit_w=10_000)
+    )
+
+    assert not result.feasible
+    assert result.degraded
+    assert result.schedule.actions == []
+    assert result.lp_stats["fallback_reason"] == "native_ac_output_limit_requires_highs"
