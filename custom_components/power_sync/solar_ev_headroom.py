@@ -375,6 +375,13 @@ class SolarEVHeadroom:
             reason = 'forecast_rising'
         elif unknowns == 1 and closed is not None and now.timestamp() - closed >= 300:
             reason = 'inconclusive_followup'
+        elif (evidence.get('standalone') is True and unknowns >= 2 and shortfall is None
+              and closed is not None and now.timestamp() - closed >= 900 and forecast
+              and min(forecast) - home - reserve - buffer >= minimum + 400):
+            # An inconclusive trial is not a measured shortage. Under a
+            # strong forecast, recheck at low frequency even if zero export
+            # prevents a visible improvement in the idle PV readings.
+            reason = 'forecast_recheck'
         else:
             return 'awaiting_change' if forecast else 'awaiting_forecast_or_live_change', operands, None
         return reason, operands, {'starts': recent, 'last': {} if self._load_export_open else last,
@@ -558,25 +565,18 @@ class SolarEVHeadroom:
             # An old timer queued before cancellation cannot revoke this lease.
             self.cancel = self.schedule(deadline - self.clock(), lambda: self.expire(lease, deadline=deadline))
 
-    async def await_load_settlement(self, lease, eligible):
+    async def await_load_settlement(self, lease, eligible, *, standalone=False):
         """Allow one readback window for a reduction supported by measured PV."""
         async with self.lock:
             if (self.lease is not lease or not lease.get('load_only') or not self.trial_is_current()
                     or lease.get('load_settling') or not eligible()):
                 return False
             lease['load_settling'] = True
-            self._extend_trial_for(lease, 60)  # Two normal EV control ticks, not a second trial.
+            # The initial high-power deadline remains unchanged until after
+            # readback of the reduced current. Allow an extra poll for the
+            # 15-second meter settling guard and delayed site/charger pairing.
+            self._extend_trial_for(lease, 90 if standalone else 60)
             return True
-
-    async def await_load_plan(self, lease, verified):
-        """Once only, hold the measured Solar rate beyond the discovery timer."""
-        async with self.lock:
-            if (self.lease is not lease or not lease.get("load_only") or not self.trial_is_current()
-                    or lease.get("load_verified") or not verified()):
-                return
-            lease["load_verified"] = True
-            self._extend_trial_for(lease, 120)
-            self._diagnostic('headroom_waiting_for_solar_plan')
 
     async def observe(self, candidate, status, *, power_kw, power_available, safe_amps):
         """Close on acceptance or unsafe/expired trials, using fresh site reads."""
@@ -707,12 +707,11 @@ class SolarEVHeadroom:
         result = None
         if record.get("load_only"):
             attempted = bool(self.saved.get("ev_abort_pending"))
-            verified = bool((self.lease or {}).get("load_verified"))
             misses = record.get("load_misses", 0)
             misses = misses if type(misses) is int and 0 <= misses <= 3 else 0
-            if abort and attempted and not verified:
+            if abort and attempted:
                 misses = min(3, misses + 1)
-            elif not abort or verified:
+            elif not abort:
                 misses = 0
             delay = (300 if misses >= 3 else 120) if abort and attempted else 0
             until = (self.utcnow() + timedelta(seconds=delay)).isoformat()

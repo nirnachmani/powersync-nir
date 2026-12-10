@@ -57,7 +57,7 @@ _CHECK_CONTRACT = {
     'solar_retry': ('ev', {'first_no_forecast', 'first_rising', 'first_near_minimum', 'first_forecast_short',
         'idle_sample_invalid', 'idle_site_ineligible', 'house_not_solar_supplied', 'waiting_post_stop_sample',
         'rolling_budget', 'after_stop_cooldown', 'forecast_rising', 'visible_improvement', 'load_drop',
-        'inconclusive_followup', 'awaiting_change', 'awaiting_forecast_or_live_change',
+        'inconclusive_followup', 'forecast_recheck', 'awaiting_change', 'awaiting_forecast_or_live_change',
         'result_supported', 'result_below_minimum', 'result_inconclusive'},
         {'recent_starts', 'home_w', 'minimum_w', 'protected_w', 'solar_w', 'visible_w', 'visible_gain_w',
          'forecast_first_w', 'forecast_second_w', 'forecast_change_w', 'forecast_best_net_w', 'last_home_w',

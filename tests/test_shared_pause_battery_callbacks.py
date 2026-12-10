@@ -124,6 +124,7 @@ def test_established_solar_uses_live_rate_until_considered(rig, monkeypatch, bac
     now = datetime.now(timezone.utc)
     rig.hass.states.get('sensor.connected_vehicle').last_changed = now
     rig.runtime.update(current_amps=20, target_amps=20, session_id='running')
+    monkeypatch.setattr(actions.dt_util, 'now', lambda: now, raising=False)
     rig.entry.options = {**rig.entry.options, 'solar_opportunistic_policy': policy}
     if deficit == 4424:
         rig.runtime['low_surplus_start'] = datetime.now() - timedelta(minutes=10)
@@ -448,7 +449,9 @@ def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch
                                      'positive_price_refresh', 'free_price_refresh', 'negative_price_refresh',
                                      'unknown_price_refresh', 'unapproved_price_refresh',
                                      'production_curtails_during_trial', 'production_curtails_at_write',
-                                     'eligible_at_floor', 'below_floor', 'battery_charge_diverted', 'battery_plan_reduced'])
+                                     'eligible_at_floor', 'below_floor', 'battery_charge_diverted', 'battery_plan_reduced',
+                                     'verified_without_plan', 'verified_then_import', 'verified_then_zero',
+                                     'fresh_zero_during_trial', 'stale_draw_after_reduction'])
 @pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
 def test_idle_zero_export_discovery_applies_full_allowed_test_load_not_export_opening(rig, monkeypatch, outcome, backend):
     from test_solar_ev_headroom import Site
@@ -503,6 +506,19 @@ def test_idle_zero_export_discovery_applies_full_allowed_test_load_not_export_op
         'enabled': True, 'home_battery_minimum': 80,
         'surplus_calculation': 'direct' if partly_full else 'grid_based',
     }
+    verification_cases = {'verified_without_plan', 'verified_then_import', 'verified_then_zero',
+                          'fresh_zero_during_trial', 'stale_draw_after_reduction'}
+    if outcome in verification_cases:
+        monkeypatch.setattr(actions.dt_util, 'utcnow', lambda: datetime.now(timezone.utc))
+        rig.live.update(battery_soc=85, solar_power=1500, battery_power=-1000)
+        data['sigenergy_coordinator'].data.update(battery_level=85, solar_power=1.5, battery_power=-1.)
+        rig.runtime['params'].update(home_battery_minimum=80, min_battery_soc=80,
+                                     allow_parallel_charging=True, max_battery_charge_rate_kw=15)
+        data['automation_store']._data['solar_surplus_config'].update(
+            allow_parallel_charging=True, max_battery_charge_rate_kw=15)
+        data['optimization_coordinator'] = SimpleNamespace(_enabled=True, _schedule_settings_reoptimization=Mock(),
+            _config=SimpleNamespace(interval_minutes=5), _solar_discovery_forecast=(
+                now, [now + timedelta(minutes=5*i) for i in range(5)], [10.] * 4))
     # No current Solar allocation: the EV is not consuming the hidden PV yet.
     monkeypatch.setattr(actions, '_optimizer_planned_ev_charge_kw', lambda *_: 0.)
     if outcome == 'battery_plan_reduced':
@@ -515,7 +531,7 @@ def test_idle_zero_export_discovery_applies_full_allowed_test_load_not_export_op
     data['solar_ev_headroom'] = headroom = site.make_runtime()
     # Exercise the production command router and adapter on the successful
     # path. No-uptake cases inject a transport acknowledgement without flow.
-    real_writes = partly_full or outcome.endswith('_price_refresh') or outcome in {
+    real_writes = partly_full or outcome.endswith('_price_refresh') or outcome in verification_cases or outcome in {
         'settled_solar', 'production_curtails_during_trial', 'production_curtails_at_write'}
     writes = AsyncMock(wraps=actions._set_vehicle_amps) if real_writes else AsyncMock(return_value=True)
     monkeypatch.setattr(actions, '_set_vehicle_amps', writes)
@@ -554,9 +570,9 @@ def test_idle_zero_export_discovery_applies_full_allowed_test_load_not_export_op
             await refresh_native_pairing()
         await actions._dynamic_ev_update_surplus(rig.hass, rig.entry, rig.entry.entry_id, physical)
 
-    def observe(*, power_w, pv_w, settled_key, battery_w=0):
+    def observe(*, power_w, pv_w, settled_key, battery_w=0, settled_age=20.):
         measured = datetime.now(timezone.utc)
-        headroom.lease[settled_key] = measured - timedelta(seconds=20)
+        headroom.lease[settled_key] = measured - timedelta(seconds=settled_age)
         rig.live.update(site_observed_at=measured, evac_plant_observed_at=measured,
                         evac_site_observed_at=measured, evac_power_at_site_sample=power_w,
                         load_power=power_w + 500, solar_power=pv_w, battery_power=battery_w,
@@ -579,6 +595,75 @@ def test_idle_zero_export_discovery_applies_full_allowed_test_load_not_export_op
             return
         assert [call.args[3] for call in writes.await_args_list if call.args[3] > 0] == [32]
         assert not rig.runtime['charging_started']  # A transport return is not uptake.
+        if outcome in verification_cases:
+            from power_sync.automations import shared_opportunity
+
+            def publish_matching_zero():
+                opt = data['optimization_coordinator']
+                stamped = datetime.now(timezone.utc)
+                request = data['_shared_opportunity_request']
+                assert request['solar_session'] == rig.runtime['session_id']
+                action = SimpleNamespace(timestamp=stamped - timedelta(seconds=20))
+                opt._current_schedule = SimpleNamespace(last_updated=stamped, actions=[
+                    action, SimpleNamespace(timestamp=stamped+timedelta(minutes=4))])
+                opt._get_current_action = lambda: action
+                opt._last_ev_charge_schedule_updated = stamped
+                opt._last_ev_charge_by_vehicle_w = {'shared_ev_profile_a': [0, 0]}
+                opt._adopted_shared_opportunity = {'request': request, 'schedule_updated': stamped}
+                monkeypatch.setattr(shared_opportunity, 'update_opportunity_request', lambda *_: (request, False))
+
+            observe(power_w=7680, pv_w=6320, battery_w=-1000, settled_key='commanded_at')
+            site.seconds = 80
+            await tick()
+            assert [call.args[3] for call in writes.await_args_list] == [32, 18]
+            site.seconds = 110
+            observe(power_w=4100, pv_w=5200, battery_w=-600, settled_key='reduced_at', settled_age=14.922)
+            await tick()
+            assert headroom.lease is not None  # Too early to verify the downrate.
+            site.seconds = 141
+            assert headroom.trial_is_current()  # A delayed poll still fits the reduced-rate window.
+            if outcome == 'stale_draw_after_reduction':
+                # No newer measurement: never turn the bounded trial into a
+                # verified charge, even with the last known draw still high.
+                site.seconds = 170
+                await site.timers[-1]['callback']()
+                assert headroom.lease is None and 'trial-cleanup' in site.calls
+                return
+            observe(power_w=4100, pv_w=5200, battery_w=-600, settled_key='reduced_at')
+            if outcome == 'fresh_zero_during_trial':
+                publish_matching_zero()
+                await tick()
+                assert headroom.lease is None and 'trial-cleanup' in site.calls
+                return
+            await tick()
+            assert headroom.lease is None and rig.runtime['charging_started']
+            assert site.saved and site.saved['load_retry']['last'] == {}
+            for timer in site.timers:
+                site.seconds += 600
+                await timer['callback']()
+            # Optimiser still has no applicable plan. Live draw (not a cached
+            # amps command) supports the verified rate at 85% under zero export.
+            await tick()
+            assert [call.args[3] for call in writes.await_args_list] == [32, 18]
+            assert rig.runtime['current_amps'] == 18 and 'trial-cleanup' not in site.calls
+            if outcome == 'verified_then_zero':
+                publish_matching_zero()
+                await tick()
+            elif outcome == 'verified_then_import':
+                # Full loss of available solar, with the EV now supplied by
+                # the grid. Existing stop hysteresis already elapsed.
+                rig.live.update(grid_power=4100, solar_power=1100)
+                rig.runtime['low_surplus_start'] = datetime.now() - timedelta(minutes=10)
+                rig.runtime['params']['stop_delay_minutes'] = 0
+                await tick()
+            if outcome in {'verified_then_zero', 'verified_then_import'}:
+                assert [call.args[3] for call in writes.await_args_list][2:] == [0, 0]  # Fenced dispatcher then adapter.
+                if backend == 'sigenergy':
+                    controller.stop_charging.assert_awaited_once()
+                else:
+                    assert [call.args[:2] for call in rig.hass.services.async_call.await_args_list].count(
+                        ('switch', 'turn_off')) == 1
+            return
         if outcome == 'production_curtails_at_write':
             if backend == 'sigenergy':
                 controller.start_charging.assert_not_awaited()
@@ -600,7 +685,7 @@ def test_idle_zero_export_discovery_applies_full_allowed_test_load_not_export_op
             observe(power_w=7680, pv_w=6820 if outcome == 'battery_plan_reduced' else 6320,
                     battery_w=-1000, settled_key='commanded_at')
             await tick()
-            assert [call.args[3] for call in writes.await_args_list] == [32, 18]
+            assert [call.args[3] for call in writes.await_args_list] == [32, 20 if outcome == 'battery_plan_reduced' else 18]
             data['_shared_opportunity_request'] = {'mode': 'solar_surplus', 'generation': 'settled-trial'}
             monkeypatch.setattr(actions, '_shared_opportunity_ceiling_amps', lambda *a: 18)
             monkeypatch.setattr(actions, '_shared_opportunity_handover_adopted', lambda *a, **k: True)
@@ -609,7 +694,7 @@ def test_idle_zero_export_discovery_applies_full_allowed_test_load_not_export_op
             stored_w = 0 if outcome == 'battery_charge_diverted' else -1000
             observe(power_w=4100, pv_w=4600 - stored_w, battery_w=stored_w, settled_key='reduced_at')
             await tick()
-            assert ('trial-cleanup' in site.calls) == (outcome != 'eligible_at_floor')
+            assert 'trial-cleanup' not in site.calls
             assert writes.await_count == 2
         else:
             from power_sync.optimization.battery_optimizer import BatteryOptimizer
@@ -648,30 +733,23 @@ def test_idle_zero_export_discovery_applies_full_allowed_test_load_not_export_op
                     'negative_price_refresh': -5, 'unknown_price_refresh': None,
                     'unapproved_price_refresh': 9.99,
                 }[outcome]
-                # The physical trial may keep its bounded authority, but it
-                # cannot become ordinary charging without usable adoption.
-                adopted = coordinator._adopted_shared_opportunity
+                # A tariff refresh and missing adoption cannot invalidate
+                # the measured, already drawing standalone Solar rate.
                 coordinator._adopted_shared_opportunity = None
                 observe(power_w=4100, pv_w=4600, settled_key='reduced_at')
                 await tick()
-                assert headroom.lease is not None
+                assert headroom.lease is None
                 assert 'trial-cleanup' not in site.calls
                 assert writes.await_count == 2
                 assert '_opportunity_generation' not in rig.runtime['params']
-                assert headroom.lease['load_verified']
-                site.seconds = 90
-                await site.timers[0]['callback']()  # The original pulse timer cannot stop a verified load.
-                assert headroom.lease is not None
-                if outcome == 'unapproved_price_refresh':
-                    site.seconds = headroom.lease['deadline']
-                    await site.timers[-1]['callback']()
-                    assert 'trial-cleanup' in site.calls
-                    assert headroom.lease is None and 'release' not in site.calls
-                    return
-                coordinator._adopted_shared_opportunity = adopted
+                site.seconds = 600
+                for timer in site.timers:
+                    await timer['callback']()
+                assert 'trial-cleanup' not in site.calls
+                return
             observe(power_w=4100, pv_w=5100, settled_key='reduced_at')
             await tick()
-            assert rig.runtime['params'].get('_opportunity_generation') == request['generation']
+            assert rig.runtime['_solar_discovery_verified_session'] == rig.runtime['session_id']
             assert rig.runtime['charging_started']
             assert writes.await_count == 2
             if backend == 'sigenergy':

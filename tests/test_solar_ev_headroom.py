@@ -130,6 +130,26 @@ def test_solar_retry_forecast_weights_absolute_windows_and_rejects_stale_data():
     assert module.solar_retry_forecast(snapshot, start+timedelta(minutes=32)) is None
 
 
+def test_standalone_solar_can_retest_legacy_inconclusive_record_under_strong_sun():
+    site = Site()
+    site.runtime.saved['load_retry'] = {'starts': [], 'last': {
+        'unknown_count': 2, 'closed': site.utcnow().timestamp(), 'forecast_first_w': 10000., 'rising': False,
+    }}
+
+    def reason(seconds, forecast, standalone=True):
+        site.seconds = seconds
+        return site.runtime._load_retry_decision(site.status(solar_power=800), dict(
+            sample_at=site.utcnow(), home_w=800., reserve_w=0., buffer_w=300., minimum_w=1440.,
+            forecast=forecast, standalone=standalone))[0]
+
+    assert reason(899, (10000., 10000.)) == 'awaiting_change'
+    assert reason(900, (10000., 10000.)) == 'forecast_recheck'
+    assert reason(900, (10000., 2000.)) == 'awaiting_change'
+    assert reason(900, (10000., 10000.), standalone=False) == 'awaiting_change'
+    site.runtime.saved['load_retry']['last']['shortfall'] = (800., 600.)
+    assert reason(900, (10000., 10000.)) == 'awaiting_change'
+
+
 def test_dashboard_discovery_follows_current_lease_through_handoff():
     async def scenario():
         site = Site()
@@ -157,8 +177,6 @@ def test_dashboard_discovery_follows_current_lease_through_handoff():
         lease = site.runtime.lease
         assert await site.runtime.await_load_settlement(lease, lambda: True)
         assert status() == [{**expected, "remaining_seconds": 60}]
-        await site.runtime.await_load_plan(lease, lambda: True)
-        assert status() == [{**expected, "remaining_seconds": 120}]
         assert await site.runtime.accept_load_trial(lease, lambda: True)
         assert status() == []
         assert not any(call == "trial-cleanup" for call in site.calls)

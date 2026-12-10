@@ -14146,6 +14146,21 @@ async def _shared_zero_export_idle_trial(
                         discovery_trace_id=headroom.saved.get('discovery_id'), **evidence)
         return False
 
+    def solar_plan_forbids_charge():
+        # Only a fresh decision about this session is a denial. Do not give
+        # an omitted, stale or delayed allocation authority over discovery.
+        request = data.get('_shared_opportunity_request') or {}
+        if request.get('solar_session') != state['session_id']:
+            return False
+        winner = _shared_economic_opportunity_mode(data, request)
+        bound = {**params, '_opportunity_generation': request.get('generation')}
+        if winner is not None:
+            bound['owner_mode'] = winner
+        if not _shared_opportunity_handover_adopted(hass, entry, physical, bound, allow_zero=True):
+            return False
+        ceiling = _shared_opportunity_ceiling_amps(hass, entry, physical, bound)
+        return (winner is not None and winner != mode) or (ceiling is not None and ceiling < minimum)
+
     def current_policy():
         # This is a bounded physical measurement, not a tariff-based grant.
         # Revalidate ordinary charging separately once the sources settle.
@@ -14186,7 +14201,8 @@ async def _shared_zero_export_idle_trial(
                 return note('smart_grant_lost')
         elif _shared_smart_intent(hass, entry, physical, params) is True:
             return note('smart_has_priority')
-        elif not _shared_solar_discovery_allowed_at_zero(hass, entry, physical, params):
+        elif (not _shared_solar_discovery_allowed_at_zero(hass, entry, physical, params)
+              or solar_plan_forbids_charge()):
             return note('solar_discovery_not_authorized')
         return not data.get('_shared_solar_rollover') or note('rollover_pending')
 
@@ -14223,8 +14239,10 @@ async def _shared_zero_export_idle_trial(
         if any(type(w) not in (float, int) or not math.isfinite(w) for w in (battery_w, grid_w)):
             note('site_power_invalid', sample_at=_diagnostic_iso(at))
             return
-        planned_kw = _optimizer_planned_battery_charge_kw(hass, entry) or 0
-        protected_w = max(probe["protected_battery_w"], reserve_kw * 1000, planned_kw * 1000)
+        protected_w = max(0.0, -battery_w)
+        if smart_trial:
+            planned_kw = _optimizer_planned_battery_charge_kw(hass, entry) or 0
+            protected_w = max(protected_w, probe["protected_battery_w"], reserve_kw * 1000, planned_kw * 1000)
         deficit_w = max(0, protected_w + battery_w)
         buffer_w = 1000 * get_household_buffer_kw(params)
         sustainable_w = pv_w - home_w - max(protected_w, -battery_w) - buffer_w
@@ -14241,6 +14259,7 @@ async def _shared_zero_export_idle_trial(
         # After a verified reduction, a measured sustainable operating point
         # does not need to be divided by nominal voltage again (#6 ratchet).
         balanced = (grid_w <= 100 and battery_w <= 50 and deficit_w <= 50
+                    and (smart_trial or abs(pv_w - home_w - draw_w + grid_w + battery_w) <= 150)
                     and sustainable_w + buffer_w >= draw_w - 100)
         if probe.get("reduced_at") and balanced:
             safe_amps = state["current_amps"]
@@ -14253,15 +14272,11 @@ async def _shared_zero_export_idle_trial(
             await headroom.expire(probe)
             return
         state["charging_started"] = True  # Only the paired, advancing physical observation.
-        request = data.get("_shared_opportunity_request") or {}
-        bound_params = (params if smart_trial else {**params, "_opportunity_generation": request.get("generation")})
 
         def settlement_cap():
-            if smart_trial:
-                return _smart_solar_discovery_grant(hass, entry, physical, params, live, require_intent=True)
-            return _shared_opportunity_ceiling_amps(hass, entry, physical, bound_params) if request else None
+            return _smart_solar_discovery_grant(hass, entry, physical, params, live, require_intent=True)
 
-        granted = settlement_cap()
+        granted = settlement_cap() if smart_trial else None
         if smart_trial and (granted is None or granted < minimum):
             note('ordinary_grant_below_minimum', granted_amps=granted, min_amps=minimum, **balance)
             await headroom.expire(probe)
@@ -14277,7 +14292,9 @@ async def _shared_zero_export_idle_trial(
                 state["current_amps"] = state["target_amps"] = _phase_applied_amps(after, safe_amps)
                 probe["reduced_at"] = datetime.now(dt_timezone.utc)
                 # A single reduced-rate verification window; never renew it.
-                if not probe.get("load_settling") and not await headroom.await_load_settlement(probe, current_policy):
+                if not probe.get("load_settling") and not await headroom.await_load_settlement(
+                    probe, current_policy, standalone=not smart_trial,
+                ):
                     note('settlement_not_authorized', **balance)
                     await headroom.expire(probe)
             else:
@@ -14286,9 +14303,8 @@ async def _shared_zero_export_idle_trial(
             return  # Verify the new operating point before turning a trial into normal charging.
 
         def ordinary_solar_ready():
-            grant = settlement_cap()
+            grant = settlement_cap() if smart_trial else safe_amps
             return (balanced and current_policy() and grant is not None
-                    and (smart_trial or _shared_opportunity_handover_adopted(hass, entry, physical, bound_params))
                     and minimum <= state["current_amps"] <= min(grant, safe_amps))
         if not balanced:
             note('site_balance_unsupported', **balance)
@@ -14296,17 +14312,15 @@ async def _shared_zero_export_idle_trial(
             return
         if await headroom.accept_load_trial(probe, ordinary_solar_ready):
             if ordinary_solar_ready():
-                state["params"] = bound_params
+                if not smart_trial:
+                    # The normal live rate controller now owns this draw. Do
+                    # not tie it to an in-flight optimiser request or timer.
+                    state['_solar_discovery_verified_session'] = state['session_id']
                 state["_shared_pause_generation"] = state.get("_shared_pause_generation", 0) + 1
             elif get_ev_ownership(hass, entry, physical)[1] is lease:
                 await _set_vehicle_amps(hass, entry, physical, 0, params)
         elif current_policy():
-            if (granted is not None and granted < minimum
-                    and _shared_opportunity_handover_adopted(hass, entry, physical, bound_params, allow_zero=True)):
-                note('ordinary_grant_below_minimum', granted_amps=granted, min_amps=minimum, **balance)
-                await headroom.expire(probe)
-            else:
-                await headroom.await_load_plan(probe, lambda: current_policy() and balanced)
+            await headroom.expire(probe)
         return
 
     if probe is not None or not current_policy() or not owned_power_available or owned_power_kw > 0.05:
@@ -14329,8 +14343,10 @@ async def _shared_zero_export_idle_trial(
     if not current_policy() or import_kw is None or not math.isfinite(import_kw):
         return
     amps = min(maximum, math.floor(max(0, import_kw * 1000 - max(0, live["grid_power"])) / watts_per_amp))
-    protected_battery_w = max(-live["battery_power"], reserve_kw * 1000,
-                              (_optimizer_planned_battery_charge_kw(hass, entry) or 0) * 1000)
+    protected_battery_w = max(0.0, -live["battery_power"])
+    if smart_trial:
+        protected_battery_w = max(protected_battery_w, reserve_kw * 1000,
+                                  (_optimizer_planned_battery_charge_kw(hass, entry) or 0) * 1000)
     # Forecast can qualify a measurement, never become a charging grant.
     optimizer = data.get('optimization_coordinator')
     forecast = solar_retry_forecast(getattr(optimizer, '_solar_discovery_forecast', None), dt_util.utcnow())
@@ -14339,7 +14355,7 @@ async def _shared_zero_export_idle_trial(
         home_w = live.get('load_power')
     retry = dict(sample_at=live.get('evac_plant_observed_at'), home_w=home_w,
                  reserve_w=protected_battery_w, buffer_w=1000 * get_household_buffer_kw(params),
-                 minimum_w=minimum * watts_per_amp, forecast=forecast)
+                 minimum_w=minimum * watts_per_amp, forecast=forecast, standalone=not smart_trial)
     if amps < minimum or not await headroom.request(own, live, load_only=True, load_min_soc=min_soc,
                                                   retry_inputs=retry):
         return
@@ -14348,8 +14364,7 @@ async def _shared_zero_export_idle_trial(
         await headroom.expire(probe)
         return
     probe["policy"] = current_policy
-    # A replan caused by the experimental EV demand must not retroactively
-    # count the battery's previous allocation as newly discovered solar.
+    # Smart must preserve its separately authorised battery priority.
     probe["protected_battery_w"] = protected_battery_w
     if not await headroom.command_started(own, amps * watts_per_amp / 1000):
         note('command_not_armed')
@@ -15538,6 +15553,8 @@ async def _dynamic_ev_update_surplus_impl(
     site_data = hass.data.get(DOMAIN, {}).get(entry_id, {})
     discovery = site_data.get('solar_ev_headroom')
     powers = tuple(live_status.get(key) for key in ('grid_power', 'battery_power', 'solar_power'))
+    if effective_current_amps <= 0:
+        state.pop('_solar_discovery_verified_session', None)
     zero_export_deficit_kw = None
     if (params.get('shared_loadpoint_binding') and params.get('charger_type') in {'generic', 'sigenergy'}
             and (params.get('surplus_calculation', 'grid_based') == 'grid_based'
@@ -15557,6 +15574,12 @@ async def _dynamic_ev_update_surplus_impl(
         reserve_kw = _parallel_battery_reserve_kw(
             live_status, params, 'grid_based', battery_charge_kw, site_data=site_data,
         )
+        if (params.get('owner_mode') == 'solar_surplus' and state.get('session_id')
+                and state.get('_solar_discovery_verified_session') == state['session_id']):
+            # The same running session has already proven its solar-only
+            # operating point. Below 99%, a configured reserve must not
+            # manufacture a power deficit that is absent from the meters.
+            reserve_kw = battery_charge_kw
         deficit_kw = (grid_power_kw + battery_discharge_kw
                       + max(0.0, reserve_kw - battery_charge_kw) - grid_import_tolerance_kw)
         zero_export_deficit_kw = deficit_kw

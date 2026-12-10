@@ -626,7 +626,36 @@ _UPSTREAM_2061_MUTATIONS = [
 _UPSTREAM_2061_PATHS = {path for path, _, _ in _UPSTREAM_2061_MUTATIONS}
 
 
+_SOLAR_DISCOVERY_INDEPENDENCE_BASE = '0c67599495af1212631aee173ba88b8157446b54'
+_SOLAR_DISCOVERY_INDEPENDENCE_SOURCES = {
+    COORDINATOR.parent.parent / 'automations/actions.py': 'a7014f0459255f15a5e0fcc79bae111f4366b5d4e3378fc100a69f8c9411ab4c',
+    COORDINATOR.parent.parent / 'solar_ev_headroom.py': 'bf8d58886506088cbf67d0b5902be7dab07f1ebf1fda2d0767eca3e7577b29ea',
+    COORDINATOR.parent.parent / 'decision_diagnostics.py': '13e8867c91902205ba9698084f12361280d7bbffd4fc400a82b17587c7e743c4',
+}
+
+
+def _before_solar_discovery_independence(actual: str, path: Path) -> str:
+    if hashlib.sha256(actual.encode()).hexdigest() == _SOLAR_DISCOVERY_INDEPENDENCE_SOURCES.get(path):
+        return _git_show(_SOLAR_DISCOVERY_INDEPENDENCE_BASE, path)
+    return actual
+
+
+@pytest.mark.parametrize('path, old, new', [
+    (COORDINATOR.parent.parent / 'automations/actions.py', 'or solar_plan_forbids_charge()', 'or False'),
+    (COORDINATOR.parent.parent / 'solar_ev_headroom.py', 'self._extend_trial_for(lease, 90 if standalone else 60)',
+     'self._extend_trial_for(lease, 900 if standalone else 60)'),
+    (COORDINATOR.parent.parent / 'decision_diagnostics.py', "'forecast_recheck'", "'unsafe_retry'"),
+])
+def test_solar_discovery_independence_allows_only_reviewed_source(path, old, new):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_solar_discovery_independence(actual, path) == _git_show(_SOLAR_DISCOVERY_INDEPENDENCE_BASE, path)
+    changed = actual.replace(old, new, 1)
+    assert actual != changed
+    assert _before_solar_discovery_independence(changed, path) == changed
+
+
 def _before_2061_ports(actual: str, path: Path) -> str:
+    actual = _before_solar_discovery_independence(actual, path)
     if path in _UPSTREAM_2061_PATHS and actual == _git_show(_UPSTREAM_2061_REVIEWED, path):
         return _git_show(_UPSTREAM_2061_PREVIOUS, path)
     return actual
