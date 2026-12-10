@@ -636,6 +636,20 @@ _LIVE_SOLAR_AUTHORITY_SOURCES = {
 _SHARED_SOLAR_RESERVATION_BASE = '90284ab9434567ea883d84180a52ae34812ee42d'
 _SHARED_SOLAR_RESERVATION_REVIEWED = '7bb9effd26c58dc2dc0d7e512f5ced26b918d49f'
 _SHARED_SOLAR_RESERVATION_ACTIONS = COORDINATOR.parent.parent / 'automations/actions.py'
+_AMBER_ACTIVE_EXPORT_REVIEWED = '454eda5fbaf1ea929d7861b81da1027dc4ddfe79'
+
+
+@pytest.mark.parametrize('guard', [
+    'latest_amber_export != amber_export_input',
+    'or self._get_current_action() is not action',
+    'not self._amber_cached_export_rate_current(current_action)',
+])
+def test_amber_active_export_lineage_rejects_guard_mutations(guard):
+    actual = (ROOT / COORDINATOR).read_text(encoding='utf-8')
+    assert _before_live_solar_authority(actual, COORDINATOR) == _git_show(_SHARED_SOLAR_RESERVATION_BASE, COORDINATOR)
+    mutated = actual.replace(guard, 'False', 1)
+    assert mutated != actual
+    assert _before_live_solar_authority(mutated, COORDINATOR) == mutated
 
 
 @pytest.mark.parametrize(('old', 'new'), [
@@ -656,6 +670,8 @@ def test_shared_solar_reservation_lineage_rejects_guard_mutations(old, new):
 
 
 def _before_live_solar_authority(actual: str, path: Path) -> str:
+    if path == COORDINATOR and actual == _git_show(_AMBER_ACTIVE_EXPORT_REVIEWED, path):
+        actual = _git_show(_SHARED_SOLAR_RESERVATION_BASE, path)
     if path == _SHARED_SOLAR_RESERVATION_ACTIONS and actual == _git_show(_SHARED_SOLAR_RESERVATION_REVIEWED, path):
         actual = _git_show(_SHARED_SOLAR_RESERVATION_BASE, path)
     if hashlib.sha256(actual.encode()).hexdigest() == _LIVE_SOLAR_AUTHORITY_SOURCES.get(path):
