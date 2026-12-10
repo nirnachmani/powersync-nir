@@ -7597,6 +7597,44 @@ def test_amber_live_hard_export_floor_uses_actual_not_forecast(opt_module, monke
     assert bool(battery.force_discharge_calls) is not stops
 
 
+def test_amber_corrected_price_during_dispatch_lock_does_not_execute_stale_solution(opt_module, monkeypatch):
+    c = _execution_coordinator(opt_module, _FakeBattery(), soc=.7)
+    c.battery_system = 'sigenergy'
+    c._enabled = c._is_dynamic_pricing = True
+    c._entry.options['electricity_provider'] = 'amber'
+    slot = datetime(2026, 12, 8, 10, 5, tzinfo=timezone.utc)
+    now = slot + timedelta(minutes=3)
+    monkeypatch.setattr(opt_module.dt_util, 'now', lambda: now)
+    monkeypatch.setattr(opt_module.dt_util, 'utcnow', lambda: now)
+    action = SimpleNamespace(action='self_consumption', timestamp=slot)
+    c._current_schedule = SimpleNamespace(actions=[action])
+    c._committed_amber_export_input = (slot, 4.5)
+    c._optimizer_force_state.update(active=True, type='discharge')
+    c.price_coordinator = SimpleNamespace(data={'current': [{
+        'type': 'CurrentInterval', 'channelType': 'feedIn',
+        'nemTime': (slot + timedelta(minutes=5)).isoformat(), 'perKwh': -4.5,
+    }]})
+    dispatched = []
+
+    async def dispatch_action(action, **_):
+        dispatched.append(action.action)
+
+    c._execute_optimizer_action = dispatch_action
+    c.get_api_data = lambda: {}
+    c.async_set_updated_data = lambda _: None
+
+    async def scenario():
+        c._execute_lock = asyncio.Lock()
+        async with c._execute_lock:
+            task = asyncio.create_task(c._execute_current_action_and_publish(action, execution_trigger='price_update'))
+            await asyncio.sleep(0)
+            c.price_coordinator.data['current'][0]['perKwh'] = -25.0
+        await task
+
+    asyncio.run(scenario())
+    assert dispatched == []
+
+
 @pytest.mark.parametrize("action_name", ["export", "charge"])
 @pytest.mark.parametrize(
     "elapsed, observed_price, safe, expected",

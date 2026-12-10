@@ -9536,6 +9536,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             # the hardware lock across the end of this slot.
                             if self._get_current_action() is not current_action:
                                 return
+                        if (execution_trigger == 'price_update'
+                                or getattr(current_action, 'action', None) in EXPORT_ACTIONS):
+                            if not self._amber_cached_export_rate_current(current_action):
+                                return  # A price correction queued a new decision while dispatch waited.
                         await self._execute_optimizer_action(
                             current_action,
                             execution_trigger=execution_trigger,
