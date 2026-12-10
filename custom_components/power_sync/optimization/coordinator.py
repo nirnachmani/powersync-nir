@@ -9609,7 +9609,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         optimization_lock = getattr(self, "_optimization_lock", None)
         if optimization_lock is not None and optimization_lock.locked():
-            await self._apply_owned_force_boundary()
+            if not await self._apply_owned_force_boundary():
+                await self._start_committed_amber_export_pending_price()
             return
 
         current_action = self._get_current_action()
@@ -9692,12 +9693,69 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if applied_action == action_name or applied_action != previous_action:
                 self._record_boundary_execution(current_action, applied_action)
 
+    def _committed_amber_export_pending_price(self, action: Any) -> bool:
+        """Only an executable adopted plan can start before its Amber price."""
+        if (getattr(self, "battery_system", None) != "sigenergy"
+                or not getattr(self, "_is_dynamic_pricing", False)
+                or self._electricity_provider() != "amber"
+                or getattr(action, "action", None) not in EXPORT_ACTIONS):
+            return False
+        revision = getattr(self, "_economic_mode_revision", 0)
+        result = getattr(self, "_last_optimizer_result", None)
+        if (not getattr(self, "_enabled", False) or not getattr(result, "feasible", False)
+                or getattr(result, "degraded", True)
+                or getattr(self, "_committed_dispatch_revision", None) != revision
+                or result.schedule is not self._current_schedule
+                or self._get_current_action() is not action
+                or self._get_active_force_state().get("active")):
+            return False
+        slot = self._as_utc_datetime(getattr(action, "timestamp", None))
+        interval = timedelta(minutes=self._config.interval_minutes)
+        if slot is None or not slot <= dt_util.utcnow() < slot + interval:
+            return False
+        if self._settled_solar_export_earnings_cents(action) is not None:
+            return False  # Re-evaluate using the actual tariff, not this provisional path.
+        planned_price = self._current_export_price_for_action(
+            getattr(self, "_last_settlement_export_prices", None) or [], action,
+        )
+        from ..curtailment_config import get_curtailment_price_thresholds
+
+        cutoff_cents, _ = get_curtailment_price_thresholds(self._entry)
+        return (
+            planned_price is not None
+            and export_price_allows_battery_export(
+                planned_price, normalize_min_export_price(self._config.min_export_price),
+            )
+            and planned_price * 100 >= cutoff_cents
+        )
+
+    async def _start_committed_amber_export_pending_price(self) -> bool:
+        if (getattr(self, "battery_system", None) != "sigenergy"
+                or not getattr(self, "_is_dynamic_pricing", False)
+                or self._electricity_provider() != "amber"):
+            return False
+        async with self._execute_lock:
+            action = self._get_current_action()
+            if not self._committed_amber_export_pending_price(action):
+                return False
+            await self._execute_optimizer_action(action, execution_trigger="amber_pending_feed_in")
+            force = getattr(self, "_optimizer_force_state", None) or {}
+            if not (force.get("active") and force.get("type") == "discharge"
+                    and force.get("scope") == "optimizer"
+                    and getattr(self, "_last_executed_action", None) in EXPORT_ACTIONS):
+                return False
+            self._record_boundary_execution(action, self._last_executed_action)
+            return True
+
     async def _owned_export_boundary_loop(self) -> None:
         """Wake at slot boundaries even when the normal polling loop is solving."""
         while self._enabled:
             await asyncio.sleep(min(5.0, self._seconds_until_next_interval()))
             try:
-                if self._optimization_lock.locked() and await self._apply_owned_force_boundary():
+                if self._optimization_lock.locked() and (
+                    await self._apply_owned_force_boundary()
+                    or await self._start_committed_amber_export_pending_price()
+                ):
                     self.async_set_updated_data(self.get_api_data())
             except Exception:
                 _LOGGER.exception("Sigenergy: failed to enforce committed force boundary")
@@ -15198,6 +15256,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         not grid_export_limit_w or not self._sigenergy_late_poll_force_allowed(action, effective_action)
                     ):
                         return
+                    dispatch_allowed = None
+                    if execution_trigger == "amber_pending_feed_in":
+                        if not grid_export_limit_w or not self._committed_amber_export_pending_price(action):
+                            return
+                        dispatch_allowed = lambda: self._committed_amber_export_pending_price(action)
+                    elif late_sigenergy_start:
+                        dispatch_allowed = lambda: self._sigenergy_late_poll_force_allowed(action, effective_action)
                     force_result, discharge_power = (
                         await self._force_discharge_through_export_guard(
                             battery,
@@ -15214,8 +15279,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             ),
                             duration_minutes=discharge_duration,
                             _tariff_duration=tariff_duration,
-                            **({"dispatch_allowed": lambda: self._sigenergy_late_poll_force_allowed(action, effective_action)}
-                               if late_sigenergy_start else {}),
+                            **({"dispatch_allowed": dispatch_allowed} if dispatch_allowed is not None else {}),
                         )
                     )
                     self._set_export_reserve_control_outcome(

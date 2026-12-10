@@ -7483,6 +7483,76 @@ def test_cached_no_idle_retries_failed_goodwe_charge_by_time_hold_release(opt_mo
     assert getattr(coordinator, "_boundary_execution", None) is None
 
 
+@pytest.mark.parametrize("elapsed, blocker, expected", [
+    (0, None, True), (210, None, True), (300, None, False),
+    (210, "settled", False), (210, "manual", False),
+    (210, "reserve", False), (210, "revision", False),
+    (210, "settled_during_read", False), (210, "replaced_during_read", False),
+])
+def test_amber_committed_export_can_start_while_price_and_solve_are_pending(
+    opt_module, monkeypatch, elapsed, blocker, expected,
+):
+    class Battery(_FakeBattery):
+        async def force_discharge(self, duration_minutes=60, power_w=5000,
+                                  _extend_hardware=False, _tariff_duration=None,
+                                  *, battery_discharge_w=None):
+            return await super().force_discharge(
+                duration_minutes, power_w, _extend_hardware, _tariff_duration,
+            )
+
+    battery = Battery()
+    c = _execution_coordinator(opt_module, battery, soc=.19 if blocker == "reserve" else .6)
+    c.battery_system = "sigenergy"
+    c._enabled = c._is_dynamic_pricing = True
+    c._entry.options["electricity_provider"] = "amber"
+    c._economic_mode_revision = c._committed_dispatch_revision = 1
+    slot = datetime(2026, 12, 8, 10, 5, tzinfo=timezone.utc)
+    now = slot + timedelta(seconds=elapsed)
+    monkeypatch.setattr(opt_module.dt_util, "now", lambda: now)
+    monkeypatch.setattr(opt_module.dt_util, "utcnow", lambda: now)
+    action = SimpleNamespace(action="export", timestamp=slot, power_w=2000,
+                             battery_discharge_w=3000)
+    c._current_schedule = SimpleNamespace(actions=[action])
+    c._last_optimizer_result = SimpleNamespace(feasible=True, degraded=False,
+                                               schedule=c._current_schedule)
+    c._last_settlement_price_timestamps = [slot]
+    c._last_settlement_export_prices = [.20]
+    # The previous interval is actual, but does not apply to this slot.
+    c.price_coordinator = SimpleNamespace(data={"current": [{"type": "CurrentInterval",
+        "channelType": "feedIn", "nemTime": slot.isoformat(), "perKwh": 5}]})
+    current = {"type": "CurrentInterval", "channelType": "feedIn",
+               "nemTime": (slot + timedelta(minutes=5)).isoformat(), "perKwh": 5}
+    if blocker == "settled":
+        c.price_coordinator.data["current"][:] = [current]
+    elif blocker == "manual":
+        c._force_state_getter = lambda: {"active": True, "source": "user", "type": "discharge"}
+    elif blocker == "revision":
+        c._economic_mode_revision += 1
+    elif blocker in {"settled_during_read", "replaced_during_read"}:
+        battery_state = c._get_battery_state
+
+        async def change_during_read():
+            if blocker == "settled_during_read":
+                c.price_coordinator.data["current"][:] = [current]
+            else:
+                c._current_schedule = SimpleNamespace(actions=[
+                    SimpleNamespace(action="self_consumption", timestamp=slot),
+                ])
+            return await battery_state()
+
+        c._get_battery_state = change_during_read
+
+    async def dispatch():
+        c._execute_lock = asyncio.Lock()
+        c._optimization_lock = asyncio.Lock()
+        async with c._optimization_lock:
+            await c._execute_cached_current_action_if_changed()
+            await c._execute_cached_current_action_if_changed()
+
+    asyncio.run(dispatch())
+    assert len(battery.force_discharge_calls) == int(expected)
+
+
 @pytest.mark.parametrize("action_name", ["export", "charge"])
 @pytest.mark.parametrize(
     "elapsed, observed_price, safe, expected",
