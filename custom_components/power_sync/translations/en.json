@@ -564,6 +564,8 @@
               "optimization_min_export_price": "Minimum battery export price",
               "optimization_grid_charge_soc_cap": "Grid charge SOC cap",
               "optimization_grid_charge_blackout_windows": "Grid charge blackout windows",
+              "optimization_native_ac_output_single_hybrid_attested": "Attest one native hybrid AC inverter",
+              "optimization_native_ac_output_limit_w": "Native hybrid AC output rating",
               "optimization_allow_grid_charge": "Allow grid charging"
             },
             "data_description": {
@@ -573,6 +575,8 @@
               "optimization_min_export_price": "Blocks intentional battery export below this real feed-in price. Natural export is unchanged. Set 0 to disable.",
               "optimization_grid_charge_soc_cap": "Stop forced grid charging at this SOC. Solar can still charge above it.",
               "optimization_grid_charge_blackout_windows": "JSON list of start and end times in local HH:MM, including overnight ranges. Blocks forced grid charging, not solar charging.",
+              "optimization_native_ac_output_single_hybrid_attested": "Enable only after you have verified there is exactly one native hybrid inverter, this home-load forecast excludes EV demand, and no other AC-coupled generation or battery can contribute. A PCC/DNSP export cap is not evidence of this topology.",
+              "optimization_native_ac_output_limit_w": "Verified inverter AC output rating in kW. The constraint stays off unless this positive rating and the topology attestation are both saved. PowerSync currently accepts only its identified Sigenergy EVAC plan; DC, third-party, shared, fixed-overlay, and unknown EV demand disable it for that solve.",
               "optimization_allow_grid_charge": "Allows forced battery charging from the grid. Solar charging remains available when off."
             }
           },
@@ -1954,7 +1958,9 @@
               "optimization_grid_charge_soc_cap": "Grid charge SOC cap",
               "optimization_grid_charge_blackout_windows": "Grid charge blackout windows",
               "optimization_max_grid_export_w": "Maximum grid export",
-              "optimization_max_grid_import_w": "Maximum grid import"
+              "optimization_max_grid_import_w": "Maximum grid import",
+              "optimization_native_ac_output_single_hybrid_attested": "Attest one native hybrid AC inverter",
+              "optimization_native_ac_output_limit_w": "Native hybrid AC output rating"
             },
             "data_description": {
               "optimization_allow_grid_charge": "When disabled, Smart Optimization can still charge from solar surplus but will not plan forced battery charging from grid import.",
@@ -1963,7 +1969,9 @@
               "optimization_grid_charge_soc_cap": "Advanced: stop forced grid charging once forecast battery SOC reaches this cap. Solar surplus can still charge above the cap.",
               "optimization_grid_charge_blackout_windows": "Optional JSON list of site-local start/end ranges. Smart Optimization will not force grid charging during these ranges; solar charging is unchanged.",
               "optimization_max_grid_export_w": "Site/DNSP export cap in kW. Auto-detected only when your inverter reports its own export limit; otherwise Profit Max solar export stays off until you set this. Set 0 for zero-export sites. This does not limit battery power used by house loads.",
-              "optimization_max_grid_import_w": "Maximum total site grid import in kW. Set 0 for no site import cap; solar can still add charging power above this limit."
+              "optimization_max_grid_import_w": "Maximum total site grid import in kW. Set 0 for no site import cap; solar can still add charging power above this limit.",
+              "optimization_native_ac_output_single_hybrid_attested": "Enable only after verifying one native hybrid inverter, a house-only load forecast, and no other AC-coupled generation or battery. A grid export cap is not topology evidence.",
+              "optimization_native_ac_output_limit_w": "Verified native inverter AC output rating in kW. It applies only with the attestation and a positive rating. Fixed, DC, third-party, shared, and unknown EV load disables it for that solve."
             }
           },
           "dispatch_behaviour": {

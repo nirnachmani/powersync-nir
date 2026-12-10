@@ -2130,6 +2130,10 @@ CONF_OPTIMIZATION_MAX_CHARGE_W = "optimization_max_charge_w"
 CONF_OPTIMIZATION_MAX_DISCHARGE_W = "optimization_max_discharge_w"
 CONF_OPTIMIZATION_MAX_GRID_IMPORT_W = "optimization_max_grid_import_w"
 CONF_OPTIMIZATION_MAX_GRID_EXPORT_W = "optimization_max_grid_export_w"
+CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_SINGLE_HYBRID_ATTESTED = (
+    "optimization_native_ac_output_single_hybrid_attested"
+)
+CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_LIMIT_W = "optimization_native_ac_output_limit_w"
 CONF_OPTIMIZATION_ALLOW_GRID_CHARGE = "optimization_allow_grid_charge"
 CONF_OPTIMIZATION_BLOCK_BATTERY_EXPORT = "optimization_block_battery_export"
 CONF_OPTIMIZATION_MAX_GRID_CHARGE_PRICE = "optimization_max_grid_charge_price"

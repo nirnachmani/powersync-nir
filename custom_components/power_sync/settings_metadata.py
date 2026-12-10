@@ -227,6 +227,18 @@ def _optimizer_settings_schema_v2() -> dict[str, Any]:
                 "section": "grid_site_constraints",
                 "order": 71,
             },
+            "native_ac_output_single_hybrid_attested": {
+                "category": "advanced",
+                "owner": "optimizer",
+                "section": "grid_site_constraints",
+                "order": 72,
+            },
+            "native_ac_output_limit_w": {
+                "category": "advanced",
+                "owner": "optimizer",
+                "section": "grid_site_constraints",
+                "order": 73,
+            },
             "max_grid_charge_price": {
                 "category": "advanced",
                 "owner": "optimizer",
@@ -332,6 +344,8 @@ def optimizer_settings_groups() -> dict[str, Any]:
                 "grid_charge_blackout_windows",
                 "max_grid_import_w",
                 "max_grid_export_w",
+                "native_ac_output_single_hybrid_attested",
+                "native_ac_output_limit_w",
                 "spread_import_enabled",
                 "spread_export_enabled",
                 "disable_idle_enabled",

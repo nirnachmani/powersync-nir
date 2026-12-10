@@ -85,6 +85,8 @@ from ..const import (
     CONF_OPTIMIZATION_BATTERY_CAPACITY_WH,
     CONF_OPTIMIZATION_MAX_CHARGE_W,
     CONF_OPTIMIZATION_MAX_DISCHARGE_W,
+    CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_LIMIT_W,
+    CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_SINGLE_HYBRID_ATTESTED,
     CONF_GENERIC_CHARGER_POWER_ENTITY,
     DEFAULT_OPTIMIZATION_INTERVAL,
     DEFAULT_OPTIMIZATION_MIN_EXPORT_PRICE,
@@ -440,6 +442,10 @@ class OptimizationConfig:
     max_discharge_w: int = 5000
     max_grid_import_w: int | None = None
     max_grid_export_w: int | None = None
+    # This cannot be discovered safely from an export cap or model name. It is
+    # an explicit user attestation for one native hybrid AC inverter only.
+    native_ac_output_single_hybrid_attested: bool = False
+    native_ac_output_limit_w: int | None = None
     allow_grid_charge: bool = True
     block_battery_export: bool = False
     max_grid_charge_price: float | None = None
@@ -472,6 +478,64 @@ class OptimizationConfig:
             self.grid_charge_blackout_windows
         )
         self.min_export_price = normalize_min_export_price(self.min_export_price)
+
+
+def _native_ac_output_limit_for_solve(
+    entry: Any | None,
+    ev_charge_plan: Any | None,
+    fixed_ev_load_w: list[float] | None,
+) -> int | None:
+    """Return an attested native-hybrid limit only for a known-safe load mix.
+
+    The coordinator has no source-of-truth topology discovery.  In particular,
+    a PCC/DNSP export cap says nothing about the inverter's AC rating.  An
+    explicit attestation and a positive rating are therefore mandatory.  EVAC
+    is the only EV plan whose AC topology is identified by current source;
+    either its physical identity or a logical profile on that exact binding
+    is supported. DC, unresolved and unmetered overlays fail closed.
+    """
+    if entry is None:
+        return None
+    data = getattr(entry, "data", {}) or {}
+    options = getattr(entry, "options", {}) or {}
+    values = {**data, **options}
+    if values.get("battery_system") != "sigenergy":
+        return None
+    if values.get("optimization_native_ac_output_single_hybrid_attested") is not True:
+        return None
+    try:
+        limit_w = int(float(values.get("optimization_native_ac_output_limit_w")))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if limit_w <= 0:
+        return None
+
+    # A fixed overlay is not represented by the optimizer's AC EV decision
+    # variable, so its DC/third-party composition cannot be verified here.
+    if fixed_ev_load_w is not None:
+        for value in fixed_ev_load_w:
+            try:
+                if not math.isfinite(float(value)) or float(value) > 0:
+                    return None
+            except (TypeError, ValueError, OverflowError):
+                return None
+
+    plans = ev_charge_plan or ()
+    if not isinstance(plans, (tuple, list)):
+        plans = (plans,)
+    for plan in plans:
+        if values.get("sigenergy_charger_enabled") is not True:
+            return None
+        if (values.get("generic_charger_enabled") or
+                str(values.get("sigenergy_charger_type") or "").lower() != "evac"):
+            return None
+        vehicle = getattr(plan, "vehicle_id", None)
+        if vehicle != "sigenergy_charger":
+            from ..automations.shared_loadpoint import canonical_shared_loadpoint_id
+
+            if canonical_shared_loadpoint_id(entry, vehicle) != "sigenergy_charger":
+                return None
+    return limit_w
 
 
 # Update interval for the coordinator
@@ -551,6 +615,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 CONF_OPTIMIZATION_BACKUP_ENERGY_MAX_POWER_W,
                 CONF_OPTIMIZATION_BACKUP_ENERGY_START,
                 CONF_OPTIMIZATION_BACKUP_ENERGY_END,
+                CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_LIMIT_W,
+                CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_SINGLE_HYBRID_ATTESTED,
             )
 
             self._auto_apply_reserve_enabled = bool(
@@ -581,6 +647,21 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         CONF_OPTIMIZATION_MIN_EXPORT_PRICE,
                         DEFAULT_OPTIMIZATION_MIN_EXPORT_PRICE,
                     ),
+                )
+            )
+            self._config.native_ac_output_single_hybrid_attested = bool(
+                self._entry.options.get(
+                    CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_SINGLE_HYBRID_ATTESTED,
+                    self._entry.data.get(
+                        CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_SINGLE_HYBRID_ATTESTED,
+                        False,
+                    ),
+                )
+            )
+            self._config.native_ac_output_limit_w = self._normalize_optional_power_w(
+                self._entry.options.get(
+                    CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_LIMIT_W,
+                    self._entry.data.get(CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_LIMIT_W),
                 )
             )
 
@@ -8495,6 +8576,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
             def solve_arguments(plan, export_reserve_floor=None, charge_blocked_slots=None,
                                 solar_export_slots=None, grid_charge_slots=None):
+                native_ac_output_limit_w = _native_ac_output_limit_for_solve(
+                    self._entry, plan, fixed_ev_load_w,
+                )
                 return (
                     solver_import_prices, export_prices, solar_forecast, load_forecast, soc,
                     self._cost_function.value, acq_cost, battery_export_allowed,
@@ -8514,6 +8598,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     self._battery_provenance_solar_kwh if self._battery_provenance_is_usable() else 0.0,
                     [price < 0 and (demand_slots is None or not demand_slots[i])
                      for i, price in enumerate(import_prices)] if limits_w is not None else None,
+                    native_ac_output_limit_w,
                 )
 
             async def _run_optimizer_once(
@@ -23656,6 +23741,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 value = self._normalize_optional_power_w(value)
             if key == "max_grid_export_w":
                 value = self._normalize_optional_export_power_w(value)
+            if key == "native_ac_output_limit_w":
+                value = self._normalize_optional_power_w(value)
+            if key == "native_ac_output_single_hybrid_attested":
+                value = value is True
             if key == "max_grid_charge_price":
                 # Already normalized to $/kWh by the caller (set_settings /
                 # config-flow / startup restore). Do NOT re-apply the cents->
@@ -24551,6 +24640,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "max_discharge_w": self._config.max_discharge_w,
                 "max_grid_import_w": self._config.max_grid_import_w,
                 "max_grid_export_w": self._config.max_grid_export_w,
+                "native_ac_output_single_hybrid_attested": (
+                    self._config.native_ac_output_single_hybrid_attested
+                ),
+                "native_ac_output_limit_w": self._config.native_ac_output_limit_w,
                 "max_grid_charge_price": (
                     round(self._config.max_grid_charge_price * 100, 3)
                     if self._config.max_grid_charge_price is not None
@@ -25295,6 +25388,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         config_keys = [
             "battery_capacity_wh", "max_charge_w", "max_discharge_w",
             "max_grid_import_w", "max_grid_export_w",
+            "native_ac_output_single_hybrid_attested", "native_ac_output_limit_w",
             "max_grid_charge_price", "min_export_price", "grid_charge_soc_cap",
             "grid_charge_blackout_windows",
             "allow_grid_charge", "block_battery_export", "backup_reserve", "horizon_hours",
@@ -25467,6 +25561,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     CONF_OPTIMIZATION_MAX_DISCHARGE_W,
                     CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
                     CONF_OPTIMIZATION_MAX_GRID_EXPORT_W,
+                    CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_SINGLE_HYBRID_ATTESTED,
+                    CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_LIMIT_W,
                     CONF_OPTIMIZATION_MAX_GRID_CHARGE_PRICE,
                     CONF_OPTIMIZATION_MIN_EXPORT_PRICE,
                     CONF_OPTIMIZATION_BACKUP_ENERGY_WH,
@@ -25522,6 +25618,23 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         new_data.pop(CONF_OPTIMIZATION_MAX_GRID_EXPORT_W, None)
                     else:
                         new_options[CONF_OPTIMIZATION_MAX_GRID_EXPORT_W] = grid_export_w
+                if "native_ac_output_single_hybrid_attested" in settings:
+                    attested = settings["native_ac_output_single_hybrid_attested"] is True
+                    new_options[CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_SINGLE_HYBRID_ATTESTED] = attested
+                    new_data[CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_SINGLE_HYBRID_ATTESTED] = attested
+                    if not attested:
+                        new_options.pop(CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_LIMIT_W, None)
+                        new_data.pop(CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_LIMIT_W, None)
+                if "native_ac_output_limit_w" in settings:
+                    limit_w = self._normalize_optional_power_w(
+                        settings["native_ac_output_limit_w"]
+                    )
+                    if limit_w is None:
+                        new_options.pop(CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_LIMIT_W, None)
+                        new_data.pop(CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_LIMIT_W, None)
+                    else:
+                        new_options[CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_LIMIT_W] = limit_w
+                        new_data[CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_LIMIT_W] = limit_w
                 if "max_grid_charge_price" in settings:
                     price_cap = self._normalize_optional_price(
                         settings["max_grid_charge_price"]
