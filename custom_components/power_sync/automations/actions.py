@@ -8900,8 +8900,17 @@ def _parallel_battery_reserve_kw(
     *,
     site_data: dict | None = None,
     learn_battery_acceptance: bool = False,
+    planned_battery_charge_kw: Optional[float] = None,
 ) -> float:
     """Return the extra battery charge reserve to withhold from EV surplus."""
+    # A current jointly-adopted Solar slot owns the battery allocation too.
+    # Its zero is meaningful: unlike an unavailable plan it explicitly leaves
+    # no ESS charge reservation for the EV controller to protect.
+    if _valid_solar_battery_reservation(planned_battery_charge_kw):
+        if method == "direct":
+            return max(0.0, planned_battery_charge_kw - battery_charge_kw)
+        return planned_battery_charge_kw
+
     max_charge_kw = get_parallel_charge_rate_kw(config)
     if max_charge_kw <= 0:
         return 0.0
@@ -9077,6 +9086,10 @@ def _solar_parallel_start_available(*, allow_parallel, battery_soc, min_soc,
                 and grid_power_kw <= grid_import_tolerance_kw and raw_surplus_kw > 0)
 
 
+def _valid_solar_battery_reservation(value) -> bool:
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
 def _calculate_solar_surplus(
     live_status: dict,
     current_ev_power_kw: float,
@@ -9085,6 +9098,7 @@ def _calculate_solar_surplus(
     *,
     site_data: dict | None = None,
     learn_battery_acceptance: bool = False,
+    planned_battery_charge_kw: Optional[float] = None,
 ) -> float:
     """
     Calculate available solar surplus for EV charging.
@@ -9128,6 +9142,7 @@ def _calculate_solar_surplus(
     battery_reserve_kw = _parallel_battery_reserve_kw(
         live_status, config, method, battery_charge_kw,
         site_data=site_data, learn_battery_acceptance=learn_battery_acceptance,
+        planned_battery_charge_kw=planned_battery_charge_kw,
     )
 
     if method == "grid_based":
@@ -9168,7 +9183,15 @@ def _calculate_solar_surplus(
             if live_status.get("home_load_basis") == "excludes_ev"
             else load_kw - current_ev_power_kw
         ))
-        surplus = solar_kw - real_household_load_kw - battery_charge_kw
+        # In a joint slot the plan, not incidental uptake, allocates PV to
+        # the battery. Protect only the planned part of present uptake here;
+        # the reserve above protects any remaining unfilled portion.
+        protected_charge_kw = (
+            min(battery_charge_kw, planned_battery_charge_kw)
+            if _valid_solar_battery_reservation(planned_battery_charge_kw)
+            else battery_charge_kw
+        )
+        surplus = solar_kw - real_household_load_kw - protected_charge_kw
         available_kw = max(0, surplus - buffer_kw - battery_reserve_kw)
         _LOGGER.debug(
             f"Surplus calc (direct): solar={solar_kw:.2f}kW, load={load_kw:.2f}kW (real={real_household_load_kw:.2f}kW), "
@@ -12233,6 +12256,41 @@ def _shared_solar_uses_joint_plan(hass, config_entry, vehicle_id, params):
             and _optimizer_planned_ev_charge_kw(hass, config_entry, vehicle_id, params) is not None)
 
 
+def _adopted_shared_solar_battery_reservation_kw(
+    hass, config_entry, vehicle_id, params, state,
+) -> tuple[float, tuple] | None:
+    """Return the exact current Solar slot's ESS reservation, if it owns this run.
+
+    Solar's configured parallel rate remains the legacy/default budget.  It is
+    only replaced after the joint plan has been adopted for this selected
+    profile, current slot, runtime session and physical ownership lease.
+    """
+    if not _shared_solar_uses_joint_plan(hass, config_entry, vehicle_id, params):
+        return None
+    scope = _running_ev_gap_scope(hass, config_entry, vehicle_id, params, state)
+    if scope is None:
+        return None
+    session = state.get("session_id")
+    from .ev_ownership import get_ev_ownership
+
+    _, lease = get_ev_ownership(hass, config_entry, vehicle_id)
+    entry_data = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {})
+    request = entry_data.get("_shared_opportunity_request")
+    if (not session or not isinstance(lease, dict) or lease.get("session_id") != session
+            or not isinstance(request, dict)
+            or request.get("mode") != "solar_surplus"
+            or request.get("solar_session") != session):
+        return None
+    adopted_params = {**params, "_opportunity_generation": request.get("generation")}
+    if not _shared_opportunity_handover_adopted(
+            hass, config_entry, vehicle_id, adopted_params, allow_zero=True):
+        return None
+    reservation = _optimizer_planned_battery_charge_kw(hass, config_entry)
+    if reservation is None:
+        return None
+    return reservation, scope
+
+
 def _shared_economic_opportunity_mode(entry, request):
     """The winner still belongs to the exact adopted pair, not its forecast."""
     coordinator = entry.get('optimization_coordinator')
@@ -15270,8 +15328,63 @@ async def _dynamic_ev_update_surplus_impl(
         state["low_surplus_start"] = None
         state["high_surplus_start"] = None
 
-    # Calculate available surplus after the household buffer and any configured
-    # parallel battery reserve.
+    entry_data = hass.data.get(DOMAIN, {}).get(entry_id, {})
+    headroom = entry_data.get('solar_ev_headroom')
+    coordinator = entry_data.get('optimization_coordinator')
+    solar_session = state.get('session_id')
+    live_scope = None
+    if params.get("owner_mode") == "solar_surplus" and params.get("shared_loadpoint_binding"):
+        live_scope = _running_ev_gap_scope(hass, config_entry, vehicle_id, params, state)
+
+    def awaiting_solar_plan():
+        request = entry_data.get('_shared_opportunity_request') or {}
+        bound = {**params, '_opportunity_generation': request.get('generation')}
+        if request.get('economic_solar') is not None:
+            winner = _shared_economic_opportunity_mode(entry_data, request)
+            if winner is not None:
+                bound['owner_mode'] = winner
+        considered = (request.get('solar_session') == solar_session
+                      and _shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, bound, allow_zero=True))
+        return (getattr(coordinator, '_enabled', False) and not considered
+                and not _shared_smart_intent(hass, config_entry, vehicle_id, params)
+                and _shared_solar_discovery_allowed_at_zero(hass, config_entry, vehicle_id, params))
+
+    battery_power_kw = (live_status.get("battery_power", 0) or 0) / 1000
+    grid_power_kw = (live_status.get("grid_power", 0) or 0) / 1000
+    grid_import_tolerance_kw = params.get("grid_import_tolerance_kw", 0.1)
+    battery_charge_kw = max(0.0, -battery_power_kw)
+    battery_discharge_kw = max(0.0, battery_power_kw)
+    powers = tuple(live_status.get(key) for key in ('grid_power', 'battery_power', 'solar_power'))
+    live_sample_at = live_status.get('site_observed_at')
+    adopted_battery_reservation = _adopted_shared_solar_battery_reservation_kw(
+        hass, config_entry, vehicle_id, params, state,
+    )
+    reservation_for_budget = None
+    if adopted_battery_reservation is not None:
+        reservation_for_budget, live_scope = adopted_battery_reservation
+        state['_shared_solar_adopted_battery_reservation'] = (live_scope, reservation_for_budget)
+    else:
+        cached_reservation = state.get('_shared_solar_adopted_battery_reservation')
+        cache_is_current = (
+            isinstance(cached_reservation, tuple) and len(cached_reservation) == 2
+            and cached_reservation[0] == live_scope
+        )
+        healthy_pending_plan = (
+            cache_is_current and live_scope and solar_session and gap_reason is None
+            and battery_soc is not None and current_vehicle_power_available
+            and observed_current_power_kw > _ACTIVE_EV_POWER_EPSILON_KW and current_amps > 0
+            and is_current_ev_power_observation(live_sample_at)
+            and all(type(value) in (int, float) and math.isfinite(value) for value in powers)
+            and grid_power_kw <= grid_import_tolerance_kw
+            and battery_discharge_kw <= _ACTIVE_EV_POWER_EPSILON_KW
+            and not getattr(headroom, 'lease', None) and not entry_data.get('solar_ev_load_probe')
+            and awaiting_solar_plan()
+        )
+        if healthy_pending_plan:
+            reservation_for_budget = cached_reservation[1]
+
+    # Calculate available surplus after the household buffer and either the
+    # exact adopted ESS reservation or the legacy parallel-battery reserve.
     raw_surplus_kw = _calculate_solar_surplus(
         live_status,
         total_ev_power_kw,
@@ -15279,16 +15392,12 @@ async def _dynamic_ev_update_surplus_impl(
         hass,
         site_data=hass.data.get(DOMAIN, {}).get(entry_id),
         learn_battery_acceptance=params.get("charger_type") in {"generic", "sigenergy"},
+        planned_battery_charge_kw=reservation_for_budget,
     )
 
     # Check if parallel charging is possible below the battery floor. At this
     # point raw_surplus_kw is already the amount left for EV charging after
     # reserving max_battery_charge_kw for the battery.
-    battery_power_kw = (live_status.get("battery_power", 0) or 0) / 1000
-    grid_power_kw = (live_status.get("grid_power", 0) or 0) / 1000
-    grid_import_tolerance_kw = params.get("grid_import_tolerance_kw", 0.1)
-    battery_charge_kw = max(0.0, -battery_power_kw)
-    battery_discharge_kw = max(0.0, battery_power_kw)
     strict_surplus_available = battery_soc is not None and _solar_parallel_start_available(
         allow_parallel=allow_parallel, battery_soc=battery_soc, min_soc=min_soc,
         battery_charge_kw=battery_charge_kw, battery_discharge_kw=battery_discharge_kw,
@@ -15551,9 +15660,8 @@ async def _dynamic_ev_update_surplus_impl(
 
     # Convert to amps (P = V × I × phases for AC charging)
     available_amps = (my_surplus_kw * 1000) / (voltage * phases)
-    site_data = hass.data.get(DOMAIN, {}).get(entry_id, {})
-    discovery = site_data.get('solar_ev_headroom')
-    powers = tuple(live_status.get(key) for key in ('grid_power', 'battery_power', 'solar_power'))
+    site_data = entry_data
+    discovery = headroom
     if effective_current_amps <= 0:
         state.pop('_solar_discovery_verified_session', None)
     zero_export_deficit_kw = None
@@ -15574,8 +15682,10 @@ async def _dynamic_ev_update_surplus_impl(
         # voltage (which would ratchet the limit down on every tick).
         reserve_kw = _parallel_battery_reserve_kw(
             live_status, params, 'grid_based', battery_charge_kw, site_data=site_data,
+            planned_battery_charge_kw=reservation_for_budget,
         )
-        if (params.get('owner_mode') == 'solar_surplus' and state.get('session_id')
+        if (reservation_for_budget is None and params.get('owner_mode') == 'solar_surplus'
+                and state.get('session_id')
                 and state.get('_solar_discovery_verified_session') == state['session_id']):
             # The same running session has already proven its solar-only
             # operating point. Below 99%, a configured reserve must not
@@ -15594,10 +15704,6 @@ async def _dynamic_ev_update_surplus_impl(
     max_amps = _effective_max_charge_amps(params, hass)
     # A plan for the same logical vehicle can still be for a different
     # charging session, or contain only its inactive Smart row.
-    live_scope = None
-    if params.get("owner_mode") == "solar_surplus" and params.get("shared_loadpoint_binding"):
-        live_scope = _running_ev_gap_scope(hass, config_entry, vehicle_id, params, state)
-    solar_session = state.get('session_id')
     low_since = state.get("low_surplus_start")
     within_stop_delay = (
         effective_current_amps > 0
@@ -15676,29 +15782,11 @@ async def _dynamic_ev_update_surplus_impl(
         planned_ev_charge_kw = _optimizer_planned_ev_charge_kw(
             hass, config_entry, vehicle_id, params
         )
-    entry_data = hass.data.get(DOMAIN, {}).get(entry_id, {})
-    headroom = entry_data.get("solar_ev_headroom")
-    coordinator = entry_data.get('optimization_coordinator')
-
     if (planned_ev_charge_kw in (None, 0.) and gap_reason is None
             and _shared_smart_solar_rollover_hold(hass, config_entry, vehicle_id, state, live_status)):
         state["reason"] = "Holding verified Smart Solar rate while the next plan is pending"
         return  # Never hold by dispatching another rate or Start.
 
-    def awaiting_solar_plan():
-        request = entry_data.get('_shared_opportunity_request') or {}
-        bound = {**params, '_opportunity_generation': request.get('generation')}
-        if request.get('economic_solar') is not None:
-            winner = _shared_economic_opportunity_mode(entry_data, request)
-            if winner is not None:
-                bound['owner_mode'] = winner
-        considered = (request.get('solar_session') == solar_session
-                      and _shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, bound, allow_zero=True))
-        return (getattr(coordinator, '_enabled', False) and not considered
-                and not _shared_smart_intent(hass, config_entry, vehicle_id, params)
-                and _shared_solar_discovery_allowed_at_zero(hass, config_entry, vehicle_id, params))
-
-    live_sample_at = live_status.get('site_observed_at')
     live_plan_bridge = bool(
         live_scope and solar_session and gap_reason is None and battery_soc is not None
         and current_vehicle_power_available and observed_current_power_kw > _ACTIVE_EV_POWER_EPSILON_KW

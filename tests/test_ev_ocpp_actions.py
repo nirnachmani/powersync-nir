@@ -5058,6 +5058,36 @@ def test_grid_based_surplus_does_not_require_home_load():
     ) == 8.0
 
 
+def test_shared_solar_planned_ess_reservation_replaces_default_parallel_reserve():
+    """A jointly adopted 0.30 kW ESS slot must not withhold the 15 kW default."""
+    live_status = {
+        "battery_soc": 85,
+        "solar_power": 5076.3,
+        "grid_power": 0,
+        "battery_power": -300,
+        "load_power": 5076.3,
+    }
+    config = {
+        "surplus_calculation": "grid_based",
+        "household_buffer_kw": 0.0,
+        "allow_parallel_charging": True,
+        "max_battery_charge_rate_kw": 15.0,
+        "min_battery_soc": 50,
+    }
+
+    assert actions._calculate_solar_surplus(
+        live_status, current_ev_power_kw=4.7763, config=config,
+    ) == 0.0
+    assert actions._calculate_solar_surplus(
+        live_status, current_ev_power_kw=4.7763, config=config,
+        planned_battery_charge_kw=0.30,
+    ) == pytest.approx(4.7763)
+    assert actions._calculate_solar_surplus(
+        live_status, current_ev_power_kw=4.7763, config=config,
+        planned_battery_charge_kw=0.0,
+    ) == pytest.approx(5.0763)
+
+
 def test_non_ev_home_load_does_not_subtract_normalized_fallback_twice():
     live_status = {
         "load_power": 2_000,

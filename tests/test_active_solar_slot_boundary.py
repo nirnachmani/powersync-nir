@@ -15,6 +15,7 @@ from test_shared_pause_evac_behavior import FakeEvac
 @pytest.mark.parametrize('remaining, scenario', [
     (26, 'rollover'), (26, 'deadline'), (26, 'deficit'), (26, 'no_trial'), (70, 'early'),
     (26, 'adopt_positive'), (26, 'adopt_zero'), (26, 'severe_deficit'), (26, 'no_pair'),
+    (26, 'ess_pending'), (26, 'ess_fresh_stop'),
 ])
 def test_active_solar_respects_remaining_grant_window(rig, monkeypatch, backend, remaining, scenario):
     session = 'test-session'
@@ -56,7 +57,7 @@ def test_active_solar_respects_remaining_grant_window(rig, monkeypatch, backend,
     lease['session_id'] = session
     data = rig.hass.data['power_sync'][rig.entry.entry_id]
     data['automation_store']._data['solar_surplus_config'] = {'enabled': True}
-    data.update(amber_prices={'import_cents': 30}, solar_ev_headroom=SimpleNamespace(lease=None, saved={}))
+    data.update(amber_prices={'import_cents': 30}, solar_ev_headroom=SimpleNamespace(lease=None, saved={}, candidate=None))
     start = datetime(2026, 1, 1, 8, tzinfo=timezone.utc)
     end = start + timedelta(minutes=5)
     at = end - timedelta(seconds=remaining)
@@ -89,6 +90,7 @@ def test_active_solar_respects_remaining_grant_window(rig, monkeypatch, backend,
 
     async def cycle():
         nonlocal at
+        ess_case = scenario in ('ess_pending', 'ess_fresh_stop')
         sample(1509, 6572, 0, 6593)
         await tick()  # Publish real request, with no adopted grant yet.
         rate.assert_not_awaited()
@@ -102,6 +104,43 @@ def test_active_solar_respects_remaining_grant_window(rig, monkeypatch, backend,
         assert actions._shared_opportunity_handover_adopted(rig.hass, rig.entry, physical, bound)
         if scenario == 'no_trial':
             data['_active_solar_retest_after'] = float('inf')
+        if ess_case:
+            params.update(allow_parallel_charging=True, max_battery_charge_rate_kw=15)
+            rows[0].battery_charge_w = 300
+            data['_active_solar_retest_after'] = float('inf')
+
+            def ess_sample():
+                sample(1509, 5800, 0, 2400)
+                rig.live.update(battery_soc=97.8, battery_power=-3400)
+                data['sigenergy_coordinator'].data.update(battery_power=-3.4, battery_level=97.8)
+
+            ess_sample()
+            await tick()
+            assert rig.runtime['current_amps'] == 7
+            rate.assert_not_awaited()
+            assert not rig.runtime.get('low_surplus_start')
+            at = end + timedelta(seconds=4)
+            ess_sample()
+            await tick()
+            assert rig.runtime['current_amps'] == 7
+            rate.assert_not_awaited()
+            assert not rig.runtime.get('low_surplus_start')
+            if scenario == 'ess_fresh_stop':
+                new_request = data['_shared_opportunity_request']
+                coordinator._current_schedule = SimpleNamespace(actions=[rows[1], SimpleNamespace(timestamp=end + timedelta(minutes=5))], last_updated=at)
+                coordinator._last_ev_charge_schedule_updated = at
+                coordinator._last_ev_charge_by_vehicle_w = {profile: [0, 0]}
+                coordinator._adopted_shared_opportunity = {
+                    'request': new_request, 'schedule_updated': at, 'economic_zero': True,
+                }
+                assert actions._shared_opportunity_handover_adopted(
+                    rig.hass, rig.entry, physical, {**params, '_opportunity_generation': new_request['generation']},
+                    allow_zero=True,
+                )
+                ess_sample()
+                await tick()
+                assert rig.runtime.get('pending_stop') or not rig.runtime['current_amps'], events[-3:]
+            return
         await tick()  # Valid current-slot grant before rollover.
         assert data['_shared_opportunity_request'] is request
         if scenario == 'early':
