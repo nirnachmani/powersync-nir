@@ -12265,7 +12265,10 @@ def _adopted_shared_solar_battery_reservation_kw(
     only replaced after the joint plan has been adopted for this selected
     profile, current slot, runtime session and physical ownership lease.
     """
-    if not _shared_solar_uses_joint_plan(hass, config_entry, vehicle_id, params):
+    if params.get("owner_mode") != "solar_surplus" or not params.get("shared_loadpoint_binding"):
+        return None
+    entry_data = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {})
+    if not getattr(entry_data.get("optimization_coordinator"), "_enabled", False):
         return None
     scope = _running_ev_gap_scope(hass, config_entry, vehicle_id, params, state)
     if scope is None:
@@ -12274,7 +12277,6 @@ def _adopted_shared_solar_battery_reservation_kw(
     from .ev_ownership import get_ev_ownership
 
     _, lease = get_ev_ownership(hass, config_entry, vehicle_id)
-    entry_data = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {})
     request = entry_data.get("_shared_opportunity_request")
     if (not session or not isinstance(lease, dict) or lease.get("session_id") != session
             or not isinstance(request, dict)

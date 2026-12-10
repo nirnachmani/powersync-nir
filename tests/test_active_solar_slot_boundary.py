@@ -56,7 +56,11 @@ def test_active_solar_respects_remaining_grant_window(rig, monkeypatch, backend,
     lease = ownership.get_ev_ownership(rig.hass, rig.entry, physical)[1]
     lease['session_id'] = session
     data = rig.hass.data['power_sync'][rig.entry.entry_id]
-    data['automation_store']._data['solar_surplus_config'] = {'enabled': True}
+    ess_case = scenario in ('ess_pending', 'ess_fresh_stop')
+    stored_solar: dict[str, bool | float] = {'enabled': True}
+    if ess_case:
+        stored_solar.update(allow_parallel_charging=True, max_battery_charge_rate_kw=15)
+    data['automation_store']._data['solar_surplus_config'] = stored_solar
     data.update(amber_prices={'import_cents': 30}, solar_ev_headroom=SimpleNamespace(lease=None, saved={}, candidate=None))
     start = datetime(2026, 1, 1, 8, tzinfo=timezone.utc)
     end = start + timedelta(minutes=5)
@@ -90,7 +94,6 @@ def test_active_solar_respects_remaining_grant_window(rig, monkeypatch, backend,
 
     async def cycle():
         nonlocal at
-        ess_case = scenario in ('ess_pending', 'ess_fresh_stop')
         sample(1509, 6572, 0, 6593)
         await tick()  # Publish real request, with no adopted grant yet.
         rate.assert_not_awaited()
@@ -105,7 +108,6 @@ def test_active_solar_respects_remaining_grant_window(rig, monkeypatch, backend,
         if scenario == 'no_trial':
             data['_active_solar_retest_after'] = float('inf')
         if ess_case:
-            params.update(allow_parallel_charging=True, max_battery_charge_rate_kw=15)
             rows[0].battery_charge_w = 300
             data['_active_solar_retest_after'] = float('inf')
 

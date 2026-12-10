@@ -247,7 +247,7 @@ def test_adopted_shared_solar_reservation_requires_the_owned_session_and_keeps_z
     hass.data["power_sync"][entry.entry_id]["_shared_opportunity_request"] = request
     scope = (id(state), "solar-run", 0, 1, "solar_surplus", ("shared_ev_profile_a", "selector"))
 
-    monkeypatch.setattr(actions, "_shared_solar_uses_joint_plan", lambda *args: True)
+    hass.data["power_sync"][entry.entry_id]["optimization_coordinator"] = SimpleNamespace(_enabled=True)
     monkeypatch.setattr(actions, "_running_ev_gap_scope", lambda *args: scope)
     monkeypatch.setattr(actions, "_shared_opportunity_handover_adopted", lambda *args, **kwargs: True)
     monkeypatch.setattr(actions, "_optimizer_planned_battery_charge_kw", lambda *args: 0.0)
