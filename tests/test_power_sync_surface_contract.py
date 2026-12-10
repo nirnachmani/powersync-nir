@@ -633,7 +633,31 @@ _LIVE_SOLAR_AUTHORITY_SOURCES = {
 }
 
 
+_SHARED_SOLAR_RESERVATION_BASE = '90284ab9434567ea883d84180a52ae34812ee42d'
+_SHARED_SOLAR_RESERVATION_REVIEWED = '7bb9effd26c58dc2dc0d7e512f5ced26b918d49f'
+_SHARED_SOLAR_RESERVATION_ACTIONS = COORDINATOR.parent.parent / 'automations/actions.py'
+
+
+@pytest.mark.parametrize(('old', 'new'), [
+    ('or request.get("solar_session") != session', 'or False'),
+    ('and awaiting_solar_plan()\n        )\n        if healthy_pending_plan',
+     'and True\n        )\n        if healthy_pending_plan'),
+    ('and grid_power_kw <= grid_import_tolerance_kw\n            and battery_discharge_kw <= _ACTIVE_EV_POWER_EPSILON_KW',
+     'and grid_power_kw <= grid_import_tolerance_kw\n            and True'),
+])
+def test_shared_solar_reservation_lineage_rejects_guard_mutations(old, new):
+    path = _SHARED_SOLAR_RESERVATION_ACTIONS
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    predecessor = _git_show(_LIVE_SOLAR_AUTHORITY_BASE, path)
+    assert _before_live_solar_authority(actual, path) == predecessor
+    mutated = actual.replace(old, new, 1)
+    assert mutated != actual
+    assert _before_live_solar_authority(mutated, path) == mutated
+
+
 def _before_live_solar_authority(actual: str, path: Path) -> str:
+    if path == _SHARED_SOLAR_RESERVATION_ACTIONS and actual == _git_show(_SHARED_SOLAR_RESERVATION_REVIEWED, path):
+        actual = _git_show(_SHARED_SOLAR_RESERVATION_BASE, path)
     if hashlib.sha256(actual.encode()).hexdigest() == _LIVE_SOLAR_AUTHORITY_SOURCES.get(path):
         return _git_show(_LIVE_SOLAR_AUTHORITY_BASE, path)
     return actual
