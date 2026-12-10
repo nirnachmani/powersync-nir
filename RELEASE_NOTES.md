@@ -1,3 +1,11 @@
+<!-- release: v2.12.2061-nir.4 -->
+
+## Keep planned export and solar charging on track while inputs update
+
+- On Sigenergy with Amber, a committed battery export can start while its interval's feed-in price is pending. Arrival or correction of the actual price triggers a fresh comparison against keeping the energy for later, even during an export. The committed window and existing reserve, export-floor and site protections still apply.
+- Shared Solar Surplus uses the home-battery charging budget from the accepted plan. Keep a proven rate while the replacement plan is late and live solar still supports it; a fresh stop decision or loss of solar still takes effect.
+- An optional setting for an explicitly confirmed single Sigenergy hybrid inverter limits total AC output shared by the house, native EVAC and grid export. It does not lower the site export permission, clip the solar forecast or cap direct DC charging of the home battery. Leave it off for unsupported or unknown topology.
+
 <!-- release: v2.12.2061-nir.3 -->
 
 ## Discover more solar without interrupting an established charge

@@ -637,6 +637,30 @@ _SHARED_SOLAR_RESERVATION_BASE = '90284ab9434567ea883d84180a52ae34812ee42d'
 _SHARED_SOLAR_RESERVATION_REVIEWED = '7bb9effd26c58dc2dc0d7e512f5ced26b918d49f'
 _SHARED_SOLAR_RESERVATION_ACTIONS = COORDINATOR.parent.parent / 'automations/actions.py'
 _AMBER_ACTIVE_EXPORT_REVIEWED = 'c766b836bf893d8bfce754be7d406d18ad3bb4e6'
+_NATIVE_AC_REVIEWED = 'a5edb03aaa73d18788db35b2ecb1d315bea2b41b'
+_NATIVE_AC_PREDECESSORS = {
+    COORDINATOR: _AMBER_ACTIVE_EXPORT_REVIEWED,
+    BATTERY_OPTIMIZER: _SHARED_SOLAR_RESERVATION_BASE,
+}
+
+
+@pytest.mark.parametrize(('path', 'guard'), [
+    (COORDINATOR, 'values.get("optimization_native_ac_output_single_hybrid_attested") is not True'),
+    (COORDINATOR, 'canonical_shared_loadpoint_id(entry, vehicle) != "sigenergy_charger"'),
+    (BATTERY_OPTIMIZER, 'native_ac_output_limit_kw is not None'),
+])
+def test_native_ac_topology_and_ceiling_lineage_rejects_guard_mutations(path, guard):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_native_ac_limit(actual, path) == _git_show(_NATIVE_AC_PREDECESSORS[path], path)
+    mutated = actual.replace(guard, 'False', 1)
+    assert mutated != actual
+    assert _before_native_ac_limit(mutated, path) == mutated
+
+
+def _before_native_ac_limit(actual: str, path: Path) -> str:
+    if path in _NATIVE_AC_PREDECESSORS and actual == _git_show(_NATIVE_AC_REVIEWED, path):
+        return _git_show(_NATIVE_AC_PREDECESSORS[path], path)
+    return actual
 
 
 @pytest.mark.parametrize('guard', [
@@ -670,6 +694,7 @@ def test_shared_solar_reservation_lineage_rejects_guard_mutations(old, new):
 
 
 def _before_live_solar_authority(actual: str, path: Path) -> str:
+    actual = _before_native_ac_limit(actual, path)
     if path == COORDINATOR and actual == _git_show(_AMBER_ACTIVE_EXPORT_REVIEWED, path):
         actual = _git_show(_SHARED_SOLAR_RESERVATION_BASE, path)
     if path == _SHARED_SOLAR_RESERVATION_ACTIONS and actual == _git_show(_SHARED_SOLAR_RESERVATION_REVIEWED, path):
