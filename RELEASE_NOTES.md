@@ -1,3 +1,11 @@
+<!-- release: v2.12.2061-nir.6 -->
+
+## Keep planned battery charging and export on track when Amber prices update
+
+- For Sigenergy with Amber, the optimiser runs a separate background price check when it commits a current-interval battery grid charge or export. A price update uses that comparison when it is ready instead of starting another full optimisation for the trade.
+- The committed trade continues while the check is pending or inconclusive, subject to existing hard limits. It is stopped on economic grounds only when the settled price for that interval makes a verified alternative cheaper.
+- The check cannot replace the published battery or EV plan. A newer main optimisation cancels the old check, and manual control remains separate.
+
 <!-- release: v2.12.2061-nir.5 -->
 
 ## Keep the optimizer running while forecasts refresh
