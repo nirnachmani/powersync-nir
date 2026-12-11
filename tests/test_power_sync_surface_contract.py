@@ -644,6 +644,36 @@ _NATIVE_AC_PREDECESSORS = {
 }
 
 
+# Only the exact background forecast-preparation variants may rejoin the
+# nir.4 lineage. Other coordinator/forecaster edits must pass their own gate.
+_BACKGROUND_FORECAST_BASE = '03be65008a1150bfc38a882e917a12c4519397ae'
+_SOLAR_SITE_MODEL = OPTIMIZATION / 'solar_site_model.py'
+_BACKGROUND_FORECAST_DIGESTS = {
+    COORDINATOR: 'b56a070aa41f03dd481c09dd1c5fe3331cee9e521c271c6f23740340e76afaee',
+    LOAD_ESTIMATOR: '29ffa4624550112eba7ef53cbf735291447dc10d934debaa9ee1d6b220202709',
+    _SOLAR_SITE_MODEL: 'edab2cd3aee6615379c1da08fcd54dc346e7e1457744501a2badd4cf297ad0bc',
+}
+
+
+def _before_background_forecast(actual: str, path: Path) -> str:
+    if hashlib.sha256(actual.encode('utf-8')).hexdigest() == _BACKGROUND_FORECAST_DIGESTS.get(path):
+        return _git_show(_BACKGROUND_FORECAST_BASE, path)
+    return actual
+
+
+@pytest.mark.parametrize(('path', 'guard', 'mutation'), [
+    (COORDINATOR, 'await self.hass.async_add_executor_job(load_site_model)', 'load_site_model()'),
+    (LOAD_ESTIMATOR, 'age < HISTORY_SNAPSHOT_MAX_AGE', 'True'),
+    (_SOLAR_SITE_MODEL, 'model is None or not enabled', 'not enabled'),
+])
+def test_background_forecast_lineage_rejects_unreviewed_variants(path, guard, mutation):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_background_forecast(actual, path) == _git_show(_BACKGROUND_FORECAST_BASE, path)
+    mutated = actual.replace(guard, mutation, 1)
+    assert mutated != actual
+    assert _before_background_forecast(mutated, path) == mutated
+
+
 @pytest.mark.parametrize(('path', 'guard'), [
     (COORDINATOR, 'values.get("optimization_native_ac_output_single_hybrid_attested") is not True'),
     (COORDINATOR, 'canonical_shared_loadpoint_id(entry, vehicle) != "sigenergy_charger"'),
@@ -658,6 +688,7 @@ def test_native_ac_topology_and_ceiling_lineage_rejects_guard_mutations(path, gu
 
 
 def _before_native_ac_limit(actual: str, path: Path) -> str:
+    actual = _before_background_forecast(actual, path)
     if path in _NATIVE_AC_PREDECESSORS and actual == _git_show(_NATIVE_AC_REVIEWED, path):
         return _git_show(_NATIVE_AC_PREDECESSORS[path], path)
     return actual
@@ -1903,6 +1934,7 @@ def _before_solcast_proxy_quota(actual: str) -> str:
 
 
 def _solcast_executor_diff_is_allowlisted(actual: str) -> bool:
+    actual = _before_background_forecast(actual, LOAD_ESTIMATOR)
     actual = _before_solcast_proxy_quota(actual)
     expected = _git_show(_SOLCAST_EXECUTOR_SOURCE, LOAD_ESTIMATOR)
     diff = "\n".join(difflib.unified_diff(
@@ -2488,7 +2520,8 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
     assert hashlib.sha256(_before_home_tonight(current_return).encode()).hexdigest() == _EV_RETURN_SHA256
     assert hashlib.sha256((ROOT / _EV_RETURN_PROMPT_MODULE).read_bytes()).hexdigest() == _EV_RETURN_PROMPT_SHA256
     for module, digest in _SOLAR_SITE_MODULES.items():
-        assert hashlib.sha256((ROOT / module).read_bytes()).hexdigest() == digest
+        current = (ROOT / module).read_text(encoding='utf-8')
+        assert hashlib.sha256(_before_background_forecast(current, module).encode('utf-8')).hexdigest() == digest
     assert hashlib.sha256((ROOT / OPTIMIZATION / "solar_site_model_data.json").read_bytes()).hexdigest() == _SOLAR_SITE_MODEL_DATA_SHA256
     for relative_name in baseline_files:
         relative_path = Path(relative_name)

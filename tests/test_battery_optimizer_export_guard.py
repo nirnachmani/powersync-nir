@@ -4422,7 +4422,10 @@ def test_site_model_forecast_is_accepted_by_real_full_horizon_solver(battery_opt
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     source = [5.0] * 576
-    adjusted = module.adjust_site_forecast(source, datetime(2026, 6, 1, 12, tzinfo=timezone.utc), 5, True, 'open_meteo')
+    adjusted = module.adjust_site_forecast(
+        source, datetime(2026, 6, 1, 12, tzinfo=timezone.utc), 5, True, 'open_meteo',
+        model=module.load_site_model(),
+    )
     assert adjusted != source
     optimizer = battery_optimizer_module.BatteryOptimizer(capacity_wh=27000, max_charge_w=15000, max_discharge_w=10000, backup_reserve=.2, hardware_reserve=.05, interval_minutes=5, horizon_hours=48)
     result = optimizer.optimize(import_prices=[.3]*576, export_prices=[.1]*576, solar_forecast=adjusted, load_forecast=[1.0]*576, current_soc=.5, acquisition_cost_kwh=.05)

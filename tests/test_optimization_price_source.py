@@ -599,6 +599,10 @@ def test_load_entity_setting_updates_estimator_without_reload(opt_module):
         _history_cache={"stale": []},
         _cache_time=object(),
     )
+    def invalidate_cache():
+        coordinator._load_estimator._history_cache.clear()
+        coordinator._load_estimator._cache_time = None
+    coordinator._load_estimator.invalidate_cache = invalidate_cache
 
     result = asyncio.run(
         coordinator.set_settings({"load_entity": " sensor.household_power_no_ev "})
@@ -1026,6 +1030,10 @@ def test_load_forecast_rediscovers_load_sensor_after_startup(opt_module):
             self.requested_horizon = horizon_hours
             return [525.0]
 
+        def invalidate_cache(self):
+            self._history_cache.clear()
+            self._cache_time = None
+
     estimator = _LoadEstimator()
     coordinator = object.__new__(opt_module.OptimizationCoordinator)
     coordinator.hass = SimpleNamespace(
@@ -1042,6 +1050,95 @@ def test_load_forecast_rediscovers_load_sensor_after_startup(opt_module):
     assert estimator._history_cache == {}
     assert estimator._cache_time is None
     assert estimator.requested_horizon == 48
+
+
+def test_solar_forecast_does_not_wait_for_site_model_file(opt_module, monkeypatch):
+    import threading
+
+    coordinator = object.__new__(opt_module.OptimizationCoordinator)
+    coordinator._entry = _Entry(data={}, options={"solar_site_model_enabled": True})
+    coordinator._config = SimpleNamespace(interval_minutes=5)
+    coordinator._solar_forecaster = SimpleNamespace(last_forecast_source="open_meteo")
+    raw = [0.0, 5.0]
+    io_threads = []
+    main_thread = threading.get_ident()
+    original_open = Path.open
+
+    def track_open(path, *args, **kwargs):
+        if path.name == "solar_site_model_data.json":
+            io_threads.append(threading.get_ident())
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", track_open)
+
+    async def run():
+        started, release = asyncio.Event(), asyncio.Event()
+        jobs = []
+
+        async def perform(func, *args):
+            started.set()
+            await release.wait()
+            return await asyncio.to_thread(func, *args)
+
+        def spawn(coro, *, name):
+            job = asyncio.create_task(coro, name=name)
+            jobs.append(job)
+            return job
+
+        coordinator.hass = SimpleNamespace(
+            async_create_background_task=spawn,
+            async_add_executor_job=lambda fn, *args: asyncio.create_task(perform(fn, *args)),
+        )
+        assert coordinator._apply_solar_site_model(raw) == raw
+        await asyncio.wait_for(started.wait(), 1)
+        assert coordinator._apply_solar_site_model(raw) == raw
+        assert not coordinator._site_model_applied
+        assert len(jobs) == 1 and not io_threads
+        release.set()
+        await jobs[0]
+        adjusted = coordinator._apply_solar_site_model(raw)
+        assert coordinator._site_model_applied and adjusted[0] == 0.0 and adjusted[1] != raw[1]
+        assert coordinator._apply_solar_site_model(raw) == adjusted
+        assert len(io_threads) == 1 and io_threads[0] != main_thread
+
+    asyncio.run(run())
+
+
+def test_solar_model_preload_failure_keeps_raw_forecast_and_retries(opt_module, monkeypatch):
+    clock = [1000.0]
+    calls = []
+    load_site_model = opt_module.load_site_model
+    monkeypatch.setattr(opt_module, "monotonic", lambda: clock[0])
+
+    def load():
+        calls.append(clock[0])
+        if len(calls) == 1:
+            raise OSError("model file temporarily unavailable")
+        return load_site_model()
+
+    monkeypatch.setattr(opt_module, "load_site_model", load)
+    coordinator = object.__new__(opt_module.OptimizationCoordinator)
+    coordinator._entry = _Entry(data={}, options={"solar_site_model_enabled": True})
+    coordinator._config = SimpleNamespace(interval_minutes=5)
+    coordinator._solar_forecaster = SimpleNamespace(last_forecast_source="open_meteo")
+    coordinator.hass = SimpleNamespace(
+        async_create_background_task=asyncio.create_task, async_add_executor_job=asyncio.to_thread,
+    )
+    raw = [5.0]
+
+    async def run():
+        coordinator._request_solar_site_model_preload()
+        await coordinator._site_model_load_task
+        assert coordinator._apply_solar_site_model(raw) == raw
+        assert not coordinator._site_model_applied
+        assert calls == [1000.0]
+        clock[0] = 1301.0
+        assert coordinator._apply_solar_site_model(raw) == raw
+        await coordinator._site_model_load_task
+        assert calls == [1000.0, 1301.0]
+        assert coordinator._apply_solar_site_model(raw) != raw
+
+    asyncio.run(run())
 
 
 def test_static_tou_provider_uses_tariff_even_when_aemo_data_exists(opt_module):

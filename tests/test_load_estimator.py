@@ -2018,9 +2018,217 @@ def _run(coro):
     return asyncio.run(coro)
 
 
+def test_cold_forecast_does_not_wait_for_recorder_and_next_solve_uses_it(monkeypatch):
+    import asyncio
+
+    module = _load_estimator_module(monkeypatch)
+    now = module.dt_util.utcnow()
+    _install_fake_recorder(monkeypatch, {"sensor.load": [
+        SimpleNamespace(state="4200", last_changed=now - timedelta(days=1)),
+    ]}, {})
+    recorder = sys.modules["homeassistant.components.recorder"]
+    underlying = recorder.get_instance(None)
+    history_marker = sys.modules["homeassistant.components.recorder.history"].get_significant_states
+
+    async def run():
+        release = asyncio.Event()
+        started = asyncio.Event()
+        tasks = []
+        reads = []
+
+        async def query(fn, *args):
+            if fn is history_marker:
+                reads.append(fn)
+                started.set()
+                await release.wait()
+            return await underlying.async_add_executor_job(fn, *args)
+
+        def spawn(coro, *, name):
+            task = asyncio.create_task(coro, name=name)
+            tasks.append(task)
+            return task
+
+        monkeypatch.setattr(recorder, "get_instance", lambda _: SimpleNamespace(async_add_executor_job=query))
+        hass = SimpleNamespace(
+            states=SimpleNamespace(get=lambda _: SimpleNamespace(state="500", attributes={"unit_of_measurement": "W"})),
+            async_add_executor_job=_fake_executor,
+            async_create_background_task=spawn,
+        )
+        estimator = module.LoadEstimator(hass, "sensor.load")
+        cold = await asyncio.wait_for(estimator.get_forecast(horizon_hours=1), 0.25)
+        await asyncio.wait_for(started.wait(), 0.25)
+        assert cold == await estimator.get_forecast(horizon_hours=1)
+        assert max(cold) < 1000
+        assert len(reads) == len(tasks) == 1
+        release.set()
+        await tasks[0]
+        warm = await estimator.get_forecast(horizon_hours=1)
+        assert min(warm) > 4000
+        assert len(reads) == 1
+
+    _run(run())
+
+
 async def _fake_executor(func, *args):
     """Run an executor-offloaded function inline (for mock hass in tests)."""
     return func(*args)
+
+
+def test_stale_compatible_history_survives_failed_refresh_but_not_a_day(monkeypatch):
+    import asyncio
+
+    module = _load_estimator_module(monkeypatch)
+    anchor = module.dt_util.utcnow()
+    clock = [anchor]
+    monkeypatch.setattr(module.dt_util, "utcnow", lambda: clock[0])
+    _install_fake_recorder(monkeypatch, {"sensor.load": [
+        SimpleNamespace(state="4200", last_changed=anchor - timedelta(days=1)),
+    ]}, {})
+    recorder = sys.modules["homeassistant.components.recorder"]
+    underlying = recorder.get_instance(None)
+
+    async def run():
+        fail = False
+        block = asyncio.Event()
+        calls = []
+
+        async def query(fn, *args):
+            if fail:
+                calls.append(fn)
+                await block.wait()
+                raise OSError("Recorder unavailable")
+            return await underlying.async_add_executor_job(fn, *args)
+
+        monkeypatch.setattr(recorder, "get_instance", lambda _: SimpleNamespace(async_add_executor_job=query))
+        estimator = module.LoadEstimator(SimpleNamespace(
+            states=SimpleNamespace(get=lambda _: SimpleNamespace(state="500", attributes={"unit_of_measurement": "W"})),
+            async_add_executor_job=_fake_executor, async_create_background_task=asyncio.create_task,
+        ), "sensor.load")
+        estimator.request_history_refresh()
+        await estimator._history_refresh_task
+        clock[0] = anchor + timedelta(hours=8)
+        fail = True
+        warm = await asyncio.wait_for(estimator.get_forecast(1), 0.25)
+        assert min(warm) > 4000
+        assert estimator._history_diagnostics["snapshot_as_of"] == anchor.isoformat()
+        block.set()
+        await estimator._history_refresh_task
+        assert len(calls) == 2
+        assert min(await estimator.get_forecast(1)) > 4000
+        assert len(calls) == 2  # Backoff prevents a new attempt on every solve.
+        clock[0] = anchor + timedelta(hours=24)
+        assert max(await estimator.get_forecast(1)) < 1000
+        await estimator.async_stop_history_refresh()
+
+    _run(run())
+
+
+def test_away_change_discards_a_refresh_completed_under_previous_settings(monkeypatch):
+    import asyncio
+
+    module = _load_estimator_module(monkeypatch)
+    now = module.dt_util.utcnow()
+    _install_fake_recorder(monkeypatch, {"sensor.load": [
+        SimpleNamespace(state="4200", last_changed=now - timedelta(days=1)),
+    ]}, {})
+    recorder = sys.modules["homeassistant.components.recorder"]
+    underlying = recorder.get_instance(None)
+
+    async def run():
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def query(fn, *args):
+            entered.set()
+            await release.wait()
+            return await underlying.async_add_executor_job(fn, *args)
+
+        monkeypatch.setattr(recorder, "get_instance", lambda _: SimpleNamespace(async_add_executor_job=query))
+        estimator = module.LoadEstimator(SimpleNamespace(
+            states=SimpleNamespace(get=lambda _: SimpleNamespace(state="500", attributes={"unit_of_measurement": "W"})),
+            async_add_executor_job=_fake_executor, async_create_background_task=asyncio.create_task,
+        ), "sensor.load")
+        estimator.request_history_refresh()
+        await asyncio.wait_for(entered.wait(), 0.25)
+        old_task = estimator._history_refresh_task
+        estimator.away_enabled_at = now
+        estimator.invalidate_cache()
+        assert max(await estimator.get_forecast(1)) < 1000
+        assert estimator._history_refresh_task is old_task  # Do not pile up queries.
+        release.set()
+        await old_task
+        assert max(await estimator.get_forecast(1)) < 1000
+        await estimator._history_refresh_task
+        assert min(await estimator.get_forecast(1)) > 4000
+
+    _run(run())
+
+
+def test_cached_history_stays_active_until_new_temperature_fit_finishes(monkeypatch):
+    import asyncio
+
+    module = _load_estimator_module(monkeypatch)
+    anchor = module.dt_util.utcnow()
+    clock = [anchor]
+    monkeypatch.setattr(module.dt_util, "utcnow", lambda: clock[0])
+    load, weather = "sensor.load", "weather.local"
+    rows = {load: [SimpleNamespace(state="4200", last_changed=anchor - timedelta(days=1))],
+            weather: [SimpleNamespace(attributes={"temperature": 20}, last_changed=anchor - timedelta(days=1))]}
+    _install_fake_recorder(monkeypatch, rows, {})
+
+    async def run():
+        fitting, release = asyncio.Event(), asyncio.Event()
+        temperatures = []
+        block_fit = False
+        fail_fit = False
+
+        async def execute(fn, *args):
+            if block_fit and getattr(fn, "__func__", None) is fit:
+                fitting.set()
+                await release.wait()
+            return fn(*args)
+
+        def fit(self, history, temp_history):
+            if fail_fit:
+                raise OSError("temperature fit failed")
+            return None, 0.01 if history[0][1] < 6000 else 0.02
+
+        async def live_weather(self, hours):
+            temperatures.append(hours)
+            return []
+
+        monkeypatch.setattr(module.LoadEstimator, "_compute_temperature_fit", fit)
+        monkeypatch.setattr(module.LoadEstimator, "_fetch_forecast_temperatures", live_weather)
+        estimator = module.LoadEstimator(SimpleNamespace(
+            states=SimpleNamespace(get=lambda _: SimpleNamespace(state="500", attributes={"unit_of_measurement": "W"})),
+            async_add_executor_job=execute, async_create_background_task=asyncio.create_task,
+        ), load, weather_entity_id=weather)
+        estimator.request_history_refresh()
+        await estimator._history_refresh_task
+        assert min(await estimator.get_forecast(1)) > 4000
+        assert estimator._temp_alpha == 0.01
+        rows[load][0].state = "7000"
+        clock[0] = anchor + timedelta(hours=1)
+        block_fit = True
+        old = await estimator.get_forecast(1)
+        await asyncio.wait_for(fitting.wait(), 0.25)
+        assert max(old) < 5000
+        assert await estimator.get_forecast(1) == old
+        assert estimator._temp_alpha == 0.01
+        release.set()
+        await estimator._history_refresh_task
+        assert min(await estimator.get_forecast(1)) > 6500
+        assert estimator._temp_alpha == 0.02
+        assert temperatures == [1, 1, 1, 1]
+
+        clock[0] += timedelta(hours=1)
+        fail_fit = True
+        rows[load][0].state = "8000"
+        await estimator.get_forecast(1)
+        await estimator._history_refresh_task
+        assert max(await estimator.get_forecast(1)) < 7500
+        assert estimator._temp_alpha == 0.02
+
+    _run(run())
 
 
 def test_get_forecast_offloads_history_build_to_executor(monkeypatch):
@@ -2031,6 +2239,8 @@ def test_get_forecast_offloads_history_build_to_executor(monkeypatch):
     HA every optimisation cycle. Regression guard: get_forecast must hand it to
     async_add_executor_job, never call it on the loop.
     """
+    import asyncio
+
     module = _load_estimator_module(monkeypatch)
     now = datetime(2026, 5, 9, tzinfo=timezone.utc)
     calls = {}
@@ -2057,12 +2267,52 @@ def test_get_forecast_offloads_history_build_to_executor(monkeypatch):
             )
         ),
         async_add_executor_job=_spy_executor,
+        async_create_background_task=asyncio.create_task,
     )
     estimator = module.LoadEstimator(hass, "sensor.load", interval_minutes=5)
 
-    forecast = _run(estimator.get_forecast(horizon_hours=12))
+    async def run():
+        estimator.request_history_refresh()
+        await estimator._history_refresh_task
+        return await estimator.get_forecast(horizon_hours=12)
+
+    forecast = _run(run())
 
     assert forecast, "expected a non-empty forecast"
     assert "_forecast_from_history" in offloaded, (
         f"forecast build was not offloaded to the executor; saw {offloaded}"
     )
+
+
+def test_optimizer_stop_cancels_inflight_history_refresh(monkeypatch):
+    import asyncio
+
+    module = _load_estimator_module(monkeypatch)
+    _install_fake_recorder(monkeypatch, {}, {})
+    recorder = sys.modules["homeassistant.components.recorder"]
+
+    async def run():
+        entered = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def query(fn, *args):
+            entered.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+        monkeypatch.setattr(recorder, "get_instance", lambda _: SimpleNamespace(async_add_executor_job=query))
+        estimator = module.LoadEstimator(SimpleNamespace(
+            states=SimpleNamespace(get=lambda _: None),
+            async_add_executor_job=_fake_executor, async_create_background_task=asyncio.create_task,
+        ), "sensor.load")
+        estimator.request_history_refresh()
+        old = estimator._history_refresh_task
+        await asyncio.wait_for(entered.wait(), 0.25)
+        await asyncio.wait_for(estimator.async_stop_history_refresh(), 0.25)
+        assert cancelled.is_set() and old.cancelled()
+        assert estimator._history_snapshot is None
+        assert estimator._history_refresh_task is None
+
+    _run(run())

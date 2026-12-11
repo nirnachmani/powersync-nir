@@ -10,6 +10,7 @@ recency weighting and outlier handling to avoid overreacting to one unusual day.
 """
 from __future__ import annotations
 
+import asyncio
 import bisect
 import functools
 import inspect
@@ -38,6 +39,8 @@ from ..const import (
 _LOGGER = logging.getLogger(__name__)
 
 HISTORY_LOOKBACK_DAYS = 30
+HISTORY_SNAPSHOT_MAX_AGE = timedelta(hours=24)
+HISTORY_REFRESH_RETRY = timedelta(minutes=5)
 AWAY_RECOVERY_DAYS = 7
 RECENCY_HALF_LIFE_DAYS = 14
 MIN_EXACT_BUCKET_SAMPLES = 2
@@ -102,6 +105,21 @@ VOLCAST_FORECAST_ENTITY_SUFFIXES = (
 )
 
 
+_LoadHistorySource = tuple[str | None, str | None, tuple[str, ...], datetime | None, datetime | None]
+
+
+@dataclass(frozen=True, slots=True)
+class _LoadHistorySnapshot:
+    generation: int
+    source: _LoadHistorySource
+    as_of: datetime
+    history: list[tuple[datetime, float]]
+    diagnostics: dict[str, Any]
+    historical_temps: list[tuple[datetime, float]]
+    bucket_temp_avgs: dict[tuple[int, int, int], float] | None
+    alpha: float | None
+
+
 class LoadEstimator:
     """
     Estimate household load forecast from multiple sources.
@@ -145,12 +163,13 @@ class LoadEstimator:
         self._history_diagnostics: dict[str, Any] = {}
         self._recent_load_diagnostics: dict[str, Any] = {}
 
-        # Temperature sensitivity cache
+        self._history_snapshot: _LoadHistorySnapshot | None = None
+        self._history_requested_source: _LoadHistorySource | None = None
+        self._history_generation = 0
+        self._history_refresh_task: asyncio.Task[None] | None = None
+        self._history_retry_at: datetime | None = None
+        self._history_retry_key: tuple[int, _LoadHistorySource] | None = None
         self._temp_alpha: float | None = None
-        self._temp_bucket_averages: dict[tuple[int, int, int], float] | None = None
-        self._temp_history: list[tuple[datetime, float]] = []
-        self._temp_alpha_fitted: bool = False  # True once fitting has run (even if α=None)
-        self._temp_cache_time: datetime | None = None
         self._get_forecasts_unsupported: bool = False  # Latched when service is missing
 
     @property
@@ -449,52 +468,42 @@ class LoadEstimator:
         Returns:
             List of load values in Watts for each interval
         """
-        if start_time is None:
-            start_time = dt_util.now()
-
+        forecast_start: datetime = start_time if start_time is not None else dt_util.now()
         n_intervals = horizon_hours * 60 // self.interval_minutes
 
-        # Fallback to historical pattern (with optional temperature adjustment)
-        try:
-            history = await self._get_load_history()
-            if history:
-                # Fetch temperature data and fit sensitivity if weather entity configured
-                forecast_temps: list[tuple[datetime, float]] | None = None
-                bucket_temp_avgs: dict | None = None
-                alpha: float | None = None
-                historical_temps: list[tuple[datetime, float]] | None = None
-                if self.weather_entity_id:
-                    (
-                        forecast_temps,
-                        bucket_temp_avgs,
-                        alpha,
-                        historical_temps,
-                    ) = await self._get_temperature_adjustment(history, horizon_hours)
-                # Building the forecast scans the complete normalized history
-                # and applies the recent-regime adjustment. Keep that pure-CPU
-                # work off the event loop.
+        history_snapshot = self.request_history_refresh()
+        if history_snapshot is not None:
+            try:
+                forecast_temps = None
+                if history_snapshot.alpha is not None:
+                    forecast_temps = await self._fetch_forecast_temperatures(horizon_hours)
                 forecast = await self.hass.async_add_executor_job(
                     functools.partial(
                         self._forecast_from_history,
-                        history, start_time, n_intervals,
-                        forecast_temps=forecast_temps,
-                        bucket_temp_averages=bucket_temp_avgs,
-                        alpha=alpha,
-                        historical_temps=historical_temps,
+                        history_snapshot.history, forecast_start, n_intervals,
+                        forecast_temps=forecast_temps or None,
+                        bucket_temp_averages=history_snapshot.bucket_temp_avgs,
+                        alpha=history_snapshot.alpha,
+                        historical_temps=history_snapshot.historical_temps or None,
                     )
                 )
-                avg_w = sum(forecast) / len(forecast) if forecast else 0
-                _LOGGER.info(
-                    "Using historical load forecast (%d history points, avg %.0fW%s%s)",
-                    len(history), avg_w,
-                    ", temperature-adjusted" if alpha is not None else "",
-                    ", recovery mode (vacation period excluded)" if self._in_recovery else "",
-                )
-                return forecast
-        except Exception as e:
-            _LOGGER.warning("Failed to get load history: %s", e)
+                if (history_snapshot.generation == self._history_generation
+                        and history_snapshot.source == self._history_source()):
+                    self._temp_alpha = history_snapshot.alpha
+                    self._history_diagnostics = {
+                        **history_snapshot.diagnostics,
+                        "snapshot_as_of": history_snapshot.as_of.isoformat(),
+                        "snapshot_age_seconds": max(0, int((dt_util.utcnow() - history_snapshot.as_of).total_seconds())),
+                    }
+                    return forecast
+            except Exception:
+                _LOGGER.exception("Failed to build historical load forecast")
 
         # Final fallback: use current load or default
+        self._temp_alpha = None
+        self._history_diagnostics = {
+            "history_source": "fallback" if self.load_entity_id else "not_configured",
+        }
         self._recent_load_diagnostics = {
             "mode": "fallback",
             "recent_matched_hours": 0.0,
@@ -502,13 +511,94 @@ class LoadEstimator:
             "local_scale_max": 1.0,
             "adjusted_slot_count": 0,
         }
-        current_load = self._get_current_load()
-        _LOGGER.warning(
-            "Using simple forecast fallback (%.0fW base) — "
-            "no load history available for %s",
-            current_load, self.load_entity_id,
+        return self._simple_forecast(self._get_current_load(), forecast_start, n_intervals)
+
+    def _history_source(self) -> _LoadHistorySource:
+        return (self.load_entity_id, self.weather_entity_id, tuple(self.ev_power_entity_ids),
+                self.away_enabled_at, self.away_disabled_at)
+
+    def request_history_refresh(self) -> _LoadHistorySnapshot | None:
+        """Return a usable snapshot immediately; never wait for Recorder here."""
+        now = dt_util.utcnow()
+        self._expire_away_history_window(now)
+        source = self._history_source()
+        if source != self._history_requested_source:
+            self.invalidate_cache()
+            self._history_requested_source = source
+        generation = self._history_generation
+        snapshot = self._history_snapshot
+        age = None
+        if snapshot is not None and snapshot.generation == generation and snapshot.source == source:
+            age = now - snapshot.as_of
+        key = (generation, source)
+        if (age is not None and timedelta(0) <= age < self._cache_duration
+                and self._history_retry_key != key):
+            return snapshot
+        task = self._history_refresh_task
+        if (source[0] and (task is None or task.done())
+                and (self._history_retry_key != key or self._history_retry_at is None
+                     or now >= self._history_retry_at)):
+            self._history_refresh_task = self.hass.async_create_background_task(
+                self._refresh_history_snapshot(generation, source, now),
+                name="powersync_load_history_refresh",
+            )
+        return snapshot if age is not None and timedelta(0) <= age < HISTORY_SNAPSHOT_MAX_AGE else None
+
+    async def _refresh_history_snapshot(
+        self, generation: int, source: _LoadHistorySource, as_of: datetime,
+    ) -> None:
+        # A separate worker owns all intermediate cache/config values. Do not
+        # mutate the active estimator until both history and the fit are ready.
+        load, weather, ev, away_start, away_end = source
+        worker = LoadEstimator(self.hass, load, self.interval_minutes, weather)
+        worker.ev_power_entity_ids = list(ev)
+        worker.away_enabled_at, worker.away_disabled_at = away_start, away_end
+        key = (generation, source)
+        error = None
+        history = []
+        try:
+            history = await worker._get_load_history()
+            if not history:
+                raise ValueError("Recorder returned no usable load history")
+            historical_temps, bucket_temp_avgs, alpha = await worker._fit_history_temperature(history)
+        except Exception as err:
+            error = err
+            historical_temps, bucket_temp_avgs, alpha = [], None, None
+        if key != (self._history_generation, self._history_source()):
+            return
+        if error is not None:
+            now = dt_util.utcnow()
+            self._history_retry_key = key
+            self._history_retry_at = now + HISTORY_REFRESH_RETRY
+            _LOGGER.warning("PowerSync load history refresh failed: %s", error)
+            previous = self._history_snapshot
+            if (not history or (previous is not None
+                    and (previous.generation, previous.source) == key
+                    and timedelta(0) <= now - previous.as_of < HISTORY_SNAPSHOT_MAX_AGE)):
+                return
+            # If only the optional weather fit failed and there is no usable
+            # cached model, prefer valid load history over the simple profile.
+            worker._history_diagnostics["weather_fit_unavailable"] = True
+        else:
+            self._history_retry_key = self._history_retry_at = None
+        self._history_snapshot = _LoadHistorySnapshot(
+            generation, source, as_of, history, worker._history_diagnostics,
+            historical_temps, bucket_temp_avgs, alpha,
         )
-        return self._simple_forecast(current_load, start_time, n_intervals)
+
+    async def async_stop_history_refresh(self) -> None:
+        """Cancel transient work so it cannot publish after optimizer shutdown."""
+        self.invalidate_cache()
+        task = self._history_refresh_task
+        self._history_refresh_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    def _expire_away_history_window(self, now: datetime) -> None:
+        if self.away_disabled_at and now - self.away_disabled_at >= timedelta(days=HISTORY_LOOKBACK_DAYS):
+            _LOGGER.info("Away mode history window expired — clearing timestamps")
+            self.away_enabled_at = self.away_disabled_at = None
 
     async def _get_load_history(self) -> list[tuple[datetime, float]]:
         """Get historical load data from Home Assistant recorder.
@@ -526,22 +616,16 @@ class LoadEstimator:
         # Keep away timestamps until the away period is outside the history
         # window. The user-facing recovery concept remains 7 days via
         # _in_recovery, but local history still excludes recent away data.
-        if (
-            self.away_disabled_at
-            and (now - self.away_disabled_at) >= timedelta(days=HISTORY_LOOKBACK_DAYS)
-        ):
-            _LOGGER.info("Away mode history window expired — clearing timestamps")
-            self.away_enabled_at = None
-            self.away_disabled_at = None
+        self._expire_away_history_window(now)
 
-        away_end = self.away_disabled_at
+        away_start, away_end = self.away_enabled_at, self.away_disabled_at
         has_away_window = bool(
             self.away_enabled_at
             and away_end
             and away_end >= now - timedelta(days=HISTORY_LOOKBACK_DAYS)
         )
-        if has_away_window:
-            away_days = max(1, (away_end - self.away_enabled_at).days)
+        if has_away_window and away_start is not None and away_end is not None:
+            away_days = max(1, (away_end - away_start).days)
             days = min(90, away_days + HISTORY_LOOKBACK_DAYS)
         else:
             days = HISTORY_LOOKBACK_DAYS
@@ -1225,71 +1309,28 @@ class LoadEstimator:
             return ordered[mid]
         return (ordered[mid - 1] + ordered[mid]) / 2.0
 
-    async def _get_temperature_adjustment(
+    async def _fit_history_temperature(
         self,
         history: list[tuple[datetime, float]],
-        horizon_hours: int,
     ) -> tuple[
-        list[tuple[datetime, float]] | None,
-        dict | None,
+        list[tuple[datetime, float]],
+        dict[tuple[int, int, int], float] | None,
         float | None,
-        list[tuple[datetime, float]] | None,
     ]:
-        """Return forecast/history temperatures and the fitted adjustment model.
-
-        Uses a 1-hour cache for the fitted alpha. Returns neutral values if
-        temperature data is unavailable or the fit is too weak to be useful.
-        """
-        now = dt_util.utcnow()
-
-        # Use cached alpha if still warm (re-fetch forecast temps each time — cheap)
-        if (
-            self._temp_alpha_fitted
-            and self._temp_cache_time
-            and now - self._temp_cache_time < self._cache_duration
-        ):
-            if self._temp_alpha is None:
-                return None, None, None, self._temp_history or None
-            forecast_temps = await self._fetch_forecast_temperatures(horizon_hours)
-            return (
-                forecast_temps or None,
-                self._temp_bucket_averages,
-                self._temp_alpha,
-                self._temp_history or None,
-            )
-
-        # Fetch historical temperatures matching the filtered load history
-        # window used by the forecast model.
+        """Fit historical weather together with its matching load history."""
+        if not self.weather_entity_id:
+            return [], None, None
         hist_start = min(ts for ts, _ in history)
         hist_end = max(ts for ts, _ in history)
-
         temp_history = await self._fetch_historical_temperatures(hist_start, hist_end)
         if not temp_history:
-            self._temp_alpha = None
-            self._temp_bucket_averages = None
-            self._temp_history = []
-            self._temp_alpha_fitted = True
-            self._temp_cache_time = now
-            return None, None, None, None
-
+            return [], None, None
         # Temperature fitting scans the complete normalized load history and
         # performs a bisect per bucket. Keep it off the event loop.
         bucket_temp_avgs, alpha = await self.hass.async_add_executor_job(
             self._compute_temperature_fit, history, temp_history
         )
-
-        self._temp_alpha = alpha
-        self._temp_bucket_averages = bucket_temp_avgs
-        self._temp_history = temp_history
-        self._temp_alpha_fitted = True
-        self._temp_cache_time = now
-
-        if alpha is None:
-            return None, None, None, temp_history
-
-        # Fetch forecast temperatures
-        forecast_temps = await self._fetch_forecast_temperatures(horizon_hours)
-        return forecast_temps or None, bucket_temp_avgs, alpha, temp_history
+        return temp_history, bucket_temp_avgs, alpha
 
     async def _fetch_historical_temperatures(
         self,
@@ -1324,8 +1365,7 @@ class LoadEstimator:
                         continue
             return sorted(result, key=lambda x: x[0])
         except Exception as e:
-            _LOGGER.warning("Failed to fetch temperature history from %s: %s", self.weather_entity_id, e)
-            return []
+            raise RuntimeError(f"Could not read temperature history for {self.weather_entity_id}: {e}") from e
 
     async def _fetch_forecast_temperatures(
         self,
@@ -1536,12 +1576,13 @@ class LoadEstimator:
 
     def invalidate_cache(self) -> None:
         """Invalidate history and temperature caches (e.g. when away_mode changes)."""
+        self._history_generation += 1
+        self._history_snapshot = None
+        self._history_retry_key = self._history_retry_at = None
         self._history_cache.clear()
         self._cache_time = None
-        self._temp_bucket_averages = None
-        self._temp_history = []
-        self._temp_alpha_fitted = False
-        self._temp_cache_time = None
+        self._temp_alpha = None
+        self._get_forecasts_unsupported = False
 
     def _get_current_load(self) -> float:
         """Get current load from Home Assistant state."""

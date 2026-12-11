@@ -65,6 +65,7 @@ from .external_energy_resource import (
 from .schedule_reader import OptimizationSchedule, ScheduleAction
 from .executor import ScheduleExecutor, ExecutionStatus, BatteryAction
 from .load_estimator import LoadEstimator, SolcastForecaster
+from .solar_site_model import adjust_site_forecast, load_site_model
 from .manual_control import (
     ManualControlProjection,
     build_manual_control_projection,
@@ -1069,6 +1070,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Background task handles (for cancellation on disable)
         self._polling_task: asyncio.Task | None = None
         self._initial_opt_task: asyncio.Task | None = None
+        self._site_model_load_task: asyncio.Task | None = None
+        self._site_model_retry_after = 0.0
+        self._solar_site_model: dict | None = None
+        self._site_model_applied = False
         self._deferred_restore_task: asyncio.Task | None = None
         self._settings_reoptimize_task: asyncio.Task | None = None
         self._settings_reoptimize_requested = False
@@ -6063,6 +6068,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._initial_optimization_not_before = (
             dt_util.utcnow() + timedelta(seconds=initial_delay)
         )
+        self._request_solar_site_model_preload()
+        if estimator := getattr(self, "_load_estimator", None):
+            estimator.ev_power_entity_ids = self._ev_load_subtraction_entities()
+            estimator.request_history_refresh()
 
         # Restore dynamic price listener (may have been lost on disable/enable cycle)
         await self._setup_price_listener()
@@ -6454,7 +6463,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     pass
         pending_tasks = []
         for attr in ("_polling_task", "_owned_export_boundary_task", "_initial_opt_task", "_deferred_restore_task",
-                     "_settings_reoptimize_task", "_price_reoptimize_task"):
+                     "_settings_reoptimize_task", "_price_reoptimize_task", "_site_model_load_task"):
             task = getattr(self, attr, None)
             if task is not None and task is not asyncio.current_task() and not task.done():
                 task.cancel()
@@ -6463,6 +6472,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             setattr(self, attr, None)
         if pending_tasks:
             await asyncio.gather(*pending_tasks, return_exceptions=True)
+        if estimator := getattr(self, "_load_estimator", None):
+            await estimator.async_stop_history_refresh()
         self._current_schedule = None
         self._last_optimizer_result = None
         self._last_ev_charge_by_vehicle_w = None
@@ -18783,6 +18794,26 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return "open_meteo:site_model_v1"
         return source
 
+    def _request_solar_site_model_preload(self) -> None:
+        entry = getattr(self, "_entry", None)
+        if not entry or entry.options.get("solar_site_model_enabled", False) is not True:
+            return
+        task = getattr(self, "_site_model_load_task", None)
+        if (getattr(self, "_solar_site_model", None) is not None
+                or (task is not None and not task.done())
+                or monotonic() < getattr(self, "_site_model_retry_after", 0.0)):
+            return
+        self._site_model_load_task = self.hass.async_create_background_task(
+            self._async_load_solar_site_model(), name="powersync_solar_site_model_preload",
+        )
+
+    async def _async_load_solar_site_model(self) -> None:
+        try:
+            self._solar_site_model = await self.hass.async_add_executor_job(load_site_model)
+        except (OSError, ValueError, KeyError, IndexError, TypeError):
+            self._site_model_retry_after = monotonic() + 300.0
+            _LOGGER.exception("Could not preload solar site model; retaining provider forecast")
+
     def _apply_solar_site_model(self, forecast: list[float]) -> list[float]:
         """Apply the optional fixed model without making forecast availability depend on it."""
         entry = getattr(self, "_entry", None)
@@ -18790,9 +18821,14 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._site_model_applied = False
         if not entry or entry.options.get("solar_site_model_enabled", False) is not True or source != "open_meteo":
             return list(forecast)
+        model = getattr(self, "_solar_site_model", None)
+        if model is None:
+            self._request_solar_site_model_preload()
+            return list(forecast)
         try:
-            from .solar_site_model import adjust_site_forecast
-            result = adjust_site_forecast(forecast, dt_util.now(), self._config.interval_minutes, True, source)
+            result = adjust_site_forecast(
+                forecast, dt_util.now(), self._config.interval_minutes, True, source, model=model,
+            )
             self._site_model_applied = True
             return result
         except (OSError, ValueError, KeyError, IndexError, TypeError):
@@ -20505,8 +20541,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if load_entity:
                     _LOGGER.info("Load sensor became available: %s", load_entity)
                     self._load_estimator.load_entity_id = load_entity
-                    self._load_estimator._history_cache.clear()
-                    self._load_estimator._cache_time = None
+                    self._load_estimator.invalidate_cache()
                 else:
                     data = self._get_energy_data() or {}
                     try:
@@ -25888,8 +25923,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
             if changed and self._load_estimator:
                 self._load_estimator.load_entity_id = self._get_load_entity_id()
-                self._load_estimator._history_cache.clear()
-                self._load_estimator._cache_time = None
+                self._load_estimator.invalidate_cache()
                 rerun_after_settings = True
             response["changes"].append(
                 f"load_entity: {entity_id or 'auto-discovery'}"
