@@ -78,7 +78,8 @@ gates first; this bootstrap does not add one.
 ## Install the tracked skill
 
 Run the repository script from a reviewed checkout, supplying the full named
-profile path explicitly. The script copies the tracked `SKILL.md`,
+profile path explicitly. The script copies the tracked `SKILL.md`, its linked
+`references/cycle-evidence.md`,
 `maintainer_progress.py`, `maintainer_catchup_monitor.py`,
 `maintainer_completion.py`, and `maintainer_supervisor.py` locally. It
 performs no network operation and makes no cron, Home Assistant, Git remote, or
@@ -101,6 +102,8 @@ PROFILE_HOME="$HOME/.hermes/profiles/powersync-maintainer"
 test -f "$PROFILE_HOME/skills/powersync-private-updates/SKILL.md"
 cmp docs/private-fork/hermes-skill/powersync-private-updates/SKILL.md \
   "$PROFILE_HOME/skills/powersync-private-updates/SKILL.md"
+cmp docs/private-fork/hermes-skill/powersync-private-updates/references/cycle-evidence.md \
+  "$PROFILE_HOME/skills/powersync-private-updates/references/cycle-evidence.md"
 for helper in maintainer_progress.py maintainer_catchup_monitor.py maintainer_completion.py maintainer_supervisor.py; do
   cmp "scripts/private-fork/$helper" "$PROFILE_HOME/scripts/$helper"
 done
