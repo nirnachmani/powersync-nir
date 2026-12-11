@@ -1,3 +1,10 @@
+<!-- release: v2.12.2061-nir.5 -->
+
+## Keep the optimizer running while forecasts refresh
+
+- Household demand history and its temperature adjustment refresh in the background. The optimizer uses the last compatible history for up to 24 hours if the refresh is slow or fails, then uses the existing fallback forecast. New history is used on the next solve once it is ready.
+- The optional Open-Meteo site correction loads its model off Home Assistant's main loop. The optimizer uses the original forecast until the model is ready; the correction itself is unchanged.
+
 <!-- release: v2.12.2061-nir.4 -->
 
 ## Keep planned export and solar charging on track while inputs update
