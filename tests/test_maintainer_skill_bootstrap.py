@@ -64,6 +64,18 @@ def test_installer_copies_skill_only_to_explicit_maintainer_profile(tmp_path):
     assert not (maintainer_profile / "cron").exists()
 
 
+def test_installer_copies_the_linked_cycle_evidence_reference(tmp_path):
+    maintainer_profile = tmp_path / "powersync-maintainer"
+    maintainer_profile.mkdir()
+    completed = _run_installer(str(maintainer_profile))
+    reference = Path("references/cycle-evidence.md")
+    installed = maintainer_profile / "skills/powersync-private-updates" / reference
+
+    assert completed.returncode == 0, completed.stderr
+    assert installed.is_file()
+    assert installed.read_bytes() == (SOURCE_SKILL.parent / reference).read_bytes()
+
+
 def test_skill_requires_separate_authorisation_before_deployment():
     skill = SOURCE_SKILL.read_text(encoding="utf-8").lower()
 

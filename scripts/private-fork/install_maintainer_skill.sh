@@ -25,8 +25,13 @@ fi
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 source_skill="$script_dir/../../docs/private-fork/hermes-skill/powersync-private-updates/SKILL.md"
+source_reference="${source_skill%/*}/references/cycle-evidence.md"
 if [[ ! -f $source_skill ]]; then
   printf 'Source skill is missing: %s\n' "$source_skill" >&2
+  exit 66
+fi
+if [[ ! -f $source_reference ]]; then
+  printf 'Source skill reference is missing: %s\n' "$source_reference" >&2
   exit 66
 fi
 
@@ -35,7 +40,8 @@ for helper in maintainer_progress.py maintainer_catchup_monitor.py maintainer_co
 done
 
 destination_dir="$profile_home/skills/powersync-private-updates"
-mkdir -p -- "$destination_dir"
+mkdir -p -- "$destination_dir/references"
+cp -- "$source_reference" "$destination_dir/references/cycle-evidence.md"
 cp -- "$source_skill" "$destination_dir/SKILL.md"
 mkdir -p -- "$profile_home/scripts"
 install -m 700 -- "$script_dir/maintainer_progress.py" "$script_dir/maintainer_catchup_monitor.py" "$script_dir/maintainer_completion.py" "$script_dir/maintainer_supervisor.py" "$profile_home/scripts/"
