@@ -1282,6 +1282,44 @@ class SigenergyController(InverterController):
             self._optimizer_owned_discharge_mode = None
             return True
 
+    async def release_owned_charge_for_tariff(
+        self, *, previous_w: float, authorized: Callable[[], bool],
+    ) -> bool:
+        """End PV-first force charge without modifying PCC or discharge limits."""
+        async with self._modbus_transaction():
+            if not authorized() or not await self.connect():
+                return False
+            enabled = await self._read_holding_registers(self.REG_REMOTE_EMS_ENABLE, 1)
+            mode = await self._read_holding_registers(self.REG_REMOTE_EMS_CONTROL_MODE, 1)
+            normal = [self.REMOTE_EMS_MODE_SELF_CONSUMPTION]
+            if enabled != [1] or mode not in (normal, [self.REMOTE_EMS_MODE_CHARGE_PV]):
+                return False
+            rate = await self._read_holding_registers(self.REG_ESS_MAX_CHARGE_LIMIT, 2)
+            configured = self._configured_charge_rate_limit_kw
+            previous_kw = min(previous_w / 1000, configured) if configured is not None else previous_w / 1000
+            restore = None
+            if rate == self._from_unsigned32(int(previous_kw * self.GAIN_POWER)):
+                if configured is not None:
+                    restore = self._from_unsigned32(int(configured * self.GAIN_POWER))
+                else:
+                    rated = await self._read_input_registers(self.REG_ESS_RATED_CHARGE_POWER, 2)
+                    if rated and len(rated) == 2 and 0 < self._to_unsigned32(*rated) < 0xFFFFFFFE:
+                        restore = rated
+            if not authorized():
+                return False
+            if mode != normal:
+                if not await self._write_holding_registers(self.REG_REMOTE_EMS_CONTROL_MODE, normal, authorized=authorized):
+                    return False
+                if await self._read_holding_registers(self.REG_REMOTE_EMS_CONTROL_MODE, 1) != normal:
+                    return False
+            if restore is not None and restore != rate and authorized():
+                live_rate = await self._read_holding_registers(self.REG_ESS_MAX_CHARGE_LIMIT, 2)
+                if live_rate == rate and authorized():
+                    if not await self._write_holding_registers(self.REG_ESS_MAX_CHARGE_LIMIT, restore, authorized=authorized):
+                        return False
+                    return await self._read_holding_registers(self.REG_ESS_MAX_CHARGE_LIMIT, 2) == restore
+            return True
+
     async def ensure_solar_export_mode(self, *, authorized: Callable[[], bool]) -> bool:
         """Verify no forced discharge; only neutralize a mode written by our optimizer."""
         async with self._modbus_transaction():

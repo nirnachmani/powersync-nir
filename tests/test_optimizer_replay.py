@@ -1196,6 +1196,8 @@ def test_real_coordinator_closure_records_override_and_restores_on_error(api):
     tree = ast.parse((COMPONENT / "optimization/coordinator.py").read_text())
     method = next(n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == "_run_optimizer_once")
     arguments = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "solve_arguments")
+    shadow_helpers = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
+                      and n.name in ("detach_amber_inputs", "remember_amber_inputs")]
     native_limit = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
                         and n.name == '_native_ac_output_limit_for_solve')
     solver_prices = next(
@@ -1216,7 +1218,8 @@ def test_real_coordinator_closure_records_override_and_restores_on_error(api):
         _last_zerohero_bonus_cap_kwh=None, _last_zerocharge_bonus_prices=None,
         _last_zerocharge_bonus_cap_kwh=None, _last_import_bonus_group_ids=None,
         _last_export_bonus_group_ids=None, _last_optimizer_price_valid_slots=None,
-        _should_disable_idle_schedule=lambda: False, _battery_provenance_is_usable=lambda: False)
+        _should_disable_idle_schedule=lambda: False, _battery_provenance_is_usable=lambda: False,
+        _uses_amber_battery_export_repricing=lambda: False)
     values = inputs()
     namespace = {"OptimizerResult": module.OptimizerResult, "self": owner,
         "planning_run": module.OptimizationRun(),
@@ -1235,7 +1238,7 @@ def test_real_coordinator_closure_records_override_and_restores_on_error(api):
     factory = wrapper.body[0]
     assert isinstance(factory, ast.FunctionDef)
     wrapper.body.insert(0, native_limit)
-    factory.body[-1:-1] = [solver_prices, arguments, method]
+    factory.body[-1:-1] = [solver_prices, arguments, *shadow_helpers, method]
     exec(compile(wrapper, "coordinator-closure", "exec"), namespace)
     run_optimizer_once = namespace["make_solver"]()
     rec = capture.CaptureRecorder(source_binding(COMPONENT, module), currency="AUD")

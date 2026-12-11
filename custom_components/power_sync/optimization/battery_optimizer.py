@@ -929,6 +929,25 @@ _REUSABLE_MIP_ROLES = frozenset(("primary", "ev_independent_opportunity", "ev_so
 _NATIVE_PROOF_CACHE_SIZE = 48
 
 
+def _arm_shadow_highs_interrupt(highs, run):
+    """Give only detached tariff work a native cooperative interrupt."""
+    if not getattr(run, "interrupt_native_on_supersede", False):
+        return
+
+    def on_interrupt(event):
+        if run.superseded.is_set():
+            event.interrupt()
+
+    for name in ("cbMipInterrupt", "cbSimplexInterrupt", "cbIpmInterrupt"):
+        callback = getattr(highs, name, None)
+        if callback is not None:
+            try:
+                callback.subscribe(on_interrupt)
+            except (AttributeError, RuntimeError):
+                # Older HiGHS builds still check supersession between passes.
+                pass
+
+
 def _solve_lp_highs(
     c, A_ub, b_ub, A_eq, b_eq, bounds, time_limit, integer_indices=None,
     *, solve_role="primary", initial_solution=None, allow_cost_neutral_gap=False,
@@ -1034,6 +1053,7 @@ def _solve_lp_highs(
             _check_highs_status(h.setOptionValue("time_limit", float(time_limit)))
         if work is not None:
             work.check_current()
+        _arm_shadow_highs_interrupt(h, work)
         try:
             _check_highs_status(h.run())
         finally:

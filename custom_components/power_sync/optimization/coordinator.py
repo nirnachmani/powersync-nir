@@ -2203,6 +2203,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def _invalidate_economic_plan(self) -> None:
         """Supersede the allocation, not any live hardware owner or stop fence."""
+        self._cancel_amber_trade_shadow(clear_witness=True)
         self._economic_mode_revision = getattr(self, "_economic_mode_revision", 0) + 1
         if run := getattr(self, "_active_optimization_run", None):
             run.superseded.set()
@@ -5913,19 +5914,173 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 and getattr(self, '_is_dynamic_pricing', False)
                 and self._electricity_provider() == 'amber')
 
-    def _amber_active_export_price(self, force: dict) -> tuple[datetime, float] | None:
-        if (not force.get('active') or force.get('source') != 'optimizer'
-                or force.get('scope') != 'optimizer' or force.get('type') != 'discharge'
-                or not self._uses_amber_battery_export_repricing()):
-            return None
-        return self._amber_current_export_price()
-
-    def _amber_current_export_price(self) -> tuple[datetime, float] | None:
+    def _amber_current_trade_rates(self) -> dict[str, tuple[datetime, float] | None]:
+        if not self._uses_amber_battery_export_repricing():
+            return {}
         now = dt_util.utcnow()
         minutes = self._config.interval_minutes
         slot = now.replace(second=0, microsecond=0) - timedelta(minutes=now.minute % minutes)
-        price = self._settled_slot_price_cents(slot, 'feedIn')
-        return (slot, -price) if price is not None else None
+        cost = self._settled_slot_price_cents(slot, "general")
+        feed_in = self._settled_slot_price_cents(slot, "feedIn")
+        return {
+            "charge": (slot, cost) if cost is not None else None,
+            "discharge": (slot, -feed_in) if feed_in is not None else None,
+        }
+
+    def _amber_trade_kind(self, action):
+        if (not self._uses_amber_battery_export_repricing()
+                or getattr(action, "control_source", None) == "manual"):
+            return None
+        name = getattr(action, "action", None)
+        if name in EXPORT_ACTIONS and not getattr(action, "_optimizer_bridged_export_gap", False):
+            return "discharge"
+        if name == "charge":
+            return "charge"
+        return None
+
+    def _amber_price_guard_kind(self, action, force):
+        """Identify the trade protected from a price-only full solve."""
+        if not self._uses_amber_battery_export_repricing():
+            return None
+        if force.get("active"):
+            kind = force.get("type")
+            return kind if force.get("scope") == "optimizer" and kind in {"charge", "discharge"} else None
+        # A committed slot may not yet have reached the actuator. Do not
+        # supersede its check merely because Amber published before dispatch.
+        slot = self._as_utc_datetime(getattr(action, "timestamp", None))
+        if slot is None or not slot <= dt_util.utcnow() < slot + timedelta(minutes=self._config.interval_minutes):
+            return None
+        return self._amber_trade_kind(action)
+
+    def _amber_trade_price(self, action, kind):
+        if kind == "discharge":
+            return self._settled_solar_export_earnings_cents(action)
+        return self._settled_force_slot_price_cents(action, "general")
+
+    def _queue_amber_trade_price_check(self):
+        """Coalesce tariff notifications; this task never submits a solve."""
+        task = getattr(self, "_amber_trade_price_task", None)
+        if task is None or task.done():
+            self._amber_trade_price_task = self.hass.async_create_background_task(
+                self._check_amber_trade_price(), "powersync_amber_trade_price_check"
+            )
+
+    async def _check_amber_trade_price(self):
+        # The boundary paths re-read the current tariff under the dispatch lock.
+        if self._enabled and self._owned_amber_trade_denied() and await self._apply_owned_force_boundary():
+            self.async_set_updated_data(self.get_api_data())
+
+    def _owned_amber_trade_denied(self):
+        if not self._uses_amber_battery_export_repricing():
+            return False
+        force = self._get_active_force_state()
+        kind = force.get("type")
+        return (force.get("active") and force.get("scope") == "optimizer"
+                and kind in {"charge", "discharge"}
+                and self._amber_trade_denied(self._get_current_action(), kind))
+
+    def _cancel_amber_trade_shadow(self, *, clear_witness=False):
+        run = getattr(self, "_amber_trade_shadow_run", None)
+        if run is not None:
+            # Do not cancel the Future itself: keep single-flight ownership
+            # until the detached executor job has actually stopped.
+            run.superseded.set()
+        self._amber_trade_shadow_pending = None
+        if clear_witness:
+            self._amber_trade_witness = None
+
+    def _queue_amber_trade_shadow(self, candidate, result):
+        """Submit at most once from adoption, never from the price listener."""
+        if candidate is None or getattr(self, "_current_schedule", None) is not result.schedule:
+            return
+        if getattr(self, "_amber_trade_shadow_schedule", None) is result.schedule:
+            return
+        task = getattr(self, "_amber_trade_shadow_task", None)
+        if task is not None and not task.done():
+            # An interrupted native worker is still draining. Only the
+            # newest adopted plan can be submitted when it exits.
+            self._amber_trade_shadow_pending = (candidate, result)
+            return
+        self._amber_trade_shadow_schedule = result.schedule
+        action = self._get_current_action()
+        first = next(iter(result.schedule.actions or ()), None)
+        kind = self._amber_trade_kind(action)
+        if action is None or action is not first or kind is None:
+            return
+        slot = self._as_utc_datetime(getattr(action, "timestamp", None))
+        if slot is None or not slot <= dt_util.utcnow() < slot + timedelta(minutes=self._config.interval_minutes):
+            return
+        optimizer, arguments, original_trade = candidate
+        if original_trade != (action.action, action.timestamp, action.battery_charge_w, action.battery_discharge_w):
+            return  # The published first action was changed by a site overlay.
+        if not result.feasible or result.degraded:
+            return
+        from copy import deepcopy
+        from .planning_run import OptimizationRun
+
+        run = OptimizationRun(interrupt_native_on_supersede=True)
+        revision = getattr(self, "_committed_dispatch_revision", 0)
+        selected = deepcopy(result)
+        self._amber_trade_shadow_run = run
+        self._amber_trade_shadow_task = self.hass.async_create_background_task(
+            self._run_amber_trade_shadow(run, optimizer, arguments, selected, result.schedule, action, kind, revision),
+            "powersync_amber_trade_shadow",
+        )
+
+    async def _run_amber_trade_shadow(self, run, optimizer, arguments, selected, schedule, action, kind, revision):
+        from .amber_trade_witness import build_trade_witness
+        from .planning_run import OptimizerPlanSuperseded
+
+        def current():
+            return (self._enabled and self._current_schedule is schedule
+                    and self._get_current_action() is action
+                    and getattr(self, "_economic_mode_revision", 0) == revision
+                    and not run.superseded.is_set())
+
+        try:
+            if not current():
+                return
+            witness = await run.await_worker(self.hass.async_add_executor_job(
+                run.solve, build_trade_witness, optimizer, arguments, selected, kind, run.superseded.is_set,
+            ))
+            if witness is not None and current():
+                self._amber_trade_witness = (schedule, action, kind, revision, witness)
+                await self._check_amber_trade_price()
+        except OptimizerPlanSuperseded:
+            return
+        except Exception:
+            _LOGGER.exception("Amber battery tariff comparison failed; leaving committed dispatch unchanged")
+        finally:
+            if getattr(self, "_amber_trade_shadow_run", None) is run:
+                self._amber_trade_shadow_run = None
+                self._amber_trade_shadow_task = None
+                pending = getattr(self, "_amber_trade_shadow_pending", None)
+                self._amber_trade_shadow_pending = None
+                if pending is not None and self._enabled and not self._optimization_lock.locked():
+                    self._queue_amber_trade_shadow(*pending)
+
+    def _amber_trade_denied(self, action, kind):
+        if not self._uses_amber_battery_export_repricing() or action is None:
+            return False
+        price = self._amber_trade_price(action, kind)
+        if price is None:
+            return False
+        if kind == "discharge" and not self._amber_export_tariff_allows(price):
+            return True
+        if kind == "charge":
+            cap = self._coerce_optional_price(getattr(self._config, "max_grid_charge_price", None))
+            if cap is not None and price / 100 > cap + 1e-9:
+                return True
+        state = getattr(self, "_amber_trade_witness", None)
+        if state is None:
+            return False
+        schedule, selected, side, revision, witness = state
+        slot = self._as_utc_datetime(getattr(action, "timestamp", None))
+        return bool(side == kind and selected is action
+                    and schedule is self._current_schedule and self._get_current_action() is action
+                    and revision == getattr(self, "_economic_mode_revision", 0)
+                    and slot is not None and slot <= dt_util.utcnow() < slot + timedelta(minutes=self._config.interval_minutes)
+                    and witness.rejects(price))
 
     def _on_price_update(self) -> None:
         """Callback when price coordinator updates."""
@@ -5954,8 +6109,20 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._last_aemo_dispatch_file = current_file
 
         force_state = self._get_active_force_state()
-        amber_export_price = self._amber_active_export_price(force_state)
-        if force_state.get("active") and force_state.get("source") == "optimizer" and amber_export_price is None:
+        if self._uses_amber_battery_export_repricing():
+            action = self._get_current_action()
+            kind = self._amber_price_guard_kind(action, force_state)
+            if kind is not None:
+                slot = self._as_utc_datetime(getattr(action, "timestamp", None))
+                now = dt_util.utcnow()
+                if slot is not None and slot <= now < slot + timedelta(minutes=self._config.interval_minutes):
+                    price = self._amber_trade_price(action, kind)
+                    key = (kind, slot, price)
+                    if price is not None and key != getattr(self, "_amber_trade_price_seen", None):
+                        self._amber_trade_price_seen = key
+                        self._queue_amber_trade_price_check()
+                return
+        if force_state.get("active") and force_state.get("source") == "optimizer":
             _LOGGER.info(
                 "Price update: skipping LP re-optimization while optimizer force %s is active",
                 force_state.get("type", "mode"),
@@ -5969,10 +6136,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # after a boundary solve.
         now = dt_util.utcnow()
         generation = self._price_update_generation_key()
-        if amber_export_price is not None:
-            slot, feed_in = amber_export_price
-            # For active battery export, ignore companion import/spot callbacks.
-            generation = (f'{slot.isoformat()}:export:{feed_in!r}',)
+
         min_interval_seconds = (self._config.interval_minutes if self._config else 5) * 60
         if self._last_price_triggered_optimization is not None:
             elapsed = (now - self._last_price_triggered_optimization).total_seconds()
@@ -6005,10 +6169,6 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if getattr(self, "_economic_replan_pending", False):
                 # The queued settings solve has not read prices yet.
                 continue
-            if self._amber_active_export_price(self._get_active_force_state()) is not None:
-                # Hard live constraints need not wait for an economic solve.
-                if await self._apply_owned_force_boundary():
-                    self.async_set_updated_data(self.get_api_data())
             await self._run_optimization(force=True, execution_trigger="price_update")
 
     async def enable(self) -> bool:
@@ -6461,9 +6621,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if lock is not None:
                 async with lock:
                     pass
+        self._cancel_amber_trade_shadow(clear_witness=True)
+        self._amber_trade_shadow_schedule = None
+        self._amber_trade_price_seen = None
         pending_tasks = []
         for attr in ("_polling_task", "_owned_export_boundary_task", "_initial_opt_task", "_deferred_restore_task",
-                     "_settings_reoptimize_task", "_price_reoptimize_task", "_site_model_load_task"):
+                     "_settings_reoptimize_task", "_price_reoptimize_task", "_site_model_load_task",
+                     "_amber_trade_price_task", "_amber_trade_shadow_task"):
             task = getattr(self, attr, None)
             if task is not None and task is not asyncio.current_task() and not task.done():
                 task.cancel()
@@ -7789,6 +7953,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         await self._optimization_lock.acquire()
         lock_wait_seconds = monotonic() - request_started
         planning_run = OptimizationRun()
+        amber_shadow_inputs = {}
+        amber_shadow_commit = None
         parallel_solar = None
         parallel_solar_used = False
         regression_recorder = getattr(self, "_regression_recorder", None)
@@ -7814,9 +7980,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # set the flag again and receive another pass.
                 self._price_replan_pending = False
                 force_state = self._get_active_force_state()
-                if (force_state.get("active") and force_state.get("source") == "optimizer"
-                        and self._amber_active_export_price(force_state) is None):
+                if ((force_state.get("active") and force_state.get("source") == "optimizer")
+                        or (self._uses_amber_battery_export_repricing()
+                            and self._amber_price_guard_kind(self._get_current_action(), force_state) is not None)):
                     return False
+            self._cancel_amber_trade_shadow()
             self._active_optimization_run = planning_run
             if asyncio.current_task() is getattr(self, "_settings_reoptimize_task", None):
                 self._settings_reoptimize_requested = False
@@ -7905,10 +8073,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # applied to this solve's display series.
             self._last_priced_import_mask = None
             self._last_optimizer_price_valid_slots = None
-            amber_export_input = (
-                self._amber_current_export_price()
-                if self._uses_amber_battery_export_repricing() else None
-            )
+            amber_trade_rates = self._amber_current_trade_rates()
             prices = await self._get_price_forecast()
             if prices:
                 self._last_acquisition_reference_import_prices = (
@@ -8610,6 +8775,36 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     *((native_ac_output_limit_w,) if native_ac_output_limit_w is not None else ()),
                 )
 
+            def detach_amber_inputs(arguments):
+                # Freeze the actual invocation before the reserve and EV
+                # passes can change the optimizer or site inputs.
+                if (not self._uses_amber_battery_export_repricing() or not schedule_timestamps
+                        or not (battery_export_allowed[0] or grid_charge_allowed[0])
+                        or manual_control_payload or any(demand_slots or ())):
+                    return None
+                from copy import copy, deepcopy
+                from inspect import signature
+                from .planning_run import _optimizer_state
+
+                try:
+                    optimizer = copy(self._optimizer)
+                    optimizer.__dict__ = deepcopy(_optimizer_state(self._optimizer))
+                    kwargs = dict(signature(BatteryOptimizer.optimize).bind(optimizer, *arguments).arguments)
+                    kwargs.pop("self")
+                    return optimizer, deepcopy(kwargs)
+                except Exception:
+                    _LOGGER.debug("No detached Amber tariff snapshot for this attempt", exc_info=True)
+                    return None
+
+            def remember_amber_inputs(result, snapshot):
+                if snapshot is not None and result.feasible and not result.degraded:
+                    row = next(iter(result.schedule.actions or ()), None)
+                    if row is not None and self._amber_trade_kind(row) is not None:
+                        amber_shadow_inputs[id(result)] = (result, (*snapshot, (
+                            row.action, row.timestamp, row.battery_charge_w, row.battery_discharge_w,
+                        )))
+                return result
+
             async def _run_optimizer_once(
                 reserve_floor: float | None = None,
                 export_reserve_floor: float | list[float] | None = None,
@@ -8662,6 +8857,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         require_live_ev_slot()
                         arguments = solve_arguments(plan, export_reserve_floor, charge_blocked_slots,
                                                     solar_export_slots, grid_charge_slots)
+                        shadow_snapshot = detach_amber_inputs(arguments)
                         if parallel_solar is not None and solar_export_slots is not None:
                             worker = parallel_solar
                             cached = await worker.consume(self._optimizer, arguments,
@@ -8671,18 +8867,19 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             require_live_ev_slot()
                             if cached is not None:
                                 parallel_solar_used = True
-                                return cached
+                                return remember_amber_inputs(cached, shadow_snapshot)
                             # Re-read the ordinary path's inputs after waiting
                             # on stale or unproven speculative work.
                             arguments = solve_arguments(plan, export_reserve_floor, charge_blocked_slots,
                                                         solar_export_slots, grid_charge_slots)
+                            shadow_snapshot = detach_amber_inputs(arguments)
                         result = await planning_run.await_worker(self.hass.async_add_executor_job(
                             planning_run.solve,
                             self._optimizer.optimize,
                             *arguments,
                         ))
                         require_live_ev_slot()
-                        return result
+                        return remember_amber_inputs(result, shadow_snapshot)
                     if rollover_prepared is None:
                         return await solve_with_plan(ev_charge_plan if ev_plan_override is None else ev_plan_override)
                     result, winner = await self._solve_shared_solar_rollover(
@@ -9245,14 +9442,18 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 planning_run.check_current()
             except OptimizerPlanSuperseded:
                 return _discard_plan('planning_run_superseded')
-            latest_amber_export = (
-                self._amber_current_export_price()
-                if self._uses_amber_battery_export_repricing() else None
-            )
-            if latest_amber_export is not None and latest_amber_export != amber_export_input:
-                # Do not replace the committed decision with a solve using the
-                # tariff before the first actual or before an in-slot correction.
-                return _discard_plan('amber_export_price_changed_during_solve')
+            if amber_trade_rates:
+                latest = self._amber_current_trade_rates()
+                force = self._get_active_force_state()
+                first = next(iter(result.schedule.actions or ()), None)
+                sides = {self._amber_trade_kind(first), self._amber_trade_kind(self._get_current_action())}
+                if force.get("active") and force.get("scope") == "optimizer":
+                    sides.add(force.get("type"))
+                if any(latest.get(side) is not None and latest.get(side) != amber_trade_rates.get(side)
+                       for side in sides):
+                    # A normal solve is not authority to change an existing
+                    # trade under the superseded rate. No price-only replan.
+                    return _discard_plan('amber_trade_price_changed_during_solve')
             provenance = derive_solar_forecast_provenance(
                 raw_solar_forecast,
                 adjusted_solar_forecast,
@@ -9268,10 +9469,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if staged_reserve is not None and result.feasible and not result.degraded:
                 self._apply_auto_reserve_recommendation(reserve_reference_result)
             self._current_schedule = result.schedule
-            self._committed_amber_export_input = amber_export_input
+            self._amber_trade_witness = None
             self._committed_dispatch_revision = getattr(self, "_economic_mode_revision", 0)
             self._last_diagnostic_plan_trace_id = getattr(self, '_decision_diagnostic_trace_id', None)
             self._last_optimizer_result = result
+            shadow_entry = amber_shadow_inputs.get(id(result))
+            if shadow_entry is not None and shadow_entry[0] is result:
+                amber_shadow_commit = (shadow_entry[1], result)
             self._cost_neutral_status = cost_neutral_status
             self._planning_started_at = None
             self._last_published_optimizer_parameters = resolved_parameters
@@ -9602,6 +9806,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._pending_amber_spike_labels = None
             self._pending_amber_forecast_confidence = None
             self._optimization_lock.release()
+            if amber_shadow_commit is not None and self._enabled and not cancelled_during_drain:
+                try:
+                    self._queue_amber_trade_shadow(*amber_shadow_commit)
+                except Exception:
+                    _LOGGER.exception("Could not schedule detached Amber tariff comparison")
             if cancelled_during_drain:
                 raise asyncio.CancelledError
 
@@ -9630,10 +9839,6 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             # the hardware lock across the end of this slot.
                             if self._get_current_action() is not current_action:
                                 return
-                        if (execution_trigger == 'price_update'
-                                or getattr(current_action, 'action', None) in EXPORT_ACTIONS):
-                            if not self._amber_cached_export_rate_current(current_action):
-                                return  # A price correction queued a new decision while dispatch waited.
                         await self._execute_optimizer_action(
                             current_action,
                             execution_trigger=execution_trigger,
@@ -9810,10 +10015,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                  and optimization_lock is not None and optimization_lock.locked())
                     or self._get_current_action() is not current_action):
                 return  # Never forward the action captured before the lock wait.
-            if action_name in EXPORT_ACTIONS and not self._amber_cached_export_rate_current(current_action):
-                return  # The actual Amber price will be judged by the price-triggered solve.
+            amber_kind = self._amber_trade_kind(current_action)
             if (
                 action_name == getattr(self, "_last_executed_action", None)
+                and (amber_kind is None or not self._amber_trade_denied(current_action, amber_kind))
                 and not self._idle_hold_kind_changed(current_action, action_name)
                 and not (action_name == "solar_export" and getattr(getattr(self, "_solar_export_hold", None), "active", False))
                 and not (action_name == "solar_export" and self._solar_export_blocked_by_current_export())
@@ -9838,16 +10043,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if applied_action == action_name or applied_action != previous_action:
                 self._record_boundary_execution(current_action, applied_action)
 
-    def _amber_cached_export_rate_current(self, action: Any) -> bool:
-        if not self._uses_amber_battery_export_repricing():
-            return True
-        earnings = self._settled_solar_export_earnings_cents(action)
-        return earnings is None or getattr(self, '_committed_amber_export_input', None) == (
-            self._as_utc_datetime(action.timestamp), earnings,
-        )
-
     def _committed_amber_export_pending_price(self, action: Any) -> bool:
-        """Only an executable adopted plan can start before its Amber price."""
+        """An adopted slot is sufficient while a current economic verdict is absent."""
         if (not self._uses_amber_battery_export_repricing()
                 or getattr(action, "action", None) not in EXPORT_ACTIONS):
             return False
@@ -9864,8 +10061,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         interval = timedelta(minutes=self._config.interval_minutes)
         if slot is None or not slot <= dt_util.utcnow() < slot + interval:
             return False
+        if self._amber_trade_denied(action, "discharge"):
+            return False
         if self._settled_solar_export_earnings_cents(action) is not None:
-            return False  # Re-evaluate using the actual tariff, not this provisional path.
+            return True  # The actual hard guard passed; no estimate can override it.
         planned_price = self._current_export_price_for_action(
             getattr(self, "_last_settlement_export_prices", None) or [], action,
         )
@@ -9892,10 +10091,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         while self._enabled:
             await asyncio.sleep(min(5.0, self._seconds_until_next_interval()))
             try:
-                if self._optimization_lock.locked() and (
-                    await self._apply_owned_force_boundary()
-                    or await self._start_committed_amber_export_pending_price()
-                ):
+                solving = self._optimization_lock.locked()
+                expired = (self._uses_amber_battery_export_repricing()
+                           and getattr(self, "_current_schedule", None) is not None
+                           and self._get_current_action() is None)
+                if (((solving or expired or self._owned_amber_trade_denied())
+                     and await self._apply_owned_force_boundary())
+                        or (solving and await self._start_committed_amber_export_pending_price())):
                     self.async_set_updated_data(self.get_api_data())
             except Exception:
                 _LOGGER.exception("Sigenergy: failed to enforce committed force boundary")
@@ -9922,10 +10124,14 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             executor = getattr(self, "_executor", None)
             entry = self.hass.data.get("power_sync", {}).get(self.entry_id, {})
             if (action is None or not force.get("active") or force.get("scope") != "optimizer"
-                    or force.get("type") != "charge" or start is None or not start <= now < start + interval
-                    or getattr(action, "action", None) not in SELF_USE_ACTIONS | {"idle"}
+                    or force.get("type") != "charge" or not schedule
+                    or start is None or not start <= now < start + interval
                     or executor is None or not hasattr(executor.battery_controller, "restore_normal")):
                 return False
+            name = action.action
+            if name not in SELF_USE_ACTIONS | {"idle"}:
+                if name != "charge" or not self._amber_trade_denied(action, "charge"):
+                    return False  # A still-authorized slot keeps its existing charge.
 
             def current() -> bool:
                 return bool(self._enabled and self._optimizer_force_state is force
@@ -9947,15 +10153,26 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         and not getattr(getattr(self, "_last_optimizer_result", None), "degraded", False))
             if not current():
                 return False
-            remaining = self._optimizer_force_charge_commitment_remaining(force, action) if may_hold else None
+            if name == "charge" and not self._amber_trade_denied(action, "charge"):
+                return False  # A correction may have arrived during the SOC read.
+            remaining = (self._optimizer_force_charge_commitment_remaining(force, action)
+                         if may_hold and name != "charge" else None)
             if remaining is not None and self._sigenergy_charge_gap_below_cap(force, remaining, soc, cap):
                 return False
-            if not await executor.battery_controller.restore_normal():
+            if name == "charge":
+                controller = getattr(getattr(self, "energy_coordinator", None), "_controller", None)
+                release = getattr(controller, "release_owned_charge_for_tariff", None)
+                if release is None or not await release(
+                    previous_w=force["power_w"],
+                    authorized=lambda: current() and self._amber_trade_denied(action, "charge"),
+                ):
+                    return False
+            elif not await executor.battery_controller.restore_normal():
                 return False
             if self._optimizer_force_state is not force:
                 return False
             self._clear_optimizer_force_state()
-            self._last_executed_planned_action = action.action
+            self._last_executed_planned_action = name
             self._last_executed_action = "self_consumption"
             self._record_boundary_execution(action, "self_consumption")
             return True
@@ -9991,6 +10208,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         and getattr(self, "_economic_mode_revision", 0) == revision
                         and getattr(self, "_committed_dispatch_revision", 0) == revision
                         and self._optimizer_force_state is force and not self._battery_restore_blocked()
+                        and self._get_active_force_state().get("scope") == "optimizer"
                         and not self._scheduled_ev_preserve_active()
                         and not getattr(getattr(self, "_solar_export_hold", None), "active", False)
                         and not entry.get("calibration_suspected")
@@ -10008,7 +10226,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     return True
                 earnings = self._settled_solar_export_earnings_cents(action)
                 if earnings is not None and self._uses_amber_battery_export_repricing():
-                    return self._amber_export_tariff_allows(earnings)
+                    return not self._amber_trade_denied(action, "discharge")
                 return None if earnings is None else export_price_allows_battery_export(
                     earnings / 100, normalize_min_export_price(getattr(self._config, "min_export_price", 0.0)),
                 )
@@ -10019,6 +10237,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                           or self._sigenergy_zero_export_curtailment_active()
                           or entry.get("sigenergy_export_limit_owner") == "dc_zero")
             price_allowed = live_export_price_allows() if action is not None else None
+            price_only_stop = exporting and not live_block and price_allowed is False
             prior_cap_w = force.get("grid_export_limit_w")
             degraded = getattr(getattr(self, "_last_optimizer_result", None), "degraded", False)
             target = None
@@ -10064,7 +10283,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
             async def write(power_w):
                 def authorized():
-                    return (current() and (target is None or (
+                    return (current() and (not price_only_stop or live_export_price_allows() is False)
+                            and (target is None or (
                         not self._user_blocks_battery_export() and not self._should_block_export_for_demand()
                         and not self._sigenergy_zero_export_curtailment_active()
                         and entry.get("sigenergy_export_limit_owner", "normal") == "normal"
@@ -12891,6 +13111,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             require_current_dispatch(self)
             if dispatch_allowed is not None and not dispatch_allowed():
                 return False
+            if self._amber_trade_denied(export_action, "discharge"):
+                return False
             if self._user_blocks_battery_export():
                 return False
             if self._sigenergy_zero_export_curtailment_active():
@@ -13797,6 +14019,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     ):
                         runtime_action = "self_consumption"
         battery_export_price_blocked = False
+        battery_charge_price_blocked = (
+            runtime_action == "charge" and self._amber_trade_denied(action, "charge")
+        )
+        if battery_charge_price_blocked:
+            owned_force = self._get_active_force_state()
+            if (owned_force.get("active") and owned_force.get("scope") == "optimizer"
+                    and owned_force.get("type") == "charge"):
+                return  # The tariff boundary writer rechecks at the native write seam.
+            runtime_action = "self_consumption"
         min_export_price = normalize_min_export_price(
             getattr(self._config, "min_export_price", 0.0)
         )
@@ -13820,14 +14051,18 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if actual_amber is not None or real_export_prices:
                 if actual_amber is not None:
                     real_export_price = actual_amber / 100
-                    price_allows = self._amber_export_tariff_allows(actual_amber)
+                    price_allows = not self._amber_trade_denied(action, "discharge")
                 else:
                     real_export_price = self._current_effective_export_price_for_action(real_export_prices, action)
                     price_allows = export_price_allows_battery_export(real_export_price, min_export_price)
                 if not price_allows:
+                    owned_force = self._get_active_force_state()
+                    if (actual_amber is not None and owned_force.get("active")
+                            and owned_force.get("scope") == "optimizer" and owned_force.get("type") == "discharge"):
+                        return  # Do not use broad restore for a same-slot tariff veto.
                     _LOGGER.info(
-                        "Optimizer: battery export blocked by minimum real export "
-                        "price (price=%s, floor=%.1fc/kWh); restoring self_consumption",
+                        "Optimizer: battery export blocked by live tariff "
+                        "(price=%s, configured floor=%.1fc/kWh); restoring self_consumption",
                         (
                             f"{real_export_price * 100:.1f}c/kWh"
                             if real_export_price is not None
@@ -13933,7 +14168,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     not degraded
                     and _action_matches_force(action)
                     and not battery_export_price_blocked
-                    and not (force_type == "charge" and demand_protected)
+                    and not (force_type == "charge" and (demand_protected or battery_charge_price_blocked))
                 )
                 bridged_export_gap = bool(
                     force_type == "discharge"
@@ -14434,6 +14669,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             # so the TOU force window is rolled forward too.
                             if force_type == "charge":
                                 require_current_dispatch(self)
+                                if self._amber_trade_denied(action, "charge"):
+                                    return  # Independent guarded boundary worker will release it.
                                 refresh_result = await battery.force_charge(
                                     duration_minutes=extend_mins,
                                     power_w=force_power_w,
@@ -15234,6 +15471,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             charge_duration, mins_to_demand,
                         )
                         require_current_dispatch(self)
+                        if self._amber_trade_denied(action, "charge"):
+                            return
                         force_result = await battery.force_charge(
                             duration_minutes=charge_duration,
                             power_w=charge_power_w,
@@ -15257,6 +15496,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         )
                     else:
                         require_current_dispatch(self)
+                        if self._amber_trade_denied(action, "charge"):
+                            return
                         force_result = await battery.force_charge(
                             duration_minutes=charge_duration,
                             power_w=charge_power_w,
@@ -15423,7 +15664,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     elif late_sigenergy_start:
                         dispatch_allowed = lambda: self._sigenergy_late_poll_force_allowed(action, effective_action)
                     elif execution_trigger == "cached_amber_export":
-                        dispatch_allowed = lambda: self._get_current_action() is action and self._amber_cached_export_rate_current(action)
+                        dispatch_allowed = lambda: self._get_current_action() is action and not self._amber_trade_denied(action, "discharge")
                     force_result, discharge_power = (
                         await self._force_discharge_through_export_guard(
                             battery,

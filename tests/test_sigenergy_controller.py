@@ -85,6 +85,41 @@ def _load_grid_nodes(filename, names, namespace):
     return namespace
 
 
+@pytest.mark.parametrize('case', ['owned', 'revoked', 'different_mode', 'external_cap'])
+def test_price_charge_release_never_writes_pcc(sigenergy_module, case):
+    c = sigenergy_module.SigenergyController(host='127.0.0.1')
+    mode, rate = c.REG_REMOTE_EMS_CONTROL_MODE, c.REG_ESS_MAX_CHARGE_LIMIT
+    c._configured_charge_rate_limit_kw = 8.0
+    regs = {c.REG_REMOTE_EMS_ENABLE: [1], mode: [c.REMOTE_EMS_MODE_CHARGE_PV],
+            rate: c._from_unsigned32(3000)}
+    if case == 'different_mode':
+        regs[mode] = [c.REMOTE_EMS_MODE_CHARGE_GRID]
+    if case == 'external_cap':
+        regs[rate] = c._from_unsigned32(2000)
+    writes = []
+    eligible = True
+
+    async def read(address, count):
+        nonlocal eligible
+        if case == 'revoked' and address == rate:
+            eligible = False
+        return regs[address]
+
+    async def write(address, values, *, authorized=None):
+        assert address in (mode, rate)
+        if authorized is not None and not authorized():
+            return False
+        writes.append(address)
+        regs[address] = values
+        return True
+
+    c.connect = AsyncMock(return_value=True)
+    c._read_holding_registers, c._write_holding_registers = read, write
+    result = asyncio.run(c.release_owned_charge_for_tariff(previous_w=3000, authorized=lambda: eligible))
+    assert result is (case in {'owned', 'external_cap'})
+    assert writes == {'owned': [mode, rate], 'external_cap': [mode]}.get(case, [])
+
+
 @pytest.mark.parametrize("inverter_fallback", [False, True])
 @pytest.mark.parametrize("code,expected", [(0, "Active"), (1, "Inactive"), (2, "Inactive"), (65535, None), (None, None)])
 def test_sigenergy_grid_status_uses_plant_slave_and_preserves_unknown(

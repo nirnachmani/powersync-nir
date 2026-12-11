@@ -7519,8 +7519,8 @@ def test_cached_no_idle_retries_failed_goodwe_charge_by_time_hold_release(opt_mo
     (True, 210, "settled", False), (True, 210, "manual", False),
     (True, 210, "reserve", False), (True, 210, "revision", False),
     (True, 210, "settled_during_read", False), (True, 210, "replaced_during_read", False),
-    (False, 210, None, True), (False, 210, "unevaluated_settled", False),
-    (False, 210, "evaluated_settled", True),
+    (False, 210, None, True), (False, 210, "unevaluated_settled", True),
+    (True, 210, "unevaluated_settled", True), (False, 210, "witness_denies", False),
 ])
 def test_amber_committed_export_can_start_while_price_and_solve_are_pending(
     opt_module, monkeypatch, busy, elapsed, blocker, expected,
@@ -7555,12 +7555,13 @@ def test_amber_committed_export_can_start_while_price_and_solve_are_pending(
         "channelType": "feedIn", "nemTime": slot.isoformat(), "perKwh": 5}]})
     current = {"type": "CurrentInterval", "channelType": "feedIn",
                "nemTime": (slot + timedelta(minutes=5)).isoformat(), "perKwh": 5}
-    if blocker in {"settled", "unevaluated_settled", "evaluated_settled"}:
+    if blocker in {"settled", "unevaluated_settled", "witness_denies"}:
         c.price_coordinator.data["current"][:] = [current]
         if blocker != "settled":
             current["perKwh"] = -14.0
-        if blocker == "evaluated_settled":
-            c._committed_amber_export_input = (slot, 14.0)
+        if blocker == "witness_denies":
+            c._amber_trade_witness = (c._current_schedule, action, "discharge", 1,
+                                      SimpleNamespace(rejects=lambda price: price < 15))
     elif blocker == "manual":
         c._force_state_getter = lambda: {"active": True, "source": "user", "type": "discharge"}
     elif blocker == "revision":
@@ -7628,7 +7629,7 @@ def test_amber_live_hard_export_floor_uses_actual_not_forecast(opt_module, monke
     assert bool(battery.force_discharge_calls) is not stops
 
 
-def test_amber_corrected_price_during_dispatch_lock_does_not_execute_stale_solution(opt_module, monkeypatch):
+def test_amber_correction_during_dispatch_lock_does_not_block_committed_stop(opt_module, monkeypatch):
     c = _execution_coordinator(opt_module, _FakeBattery(), soc=.7)
     c.battery_system = 'sigenergy'
     c._enabled = c._is_dynamic_pricing = True
@@ -7639,7 +7640,7 @@ def test_amber_corrected_price_during_dispatch_lock_does_not_execute_stale_solut
     monkeypatch.setattr(opt_module.dt_util, 'utcnow', lambda: now)
     action = SimpleNamespace(action='self_consumption', timestamp=slot)
     c._current_schedule = SimpleNamespace(actions=[action])
-    c._committed_amber_export_input = (slot, 4.5)
+
     c._optimizer_force_state.update(active=True, type='discharge')
     c.price_coordinator = SimpleNamespace(data={'current': [{
         'type': 'CurrentInterval', 'channelType': 'feedIn',
@@ -7663,7 +7664,7 @@ def test_amber_corrected_price_during_dispatch_lock_does_not_execute_stale_solut
         await task
 
     asyncio.run(scenario())
-    assert dispatched == []
+    assert dispatched == ['self_consumption']
 
 
 @pytest.mark.parametrize("action_name", ["export", "charge"])
@@ -10196,6 +10197,47 @@ def test_sigenergy_force_holds_only_one_economic_gap(opt_module, monkeypatch, di
             asyncio.run(c._execute_optimizer_action(action))
         assert battery.restore_normal_calls == 1
         assert c._last_executed_action == "self_consumption"
+
+
+@pytest.mark.parametrize('slot_state', ['waiting', 'rejected', 'superseded', 'no_action'])
+def test_amber_owned_charge_requires_current_evidence_for_tariff_release(opt_module, monkeypatch, slot_state):
+    writes = []
+
+    class Battery(_FakeBattery):
+        async def release_owned_charge_for_tariff(self, *, previous_w, authorized):
+            assert authorized()
+            writes.append(previous_w)
+            return True
+
+    battery = Battery(restore_normal_result=True)
+    c = _execution_coordinator(opt_module, battery, soc=0.6)
+    c.battery_system = 'sigenergy'
+    c._enabled = c._is_dynamic_pricing = True
+    c._entry.options['electricity_provider'] = 'amber'
+    c._economic_mode_revision = c._committed_dispatch_revision = 1
+    c._execute_lock = asyncio.Lock()
+    c._optimization_lock = asyncio.Lock()
+    c.energy_coordinator = SimpleNamespace(_controller=battery, data={'battery_level': 60})
+    slot = datetime(2026, 12, 8, 10, 5, tzinfo=timezone.utc)
+    end = slot + timedelta(minutes=5)
+    now = end if slot_state == 'no_action' else slot + timedelta(minutes=2)
+    monkeypatch.setattr(opt_module.dt_util, 'now', lambda: now)
+    monkeypatch.setattr(opt_module.dt_util, 'utcnow', lambda: now)
+    action = SimpleNamespace(action='charge', timestamp=slot, power_w=3000)
+    schedule = c._current_schedule = SimpleNamespace(actions=[action])
+    c._optimizer_force_state.update(active=True, type='charge', power_w=3000)
+    c.price_coordinator = SimpleNamespace(data={'current': [
+        {'type': 'CurrentInterval', 'channelType': 'general', 'nemTime': end.isoformat(), 'perKwh': 35.0},
+    ]})
+    if slot_state != 'waiting':
+        c._amber_trade_witness = (schedule, action, 'charge',
+                                  0 if slot_state == 'superseded' else 1,
+                                  SimpleNamespace(rejects=lambda price: price > 30.0))
+    rejected = slot_state == 'rejected'
+    assert asyncio.run(c._apply_owned_force_boundary()) is rejected
+    assert writes == ([3000] if rejected else [])
+    assert battery.restore_normal_calls == 0
+    assert bool(c._optimizer_force_state.get('active')) is not rejected
 
 
 def test_optimizer_owned_force_discharge_holds_when_future_export_remains(opt_module):

@@ -264,7 +264,7 @@ def _publication_pipeline(*, rerun=True, rollover_prepared=None, rollover_result
                      price_level_projection_payload=None, regression_recorder=None,
                      diagnostic_observer=None,
                      published_grid_export_limits_w=None,
-                     amber_export_input=None,
+                     amber_trade_rates={}, amber_shadow_inputs={}, timedelta=timedelta,
                      dt_util=SimpleNamespace(now=lambda: datetime(2026, 1, 1, tzinfo=timezone.utc)))
     namespace.update(solve_inputs or {})
     namespace['derive_solar_forecast_provenance'] = runpy.run_path(
@@ -274,7 +274,7 @@ def _publication_pipeline(*, rerun=True, rollover_prepared=None, rollover_result
     coordinator = next(node for node in full_source.body if isinstance(node, ast.ClassDef)
                        and node.name == 'OptimizationCoordinator')
     amber_methods = [node for node in coordinator.body if isinstance(node, ast.FunctionDef)
-                     and node.name in {'_uses_amber_battery_export_repricing', '_amber_current_export_price'}]
+                     and node.name in {'_uses_amber_battery_export_repricing', '_amber_current_trade_rates'}]
     assert len(amber_methods) == 2
     exec(compile(ast.fix_missing_locations(ast.Module(body=[*amber_methods, function], type_ignores=[])),
                  str(COORDINATOR_PATH), "exec"), namespace)
@@ -314,6 +314,7 @@ def _publication_pipeline(*, rerun=True, rollover_prepared=None, rollover_result
     (False, "joint_forecast_timing_changed"), (False, "joint_forecast_unrelated_setting"),
     (True, "economic_mode_superseded"), (True, "failed_optional_reserve_replan"),
     (True, "failed_optional_reserve_unproven"),
+    (True, "amber_charge_repriced"), (False, "amber_discharge_repriced"),
 ])
 def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_stage, monkeypatch):
     """A refresh during either await must keep the previously committed plan."""
@@ -380,6 +381,18 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
         slot_start = datetime(2026, 1, 1, tzinfo=timezone.utc)
         slot_end = slot_start + timedelta(minutes=5)
         now = slot_end - timedelta(seconds=10)
+        amber_side = (failure_stage.split('_')[1] if failure_stage in
+                      ('amber_charge_repriced', 'amber_discharge_repriced') else None)
+        if amber_side:
+            subject.battery_system = 'sigenergy'
+            subject._is_dynamic_pricing = True
+            subject._electricity_provider = lambda: 'amber'
+            subject._config.interval_minutes = 5
+            subject._get_active_force_state = lambda: {'active': True, 'scope': 'optimizer', 'type': amber_side}
+            subject._get_current_action = lambda: old_schedule.actions[0]
+            subject._amber_trade_kind = lambda _: None
+            rates = {'general': 9., 'feedIn': None} if amber_side == 'charge' else {'general': None, 'feedIn': -9.}
+            subject._settled_slot_price_cents = lambda at, channel: rates[channel] if at == slot_start else None
         live: dict[str, Any] = {}
         pair = {}
         package = "power_sync.optimization"
@@ -603,6 +616,7 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
         publish = _publication_pipeline(rerun=rerun, rollover_prepared=rollover, package=package,
             joint_selector=joint_selector,
             solve_inputs={'schedule_timestamps': [slot_start, slot_end],
+                          'amber_trade_rates': {amber_side: (slot_start, 12.)} if amber_side else {},
                           'planning_run': SimpleNamespace(check_current=check_current),
                           **({'solve_reserve_override': None, 'reference_reserve_floor': 0.2}
                              if (failure_stage or '').startswith('failed_optional_reserve_') else {}),
@@ -618,15 +632,17 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
                           'diagnostic_observer': SimpleNamespace(
                               emit=lambda stream, event: publication_events.append((stream, event)),
                           ),
-                          'dt_util': SimpleNamespace(now=lambda: now)},
+                          'dt_util': SimpleNamespace(now=lambda: now, utcnow=lambda: now)},
             rollover_results={id(final): (final, None if failure_stage == 'rollover_unproven' else 'price')})
         if failure_stage in ('rollover_stale', 'rollover_unproven'):
             assert await publish(subject, reference, solve_again, resolved_parameters) is False
             assert commit_calls == [(rollover, None if failure_stage == 'rollover_unproven' else 'price', final)]
             assert_previous_plan()
-        elif failure_stage == 'continuation_waiting':
+        elif failure_stage == 'continuation_waiting' or amber_side:
             assert await publish(subject, reference, solve_again, resolved_parameters) is False
             assert_previous_plan()
+            if amber_side:
+                assert not committed_prices
         elif failure_stage in ('smart_change', 'smart_selector_changed', 'economic_pair_replaced',
                                'economic_pair_repriced', 'economic_pair_selector_changed',
                                'single_price_repriced', 'single_price_withdrawn',
@@ -671,6 +687,8 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
             'smart_selector_changed': 'selector_episode_changed',
             'single_price_slot_expired': 'opportunity_slot_expired',
             'joint_forecast_price_disabled': 'joint_forecast_settings_changed',
+            'amber_charge_repriced': 'amber_trade_price_changed_during_solve',
+            'amber_discharge_repriced': 'amber_trade_price_changed_during_solve',
         }.get(failure_stage)
         if expected_reason or adopted:
             assert [event['reason'] for stream, event in publication_events

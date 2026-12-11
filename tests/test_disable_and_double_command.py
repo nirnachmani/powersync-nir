@@ -237,9 +237,9 @@ def test_amber_corrects_prices_inside_one_interval_without_duplicate_solves(opt_
 
 @pytest.mark.parametrize('force_type, channel, expected', [
     ('discharge', 'feedIn', True), ('discharge', 'general', False),
-    ('charge', 'feedIn', False),
+    ('charge', 'general', True), ('charge', 'feedIn', False),
 ])
-def test_exact_amber_feed_in_reprices_running_battery_export(
+def test_exact_amber_tariff_queues_only_a_price_check(
     opt_module, monkeypatch, force_type, channel, expected,
 ):
     now = datetime(2026, 9, 4, 9, 48, tzinfo=timezone.utc)
@@ -249,7 +249,9 @@ def test_exact_amber_feed_in_reprices_running_battery_export(
     c.battery_system = 'sigenergy'
     c._electricity_provider = lambda: 'amber'
     slot = datetime(2026, 9, 4, 9, 45, tzinfo=timezone.utc)
-    c._get_current_action = lambda: SimpleNamespace(action='export', timestamp=slot)
+    c._get_current_action = lambda: SimpleNamespace(
+        action='export' if force_type == 'discharge' else 'charge', timestamp=slot
+    )
     c._get_active_force_state = lambda: {
         'active': True, 'source': 'optimizer', 'scope': 'optimizer', 'type': force_type,
     }
@@ -262,11 +264,13 @@ def test_exact_amber_feed_in_reprices_running_battery_export(
     c._on_price_update()
     c._on_price_update()
     assert bool(scheduled) is expected
+    assert getattr(c, '_price_reoptimize_task', None) is None
     if expected:
         assert len(scheduled) == 1
 
 
-def test_latest_amber_feed_in_reaches_locked_planner_during_active_force(opt_module, monkeypatch):
+@pytest.mark.parametrize('manual_timing', ['before_callback', 'while_waiting_for_lock'])
+def test_amber_tariff_reaches_main_planner_under_manual_force(opt_module, monkeypatch, manual_timing):
     async def scenario():
         now = datetime(2026, 9, 4, 9, 48, tzinfo=timezone.utc)
         monkeypatch.setattr(opt_module.dt_util, 'utcnow', lambda: now)
@@ -274,16 +278,15 @@ def test_latest_amber_feed_in_reaches_locked_planner_during_active_force(opt_mod
             current_interval_end='2026-09-04T09:50:00+00:00', last_generation=None)
         c.battery_system = 'sigenergy'
         c._electricity_provider = lambda: 'amber'
-        c._get_active_force_state = lambda: {
-            'active': True, 'source': 'optimizer', 'scope': 'optimizer', 'type': 'discharge',
-        }
         c._optimization_lock = asyncio.Lock()
         c._optimizer = SimpleNamespace()
         c._energy_telemetry_ready = lambda: True
         c._wait_for_deferred_enable_restore = lambda: asyncio.sleep(0, result=True)
         c._wait_for_restart_force_restore = _noop_async
-        c._apply_owned_force_boundary = _noop_async
-        tasks, prices_seen = [], []
+        c.price_coordinator.data['current'][1]['perKwh'] = -4.5
+        plan_action = SimpleNamespace(action='export', timestamp=now.replace(minute=45))
+        manual = {'active': True, 'source': 'manual', 'scope': 'manual', 'type': 'discharge'}
+        tasks, started = [], []
 
         def spawn(coro, name):
             task = asyncio.create_task(coro, name=name)
@@ -294,22 +297,114 @@ def test_latest_amber_feed_in_reaches_locked_planner_during_active_force(opt_mod
         superseded = importlib.import_module('power_sync.optimization.planning_run').OptimizerPlanSuperseded
 
         def read_inputs():
-            prices_seen.append(c._amber_active_export_price(c._get_active_force_state())[1])
-            raise superseded()
+            started.append(c._get_active_force_state())
+            raise superseded()  # Do not proceed to hardware I/O.
 
         c._profit_max_terminal_weight = read_inputs
-        feed_in = c.price_coordinator.data['current'][1]
+        c._get_current_action = lambda: plan_action if manual_timing == 'before_callback' else None
+        if manual_timing == 'before_callback':
+            c._get_active_force_state = lambda: manual
         async with c._optimization_lock:
-            feed_in['perKwh'] = -11.0
             c._on_price_update()
             await asyncio.sleep(0)
-            feed_in['perKwh'] = -4.5
-            c._on_price_update()
-            c._on_price_update()
-            assert not prices_seen
+            c._get_active_force_state = lambda: manual
+            c._get_current_action = lambda: plan_action
         await asyncio.wait_for(asyncio.gather(*tasks), 1)
-        assert len(tasks) == 1
+        assert [task.get_name() for task in tasks] == ['powersync_price_reoptimize']
+        assert started == [manual]
+
+    asyncio.run(scenario())
+
+
+def test_shadow_is_single_flight_and_uses_latest_tariff_or_discards_cancelled_result(opt_module, monkeypatch):
+    async def scenario():
+        now = datetime(2026, 9, 4, 9, 48, tzinfo=timezone.utc)
+        monkeypatch.setattr(opt_module.dt_util, 'utcnow', lambda: now)
+        c, _ = _price_update_coordinator(opt_module,
+            current_interval_end='2026-09-04T09:50:00+00:00', last_generation=None)
+        c.battery_system = 'sigenergy'
+        c._electricity_provider = lambda: 'amber'
+        c._get_active_force_state = lambda: {
+            'active': True, 'source': 'optimizer', 'scope': 'optimizer', 'type': 'discharge',
+        }
+        action = SimpleNamespace(action='export', timestamp=now.replace(minute=45),
+                                 battery_charge_w=0, battery_discharge_w=3000)
+        c._get_current_action = lambda: action
+        c._optimization_lock = asyncio.Lock()
+        c._current_schedule = SimpleNamespace(actions=[action])
+        result = SimpleNamespace(schedule=c._current_schedule, feasible=True, degraded=False)
+        c._last_optimizer_result = result
+        candidate = (object(), {}, ('export', action.timestamp, 0, 3000))
+        c._amber_export_tariff_allows = lambda price: price > 0
+        tasks, prices_seen, jobs = [], [], []
+        allow_finish = asyncio.Event()
+
+        def spawn(coro, name):
+            task = asyncio.create_task(coro, name=name)
+            tasks.append(task)
+            return task
+
+        def submit(fn, *args):
+            jobs.append(args)
+            async def execute():
+                await allow_finish.wait()
+                return fn(*args)
+            return asyncio.create_task(execute())
+
+        witness_module = importlib.import_module('power_sync.optimization.amber_trade_witness')
+        def solve(_optimizer, _inputs, chosen, _kind, stopped):
+            assert chosen.schedule is not c._current_schedule
+            assert not stopped()
+            def rejects(price):
+                prices_seen.append(price)
+                return False
+            return SimpleNamespace(rejects=rejects)
+        monkeypatch.setattr(witness_module, 'build_trade_witness', solve)
+        c.hass = SimpleNamespace(async_create_background_task=spawn, async_add_executor_job=submit, data={})
+        c.price_coordinator.data['current'] = [
+            {'type': 'CurrentInterval', 'channelType': 'feedIn',
+             'nemTime': now.replace(minute=50).isoformat(), 'perKwh': -11.0},
+        ]
+        feed_in = c.price_coordinator.data['current'][0]
+        c._queue_amber_trade_shadow(candidate, result)
+        await asyncio.sleep(0)
+        c._queue_amber_trade_shadow(candidate, result)
+        for price in (-11., -4.5):
+            feed_in['perKwh'] = price
+            c._on_price_update()
+            await asyncio.sleep(0)
+        assert not prices_seen
+        assert len(jobs) == 1
+        allow_finish.set()
+        await asyncio.wait_for(asyncio.gather(*tasks), 1)
         assert prices_seen == [4.5]
+        assert c._last_optimizer_result is result and c._current_schedule is result.schedule
+
+        # Cancel a replacement's job before its detached executor returns.
+        allow_finish.clear()
+        c._current_schedule = SimpleNamespace(actions=[action])
+        replacement = SimpleNamespace(schedule=c._current_schedule, feasible=True, degraded=False)
+        c._last_optimizer_result = replacement
+        c._cancel_amber_trade_shadow(clear_witness=True)
+        c._queue_amber_trade_shadow(candidate, replacement)
+        await asyncio.sleep(0)
+        c._cancel_amber_trade_shadow()
+        # Publish another plan while the cancelled executor still owns the
+        # single-flight slot. Only the newly adopted candidate can run next.
+        c._current_schedule = SimpleNamespace(actions=[action])
+        newest = SimpleNamespace(schedule=c._current_schedule, feasible=True, degraded=False)
+        c._last_optimizer_result = newest
+        c._queue_amber_trade_shadow(candidate, newest)
+        assert len(jobs) == 2
+        allow_finish.set()
+        await asyncio.wait_for(asyncio.gather(*tasks), 1)
+        await asyncio.wait_for(asyncio.gather(*tasks), 1)
+        assert prices_seen == [4.5, 4.5] and len(jobs) == 3
+        feed_in['perKwh'] = -3.
+        c._on_price_update()
+        await asyncio.wait_for(asyncio.gather(*tasks), 1)
+        assert prices_seen == [4.5, 4.5, 3.] and len(jobs) == 3
+        assert c._amber_trade_witness[0] is newest.schedule
 
     asyncio.run(scenario())
 

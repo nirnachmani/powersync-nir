@@ -32,6 +32,8 @@ def bind(self, planning_run, solve_arguments, schedule_timestamps, dt_util, requ
     parallel_solar_used = False
     rollover_prepared = None
     ev_charge_plan = ()
+    detach_amber_inputs = lambda arguments: None
+    remember_amber_inputs = lambda result, snapshot: result
     return _run_optimizer_once
 ''')
     bind = module.body[1]

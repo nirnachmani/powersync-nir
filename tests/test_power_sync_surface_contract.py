@@ -655,7 +655,42 @@ _BACKGROUND_FORECAST_DIGESTS = {
 }
 
 
+_AMBER_TARIFF_SHADOW_BASE = '48e312ea137aeb4b1c52fdf69e1830e1b23e5b06'
+_AMBER_TRADE_WITNESS_MODULE = OPTIMIZATION / 'amber_trade_witness.py'
+_AMBER_TRADE_WITNESS_SHA256 = 'a61af297bfc86b14328afac7e3174e7d9df3ecef3531e8f3a2cbcb9b30b42185'
+_AMBER_TARIFF_SHADOW_DIGESTS = {
+    COORDINATOR: '84ff29d9f814dc9243b36aa81120cac888677169903ffa802483d7bc8bfdb5e2',
+    BATTERY_OPTIMIZER: 'c90820fb7e36468b504355b389393192274ead4760f97270732422eb684a3a4a',
+    _PLANNING_RUN_MODULE: 'fd3ed87b0424386bf48bdb9a4ca2d5e8b0d85a608c65a3ad0f538f91814019f1',
+    COORDINATOR.parent.parent / 'inverters/sigenergy.py': 'd702f8c87c731055f7d773e76029b62252876ca416ff8bca6d81ae28028d06c0',
+}
+
+
+def _before_amber_tariff_shadow(actual: str, path: Path) -> str:
+    """Peel only the detached Amber comparison and its scoped write boundary."""
+    if hashlib.sha256(actual.encode('utf-8')).hexdigest() == _AMBER_TARIFF_SHADOW_DIGESTS.get(path):
+        return _git_show(_AMBER_TARIFF_SHADOW_BASE, path)
+    return actual
+
+
+@pytest.mark.parametrize(('path', 'guard'), [
+    (COORDINATOR, 'and not run.superseded.is_set())'),
+    (COORDINATOR, 'and self._amber_trade_denied(action, "charge"),'),
+    (COORDINATOR, 'not price_only_stop or live_export_price_allows() is False'),
+    (BATTERY_OPTIMIZER, 'if not getattr(run, "interrupt_native_on_supersede", False):'),
+    (_PLANNING_RUN_MODULE, 'interrupt_native_on_supersede: bool = False'),
+    (COORDINATOR.parent.parent / 'inverters/sigenergy.py', 'if live_rate == rate and authorized():'),
+])
+def test_amber_tariff_shadow_lineage_rejects_control_guard_mutations(path, guard):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_amber_tariff_shadow(actual, path) == _git_show(_AMBER_TARIFF_SHADOW_BASE, path)
+    mutated = actual.replace(guard, 'bypassed_guard', 1)
+    assert mutated != actual
+    assert _before_amber_tariff_shadow(mutated, path) == mutated
+
+
 def _before_background_forecast(actual: str, path: Path) -> str:
+    actual = _before_amber_tariff_shadow(actual, path)
     if hashlib.sha256(actual.encode('utf-8')).hexdigest() == _BACKGROUND_FORECAST_DIGESTS.get(path):
         return _git_show(_BACKGROUND_FORECAST_BASE, path)
     return actual
@@ -700,7 +735,7 @@ def _before_native_ac_limit(actual: str, path: Path) -> str:
     'not self._amber_cached_export_rate_current(current_action)',
 ])
 def test_amber_active_export_lineage_rejects_guard_mutations(guard):
-    actual = (ROOT / COORDINATOR).read_text(encoding='utf-8')
+    actual = _before_amber_tariff_shadow((ROOT / COORDINATOR).read_text(encoding='utf-8'), COORDINATOR)
     assert _before_live_solar_authority(actual, COORDINATOR) == _git_show(_SHARED_SOLAR_RESERVATION_BASE, COORDINATOR)
     mutated = actual.replace(guard, 'False', 1)
     assert mutated != actual
@@ -933,6 +968,7 @@ def test_native_smart_departure_admits_only_reviewed_sources(path, needle):
 
 
 def _before_owned_export_and_solar_handover(actual: str, path: Path) -> str:
+    actual = _before_amber_tariff_shadow(actual, path)
     # Peel only reviewed runtime sources and run the earlier invariants on
     # the accepted predecessor, not on an unreviewed fingerprint.
     actual = _before_native_smart_departure(actual, path)
@@ -1042,6 +1078,7 @@ def test_ev_control_incident_coordinator_rejects_expiry_or_proof_mutations():
 
 
 def _before_narrow_admission(actual: str, path: Path) -> str:
+    actual = _before_amber_tariff_shadow(actual, path)
     if path == COORDINATOR:
         actual = _before_ev_control_incident(actual)
         # Peel only the reviewed one-line publication fix on the exact nir.2 source.
@@ -2496,6 +2533,7 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
         and path.relative_to(ROOT) != _EV_RETURN_PROMPT_MODULE
         and path.relative_to(ROOT) not in _SOLAR_SITE_MODULES
         and path.relative_to(ROOT) != _PLANNING_RUN_MODULE
+        and path.relative_to(ROOT) != _AMBER_TRADE_WITNESS_MODULE
     )
 
     assert restored_files == baseline_files
@@ -2504,6 +2542,7 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
     assert _economic_mode_revision_diff_is_allowlisted(
         (ROOT / _PLANNING_RUN_MODULE).read_text(encoding="utf-8"), _PLANNING_RUN_MODULE,
     )
+    assert hashlib.sha256((ROOT / _AMBER_TRADE_WITNESS_MODULE).read_bytes()).hexdigest() == _AMBER_TRADE_WITNESS_SHA256
     assert hashlib.sha256(
         (ROOT / _AMBER_FORECAST_CONFIDENCE_MODULE).read_bytes()
     ).hexdigest() == _AMBER_FORECAST_CONFIDENCE_SHA256
