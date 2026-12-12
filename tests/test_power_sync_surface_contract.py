@@ -785,8 +785,34 @@ def test_shared_solar_reservation_lineage_rejects_guard_mutations(old, new):
     assert _before_live_solar_authority(mutated, path) == mutated
 
 
+_EVAC_SOLAR_RESTART_BASE = 'c1c8fbbdd00a8dd73cbaf3e9b4c87262a115eb62'
+_EVAC_SOLAR_RESTART_ACTIONS_SHA256 = '4f31c6bb295908493bfef086cec115f0112650bec3b4d688b195fd1a02272733'
+
+
+def _before_evac_solar_restart(actual: str, path: Path) -> str:
+    if (path == _SHARED_SOLAR_RESERVATION_ACTIONS
+            and hashlib.sha256(actual.encode('utf-8')).hexdigest() == _EVAC_SOLAR_RESTART_ACTIONS_SHA256):
+        return _git_show(_EVAC_SOLAR_RESTART_BASE, path)
+    return actual
+
+
+@pytest.mark.parametrize('guard', [
+    'limit != expected_amps',
+    'abs(raw_kw - draw) > .25',
+    'and not is_shared_stop_fenced(hass, config_entry, physical)',
+    'if getattr(coordinator, \'_enabled\', False) and not solar_request_considered():',
+])
+def test_evac_solar_restart_lineage_rejects_guard_mutations(guard):
+    path = _SHARED_SOLAR_RESERVATION_ACTIONS
+    source = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_evac_solar_restart(source, path) == _git_show(_EVAC_SOLAR_RESTART_BASE, path)
+    mutated = source.replace(guard, 'bypassed_guard', 1)
+    assert mutated != source
+    assert _before_evac_solar_restart(mutated, path) == mutated
+
+
 def _before_live_solar_authority(actual: str, path: Path) -> str:
-    actual = _before_native_ac_limit(actual, path)
+    actual = _before_native_ac_limit(_before_evac_solar_restart(actual, path), path)
     if path == COORDINATOR and actual == _git_show(_AMBER_ACTIVE_EXPORT_REVIEWED, path):
         actual = _git_show(_SHARED_SOLAR_RESERVATION_BASE, path)
     if path == _SHARED_SOLAR_RESERVATION_ACTIONS and actual == _git_show(_SHARED_SOLAR_RESERVATION_REVIEWED, path):
