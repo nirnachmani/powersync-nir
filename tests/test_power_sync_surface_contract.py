@@ -627,6 +627,57 @@ _UPSTREAM_2061_MUTATIONS = [
 _UPSTREAM_2061_PATHS = {path for path, _, _ in _UPSTREAM_2061_MUTATIONS}
 
 
+# The published nir.10 predecessor passed the historical lineage. Only the
+# exact reviewed runtime files from the pinned 2096 cycle can rejoin it.
+_UPSTREAM_2096_PREVIOUS = '2aa244ba4baa5fc9a3c1d33d4734919d3b9916a5'
+_UPSTREAM_2096_REVIEWED = 'c7e572d05c1382f6361422384c9f27b32a43a321'
+_EV_MODE_DEMAND = OPTIMIZATION / 'ev_mode_demand.py'
+_UPSTREAM_2096_MUTATIONS = [
+    (BATTERY_OPTIMIZER, 'and (vehicle, t) not in ev_solar_fallback_columns', 'and True'),
+    (BATTERY_OPTIMIZER, 'solar_exception_gate = ev_on_var if parallel_solar else ev_start_var',
+     'solar_exception_gate = ev_start_var'),
+    (BATTERY_OPTIMIZER, 'if _LOGGER.isEnabledFor(logging.DEBUG):\n                            # This is a local observer',
+     'if True:\n                            # This is a local observer'),
+    (COORDINATOR, 'if getattr(profile, "monitoring_only", False) or entry_data.get(',
+     'if entry_data.get('),
+    (COORDINATOR, 'if mode_plans and rollover_prepared is None:', 'if mode_plans:'),
+    (COORDINATOR, 'if not (selector_current and vehicle.vehicle_id == selected',
+     'if not (selector_current'),
+    (COORDINATOR.parent.parent / 'automations/actions.py', 'and not held_at_zero:', ':'),
+    (COORDINATOR.parent.parent / 'automations/ev_charging_planner.py',
+     'or (fc_state.get("active") and not optimizer_charge_active)', ''),
+    (_EV_RETURN_PROJECTION, 'if force_state.get("source") == "optimizer":',
+     'if force_state.get("scope") == "optimizer":'),
+    (_EV_RETURN_PROJECTION, 'allow_min_start_solar_exception=(parallel,) * slots,',
+     'allow_min_start_solar_exception=(True,) * slots,'),
+    (_EV_MODE_DEMAND, 'window_source=(source,) * n, forecast_only=True,',
+     'window_source=(source,) * n, forecast_only=False,'),
+    (_EV_MODE_DEMAND, 'if physical not in occupied:', 'if True:'),
+    (_EV_MODE_DEMAND, 'runtime.get("ownership") is not lease', 'False'),
+]
+_UPSTREAM_2096_PATHS = {path for path, _, _ in _UPSTREAM_2096_MUTATIONS}
+
+
+def _is_reviewed_2096_source(actual: str, path: Path) -> bool:
+    return path in _UPSTREAM_2096_PATHS and actual == _git_show(_UPSTREAM_2096_REVIEWED, path)
+
+
+def _before_2096_ports(actual: str, path: Path) -> str:
+    if path != _EV_MODE_DEMAND and _is_reviewed_2096_source(actual, path):
+        return _git_show(_UPSTREAM_2096_PREVIOUS, path)
+    return actual
+
+
+@pytest.mark.parametrize('path, old, new', _UPSTREAM_2096_MUTATIONS)
+def test_2096_ports_reject_unreviewed_source_or_guard_changes(path, old, new):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert _is_reviewed_2096_source(actual, path)
+    changed = actual.replace(old, new, 1)
+    assert changed != actual
+    assert not _is_reviewed_2096_source(changed, path)
+    assert _before_2096_ports(changed, path) == changed
+
+
 _LIVE_SOLAR_AUTHORITY_BASE = '8522ff0d365062500e4837d9c9d7381b1aa0646e'
 _LIVE_SOLAR_AUTHORITY_SOURCES = {
     COORDINATOR.parent.parent / 'automations/actions.py': 'd864239e8e815e39c5041df7c1a3a0bcf4ddfc60a8435adfb9e16a71861b40e7',
@@ -699,6 +750,7 @@ def test_ev_latency_rejects_guard_changes(path, guard):
 
 
 def _before_ev_latency(actual: str, path: Path) -> str:
+    actual = _before_2096_ports(actual, path)
     if path in _EV_LATENCY_DIGESTS and hashlib.sha256(actual.encode()).hexdigest() == _EV_LATENCY_DIGESTS[path]:
         return _git_show(_EV_LATENCY_BASE, path)
     return actual
@@ -824,6 +876,7 @@ _EVAC_SOLAR_RESTART_ACTIONS_SHA256 = 'e9a0ee33267715d0db883a75030737a64b0b47c25a
 
 
 def _before_evac_solar_restart(actual: str, path: Path) -> str:
+    actual = _before_2096_ports(actual, path)
     if (path == _SHARED_SOLAR_RESERVATION_ACTIONS
             and hashlib.sha256(actual.encode('utf-8')).hexdigest() == _EVAC_SOLAR_RESTART_ACTIONS_SHA256):
         return _git_show(_EVAC_SOLAR_RESTART_BASE, path)
@@ -2642,8 +2695,10 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
         and path.relative_to(ROOT) not in _SOLAR_SITE_MODULES
         and path.relative_to(ROOT) != _PLANNING_RUN_MODULE
         and path.relative_to(ROOT) != _AMBER_TRADE_WITNESS_MODULE
+        and path.relative_to(ROOT) != _EV_MODE_DEMAND
     )
 
+    assert _is_reviewed_2096_source((ROOT / _EV_MODE_DEMAND).read_text(encoding='utf-8'), _EV_MODE_DEMAND)
     assert restored_files == baseline_files
     previous_run_module = _git("show", f"{_ECONOMIC_MODE_REVISION_BASE}:{_PLANNING_RUN_MODULE.as_posix()}")
     assert hashlib.sha256(previous_run_module.encode("utf-8")).hexdigest() == _PLANNING_RUN_SHA256
