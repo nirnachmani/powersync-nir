@@ -1,3 +1,12 @@
+<!-- release: v2.12.2096-nir.1 -->
+
+## EV forecasts, battery control and tariff fixes
+
+- The site optimiser accounts for eligible Scheduled Charging and confirmed fixed-rate manual sessions on Generic and Sigenergy EVAC. These forecasts cannot start a charger. Parallel Solar Surplus keeps the configured home-battery charging allocation throughout a below-floor session, not just at the start.
+- Price-Level Charging can be evaluated while the optimiser owns a forced battery charge, subject to the existing site and charger limits. A user force or battery discharge still blocks it. A deferred start at zero amps no longer sends a start notification before charging begins.
+- Monitoring-only battery profiles block optimiser writes. Sigenergy time-of-use tariff parsing recognises half-hour windows beginning at midnight. Changing away from Amber removes only that entry’s Amber-only entities.
+- Older Home Assistant cores show a local Repair recommending Core 2026.12.2 or later. DEBUG logs can record bounded inputs from a failed command projection with vehicle identifiers replaced by aliases. Logging failures cannot discard a feasible plan.
+
 <!-- release: v2.12.2061-nir.10 -->
 
 ## Faster planning for future EV charging
