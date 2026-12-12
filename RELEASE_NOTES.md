@@ -1,3 +1,11 @@
+<!-- release: v2.12.2061-nir.8 -->
+
+## Use hourly weather for household load and protect the overnight battery reserve
+
+- In **Weather & solar forecast**, an optional **Hourly weather forecast fallback** supplies hourly temperatures when the primary weather entity does not. Measured history and weather display still use the primary entity.
+- The load model reads recorded temperature-only updates at their actual update times, even when the weather condition text did not change.
+- With automatic reserve enabled, PowerSync checks the adopted plan against the energy forecast to be needed after each export slot until charging can resume. The check can stop or prevent forced battery export without changing the reference reserve calculation, the hardware reserve, or ordinary self-consumption.
+
 <!-- release: v2.12.2061-nir.7 -->
 
 ## Stop reporting slow diagnostic writes as missing records
