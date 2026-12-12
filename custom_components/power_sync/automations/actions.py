@@ -21813,7 +21813,8 @@ async def _action_start_ev_charging_dynamic_locked(
     # For solar_surplus mode, skip the immediate notification — a notification will be
     # sent when charging actually starts (after conditions are met) in _dynamic_ev_update
     notify_on_start = params.get("notify_on_start", True)
-    if notify_on_start and dynamic_mode != "solar_surplus" and shared_binding is None:
+    held_at_zero = defer_battery_target_start and deferred_observed_amps is None
+    if notify_on_start and dynamic_mode != "solar_surplus" and shared_binding is None and not held_at_zero:
         try:
             # Look up vehicle name from VIN, fallback to param or truncated VIN
             vehicle_name = params.get("vehicle_name")

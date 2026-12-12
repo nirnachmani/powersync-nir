@@ -8046,56 +8046,37 @@ def test_dynamic_single_smart_schedule_start_refreshes_coordinator(monkeypatch):
     assert command_order == [("set_amps", 8), ("start", 8)]
 
 
-def test_dynamic_smart_schedule_start_keeps_lp_zero_owned_but_stopped(monkeypatch):
-    start_calls: list[str | None] = []
-    set_amps_calls: list[int] = []
+@pytest.mark.parametrize(('charger_type', 'vehicle'), [
+    ('tesla', 'ble_tesla_yf88'), ('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger'),
+])
+def test_dynamic_smart_schedule_start_keeps_lp_zero_owned_but_stopped(monkeypatch, charger_type, vehicle):
+    start = AsyncMock(return_value=True)
+    set_amps = AsyncMock(return_value=True)
+    push = AsyncMock()
+    monkeypatch.setattr(actions, "_action_start_ev_charging", start)
+    monkeypatch.setattr(actions, "_set_vehicle_amps", set_amps)
+    monkeypatch.setattr(actions, "_send_expo_push", push)
+    monkeypatch.setattr(actions, "_optimizer_planned_ev_charge_kw", lambda *a, **kw: 0.0)
+    monkeypatch.setattr(actions, "_dynamic_ev_state", {})
 
-    async def fake_start(hass, config_entry, params, context=None):
-        start_calls.append(params.get("vehicle_vin"))
-        return True
-
-    async def fake_set_vehicle_amps(hass, config_entry, vehicle_id, amps, params):
-        set_amps_calls.append(amps)
-        return True
-
-    monkeypatch.setattr(actions, "_action_start_ev_charging", fake_start)
-    monkeypatch.setattr(actions, "_set_vehicle_amps", fake_set_vehicle_amps)
-    monkeypatch.setattr(
-        actions,
-        "_optimizer_planned_ev_charge_kw",
-        lambda *args, **kwargs: 0.0,
-    )
-
-    hass = _Hass([])
-    actions._dynamic_ev_state.clear()
-    result = asyncio.run(
-        actions._action_start_ev_charging_dynamic(
-            hass,
-            _Entry(),
-            {
-                "vehicle_vin": "ble_tesla_yf88",
-                "dynamic_mode": "battery_target",
-                "owner_mode": "smart_schedule",
-                "charger_type": "tesla",
-                "target_battery_charge_kw": 15,
-                "max_grid_import_kw": 20,
-                "min_charge_amps": 5,
-                "max_charge_amps": 16,
-                "voltage": 230,
-                "phases": 1,
-            },
-            context=None,
-        )
-    )
+    result = asyncio.run(actions._action_start_ev_charging_dynamic(
+        _Hass([]), _Entry(), {
+            "vehicle_vin": vehicle, "vehicle_id": vehicle, "charger_type": charger_type,
+            "dynamic_mode": "battery_target", "owner_mode": "smart_schedule",
+            "target_battery_charge_kw": 15, "max_grid_import_kw": 20,
+            "min_charge_amps": 5, "max_charge_amps": 16, "voltage": 230, "phases": 1,
+        }, context=None,
+    ))
 
     assert result is True
-    assert start_calls == []
-    assert set_amps_calls == []
-    state = actions._dynamic_ev_state["entry-1"]["ble_tesla_yf88"]
+    start.assert_not_awaited()
+    set_amps.assert_not_awaited()
+    state = actions._dynamic_ev_state["entry-1"][vehicle]
     assert state["active"] is True
     assert state["charging_started"] is False
     assert state["current_amps"] == 0
     assert state["ownership"]["owner_mode"] == "smart_schedule"
+    push.assert_not_awaited()
 
 
 def test_dynamic_smart_schedule_lp_zero_reconciles_fresh_physical_current(
