@@ -500,6 +500,7 @@ def test_discretionary_export_counterfactual_keeps_matching_ev_plan(optimizer_mo
     coordinator._annotate_manual_control_schedule = lambda schedule, *args: schedule
     coordinator._restore_bridged_export_gap_provenance = lambda *args: None
     coordinator._set_forecast_bridge_reserve_recommendation = lambda *args: None
+    coordinator._check_committed_export_bridge = lambda *args: {}
     coordinator._auto_reserve_inputs = lambda: (False, 0.0, None, None)
     coordinator._prepare_auto_reserve_recommendation = lambda result: None
     coordinator._prepare_external_energy_plan = no_external_allocation
