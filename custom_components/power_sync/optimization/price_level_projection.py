@@ -42,10 +42,8 @@ def manual_force_block_reason(force_state: Any) -> str | None:
         return None
     if force_state.get("type") not in {"charge", "discharge"}:
         return None
-    if (
-        str(force_state.get("source") or "").strip().lower() == "optimizer"
-        or str(force_state.get("scope") or "").strip().lower() == "optimizer"
-    ):
+    # Scope can remain behind after ownership changes to a manual force.
+    if force_state.get("source") == "optimizer":
         return None
     return f"Manual force {force_state.get('type')} is active"
 

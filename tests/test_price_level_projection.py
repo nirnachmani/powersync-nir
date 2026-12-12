@@ -149,6 +149,9 @@ def test_optimizer_force_state_does_not_suppress_price_level_projection(
     assert projection_module.manual_force_block_reason(
         {"active": True, "type": "discharge", "source": "user"}
     ) == "Manual force discharge is active"
+    assert projection_module.manual_force_block_reason(
+        {"active": True, "type": "charge", "source": "user", "scope": "optimizer"}
+    ) == "Manual force charge is active"
 
 
 def test_recovery_energy_is_expected_and_final_slot_is_fractional(projection_module):
