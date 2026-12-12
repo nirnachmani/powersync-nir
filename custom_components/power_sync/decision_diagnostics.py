@@ -102,6 +102,15 @@ def emit_decision_check(hass, entry_id, stream, check, reason, **evidence):
 _disk_jobs = queue.Queue(maxsize=1)
 _disk_start_lock = threading.Lock()
 _disk_thread = None
+_DISK_TIMEOUT_SECONDS = 5.0
+
+
+class _DiskQueueBusy(OSError):
+    """The disk worker did not accept this operation."""
+
+
+class _AppendUnconfirmed(OSError):
+    """The write or close errored after bytes could have reached storage."""
 
 
 def _disk_worker():
@@ -117,7 +126,7 @@ def _disk_worker():
             _disk_jobs.task_done()
 
 
-async def _disk_call(func, *args):
+async def _disk_call(func, *args, acknowledge=False):
     global _disk_thread
     with _disk_start_lock:
         if _disk_thread is None or not _disk_thread.is_alive():
@@ -127,10 +136,14 @@ async def _disk_call(func, *args):
     try:
         _disk_jobs.put_nowait((future, func, args))
     except queue.Full as exc:
-        raise OSError('decision logging disk worker is busy') from exc
-    # Cancellation cannot stop a kernel NFS call; the sole daemon remains
-    # isolated until it returns. Queued, cancelled jobs are skipped.
-    return await asyncio.wait_for(asyncio.wrap_future(future), timeout=5.0)
+        raise _DiskQueueBusy from exc
+    result = asyncio.wrap_future(future)
+    if acknowledge:
+        # An append already running in the kernel can finish after a timeout.
+        # Await its actual result once: neither count it as lost nor write again.
+        # Only this observer awaits; producers and unload remain bounded.
+        return await result
+    return await asyncio.wait_for(result, timeout=_DISK_TIMEOUT_SECONDS)
 
 
 class DecisionFileWriter:
@@ -150,8 +163,12 @@ class DecisionFileWriter:
         self._check_mount()
         data = json.dumps(event, separators=(",", ":"), allow_nan=False)
         self.directory.mkdir(parents=True, exist_ok=True)
-        with (self.directory / f"{stream}-{day.isoformat()}.jsonl").open("a", encoding="utf-8") as output:
-            output.write(data + "\n")
+        output = (self.directory / f"{stream}-{day.isoformat()}.jsonl").open("a", encoding="utf-8")
+        try:
+            with output as handle:
+                handle.write(data + "\n")
+        except OSError as exc:
+            raise _AppendUnconfirmed from exc
 
     def prune(self, today: date) -> None:
         self._check_mount()
@@ -197,16 +214,37 @@ class AsyncDecisionWriter:
         self.queue: asyncio.Queue = asyncio.Queue(maxsize=capacity)
         self.dropped = 0
         self.errors = 0
+        self.unconfirmed = 0
+        self._last_failure = None
         self.sequence = 0
         self._task = None
         self._closing = False
         self._last_warning = float('-inf')
 
-    def _warn_health(self) -> None:
+    def _warn_health(self, *, force=False) -> None:
         now = time.monotonic()
-        if now - self._last_warning >= 300:
+        if force or now - self._last_warning >= 300:
             self._last_warning = now
-            _LOGGER.warning("PowerSync decision logging has lost records or encountered an error; dropped=%d errors=%d", self.dropped, self.errors)
+            _LOGGER.warning(
+                "PowerSync decision logging degraded; dropped=%d errors=%d unconfirmed=%d failure=%s",
+                self.dropped, self.errors, self.unconfirmed, self._last_failure,
+            )
+
+    def _record_write_error(self, error, stage, *, stream=None, sequence=None, dropped=False):
+        # Do not put paths, raw exception messages, event payloads or tracebacks in the logs.
+        kind = next((label for cls, label in (
+            (_DiskQueueBusy, 'queue_busy'), (_AppendUnconfirmed, 'io_unconfirmed'),
+            (TimeoutError, 'timeout'), (OSError, 'io'),
+            ((TypeError, ValueError), 'invalid_data'),
+        ) if isinstance(error, cls)), 'unexpected')
+        self._last_failure = {'stage': stage, 'kind': kind, 'stream': stream, 'sequence': sequence}
+        self.errors += 1
+        if dropped:
+            if isinstance(error, _AppendUnconfirmed):
+                self.unconfirmed += 1
+            else:
+                self.dropped += 1
+        self._warn_health()
 
     def start(self) -> None:
         if self._task is not None:
@@ -556,9 +594,8 @@ class AsyncDecisionWriter:
             initial_day = self.clock().astimezone(self.tz).date()
             await _disk_call(self.files.prune, initial_day)
             last_day = initial_day
-        except Exception:
-            self.errors += 1
-            self._warn_health()
+        except Exception as exc:
+            self._record_write_error(exc, 'prune')
         while True:
             try:
                 item = await asyncio.wait_for(self.queue.get(), self.maintenance_interval)
@@ -568,24 +605,30 @@ class AsyncDecisionWriter:
                     if today != last_day:
                         await _disk_call(self.files.prune, today)
                         last_day = today
-                except Exception:
-                    self.errors += 1
-                    self._warn_health()
+                except Exception as exc:
+                    self._record_write_error(exc, 'prune')
                 continue
+            stage, stream, sequence = 'prune', None, None
             try:
                 if item is None:
                     return
                 stream, day, event = item
+                sequence = (event[0] if isinstance(event, tuple) else event)['sequence']
                 if day != last_day:
-                    await _disk_call(self.files.prune, day)
+                    try:
+                        await _disk_call(self.files.prune, day)
+                    except Exception as exc:
+                        self._record_write_error(exc, 'prune')
                     last_day = day
                 if isinstance(event, tuple):
+                    stage = 'capture'
                     event, recorder = event
                     try:
                         event['capture'] = await asyncio.to_thread(recorder.export)
                     finally:
                         recorder.close()
-                await _disk_call(self.files.append, stream, day, event)
+                stage = 'append'
+                await _disk_call(self.files.append, stream, day, event, acknowledge=True)
                 if self.dropped != reported_dropped or self.errors != reported_errors:
                     gap_now = self.clock()
                     gap = {'event': 'diagnostic_gap', 'schema_version': 1, 'version': self.version,
@@ -593,18 +636,26 @@ class AsyncDecisionWriter:
                            'timestamp_utc': gap_now.astimezone(timezone.utc).isoformat(),
                            'timestamp_local': gap_now.astimezone(self.tz).isoformat(),
                            'after_sequence': event['sequence'], 'dropped_total': self.dropped,
-                           'errors_total': self.errors}
+                           'errors_total': self.errors, 'unconfirmed_total': self.unconfirmed}
+                    if self._last_failure is not None and self.errors != reported_errors:
+                        gap['failure'] = self._last_failure
+                    stage = 'gap_marker'
                     try:
-                        await _disk_call(self.files.append, stream, day, gap)
-                    except Exception:
-                        self.errors += 1
-                        self._warn_health()
+                        await _disk_call(self.files.append, stream, day, gap, acknowledge=True)
+                    except Exception as exc:
+                        self._record_write_error(exc, stage, stream=stream)
                     else:
                         reported_dropped, reported_errors = self.dropped, self.errors
-            except Exception:
-                self.errors += 1
-                self.dropped += 1
-                self._warn_health()
+            except asyncio.CancelledError:
+                if stage == 'append':
+                    self.unconfirmed += 1
+                    self._last_failure = {'stage': stage, 'kind': 'shutdown_unconfirmed',
+                                          'stream': stream, 'sequence': sequence}
+                elif stage != 'gap_marker':
+                    self.dropped += 1
+                raise
+            except Exception as exc:
+                self._record_write_error(exc, stage, stream=stream, sequence=sequence, dropped=True)
             finally:
                 # If retention failed before a queued solver capture could be
                 # exported, release it rather than retaining its large buffers.
@@ -621,7 +672,19 @@ class AsyncDecisionWriter:
                 await self.queue.put(None)
                 await self._task
         except TimeoutError:
-            # In-flight disk work may still finish in the executor. Do not
-            # pretend the abandoned records were durably persisted.
-            self.dropped += self.queue.qsize() + 1
             self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+            while not self.queue.empty():
+                item = self.queue.get_nowait()
+                try:
+                    if item is not None:
+                        self.dropped += 1
+                        if isinstance(item[2], tuple):
+                            item[2][1].close()
+                finally:
+                    self.queue.task_done()
+            if self.dropped or self.unconfirmed:
+                self._warn_health(force=True)

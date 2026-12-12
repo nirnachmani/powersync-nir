@@ -162,7 +162,7 @@ def test_stalled_network_io_does_not_block_default_executor_or_shutdown(tmp_path
             assert entered.is_set()
             assert await asyncio.wait_for(asyncio.to_thread(lambda: 'available'), .3) == 'available'
             await asyncio.wait_for(writer.close(), .3)
-            assert writer.dropped >= 1
+            assert writer.dropped == writer.unconfirmed == 0  # no record, only retention work
             assert threads[0].daemon and threads[0].name.startswith('powersync-diagnostics')
         finally:
             release.set()
@@ -331,15 +331,20 @@ def test_close_is_bounded_when_io_is_stuck(tmp_path):
     entered, release = threading.Event(), threading.Event()
     async def exercise():
         writer = module.AsyncDecisionWriter(tmp_path, shutdown_timeout=0.05)
+        original = writer.files.append
         def stalled(*args):
             entered.set()
             release.wait(2)
+            original(*args)
         writer.files.append = stalled
         writer.start()
         assert writer.emit('ev', {'event': 'pause', 'amps': 0})
-        await asyncio.to_thread(entered.wait, 1)
+        assert await asyncio.to_thread(entered.wait, 1)
+        assert writer.emit('ev', {'event': 'pause', 'amps': 7})
         await asyncio.wait_for(writer.close(), 0.5)
-        assert writer.dropped >= 1
+        assert writer.dropped == 1  # queued record, not the shutdown sentinel
+        assert writer.unconfirmed == 1  # the disk may yet finish the in-flight record
+        assert writer.queue.empty()
         release.set()
     try:
         asyncio.run(exercise())
@@ -535,6 +540,111 @@ def test_write_error_warns_without_logging_sensitive_exception(tmp_path, caplog)
     asyncio.run(run())
     assert 'PowerSync decision logging' in caplog.text
     assert 'private-data-sentinel' not in caplog.text
+
+
+@pytest.mark.parametrize('fail_after_wait', (False, True))
+def test_slow_append_waits_for_the_real_outcome_without_retrying(tmp_path, monkeypatch, caplog, fail_after_wait):
+    import threading
+    module = load_writer()
+    monkeypatch.setattr(module, '_DISK_TIMEOUT_SECONDS', 0.02, raising=False)
+    wait_for = asyncio.wait_for
+    async def shorten_legacy_disk_timeout(awaitable, timeout):
+        return await wait_for(awaitable, 0.02 if timeout == 5.0 and asyncio.isfuture(awaitable) else timeout)
+    monkeypatch.setattr(module.asyncio, 'wait_for', shorten_legacy_disk_timeout)
+    entered, release = threading.Event(), threading.Event()
+    async def run():
+        writer = module.AsyncDecisionWriter(tmp_path)
+        original = writer.files.append
+        attempts = []
+        def slow(stream, day, event):
+            if event.get('sequence') == 1:
+                attempts.append(1)
+                entered.set()
+                assert release.wait(6)
+                if fail_after_wait:
+                    raise OSError('private-data-sentinel')
+            original(stream, day, event)
+        writer.files.append = slow
+        writer.start()
+        try:
+            assert writer.emit('ev', {'event': 'pause'})
+            assert await asyncio.to_thread(entered.wait, 2)
+            assert writer.emit('optimizer', {'event': 'solve'})
+            # Advance past the deadline with the disk worker still running.
+            await asyncio.sleep(module._DISK_TIMEOUT_SECONDS * 4)
+            assert (writer.dropped, writer.errors) == (0, 0)
+            release.set()
+            await asyncio.wait_for(writer.queue.join(), 2)
+            assert attempts == [1]
+            assert (writer.dropped, writer.errors) == ((1, 1) if fail_after_wait else (0, 0))
+        finally:
+            release.set()
+            await writer.close()
+    asyncio.run(run())
+    rows = [json.loads(line) for path in tmp_path.glob('*.jsonl') for line in path.read_text().splitlines()]
+    assert sorted(row['sequence'] for row in rows if 'sequence' in row) == ([2] if fail_after_wait else [1, 2])
+    markers = [row for row in rows if row['event'] == 'diagnostic_gap']
+    if fail_after_wait:
+        marker, = markers
+        assert marker['failure'] == {'stage': 'append', 'kind': 'io', 'stream': 'ev', 'sequence': 1}
+    else:
+        assert not markers
+    assert 'private-data-sentinel' not in caplog.text
+
+
+def test_close_error_does_not_claim_record_was_lost(tmp_path, monkeypatch):
+    module = load_writer()
+    original = module.Path.open
+    calls = 0
+    class LateCloseError:
+        def __init__(self, context): self.context = context
+        def __enter__(self): return self.context.__enter__()
+        def __exit__(self, *args):
+            self.context.__exit__(*args)
+            raise OSError('private-data-sentinel')
+    def file_open(path, mode='r', *args, **kwargs):
+        nonlocal calls
+        result = original(path, mode, *args, **kwargs)
+        if mode == 'a':
+            calls += 1
+            if calls == 1:
+                return LateCloseError(result)
+        return result
+    monkeypatch.setattr(module.Path, 'open', file_open)
+    async def run():
+        writer = module.AsyncDecisionWriter(tmp_path)
+        writer.start()
+        assert writer.emit('ev', {'event': 'pause'})
+        assert writer.emit('ev', {'event': 'pause'})
+        await writer.close()
+        assert (writer.dropped, writer.errors, writer.unconfirmed) == (0, 1, 1)
+    asyncio.run(run())
+    rows = [json.loads(line) for line in next(tmp_path.glob('*.jsonl')).read_text().splitlines()]
+    assert [r['sequence'] for r in rows if 'sequence' in r] == [1, 2]
+    assert rows[-1]['unconfirmed_total'] == 1
+    assert rows[-1]['failure']['kind'] == 'io_unconfirmed'
+
+
+def test_rollover_prune_failure_does_not_discard_valid_record(tmp_path):
+    module = load_writer()
+    today = datetime(2026, 12, 12, tzinfo=timezone.utc)
+    async def run():
+        now = [today]
+        writer = module.AsyncDecisionWriter(tmp_path, clock=lambda: now[0])
+        def prune(day):
+            if day != today.date():
+                raise PermissionError('private-data-sentinel')
+        writer.files.prune = prune
+        writer.start()
+        writer.emit('ev', {'event': 'pause'})
+        await writer.queue.join()
+        now[0] = today.replace(day=13)
+        writer.emit('ev', {'event': 'pause'})
+        await writer.close()
+        assert (writer.dropped, writer.errors) == (0, 1)
+    asyncio.run(run())
+    rows = [json.loads(line) for line in (tmp_path / 'ev-2026-12-13.jsonl').read_text().splitlines()]
+    assert rows[0]['sequence'] == 2 and rows[1]['failure']['stage'] == 'prune'
 
 
 def test_entry_lifecycle_records_on_nas_and_flushes(tmp_path, monkeypatch):

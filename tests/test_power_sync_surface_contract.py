@@ -785,6 +785,26 @@ def test_live_solar_authority_accepts_only_the_reviewed_source(path, old, new):
     assert _before_live_solar_authority(mutated, path) == mutated
 
 
+_DIAGNOSTIC_ACK_PATH = COORDINATOR.parent.parent / 'decision_diagnostics.py'
+_DIAGNOSTIC_ACK_BASE = 'ad228eb8c3ae078ebeac81c6a24d0f05299c1af0'
+_DIAGNOSTIC_ACK_REVIEWED = '64edc18b82a72e4fff30a12f68e47e4206aaa68f02e86bf6cdaad29671e05a5a'
+
+
+def _before_diagnostic_ack(actual: str, path: Path) -> str:
+    if path == _DIAGNOSTIC_ACK_PATH and hashlib.sha256(actual.encode()).hexdigest() == _DIAGNOSTIC_ACK_REVIEWED:
+        return _git_show(_DIAGNOSTIC_ACK_BASE, path)
+    return actual
+
+
+def test_diagnostic_ack_accepts_only_the_reviewed_writer():
+    actual = (ROOT / _DIAGNOSTIC_ACK_PATH).read_text(encoding='utf-8')
+    assert _before_diagnostic_ack(actual, _DIAGNOSTIC_ACK_PATH) == _git_show(_DIAGNOSTIC_ACK_BASE, _DIAGNOSTIC_ACK_PATH)
+    for old, new in (('acknowledge=True', 'acknowledge=False'), ('self.unconfirmed += 1', 'self.dropped += 1')):
+        mutated = actual.replace(old, new, 1)
+        assert mutated != actual
+        assert _before_diagnostic_ack(mutated, _DIAGNOSTIC_ACK_PATH) == mutated
+
+
 _SOLAR_DISCOVERY_INDEPENDENCE_BASE = '0c67599495af1212631aee173ba88b8157446b54'
 _SOLAR_DISCOVERY_INDEPENDENCE_SOURCES = {
     COORDINATOR.parent.parent / 'automations/actions.py': 'a7014f0459255f15a5e0fcc79bae111f4366b5d4e3378fc100a69f8c9411ab4c',
@@ -794,6 +814,7 @@ _SOLAR_DISCOVERY_INDEPENDENCE_SOURCES = {
 
 
 def _before_solar_discovery_independence(actual: str, path: Path) -> str:
+    actual = _before_diagnostic_ack(actual, path)
     actual = _before_live_solar_authority(actual, path)
     if hashlib.sha256(actual.encode()).hexdigest() == _SOLAR_DISCOVERY_INDEPENDENCE_SOURCES.get(path):
         return _git_show(_SOLAR_DISCOVERY_INDEPENDENCE_BASE, path)
