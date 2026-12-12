@@ -17,6 +17,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_track_time_interval
 
+from .registry_compat import remove_inactive_entry_rows
 from .const import (
     DOMAIN,
     CONF_AUTO_SYNC_ENABLED,
@@ -348,6 +349,14 @@ async def async_setup_entry(
     hass.data.setdefault(DOMAIN, {}).setdefault(entry.entry_id, {})[
         "switch_add_away_mode"
     ] = _add_away_mode_switch
+
+    if electricity_provider and electricity_provider != "amber":
+        removed = remove_inactive_entry_rows(
+            er.async_get(hass), platform=DOMAIN, entry_id=entry.entry_id, entity_domain="switch",
+            keys=(SWITCH_TYPE_AMBER_FORECAST_CONFIDENCE,),
+        )
+        if removed:
+            _LOGGER.info("Removed %d inactive Amber forecast confidence switch registry rows", len(removed))
 
     def _add_amber_forecast_confidence_switch(coordinator: Any) -> None:
         if coordinator._electricity_provider() == "amber":

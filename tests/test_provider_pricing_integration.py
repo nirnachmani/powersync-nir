@@ -5,9 +5,12 @@ from __future__ import annotations
 import ast
 import asyncio
 from pathlib import Path
+import runpy
 import sys
 from types import SimpleNamespace
 import types
+
+import pytest
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -88,6 +91,56 @@ class _FakeDeviceRegistry:
     def async_update_device(self, device_id: str, *, remove_config_entry_id: str):
         self.detached.append((device_id, remove_config_entry_id))
         self.devices[device_id].config_entries.discard(remove_config_entry_id)
+
+
+@pytest.mark.parametrize(('provider', 'feed', 'sensors', 'switch'), [
+    ('agl', 'amber', True, True), ('flow_power', 'aemo', True, True),
+    ('flow_power', 'amber', False, True), ('amber', 'aemo', False, False), ('', 'amber', False, False),
+])
+def test_platform_cleanup_removes_only_inactive_amber_entity_rows(provider, feed, sensors, switch):
+    def row(entity_id, unique_id, entry_id='entry-1', platform='power_sync'):
+        return SimpleNamespace(entity_id=entity_id, unique_id=unique_id, config_entry_id=entry_id, platform=platform)
+
+    accuracy = 'amber_forecast_accuracy'
+    usage = 'amber_usage_today_cost'
+    confidence = 'amber_forecast_confidence'
+    registry = _FakeEntityRegistry([
+        row('sensor.renamed', f'entry-1_{accuracy}'),
+        row('sensor.cost', f'power_sync_entry-1_{usage}'),
+        row('switch.confidence', f'entry-1_{confidence}'),
+        row('sensor.other_entry', f'entry-1_{accuracy}', entry_id='entry-2'),
+        row('sensor.other_platform', f'entry-1_{accuracy}', platform='other'),
+        row('sensor.not_exact', f'entry-1_{usage}_extra'),
+        row('switch.not_sensor', f'entry-1_{accuracy}'),
+        row('sensor.current_price', 'entry-1_current_import_price'),
+    ])
+    tools = runpy.run_path(str(COMPONENT_ROOT / 'registry_compat.py'))
+    namespace = {
+        'electricity_provider': provider, 'hass': object(), 'DOMAIN': 'power_sync',
+        'entry': SimpleNamespace(entry_id='entry-1', data={}, options={'flow_power_price_source': feed}),
+        'CONF_FLOW_POWER_PRICE_SOURCE': 'flow_power_price_source',
+        'er': SimpleNamespace(async_get=lambda _: registry), 'remove_inactive_entry_rows': tools['remove_inactive_entry_rows'],
+        'SENSOR_TYPE_AMBER_FORECAST_ACCURACY': accuracy, 'AMBER_USAGE_SENSORS': [(usage, 'today', 'net_cost')],
+        'SWITCH_TYPE_AMBER_FORECAST_CONFIDENCE': confidence, '_LOGGER': SimpleNamespace(info=lambda *args: None),
+    }
+    for file in ('sensor.py', 'switch.py'):
+        tree = ast.parse((COMPONENT_ROOT / file).read_text())
+        setup = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == 'async_setup_entry')
+        cleanup = next(n for n in setup.body if isinstance(n, ast.If) and any(
+            isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == 'remove_inactive_entry_rows'
+            for call in ast.walk(n)
+        ))
+        block: list[ast.stmt] = [cleanup]
+        if file == 'sensor.py':
+            start = setup.body.index(cleanup)
+            block = setup.body[start - 2:start + 1]
+        code = compile(ast.Module(body=block, type_ignores=[]), file, 'exec')
+        exec(code, namespace)
+        exec(code, namespace)  # Running setup twice must not re-remove registry rows.
+    assert sorted(registry.removed) == sorted([
+        *(['sensor.renamed', 'sensor.cost'] if sensors else []),
+        *(['switch.confidence'] if switch else []),
+    ])
 
 
 def test_provider_pricing_device_helper_links_to_entry_device():

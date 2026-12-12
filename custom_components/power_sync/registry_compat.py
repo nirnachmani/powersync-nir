@@ -37,3 +37,17 @@ def device_parent_info(
             return {"via_device_id": parent_id}
 
     return {"via_device": parent_identifier}
+
+
+def remove_inactive_entry_rows(
+    registry: Any, *, platform: str, entry_id: str, entity_domain: str, keys: Iterable[str],
+) -> list[str]:
+    """Remove only exact inactive entity keys belonging to the given entry."""
+    unique_ids = {f"{prefix}{entry_id}_{key}" for key in keys for prefix in ("", f"{platform}_")}
+    removed = []
+    for entity in list(registry.entities.values()):
+        if (entity.platform == platform and entity.config_entry_id == entry_id
+                and entity.entity_id.startswith(f"{entity_domain}.") and entity.unique_id in unique_ids):
+            registry.async_remove(entity.entity_id)
+            removed.append(entity.entity_id)
+    return removed

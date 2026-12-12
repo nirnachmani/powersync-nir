@@ -36,7 +36,7 @@ from .curtailment_config import (
     get_curtailment_price_thresholds,
     get_effective_solar_curtailment_configuration,
 )
-from .registry_compat import iter_device_entries
+from .registry_compat import iter_device_entries, remove_inactive_entry_rows
 from .const import (
     CONF_POWERWALL_LOCAL_PAIRED,
     CONF_BATTERY_SENSOR_DISPLAY_MODE,
@@ -1986,6 +1986,22 @@ async def async_setup_entry(
         entry,
         electricity_provider,
     )
+    flow_power_price_source = entry.options.get(
+        CONF_FLOW_POWER_PRICE_SOURCE,
+        entry.data.get(CONF_FLOW_POWER_PRICE_SOURCE, "amber"),
+    )
+    amber_source_active = electricity_provider == "amber" or (
+        electricity_provider == "flow_power" and flow_power_price_source == "amber"
+    )
+    # Retain identities for legacy entries with no explicit provider or when
+    # Amber is configured but its usage coordinator temporarily failed.
+    if electricity_provider and not amber_source_active:
+        removed = remove_inactive_entry_rows(
+            er.async_get(hass), platform=DOMAIN, entry_id=entry.entry_id, entity_domain="sensor",
+            keys=(SENSOR_TYPE_AMBER_FORECAST_ACCURACY, *(key for key, _, _ in AMBER_USAGE_SENSORS)),
+        )
+        if removed:
+            _LOGGER.info("Removed %d inactive Amber sensor registry rows", len(removed))
 
     network_envelope_manager = domain_data.get("network_envelope_manager")
     if network_envelope_manager is not None:
@@ -2364,17 +2380,7 @@ async def async_setup_entry(
     # reports no value until a coordinator has fresh data; withholding the
     # entities here instead makes a reload look like a removal.
     amber_usage_coordinator = domain_data.get("amber_usage_coordinator")
-    flow_power_price_source = entry.options.get(
-        CONF_FLOW_POWER_PRICE_SOURCE,
-        entry.data.get(CONF_FLOW_POWER_PRICE_SOURCE, "amber"),
-    )
-    amber_usage_configured = bool(entry.data.get(CONF_AMBER_API_TOKEN)) and (
-        electricity_provider == "amber"
-        or (
-            electricity_provider == "flow_power"
-            and flow_power_price_source == "amber"
-        )
-    )
+    amber_usage_configured = bool(entry.data.get(CONF_AMBER_API_TOKEN)) and amber_source_active
     if amber_usage_configured:
         _LOGGER.info(
             "Amber usage metered cost sensors added%s",
