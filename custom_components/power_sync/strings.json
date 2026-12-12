@@ -3205,6 +3205,10 @@
     }
   },
   "issues": {
+    "home_assistant_orjson_update": {
+      "title": "Update Home Assistant to 2026.12.2 or newer",
+      "description": "This Home Assistant is version {version}. Update Core to 2026.12.2 or newer to get the JSON security fix. Create a backup first, then check for updates in Settings. This notice clears when Home Assistant starts on a fixed version."
+    },
     "solar_export_limit_not_configured": {
       "title": "Set your maximum grid export for Profit Max solar export",
       "description": "Profit Max can hold battery charging so high-priced solar exports instead, but it needs to know your site export cap first. Your battery connection does not report one, so PowerSync cannot auto-detect it. Open **Settings > Devices & Services > PowerSync > Configure > Smart Optimization > Grid & site constraints** and set **Maximum grid export** to your site/DNSP export cap in kW (for example 5 for a 5 kW limit). Until then every candidate slot falls back to self-consumption."

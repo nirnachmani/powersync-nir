@@ -21705,6 +21705,13 @@ async def _ensure_powersync_dashboard(hass: HomeAssistant) -> None:
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     """Set up the PowerSync integration (global, runs once)."""
+    try:
+        from .ha_security_notice import async_check_core_security
+
+        async_check_core_security(hass)
+    except Exception:
+        _LOGGER.debug("Could not check Home Assistant security notice", exc_info=True)
+
     # Register static path for the dashboard strategy JS
     frontend_dir = str(pathlib.Path(__file__).parent / "frontend")
     try:
