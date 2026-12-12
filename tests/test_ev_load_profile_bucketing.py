@@ -1734,6 +1734,62 @@ def test_scheduled_charging_uses_retail_slots_but_grants_no_directive(monkeypatc
     assert subject._last_ev_charge_by_vehicle_w is None and subject._adopted_shared_opportunity is None
 
 
+@pytest.mark.parametrize('blocked', [None, 'stop', 'other_profile', 'no_fixed_rate', 'expired', 'zero_current'])
+def test_manual_charge_forecast_uses_only_the_exact_running_session(monkeypatch, blocked):
+    from test_ev_price_level_ownership import ev_planner
+    from test_shared_loadpoint_action_guard import _Hass, _Entry, _generic_params, actions, ownership
+    from unittest.mock import AsyncMock
+
+    mod = importlib.import_module('power_sync.optimization.price_level_projection')
+    optimizer_module = importlib.import_module('power_sync.optimization.battery_optimizer')
+    build = _extract_coordinator_method('_build_price_level_projection')
+    monkeypatch.setitem(build.__globals__, 'build_price_level_projection', mod.build_price_level_projection)
+    monkeypatch.setitem(build.__globals__, 'PriceLevelProjection', mod.PriceLevelProjection)
+    now = datetime(2026, 8, 21, 18, tzinfo=timezone.utc)
+    monkeypatch.setattr(_ha_dt, 'now', lambda: now)
+    hass, entry = _Hass(selector_state='tesla' if blocked == 'other_profile' else 'tank'), _Entry()
+    hass.states.get('sensor.connected_vehicle').last_changed = now - timedelta(minutes=1)
+    profile = 'shared_ev_profile_a'
+    params = {**_generic_params(), 'owner_mode': 'manual', 'voltage': 240, 'phases': 1,
+              'active_logical_vehicle_id': profile, 'fixed_charge_amps': None if blocked == 'no_fixed_rate' else 4,
+              'expires_at': (now + timedelta(minutes=-1 if blocked == 'expired' else 90)).isoformat()}
+    lease = ownership.claim_ev_ownership(hass, entry, 'generic_ev', owner_mode='manual',
+        session_id='test-session', extra={'active_profile_id': profile})
+    state = {'params': params, 'active': True, 'charging_started': True, 'session_id': 'test-session',
+             'active_profile_id': profile, 'current_amps': 0 if blocked == 'zero_current' else 6,
+             'ownership': lease, 'pending_stop': blocked == 'stop'}
+    monkeypatch.setattr(actions, '_dynamic_ev_state', {entry.entry_id: {'generic_ev': state}})
+    snapshot = mod.PriceLevelVehicleSnapshot(
+        profile, profile, 'Car', 50, 'home', True, 70, 4000, True, 60,
+        options=(('min_power_w', 1440), ('charger_type', 'generic')), blocked_by='manual',
+    )
+    monkeypatch.setattr(ev_planner, 'get_price_level_executor', lambda: SimpleNamespace(
+        _get_settings=lambda: {'enabled': False}, collect_projection_snapshots=AsyncMock(return_value=[snapshot]),
+        is_grid_charging_blocked_at=lambda _: False,
+    ))
+    stamps = [now + timedelta(hours=i) for i in range(4)]
+    subject = SimpleNamespace(hass=hass, config_entry=entry, _ev_integration_enabled=True,
+        _last_display_import_prices=[.40, .40, .01, .01],
+        _config=SimpleNamespace(interval_minutes=60), _price_timestamps=lambda _: stamps)
+    projection = asyncio.run(build(subject, 4))
+    plans = projection.independent_mode_plans
+    if blocked:
+        assert not plans
+        return
+    assert len(plans) == 1 and plans[0].max_power_kw == pytest.approx((1.44, .72, 0., 0.))
+    subject._pending_ev_charge_plan = list(plans)
+    result = optimizer_module.BatteryOptimizer(interval_minutes=60, horizon_hours=4).optimize(
+        import_prices=[.40, .40, .01, .01], export_prices=[0.] * 4, solar_forecast=[0.] * 4,
+        load_forecast=[0.] * 4, current_soc=1., allow_grid_charge=False,
+        allow_battery_export=False, ev_plan=plans, schedule_timestamps=stamps,
+    )
+    assert result.feasible and not result.degraded
+    assert result.ev_charge_by_vehicle_w[profile] == pytest.approx([1440., 720., 0., 0.])
+    _extract_coordinator_method('_adopt_solved_ev_series')(subject, result)
+    assert subject._last_ev_charge_by_vehicle_w is None and subject._adopted_shared_opportunity is None
+    hass.services.async_call.assert_not_awaited()
+
+
 @pytest.mark.parametrize('price_change_phase', [
     'none', 'number', 'confirm', 'slot_rollover', 'five_min_rollover', 'dst_fold_rollover', 'optimize_recovery',
 ])

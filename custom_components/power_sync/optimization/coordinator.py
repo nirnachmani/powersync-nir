@@ -21764,6 +21764,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         n_intervals: int,
     ) -> PriceLevelProjection:
         """Build a conservative projection from live facts and raw price slots."""
+        from ..automations.actions import _dynamic_ev_state
         from ..automations.ev_charging_planner import get_price_level_executor
         from ..automations.shared_loadpoint import (
             PROFILE_A_ID, PROFILE_B_ID, binding_for_entry,
@@ -21772,7 +21773,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         from ..ev_mode_settings import charging_mode_settings
         from ..solar_surplus_config import get_stored_solar_surplus_config
         from .ev_load_plan import EVChargePlan, EVOpportunisticValue
-        from .ev_mode_demand import scheduled_charging_forecast
+        from .ev_mode_demand import manual_session_forecast, scheduled_charging_forecast
         from .price_level_projection import (
             CHARGING_EFFICIENCY, opportunistic_headroom_kwh, price_level_joint_envelope,
             shared_forecast_settings_snapshot, solar_surplus_forecast_slots, standalone_solar_surplus_forecast,
@@ -21792,7 +21793,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         scheduled = charging_mode_settings("scheduled_charging", stored.get("scheduled_charging"))
         mode_enabled = entry is not None and getattr(self, "_ev_integration_enabled", False)
         scheduled_enabled = mode_enabled and scheduled["enabled"]
-        if not settings.get("enabled", False) and not solar_enabled and not scheduled_enabled:
+        sessions = _dynamic_ev_state.get(entry.entry_id, {}) if mode_enabled and entry is not None else {}
+        manual_running = any(runtime.get("active") and (runtime.get("params") or {}).get("fixed_charge_amps")
+                             for runtime in sessions.values())
+        if not settings.get("enabled", False) and not solar_enabled and not scheduled_enabled and not manual_running:
             return PriceLevelProjection.empty(n_intervals)
         display_prices = list(
             getattr(self, "_last_display_import_prices", None) or []
@@ -21879,9 +21883,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 interval_minutes=self._config.interval_minutes,
                 historical_arrivals=historical_arrivals,
             )
-            if scheduled_enabled:
+            if scheduled_enabled or manual_running:
                 assert entry is not None
-                local_slots = [dt_util.as_local(stamp) for stamp in timestamps]
+                local_slots = [dt_util.as_local(stamp) for stamp in timestamps] if scheduled_enabled else ()
+                now = dt_util.now() if manual_running else None
                 evac = entry.options.get("sigenergy_charger_type", entry.data.get("sigenergy_charger_type", "evac")) == "evac"
                 mode_plans = []
                 for vehicle in snapshots:
@@ -21894,12 +21899,21 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         loadpoint = physical
                     supported = ((backend == "generic" and loadpoint == "generic_ev")
                                  or (backend == "sigenergy" and evac and loadpoint == "sigenergy_charger"))
-                    if not supported:
+                    if not supported or loadpoint is None:
                         continue
-                    plan = scheduled_charging_forecast(
-                        vehicle, scheduled, timestamps=local_slots, prices_cents=prices_cents,
-                        interval_minutes=self._config.interval_minutes,
-                    )
+                    plan = None
+                    if now is not None:
+                        runtime = _dynamic_ev_state.get(entry.entry_id, {}).get(loadpoint)
+                        if runtime:
+                            plan = manual_session_forecast(
+                                vehicle, hass=self.hass, entry=entry, loadpoint=loadpoint, runtime=runtime,
+                                timestamps=timestamps, interval_minutes=self._config.interval_minutes, now=now,
+                            )
+                    if plan is None and scheduled_enabled:
+                        plan = scheduled_charging_forecast(
+                            vehicle, scheduled, timestamps=local_slots, prices_cents=prices_cents,
+                            interval_minutes=self._config.interval_minutes,
+                        )
                     if plan is not None:
                         mode_plans.append(plan)
                 projection = replace(projection, independent_mode_plans=tuple(mode_plans))

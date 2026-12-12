@@ -119,3 +119,55 @@ def scheduled_charging_forecast(
         vehicle, rates, interval_minutes=interval_minutes, source="scheduled_charging",
         fixed=not no_grid, no_grid=no_grid, preserve=bool(settings.get("preserve_home_battery")),
     )
+
+
+def manual_session_forecast(
+    vehicle: PriceLevelVehicleSnapshot,
+    *,
+    hass,
+    entry,
+    loadpoint: str,
+    runtime: dict,
+    now: datetime,
+    timestamps: Sequence[datetime],
+    interval_minutes: int,
+) -> EVChargePlan | None:
+    """Account for a confirmed fixed-rate session until its timer or full SoC."""
+    from ..automations.actions import (
+        _coerce_positive_int, _effective_max_charge_amps, _effective_min_charge_amps,
+        _running_ev_gap_scope,
+    )
+    from ..automations.ev_ownership import get_ev_ownership, owner_family
+
+    params = runtime.get("params") or {}
+    if (interval_minutes <= 0 or vehicle.blocked_by not in (None, "manual")
+            or owner_family(params.get("owner_mode")) != "manual"
+            or params.get("no_grid_import") or runtime.get("_policy_input_gaps")):
+        return None
+    requested = _coerce_positive_int(params.get("fixed_charge_amps"))
+    if not requested or _running_ev_gap_scope(hass, entry, loadpoint, params, runtime) is None:
+        return None
+    _, lease = get_ev_ownership(hass, entry, loadpoint)
+    if (not lease or runtime.get("ownership") is not lease
+            or runtime.get("session_id") != lease.get("session_id")):
+        return None
+    try:
+        minimum = _effective_min_charge_amps(params, hass)
+        maximum = _effective_max_charge_amps(params, hass)
+        amps = min(max(minimum, min(requested, maximum)), runtime["current_amps"])
+        watts = amps * float(params["voltage"]) * float(params["phases"])
+        expiry = params.get("expires_at")
+        stop = datetime.fromisoformat(expiry) if expiry else None
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    if (not math.isfinite(watts) or watts <= 0 or not minimum <= amps <= maximum
+            or (stop is not None and (stop.tzinfo is None or stop <= now))):
+        return None
+    rate = min(watts, vehicle.charger_power_w or 0.) / 1000
+    seconds = interval_minutes * 60
+    rates = []
+    for moment in timestamps:
+        begin = moment.timestamp()
+        end = min(begin + seconds, stop.timestamp()) if stop else begin + seconds
+        rates.append(rate * max(0., end - max(begin, now.timestamp())) / seconds)
+    return _mode_plan(vehicle, rates, interval_minutes=interval_minutes, source="manual_session", fixed=True)
