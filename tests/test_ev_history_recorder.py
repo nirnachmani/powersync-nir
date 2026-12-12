@@ -89,6 +89,9 @@ def test_backfill_survives_purge_then_actual_arrival_removes_prediction(recorder
     recorder = create()
     estimates = asyncio.run(recorder.forecasts(sources, NOW))
     assert estimates['car'].soc == 65
+    assert recorder.backfill_metrics['history_rows'] == 6
+    assert recorder.backfill_metrics['history_reads'] == 1
+    assert recorder.backfill_metrics['history_normalize_ms'] >= 0
     assert estimates['car'].arrival.hour == 16
     assert saved[-1]['sources']
     # Raw history has been purged, but the opt-in local summary still trains
@@ -101,6 +104,7 @@ def test_backfill_survives_purge_then_actual_arrival_removes_prediction(recorder
     states['sensor.car_soc'] = state(82)
     assert asyncio.run(restarted.forecasts(sources, NOW)) == {}
     assert restarted.status['car']['source'] == 'live'
+    assert restarted.backfill_metrics == {}
 
 
 def test_unknown_and_stale_actual_soc_cannot_create_a_historical_session(recorder_module):

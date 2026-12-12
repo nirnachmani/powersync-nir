@@ -81,6 +81,7 @@ class OptimizationRun:
     # The owning worker's completed, optimal native results. The speculative
     # worker owns a separate OptimizationRun; no solver result crosses runs.
     native_proofs: dict[bytes, Any] = field(default_factory=dict, repr=False)
+    overlap_ev_checks: bool = True
     ev_timing: dict[str, int] = field(default_factory=dict, repr=False)
     abort_limited_held_pass: bool = False
     interrupt_native_on_supersede: bool = False

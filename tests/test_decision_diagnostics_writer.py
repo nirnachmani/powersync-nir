@@ -19,6 +19,26 @@ def load_writer():
     return module
 
 
+def test_optimizer_timing_closed_contract(tmp_path):
+    event = dict(event='optimizer_timing', trace_id='a' * 32, published=True,
+                 feasible=True, degraded=False, request_ms=123222, lock_ms=42,
+                 history_ms=253, history_reads=1, history_rows=7000, history_read_ms=92,
+                 history_normalize_ms=140, early_ev_retry=1, checks_started=3,
+                 checks_completed=2, check_limits=1, worker_errors=1, chain_retries=1,
+                 proof_replays=1, workers=3, independent='unproven')
+
+    async def exercise():
+        writer = load_writer().AsyncDecisionWriter(tmp_path)
+        writer.start()
+        assert writer.emit('optimizer', dict(event, raw='private', history_errors=-2))
+        await writer.close()
+
+    asyncio.run(exercise())
+    record = json.loads(next(tmp_path.glob('optimizer-*.jsonl')).read_text())
+    assert {k: record[k] for k in event} == event
+    assert 'raw' not in record and 'history_errors' not in record
+
+
 def test_dispatch_hold_reaches_disk_with_plan_effective_mode_and_expiry(tmp_path):
     module = load_writer()
     event = {

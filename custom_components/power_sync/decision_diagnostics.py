@@ -255,10 +255,11 @@ class AsyncDecisionWriter:
         if self._closing or self._task is None:
             self.dropped += 1
             return False
+        timing = event.get('event') == 'optimizer_timing'
         plan_discard = event.get('event') == 'optimizer_plan_discarded'
         is_check = event.get('event') == 'decision_check'
         check_schema = _decision_check_schema(stream, event) if is_check else None
-        if (is_check and check_schema is None) or (plan_discard and stream != 'optimizer') or (not is_check and not plan_discard and (
+        if (is_check and check_schema is None) or ((plan_discard or timing) and stream != 'optimizer') or (not is_check and not plan_discard and not timing and (
             stream not in {'ev', 'optimizer'} or event.get('event') not in {'shared_opportunity_timing', 'solar_headroom', 'shared_opportunity_adoption', 'shared_opportunity_decision', 'shared_opportunity_execution', 'shared_stop_dispatched', 'shared_start_dispatched', 'shared_start_observation', 'smart_schedule_plan', 'pause', 'solve', 'first', 'lost', 'shared_pause_requested', 'battery_target_decision', 'solar_export_slot', 'solar_export_budget', 'solar_battery_floor', 'solar_rate_decision', 'dynamic_stop_requested', 'dynamic_stop_result', 'stop_observation', 'price_level_decision', 'smart_schedule_decision', 'ownership_claimed', 'ownership_released', 'ev_command', 'ownership_blocked', 'shared_policy_decision', 'shared_observation', 'optimizer_action', 'optimizer_action_result', 'optimizer_dispatch_hold', 'command_handler_requested', 'command_handler_result', 'price_level_result', 'smart_schedule_policy', 'solar_production_state', 'sigenergy_curtailment_decision', 'sigenergy_curtailment_result', 'scheduled_policy', 'scheduled_price', 'solar_export_summary', 'smart_schedule_window', 'ownership_stop_blocked'}
         )):
             self.dropped += 1
@@ -356,6 +357,18 @@ class AsyncDecisionWriter:
         generation = event.get('opportunity_generation')
         if isinstance(generation, str) and re.fullmatch(r'[0-9a-f]{32}(?:-solar|-price)?', generation):
             snapshot['opportunity_generation'] = generation
+        if timing:
+            for key in ('request_ms', 'lock_ms', 'history_ms', 'history_reads', 'history_rows',
+                        'history_read_ms', 'history_normalize_ms', 'history_errors', 'early_ev_retry',
+                        'workers', 'checks_started', 'checks_completed', 'check_limits',
+                        'worker_errors', 'chain_retries', 'proof_replays'):
+                if type(event.get(key)) is int and event[key] >= 0:
+                    snapshot[key] = event[key]
+            for key in ('published', 'feasible', 'degraded'):
+                if type(event.get(key)) is bool:
+                    snapshot[key] = event[key]
+            if event.get('independent') in ('verified', 'unproven'):
+                snapshot['independent'] = event['independent']
         if event['event'] == 'shared_opportunity_timing':
             if event.get('phase') in {'decision_requested', 'replan_queued', 'first_slot_expired', 'adoption_checked'}:
                 snapshot['phase'] = event['phase']

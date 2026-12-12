@@ -5,6 +5,7 @@ from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import logging
+from time import monotonic
 
 from .ev_history import EVHistoryPoint, RETENTION_DAYS, forecast_arrival, valid_soc
 
@@ -166,6 +167,11 @@ class EVHistoryRecorder:
                 and (row[2] is None or type(row[2]) is bool)]
 
     async def forecasts(self, sources_by_vehicle, now):
+        self.backfill_metrics = metrics = {}
+
+        def add(key, value):
+            metrics[key] = metrics.get(key, 0) + value
+
         if not self.loaded:
             data = await self.store.async_load() or {}
             self.points = data.get("sources", {}) if isinstance(data, dict) else {}
@@ -190,15 +196,22 @@ class EVHistoryRecorder:
                 try:
                     from homeassistant.components.recorder import get_instance
                     from homeassistant.components.recorder.history import get_significant_states
+                    add("history_reads", 1)
+                    started = monotonic()
                     raw = await get_instance(self.hass).async_add_executor_job(
                         get_significant_states, self.hass,
                         now - timedelta(days=30), now, [source.soc, source.home],
                     )
+                    add("history_read_ms", round((monotonic() - started) * 1000))
+                    started = monotonic()
                     normalized = await self.hass.async_add_executor_job(
                         normalize_history, raw, source, now,
                     )
+                    add("history_normalize_ms", round((monotonic() - started) * 1000))
+                    add("history_rows", len(normalized))
                     rows.extend([[p.timestamp.timestamp(), p.soc, p.home] for p in normalized])
                 except Exception as err:
+                    add("history_errors", 1)
                     _LOGGER.debug("EV history backfill unavailable: %s", err)
                 self.refreshed[key] = now.timestamp()
             soc_state = self.hass.states.get(source.soc)

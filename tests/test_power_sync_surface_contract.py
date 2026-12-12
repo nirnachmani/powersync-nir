@@ -54,6 +54,7 @@ _TRIP_ADVICE_HISTORY_DELTA = "807eb093b30dcbe29c600304235612e5b2376a8d7d3a612151
 
 
 def _trip_advice_history_diff_is_allowlisted(actual: str) -> bool:
+    actual = _before_ev_latency(actual, _TRIP_ADVICE_HISTORY_RECORDER)
     # Reviewed c31f50a3 port: read-only accessor for the exact retained source.
     previous = _git_show(_TRIP_ADVICE_HISTORY_BASE, _TRIP_ADVICE_HISTORY_RECORDER)
     assert hashlib.sha256(previous.encode()).hexdigest() == _HISTORICAL_EV_MODULES[_TRIP_ADVICE_HISTORY_RECORDER]
@@ -671,6 +672,38 @@ _AMBER_TARIFF_SHADOW_DIGESTS = {
 }
 
 
+_EV_LATENCY_BASE = '4bfa411fa8512b5f573cf19b57d67b69a0a6e110'
+_EV_LATENCY_DIGESTS = {
+    COORDINATOR.parent.parent / 'decision_diagnostics.py': 'e0c870164d21f6e7f94592f9bf4e9d724fcebac160c1ce9fb25cbcecf6bc5046',
+    BATTERY_OPTIMIZER: '78890809607f4f4e7c2719d6238f64626f23712ac6acc2f371db86281726f2e8',
+    _PLANNING_RUN_MODULE: '74e2f50fae71b5b7eeab0ce42affe4be2d84e9949956f4bc4c627f57d6fdf2a5',
+    _TRIP_ADVICE_HISTORY_RECORDER: '536e30f096b3d37cbb9b457cd871f01eb76e582ac7072e98bab345818550e845',
+    COORDINATOR: '334e522780b6531f5214f6d006cc96ac3d19d6ffca80cf56f8bd175352f938e8',
+}
+
+
+@pytest.mark.parametrize(('path', 'guard'), [
+    (COORDINATOR, 'planning_run.check_current()'),
+    (BATTERY_OPTIMIZER, 'self.answers[index][0] == key'),
+    (BATTERY_OPTIMIZER, 'not plan.initially_charging'),
+    (_PLANNING_RUN_MODULE, 'await self.drain(discard=True)'),
+    (_TRIP_ADVICE_HISTORY_RECORDER, 'bisect_right(soc_times, stamp + tolerance, lo)'),
+    (COORDINATOR.parent.parent / 'decision_diagnostics.py', "type(event.get(key)) is int and event[key] >= 0"),
+])
+def test_ev_latency_rejects_guard_changes(path, guard):
+    source = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_ev_latency(source, path) == _git_show(_EV_LATENCY_BASE, path)
+    assert guard in source
+    changed = source.replace(guard, 'bypassed_guard', 1)
+    assert _before_ev_latency(changed, path) == changed
+
+
+def _before_ev_latency(actual: str, path: Path) -> str:
+    if path in _EV_LATENCY_DIGESTS and hashlib.sha256(actual.encode()).hexdigest() == _EV_LATENCY_DIGESTS[path]:
+        return _git_show(_EV_LATENCY_BASE, path)
+    return actual
+
+
 def _before_amber_tariff_shadow(actual: str, path: Path) -> str:
     """Peel only the detached Amber comparison and its scoped write boundary."""
     actual = _before_overnight_weather(actual, path)
@@ -680,6 +713,7 @@ def _before_amber_tariff_shadow(actual: str, path: Path) -> str:
 
 
 def _before_overnight_weather(actual: str, path: Path) -> str:
+    actual = _before_ev_latency(actual, path)
     if hashlib.sha256(actual.encode('utf-8')).hexdigest() == _OVERNIGHT_WEATHER_DIGESTS.get(path):
         return _git_show(_OVERNIGHT_WEATHER_BASE, path)
     return actual
@@ -843,6 +877,7 @@ _DIAGNOSTIC_ACK_REVIEWED = '64edc18b82a72e4fff30a12f68e47e4206aaa68f02e86bf6cdaa
 
 
 def _before_diagnostic_ack(actual: str, path: Path) -> str:
+    actual = _before_ev_latency(actual, path)
     if path == _DIAGNOSTIC_ACK_PATH and hashlib.sha256(actual.encode()).hexdigest() == _DIAGNOSTIC_ACK_REVIEWED:
         return _git_show(_DIAGNOSTIC_ACK_BASE, path)
     return actual

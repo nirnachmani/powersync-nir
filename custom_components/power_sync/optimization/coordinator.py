@@ -8023,6 +8023,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         await self._optimization_lock.acquire()
         lock_wait_seconds = monotonic() - request_started
         planning_run = OptimizationRun()
+        published_timing = None
         amber_shadow_inputs = {}
         amber_shadow_commit = None
         parallel_solar = None
@@ -8126,7 +8127,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
             if self._ev_integration_enabled:
                 await self._refresh_ev_forecast_inputs()
+            history_started = monotonic()
             await self._refresh_historical_ev_forecasts()
+            planning_run.ev_timing["history_ms"] = round((monotonic() - history_started) * 1000)
             historical_ev_generation = getattr(self, "_historical_ev_generation", 0)
             smart_availability_generation = getattr(self, "_smart_availability_generation", 0)
             await self._refresh_ev_return_demand()
@@ -9831,6 +9834,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 sum(bool(item.get("proof_reused"))
                     for item in result.lp_stats.get("cycle", {}).get("solves", ())),
             )
+            published_timing = dict(planning_run.ev_timing, published=True,
+                                    request_ms=round((monotonic() - request_started) * 1000),
+                                    feasible=result.feasible, degraded=result.degraded,
+                                    independent=result.lp_stats.get("ev_independent_opportunity"))
             # The comparison is advisory and runs only after adopting and
             # dispatching the real plan. Refuse inputs that cannot be toggled
             # as a single EV forecast with the same site assumptions.
@@ -9871,6 +9878,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if getattr(self._optimizer, "_regression_recorder", None) is regression_recorder:
                     self._optimizer._regression_recorder = None
             if diagnostic_recorder is not None and diagnostic_observer is not None:
+                try:
+                    timing = published_timing or dict(planning_run.ev_timing, published=False,
+                                                      request_ms=round((monotonic() - request_started) * 1000))
+                    diagnostic_observer.emit('optimizer', dict(
+                        timing, event='optimizer_timing', lock_ms=round(lock_wait_seconds * 1000),
+                        trace_id=getattr(self, '_decision_diagnostic_trace_id', None),
+                    ))
+                except Exception:
+                    _LOGGER.debug("Failed to record optimizer timing", exc_info=True)
                 try:
                     diagnostic_observer.emit_solver_capture(diagnostic_recorder, trace_id=getattr(self, '_decision_diagnostic_trace_id', None))
                 except Exception:
@@ -21051,6 +21067,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if recorder is None:
                 recorder = self._ev_history_recorder = EVHistoryRecorder(self.hass, self._entry.entry_id)
             forecasts = await recorder.forecasts(sources, dt_util.now())
+            if run := getattr(self, "_active_optimization_run", None):
+                run.ev_timing.update(getattr(recorder, "backfill_metrics", {}))
             detached = {}
             if executor and getattr(self, "_ev_integration_enabled", False):
                 for vehicle_id, cfg in executor._settings.items():

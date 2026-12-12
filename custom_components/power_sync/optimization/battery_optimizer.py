@@ -18,6 +18,9 @@ from __future__ import annotations
 
 import logging
 import math
+import os
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 import time
 from array import array
 from collections import deque
@@ -697,6 +700,132 @@ def _record_optimizer_cycle(method):
     return run
 
 
+def _ev_worker_limit():
+    # A dual-core HA must not contend with a pool. Allow one site solver
+    # alongside at most three independent checks on larger hosts.
+    try:
+        count = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        count = os.cpu_count() or 1
+    return min(3, count - 1) if count >= 3 else 0
+
+
+_EV_CHECKS: ContextVar[_EVChecks | None] = ContextVar("power_sync_ev_checks", default=None)
+
+
+class _EVChecks:
+    """Chain-local future opportunity checks. Nothing provisional escapes project()."""
+
+    def __init__(self, work, workers, trace):
+        self.work = work
+        self.workers = workers
+        self.trace = trace
+        self.pending = deque()
+        self.answers = {}
+        self.replay = False
+        self.index = 0
+        self.retry = False
+        self.pool: ThreadPoolExecutor
+        self.started = False
+
+    def count(self, key):
+        stats = self.work.ev_timing
+        stats[key] = stats.get(key, 0) + 1
+
+    def collect(self):
+        index, key, future, record = self.pending.popleft()
+        try:
+            answer = future.result()
+        except OptimizerPlanSuperseded:
+            raise
+        except Exception:
+            self.count("worker_errors")
+            self.retry = True
+            record["error"] = "worker_failed"
+            return
+        self.work.check_current()
+        record.update(answer.stats)
+        self.count("checks_completed")
+        self.answers[index] = key, answer
+        if answer.message == "Time limit reached":
+            self.count("check_limits")
+        else:
+            # Even a proven zero may change a later projection or tie-break.
+            self.retry = True
+
+    def check(self, model, options):
+        self.work.check_current()
+        index = self.index
+        self.index += 1
+        budget = options["time_limit"]
+        fingerprint = _native_mip_key(*model, set(options["integer_indices"]),
+                                      options["solve_role"], None)
+        key = fingerprint, budget
+        if self.replay:
+            # Consume the same check once at its original position. Never use
+            # a limited point as authority, or transfer to a changed model.
+            if index in self.answers and self.answers[index][0] == key:
+                answer = self.answers[index][1]
+                if answer.message == "Optimal":
+                    self.count("proof_replays")
+                return answer, 0.0
+            return _solve_lp_highs(*model, **options), 0.0
+        # Waiting for a previous pass is not part of this pass's solver budget.
+        waited = 0.0
+        if len(self.pending) >= self.workers:
+            started = time.monotonic()
+            self.collect()
+            waited = time.monotonic() - started
+        if (not self.trace.get("ev_timeout") or self.retry or fingerprint in self.work.native_proofs
+                or budget != LP_SOLVER_TIME_LIMIT_SECONDS * 0.25):
+            answer = _solve_lp_highs(*model, **options)
+            self.answers[index] = key, answer
+            self.trace["ev_timeout"] = answer.message == "Time limit reached"
+            return answer, -waited
+        # The site solve changes bounds and rows immediately after this call.
+        # Workers must never read from those mutable objects or share a cache.
+        child = OptimizationRun(parent=self.work, superseded=self.work.superseded,
+                                interrupt_native_on_supersede=True)
+        args, kwargs = deepcopy((model, options))
+        try:
+            future = self.pool.submit(child.solve, _solve_lp_highs, *args, **kwargs)
+        except RuntimeError:
+            self.count("worker_errors")
+            self.retry = True
+            return _solve_lp_highs(*model, **options), -waited
+        record = {"id": len(self.trace["solves"]), "chain": self.trace["chain"],
+                  "pass": self.trace["pass"], "role": options["solve_role"]}
+        self.trace["solves"].append(record)
+        self.pending.append((index, key, future, record))
+        self.started = True
+        self.work.ev_timing["workers"] = self.workers
+        self.count("checks_started")
+        return _HighsResult(None, False, "pending", None, None), budget - waited
+
+    def project(self, solve):
+        token = _EV_CHECKS.set(self)
+        first = len(self.trace["solves"])
+        try:
+            with ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="ev-check") as self.pool:
+                result = solve()
+                while self.pending:
+                    self.collect()
+            self.work.check_current()
+            if not self.started:
+                return result
+            if (self.retry or not result.feasible or result.degraded or
+                    any(s.get("role") != "ev_independent_opportunity" and
+                        s.get("message") != "Optimal" for s in self.trace["solves"][first:])):
+                self.count("chain_retries")
+                self.replay = True
+                self.index = 0
+                self.trace["ev_timeout"] = False
+                return solve()
+            return result
+        finally:
+            _EV_CHECKS.reset(token)
+
+
 def _record_lp_chain(method):
     @wraps(method)
     def run(self, *args, **kwargs):
@@ -709,7 +838,21 @@ def _record_lp_chain(method):
         trace["chain"] = entry["id"]
         started = time.monotonic()
         try:
-            return method(self, *args, **kwargs)
+            solve = partial(method, self, *args, **kwargs)
+            work = OPTIMIZATION_RUN.get()
+            plan = kwargs.get("ev_plan")
+            if isinstance(plan, (list, tuple)):
+                plan = plan[0] if len(plan) == 1 else None
+            if (work and work.overlap_ev_checks and not work.parent
+                    and not work.abort_limited_held_pass and not work.interrupt_native_on_supersede
+                    and plan and plan.deadline_requirements and not plan.initially_charging
+                    and plan.max_power_kw and not plan.max_power_kw[0] and not plan.opportunity_power_kw
+                    and not (plan.smart_overlap and (plan.smart_overlap.initially_charging
+                             or plan.smart_overlap.max_power_kw[:1] and plan.smart_overlap.max_power_kw[0]))
+                    and getattr(self, "_below_reserve_recovery_target", None) is None
+                    and _SOLVER_BENCHMARK.get() is None and (workers := _ev_worker_limit())):
+                return _EVChecks(work, workers, trace).project(solve)
+            return solve()
         finally:
             entry["total_time_s"] = time.monotonic() - started
             trace["chain"] = previous
@@ -930,7 +1073,7 @@ _NATIVE_PROOF_CACHE_SIZE = 48
 
 
 def _arm_shadow_highs_interrupt(highs, run):
-    """Give only detached tariff work a native cooperative interrupt."""
+    """Interrupt opted-in background solves when their owner is obsolete."""
     if not getattr(run, "interrupt_native_on_supersede", False):
         return
 
@@ -7959,7 +8102,7 @@ class BatteryOptimizer:
             solve_time_limit,
         )
 
-        solver_start = time.monotonic()
+        solver_start = wall_start = time.monotonic()
         opportunity_bounds = list(bounds)
         # Establish present battery priority without this car's speculative
         # horizon demand. Otherwise it can cause the very lack of headroom that
@@ -8187,11 +8330,17 @@ class BatteryOptimizer:
             selected = None
             independent_status = "unproven"
             try:
-                reference = _solve_lp_highs(
-                    reference_cost, A_ub, b_ub, A_eq, b_eq, reference_bounds,
-                    time_limit=solve_time_limit * 0.25, integer_indices=integer_indices,
-                    solve_role="ev_independent_opportunity",
-                )
+                model = (reference_cost, A_ub, b_ub, A_eq, b_eq, reference_bounds)
+                options = dict(time_limit=solve_time_limit * 0.25, integer_indices=integer_indices,
+                               solve_role="ev_independent_opportunity")
+                checks = _EV_CHECKS.get()
+                if checks is not None and not cost_neutral_active and integer_indices:
+                    reference, reserved = checks.check(model, options)
+                    # Retain the independent share of the pass budget even
+                    # though it is now being spent on a different thread.
+                    solver_start -= reserved
+                else:
+                    reference = _solve_lp_highs(*model, **options)
                 # A contended held solve with a required limit must be
                 # retried in isolation; don't run a primary just to discard it.
                 work = OPTIMIZATION_RUN.get()
@@ -8722,7 +8871,7 @@ class BatteryOptimizer:
                     raise
                 except Exception:
                     _LOGGER.debug("Could not prove Smart continuity under its own limits", exc_info=True)
-        solver_time_s = time.monotonic() - solver_start
+        solver_time_s = time.monotonic() - wall_start
         lp_stats = {
             "backend": "highspy",
             "ev_independent_opportunity": independent_status,
