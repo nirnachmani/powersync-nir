@@ -1096,10 +1096,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         from ..const import CONF_MONITORING_MODE, DOMAIN
 
         entry_data = self.hass.data.get(DOMAIN, {}).get(self.entry_id, {})
-        if isinstance(entry_data, dict) and entry_data.get(
-            "_monitoring_handoff_active", False
-        ):
-            return True
+        if isinstance(entry_data, dict):
+            profile = entry_data.get("battery_connection_profile")
+            if getattr(profile, "monitoring_only", False) or entry_data.get(
+                "_monitoring_handoff_active", False
+            ):
+                return True
         if not self._entry:
             return False
 

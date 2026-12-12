@@ -66,6 +66,22 @@ async def _noop_async(*args, **kwargs) -> None:
     return None
 
 
+@pytest.mark.parametrize("monitoring_only", [True, False])
+def test_sigenergy_profile_enforces_optimizer_monitoring_without_user_option(
+    opt_module, monitoring_only,
+):
+    coordinator = object.__new__(opt_module.OptimizationCoordinator)
+    coordinator.battery_system = "sigenergy"
+    coordinator.entry_id = "entry"
+    coordinator._entry = SimpleNamespace(data={}, options={"monitoring_mode": False})
+    coordinator.hass = SimpleNamespace(data={"power_sync": {"entry": {
+        "battery_connection_profile": SimpleNamespace(monitoring_only=monitoring_only),
+    }}})
+
+    assert coordinator._monitoring_mode_active() is monitoring_only
+
+
+
 class _FakeTask:
     """Minimal stand-in for an asyncio.Task's cancellation surface."""
 
