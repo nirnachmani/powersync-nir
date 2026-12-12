@@ -1,3 +1,10 @@
+<!-- release: v2.12.2061-nir.9 -->
+
+## Keep a running Sigenergy Solar Surplus charge through a restart
+
+- After a PowerSync reload or Home Assistant restart, PowerSync can resume managing an existing shared Sigenergy AC charging session without sending Stop or Start. It must verify the same selected EV, the retained charger current limit, and fresh measurements showing solar can support the existing draw.
+- While waiting for a fresh matching plan, the recovered controller can hold or reduce the verified rate, but cannot increase it. Battery and site protections and genuinely external charging policy remain in effect.
+
 <!-- release: v2.12.2061-nir.8 -->
 
 ## Use hourly weather for household load and protect the overnight battery reserve
