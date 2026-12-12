@@ -6026,6 +6026,64 @@ def test_live_policy_keeps_valid_projected_highs_plan_on_later_timeout(
         assert record["optimizer_state"]["hardware_reserve"] == optimizer.hardware_reserve
 
 
+@pytest.mark.parametrize("encoding_fails", [False, True])
+def test_cost_neutral_failed_projection_preserves_plan_with_ev_list(
+    battery_optimizer_module, monkeypatch, caplog, encoding_fails,
+):
+    import json
+    import logging
+
+    module = battery_optimizer_module
+    ev = sys.modules["power_sync.optimization.ev_load_plan"]
+    optimizer = module.BatteryOptimizer(
+        capacity_wh=10_000, max_charge_w=7_000, max_discharge_w=5_000,
+        backup_reserve=0.20, hardware_reserve=0.05,
+        interval_minutes=60, horizon_hours=3, efficiency=1.0, terminal_weight=0.0,
+    )
+    real_solve = module._solve_lp_highs
+    calls = []
+
+    def fail_later(*args, **kwargs):
+        calls.append(True)
+        if len(calls) == 1:
+            return real_solve(*args, **kwargs)
+        return module._HighsResult(None, False, "Infeasible", 8, None)
+
+    monkeypatch.setattr(module, "_solve_lp_highs", fail_later)
+    if encoding_fails:
+        capture = sys.modules["power_sync.regression.capture"]
+
+        def broken(*args):
+            raise ValueError("diagnostic detail must not become log text")
+
+        monkeypatch.setattr(capture, "failed_projection_snapshot", broken)
+
+    plan = ev.normalize_ev_charge_plan(ev.EVChargePlan(
+        vehicle_id="example_vehicle", max_power_kw=(0.0, 7.0, 7.0), energy_needed_kwh=4.0,
+    ), 3)
+    caplog.set_level(logging.DEBUG, logger=module._LOGGER.name)
+    result = optimizer._solve_lp(
+        3, [0.4, 0.1, 0.3], [0.15, 0.05, 0.1], [0, 7, 0], [1, 0, 1], 0.6,
+        "cost", 0.0, allow_battery_export=[False] * 3,
+        cost_neutral_earnings_cap=1.25, cost_neutral_slots=[True] * 3, ev_plan=[plan],
+    )
+    assert result.feasible and result.solver_used == "highs"
+    assert result.lp_stats["fallback_reason"] == "mode_projection_infeasible_projected_highs"
+    prefix = "Optimizer command-mode projection failure inputs: "
+    payload, = [r.getMessage()[len(prefix):] for r in caplog.records if r.getMessage().startswith(prefix)]
+    record = json.loads(payload)
+    if encoding_fails:
+        assert record["solve_inputs_omitted"] is True
+        assert "diagnostic detail must not become log text" not in caplog.text
+    else:
+        encoded, = record["solve_inputs"]["ev_plan"]
+        assert encoded["$class"] == "EVChargePlan"
+        alias = encoded["fields"]["vehicle_id"]
+        assert alias == "ref_1"
+        assert record["previous_ev_charge_w"][alias] == pytest.approx(result.ev_charge_by_vehicle_w["example_vehicle"])
+        assert "example_vehicle" not in payload
+
+
 @pytest.mark.parametrize("starting_soc", [0.24, 0.37])
 @pytest.mark.parametrize("disable_idle", [False, True])
 def test_hold_cheap_charge_for_later_home_import_peak(
