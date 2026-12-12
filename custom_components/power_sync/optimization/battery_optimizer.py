@@ -16,6 +16,7 @@ self-consumption behavior.
 """
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
@@ -4030,6 +4031,28 @@ class BatteryOptimizer:
                             )
                             deadline_limit_plan = last_result
                             continue
+                        if _LOGGER.isEnabledFor(logging.DEBUG):
+                            # This is a local observer only; never turn an
+                            # otherwise usable previous plan into a failure.
+                            try:
+                                _LOGGER.debug("Optimizer command-mode projection failure inputs: %s", json.dumps({
+                                    "schema": "powersync_mode_projection_failure_v1",
+                                    "pass": iteration + 1, "status": result.lp_stats.get("status"),
+                                    "interval_minutes": self.interval_minutes, "soc_0": soc_0,
+                                    "mode_slots": mode_slots, "required_self_use_kw": required_self_use_kw,
+                                    "solar_kw": solar, "load_kw": load,
+                                    "backup_reserve": self.backup_reserve, "hardware_reserve": self.hardware_reserve,
+                                    "capacity_kwh": self.capacity_kwh, "max_charge_kw": self.max_charge_kw,
+                                    "max_discharge_kw": self.max_discharge_kw, "max_grid_import_kw": self.max_grid_import_kw,
+                                    "grid_export_limits_w": self._active_grid_export_limits_w,
+                                    "pre_window_slot": deadline_slot, "pre_window_soc_target": self.pre_window_soc_target,
+                                    "cost_neutral_slots": cost_neutral_slots,
+                                    "cost_neutral_earnings_cap": cost_neutral_earnings_cap,
+                                    "previous_soc": [action.soc for action in last_result.schedule.actions],
+                                    "previous_discharge_w": last_result._projection_discharge_w,
+                                }, allow_nan=False, separators=(",", ":")))
+                            except Exception:
+                                _LOGGER.debug("Optimizer projection failure inputs could not be recorded")
                         _LOGGER.warning(
                             "Optimizer command-mode projection became infeasible on "
                             "pass %d; using the previous physically projected HiGHS plan",

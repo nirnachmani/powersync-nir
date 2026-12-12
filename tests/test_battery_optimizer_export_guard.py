@@ -5976,10 +5976,15 @@ def test_live_policy_returns_native_schedule_on_solver_failure(
     assert result.grid_export_w == pytest.approx([0.0] * 4)
 
 
+@pytest.mark.parametrize('debug', [False, True])
 def test_live_policy_keeps_valid_projected_highs_plan_on_later_timeout(
-    battery_optimizer_module, monkeypatch,
+    battery_optimizer_module, monkeypatch, caplog, debug,
 ):
+    import json
+    import logging
+
     module = battery_optimizer_module
+    caplog.set_level(logging.DEBUG if debug else logging.INFO, logger=module._LOGGER.name)
     optimizer = module.BatteryOptimizer(allow_greedy_fallback=False)
     solve = module._solve_lp_highs
     calls = 0
@@ -6004,6 +6009,17 @@ def test_live_policy_keeps_valid_projected_highs_plan_on_later_timeout(
     assert result.solver_used == "highs"
     # This fork's existing projection path labels the failed later pass infeasible.
     assert result.lp_stats["fallback_reason"] == "mode_projection_infeasible_projected_highs"
+    prefix = "Optimizer command-mode projection failure inputs: "
+    records = [r.getMessage()[len(prefix):] for r in caplog.records if r.getMessage().startswith(prefix)]
+    assert bool(records) is debug
+    if debug:
+        assert len(records) == 1
+        record = json.loads(records[0])
+        assert record["pass"] == 2 and record["status"] == 13
+        assert record["soc_0"] == 0.5
+        assert record["solar_kw"] == [0.0, 0.0] and record["load_kw"] == [0.7, 0.7]
+        assert record["previous_soc"] == [action.soc for action in result.schedule.actions]
+        assert len(record["mode_slots"]) == 2
 
 
 @pytest.mark.parametrize("starting_soc", [0.24, 0.37])
