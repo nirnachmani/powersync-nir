@@ -388,6 +388,20 @@ def test_weather_options_sanitizes_weather_entity_before_storing():
     assert "default=self._get_option(CONF_WEATHER_ENTITY, None)" not in method_source
 
 
+def test_weather_options_offers_clearable_hourly_forecast_fallback():
+    raw = CONFIG_FLOW_PATH.read_text()
+    selector = ast.get_source_segment(raw, _options_flow_method("_add_weather_entity_selector"))
+    step = ast.get_source_segment(raw, _options_flow_method("async_step_weather_options"))
+    assert selector and step
+    assert "CONF_HOURLY_WEATHER_ENTITY" in selector
+    assert "CONF_HOURLY_WEATHER_ENTITY: _normalize_optional_entity" in step
+    assert "user_input.get(CONF_HOURLY_WEATHER_ENTITY)" in step
+    for path in (STRINGS_PATH, TRANSLATIONS_PATH):
+        fields = json.loads(path.read_text())["options"]["step"]["weather_options"]
+        assert fields["data"]["hourly_weather_entity"]
+        assert "never used" in fields["data_description"]["hourly_weather_entity"]
+
+
 def test_weather_options_include_solar_forecast_provider_selector():
     source = CONFIG_FLOW_PATH.read_text()
     method = _options_flow_method("async_step_weather_options")

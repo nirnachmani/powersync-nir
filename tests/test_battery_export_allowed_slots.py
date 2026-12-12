@@ -8651,6 +8651,51 @@ def test_auto_apply_uses_active_reserve_not_bridge_metadata_without_profit_max(
     assert coordinator._last_executed_action == "export"
 
 
+@pytest.mark.parametrize("soc,planned_soc,export_allowed", [
+    (.45, .35, False),  # adopted plan already leaves too little
+    (.45, .40, False),  # live SoC is behind an otherwise safe adopted plan
+    (.55, .45, True),   # do not block an export that leaves enough energy
+])
+def test_committed_overnight_bridge_blocks_only_unsafe_export(opt_module, soc, planned_soc, export_allowed):
+    battery = _FakeBattery()
+    coordinator = _execution_coordinator(opt_module, battery, soc=soc)
+    coordinator.battery_system = "foxess"
+    coordinator._config.interval_minutes = 60
+    coordinator._config.battery_capacity_wh = 40000
+    coordinator._config.backup_reserve = 0.25
+    coordinator._auto_apply_reserve_enabled = True
+    coordinator._startup_backup_reserve = 5
+    coordinator._optimizer = SimpleNamespace(efficiency=1.0)
+    start = datetime(2026, 12, 1, 20, tzinfo=timezone.utc)
+    actions = [
+        SimpleNamespace(action=mode, power_w=power, battery_discharge_w=power,
+                        soc=soc, timestamp=start + timedelta(hours=i))
+        for i, (mode, power, soc) in enumerate([
+            ("export", 4000, planned_soc), ("self_consumption", 0, .25),
+            ("export", 1000, .20), ("self_consumption", 0, .12),
+            ("self_consumption", 0, .05),
+        ])
+    ]
+    schedule = SimpleNamespace(actions=actions)
+    result = SimpleNamespace(schedule=schedule, feasible=True, degraded=False, lp_stats={},
+                             reserve_recommendation={"suggested_optimizer_reserve_percent": 25})
+    # If the intervening later sale is also stopped, the house still needs
+    # all three deficit slots before the first charging opportunity.
+    floors = coordinator._check_committed_export_bridge(result, [0, 0, 0, 0, 8], [1, 5, 4, 4, 1])
+    assert floors[actions[0].timestamp.timestamp()] == pytest.approx(.375)
+    assert floors[actions[2].timestamp.timestamp()] == pytest.approx(.15)
+    assert result.reserve_recommendation["suggested_optimizer_reserve_percent"] == 25
+    coordinator._current_schedule = schedule
+    coordinator._committed_export_bridge = (schedule, floors)
+    asyncio.run(coordinator._execute_optimizer_action(actions[0]))
+    assert bool(battery.force_discharge_calls) is export_allowed
+    assert coordinator._last_executed_action == ("export" if export_allowed else "self_consumption")
+    assert coordinator._config.backup_reserve == .25
+    # An unrelated plan cannot inherit the old bridge even at the same time.
+    coordinator._current_schedule = SimpleNamespace(actions=actions)
+    assert coordinator._force_discharge_reserve_floor(actions[0]) == .25
+
+
 def test_stale_per_slot_export_floor_does_not_override_active_reserve(opt_module):
     battery = _FakeBattery()
     coordinator = _execution_coordinator(opt_module, battery, soc=0.30)

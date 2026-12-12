@@ -1042,7 +1042,7 @@
         "data_description": {
           "weather_location": "Suburb, city, postcode, or lat,lon coordinates (e.g. 'Melbourne', '3000', '-37.81,144.96'). Leave blank to auto-detect from timezone.",
           "openweathermap_api_key": "Free API key from openweathermap.org for weather-based automations (sunny, cloudy, rain, snow, and storm triggers). Leave blank to disable.",
-          "weather_entity": "Optional. Used for temperature-aware load forecasting if Home Assistant has a weather entity. Leave blank when using OpenWeatherMap.",
+          "weather_entity": "Optional. Supplies measured temperature history and, when available, the primary hourly forecast for household load.",
           "solar_forecast_provider": "Choose which solar forecast provider PowerSync tries first. When Solcast's daily API quota is exhausted, PowerSync uses Open-Meteo if available and returns automatically when the quota resets. PowerSync also falls back automatically when a provider has no usable forecast.",
           "solcast_enabled": "Enable PowerSync's built-in Solcast client, or select the installed Solcast, Open-Meteo Solar Forecast, or Volcast HA integration above. External providers need no API calls from PowerSync.",
           "solcast_api_key": "Only needed if you do NOT have the Solcast HA integration. Get a free key from toolkit.solcast.com.au (10 calls/day on hobbyist tier).",
@@ -3113,6 +3113,7 @@
           "weather_location": "Weather location",
           "openweathermap_api_key": "OpenWeatherMap API key",
           "weather_entity": "Home Assistant weather entity",
+          "hourly_weather_entity": "Hourly weather forecast fallback",
           "solar_forecast_provider": "Solar forecast provider",
           "solar_site_model_enabled": "Site-specific solar forecast model",
           "weather_display_location": "Weather display location",
@@ -3127,7 +3128,8 @@
         "data_description": {
           "weather_location": "Suburb, city, postcode, or lat,lon coordinates (e.g. 'Melbourne', '3000', '-37.81,144.96'). Leave blank to auto-detect from timezone.",
           "openweathermap_api_key": "Free API key from openweathermap.org for weather-based automations (sunny, cloudy, rain, snow, and storm triggers). Leave blank to disable.",
-          "weather_entity": "Optional. Used for temperature-aware load forecasting if Home Assistant has a weather entity. Leave blank when using OpenWeatherMap.",
+          "weather_entity": "Optional. Supplies measured temperature history and, when available, the primary hourly forecast for household load.",
+          "hourly_weather_entity": "Optional. Used only for hourly forecast temperatures when the primary weather entity does not supply them; never used for measured history or weather display.",
           "solar_forecast_provider": "Choose which solar forecast provider PowerSync tries first. When Solcast's daily API quota is exhausted, PowerSync uses Open-Meteo if available and returns automatically when the quota resets. PowerSync also falls back automatically when a provider has no usable forecast.",
           "solar_site_model_enabled": "Off by default. Adjust the Open-Meteo forecast using a fixed model trained for this solar installation.",
           "weather_display_location": "Optional label shown when you open the Right now weather chip. Leave blank to hide it. This does not change the forecast location.",

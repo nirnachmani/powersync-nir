@@ -1965,17 +1965,21 @@ def _install_fake_recorder(monkeypatch, history, calls, statistics=None):
     recorder_statistics_module = types.ModuleType(
         "homeassistant.components.recorder.statistics"
     )
-    history_marker = object()
+    def history_marker(hass, start_time, end_time=None, entity_ids=None, filters=None,
+                       include_start_time_state=True, significant_changes_only=True):
+        calls.update(start_time=start_time, end_time=end_time, entity_ids=entity_ids,
+                     include_start_time_state=include_start_time_state,
+                     significant_changes_only=significant_changes_only)
+        return history
+
     statistics_marker = object()
 
     class FakeRecorder:
         async def async_add_executor_job(self, func, *args):
             if func is history_marker:
-                hass, start_time, end_time, entity_ids = args
-                calls["start_time"] = start_time
-                calls["end_time"] = end_time
-                calls["entity_ids"] = entity_ids
-                return history
+                return func(*args)
+            if isinstance(func, functools.partial) and func.func is history_marker:
+                return func(*args)
             if func is statistics_marker:
                 (
                     hass,
@@ -2163,6 +2167,83 @@ def test_away_change_discards_a_refresh_completed_under_previous_settings(monkey
     _run(run())
 
 
+def test_weather_history_reads_attribute_only_changes_at_their_update_time(monkeypatch):
+    module = _load_estimator_module(monkeypatch)
+    start = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    changed, updated = start + timedelta(minutes=5), start + timedelta(minutes=35)
+    primary = "weather.station"
+    calls = {}
+    _install_fake_recorder(monkeypatch, {primary: [
+        SimpleNamespace(state="sunny", attributes={"temperature": 24},
+                        last_changed=changed, last_updated=changed),
+        SimpleNamespace(state="sunny", attributes={"temperature": 29},
+                        last_changed=changed, last_updated=updated),
+    ]}, calls)
+    estimator = module.LoadEstimator(SimpleNamespace(), weather_entity_id=primary)
+    assert _run(estimator._fetch_historical_temperatures(start, start + timedelta(hours=1))) == [
+        (changed, 24), (updated, 29),
+    ]
+    assert calls["entity_ids"] == [primary]
+    assert calls["include_start_time_state"] is True
+    assert calls["significant_changes_only"] is False
+
+
+@pytest.mark.parametrize("primary_result", ["daily-only", "hourly", "invalid", "error"])
+def test_hourly_weather_fallback_does_not_replace_primary_observations(monkeypatch, primary_result):
+    from zoneinfo import ZoneInfo
+
+    module = _load_estimator_module(monkeypatch)
+    now = datetime(2026, 12, 1, 12, tzinfo=timezone.utc)
+    local_zone = ZoneInfo("Australia/Adelaide")
+    monkeypatch.setattr(module.dt_util, "utcnow", lambda: now)
+    monkeypatch.setattr(module.dt_util, "as_local", lambda ts: ts.astimezone(local_zone))
+    monkeypatch.setattr(module.dt_util, "as_utc", lambda ts: (
+        ts if ts.tzinfo else ts.replace(tzinfo=local_zone)
+    ).astimezone(timezone.utc), raising=False)
+    primary, fallback = "weather.station", "weather.forecast"
+    calls = []
+    forecast_row = {"datetime": now.isoformat(), "temperature": 26}
+
+    async def service(domain, service, data, *, blocking, return_response):
+        entity, kind = data["entity_id"], data["type"]
+        calls.append((entity, kind))
+        if entity == primary and primary_result == "error" and calls.count((primary, "hourly")) == 1:
+            raise RuntimeError("weather temporarily unavailable")
+        if entity == fallback:
+            rows = [dict(forecast_row, datetime=now.astimezone(local_zone).replace(tzinfo=None).isoformat())]
+        elif primary_result == "invalid":
+            rows = [dict(forecast_row, temperature="NaN")]
+        else:
+            rows = [forecast_row]
+        return {entity: {"forecast": rows}}
+
+    hass = SimpleNamespace(states=_FakeStates(state_map={
+        primary: SimpleNamespace(state="sunny", attributes={"supported_features": 1 if primary_result == "daily-only" else 3}),
+        fallback: SimpleNamespace(state="sunny", attributes={"supported_features": 2}),
+    }), services=SimpleNamespace(async_call=service))
+    history_calls = {}
+    _install_fake_recorder(monkeypatch, {primary: [
+        SimpleNamespace(attributes={"temperature": 23}, last_updated=now),
+    ]}, history_calls)
+    estimator = module.LoadEstimator(hass, weather_entity_id=primary,
+                                     hourly_weather_entity_id=fallback)
+    expected_source = primary if primary_result == "hourly" else fallback
+    assert _run(estimator._fetch_forecast_temperatures()) == (
+        [(now, 26)], {"entity_id": expected_source, "type": "hourly"},
+    )
+    expected = [] if primary_result == "daily-only" else [(primary, "hourly")]
+    if primary_result != "hourly":
+        expected.append((fallback, "hourly"))
+    assert calls == expected
+    assert _run(estimator._fetch_historical_temperatures(now, now + timedelta(hours=1))) == [(now, 23)]
+    assert history_calls["entity_ids"] == [primary]
+    if primary_result == "error":
+        assert _run(estimator._fetch_forecast_temperatures()) == (
+            [(now, 26)], {"entity_id": primary, "type": "hourly"},
+        )
+        assert calls == expected + [(primary, "hourly")]
+
+
 def test_cached_history_stays_active_until_new_temperature_fit_finishes(monkeypatch):
     import asyncio
 
@@ -2172,7 +2253,7 @@ def test_cached_history_stays_active_until_new_temperature_fit_finishes(monkeypa
     monkeypatch.setattr(module.dt_util, "utcnow", lambda: clock[0])
     load, weather = "sensor.load", "weather.local"
     rows = {load: [SimpleNamespace(state="4200", last_changed=anchor - timedelta(days=1))],
-            weather: [SimpleNamespace(attributes={"temperature": 20}, last_changed=anchor - timedelta(days=1))]}
+            weather: [SimpleNamespace(attributes={"temperature": 20}, last_updated=anchor - timedelta(days=1))]}
     _install_fake_recorder(monkeypatch, rows, {})
 
     async def run():
@@ -2194,7 +2275,7 @@ def test_cached_history_stays_active_until_new_temperature_fit_finishes(monkeypa
 
         async def live_weather(self, hours):
             temperatures.append(hours)
-            return []
+            return [], None
 
         monkeypatch.setattr(module.LoadEstimator, "_compute_temperature_fit", fit)
         monkeypatch.setattr(module.LoadEstimator, "_fetch_forecast_temperatures", live_weather)

@@ -71,6 +71,7 @@ DEFAULT_CURTAILMENT_CONTROL_IN_MONITORING_MODE = False
 CONF_OPENWEATHERMAP_API_KEY = "openweathermap_api_key"
 CONF_WEATHER_LOCATION = "weather_location"
 CONF_WEATHER_ENTITY = "weather_entity"
+CONF_HOURLY_WEATHER_ENTITY = "hourly_weather_entity"
 CONF_WEATHER_DISPLAY_LOCATION = "weather_display_location"
 CONF_SOLAR_NOWCAST_ENABLED = "solar_nowcast_enabled"
 DEFAULT_SOLAR_NOWCAST_ENABLED = False

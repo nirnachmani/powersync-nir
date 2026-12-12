@@ -117,10 +117,11 @@ def _bind_reserve_policy(subject):
     names = {
         '_prepare_auto_reserve_recommendation', '_apply_auto_reserve_recommendation',
         '_auto_reserve_inputs', '_recommended_auto_reserve_ratio', '_force_discharge_reserve_floor',
+        '_committed_export_bridge_floor',
     }
     methods = [node for node in coordinator.body if isinstance(node, ast.FunctionDef)
                and node.name in names]
-    namespace: dict[str, Any] = {'OptimizerResult': object, 'math': math, 'Any': Any,
+    namespace: dict[str, Any] = {'OptimizerResult': object, 'math': math, 'Any': Any, 'datetime': datetime,
                                  '_LOGGER': SimpleNamespace(info=lambda *args: None)}
     exec(compile(ast.Module(body=list(methods), type_ignores=[]), str(COORDINATOR_PATH), 'exec'), namespace)
     for method in methods:
@@ -340,6 +341,7 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
         subject = SimpleNamespace(
             _enabled=True, _lifecycle_generation=0,
             _current_schedule=old_schedule, _last_optimizer_result=old_result,
+            _committed_export_bridge=(old_schedule, {0.: .25}),
             _last_published_optimizer_parameters=old_parameters,
             _last_battery_export_allowed_slots=[False, True],
             _last_priority_export_slots=[False, True],
@@ -362,6 +364,7 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
             _annotate_manual_control_schedule=lambda schedule, *args: schedule,
             _restore_bridged_export_gap_provenance=lambda *args: None,
             _set_forecast_bridge_reserve_recommendation=lambda *args: None,
+            _check_committed_export_bridge=lambda *_: {1.: .35},
             _adopt_solved_ev_series=lambda result, **_: adopted.append(result),
             _record_export_buyback=lambda result, *_: observed_buyback.append(result),
             _commit_price_forecast_cache=lambda *args: committed_prices.append(args),
@@ -480,6 +483,7 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
                 subject._pending_smart_selector = ("shared_ev_profile_a", entity, old_time)
 
         def assert_previous_plan():
+            assert subject._committed_export_bridge == (old_schedule, {0.: .25})
             assert subject._current_schedule is old_schedule
             assert subject._last_optimizer_result is old_result
             assert subject._last_published_optimizer_parameters is old_parameters
@@ -669,6 +673,7 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
             await publish(subject, reference, solve_again, resolved_parameters)
             expected = final if rerun and failure_stage != 'failed_optional_reserve_replan' else reference
             assert subject._current_schedule is expected.schedule
+            assert subject._committed_export_bridge == (expected.schedule, {1.: .35})
             assert subject._last_optimizer_result is expected
             assert subject._last_published_optimizer_parameters is resolved_parameters
             assert subject._last_update_time != old_time

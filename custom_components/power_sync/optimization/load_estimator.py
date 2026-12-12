@@ -135,6 +135,8 @@ class LoadEstimator:
         load_entity_id: str | None = None,
         interval_minutes: int = 5,
         weather_entity_id: str | None = None,
+        *,
+        hourly_weather_entity_id: str | None = None,
     ):
         """
         Initialize the load estimator.
@@ -149,6 +151,7 @@ class LoadEstimator:
         self.load_entity_id = load_entity_id
         self.interval_minutes = interval_minutes
         self.weather_entity_id = weather_entity_id
+        self.hourly_weather_entity_id = hourly_weather_entity_id
         # Optional EV charger power sensor entity ids. When set (by the
         # coordinator, only for battery brands whose home-load sensor does NOT
         # already exclude EV charging), their recorded power is subtracted from
@@ -170,7 +173,6 @@ class LoadEstimator:
         self._history_retry_at: datetime | None = None
         self._history_retry_key: tuple[int, _LoadHistorySource] | None = None
         self._temp_alpha: float | None = None
-        self._get_forecasts_unsupported: bool = False  # Latched when service is missing
 
     @property
     def away_mode(self) -> bool:
@@ -475,8 +477,9 @@ class LoadEstimator:
         if history_snapshot is not None:
             try:
                 forecast_temps = None
+                temperature_source = None
                 if history_snapshot.alpha is not None:
-                    forecast_temps = await self._fetch_forecast_temperatures(horizon_hours)
+                    forecast_temps, temperature_source = await self._fetch_forecast_temperatures(horizon_hours)
                 forecast = await self.hass.async_add_executor_job(
                     functools.partial(
                         self._forecast_from_history,
@@ -494,6 +497,12 @@ class LoadEstimator:
                         **history_snapshot.diagnostics,
                         "snapshot_as_of": history_snapshot.as_of.isoformat(),
                         "snapshot_age_seconds": max(0, int((dt_util.utcnow() - history_snapshot.as_of).total_seconds())),
+                        "temperature_history_entity": self.weather_entity_id,
+                        "temperature_history_samples": len(history_snapshot.historical_temps),
+                        "temperature_forecast_source": temperature_source,
+                        "temperature_forecast_points": len(forecast_temps or ()),
+                        "temperature_forecast_first": forecast_temps[0][0].isoformat() if forecast_temps else None,
+                        "temperature_forecast_last": forecast_temps[-1][0].isoformat() if forecast_temps else None,
                     }
                     return forecast
             except Exception:
@@ -1346,11 +1355,15 @@ class LoadEstimator:
 
             instance = get_instance(self.hass)
             history = await instance.async_add_executor_job(
-                get_significant_states,
-                self.hass,
-                start,
-                end,
-                [self.weather_entity_id],
+                functools.partial(
+                    get_significant_states,
+                    self.hass,
+                    start,
+                    end,
+                    [self.weather_entity_id],
+                    # Temperature-only changes do not change the condition state.
+                    significant_changes_only=False,
+                ),
             )
             if not history or self.weather_entity_id not in history:
                 return []
@@ -1360,7 +1373,9 @@ class LoadEstimator:
                 temp = state.attributes.get("temperature")
                 if temp is not None:
                     try:
-                        result.append((state.last_changed, float(temp)))
+                        value = float(temp)
+                        if math.isfinite(value):
+                            result.append((state.last_updated, value))
                     except (ValueError, TypeError):
                         continue
             return sorted(result, key=lambda x: x[0])
@@ -1370,73 +1385,54 @@ class LoadEstimator:
     async def _fetch_forecast_temperatures(
         self,
         horizon_hours: int = 48,
-    ) -> list[tuple[datetime, float]]:
-        """Fetch hourly forecast temperature via weather.get_forecasts service."""
-        if not self.weather_entity_id or self._get_forecasts_unsupported:
-            return []
-
-        # Determine which forecast types the entity supports before calling the service.
-        # WeatherEntityFeature: FORECAST_DAILY=1, FORECAST_HOURLY=2
-        state = self.hass.states.get(self.weather_entity_id)
-        supported = int((state.attributes.get("supported_features") or 0) if state else 0)
-        FORECAST_HOURLY = 2
-        FORECAST_DAILY = 1
-        if supported and not (supported & (FORECAST_HOURLY | FORECAST_DAILY)):
-            _LOGGER.debug(
-                "%s reports no forecast support (supported_features=%d) — temperature forecast disabled",
-                self.weather_entity_id, supported,
-            )
-            self._get_forecasts_unsupported = True
-            return []
-
-        forecast_type = "hourly" if (not supported or supported & FORECAST_HOURLY) else "daily"
-
-        try:
-            resp = await self.hass.services.async_call(
-                "weather",
-                "get_forecasts",
-                {"entity_id": self.weather_entity_id, "type": forecast_type},
-                blocking=True,
-                return_response=True,
-            )
-            if not resp or self.weather_entity_id not in resp:
-                # Try daily as fallback if hourly was attempted and returned nothing.
-                if forecast_type == "hourly" and supported & FORECAST_DAILY:
-                    resp = await self.hass.services.async_call(
-                        "weather",
-                        "get_forecasts",
-                        {"entity_id": self.weather_entity_id, "type": "daily"},
-                        blocking=True,
-                        return_response=True,
-                    )
-                if not resp or self.weather_entity_id not in resp:
-                    return []
-            forecasts = resp[self.weather_entity_id].get("forecast", [])
-            cutoff = dt_util.utcnow() + timedelta(hours=horizon_hours)
-            result = []
-            for entry in forecasts:
-                dt_str = entry.get("datetime")
-                temp = entry.get("temperature")
-                if dt_str is None or temp is None:
-                    continue
-                try:
-                    from datetime import datetime as _dt
-                    ft = _dt.fromisoformat(dt_str)
-                    if ft.tzinfo is None:
-                        ft = dt_util.as_utc(ft)
-                    if ft > cutoff:
-                        break
-                    result.append((ft, float(temp)))
-                except (ValueError, TypeError):
-                    continue
-            return result
-        except Exception as e:
-            _LOGGER.debug(
-                "weather.get_forecasts unsupported for %s — temperature forecast disabled: %s",
-                self.weather_entity_id, e,
-            )
-            self._get_forecasts_unsupported = True
-            return []
+    ) -> tuple[list[tuple[datetime, float]], dict[str, str] | None]:
+        """Prefer usable primary hourly, then fallback hourly, then primary daily."""
+        primary = self.weather_entity_id
+        secondary = self.hourly_weather_entity_id
+        # Home Assistant's WeatherEntityFeature flags: hourly=2, daily=1.
+        candidates = [(primary, "hourly", 2)]
+        if secondary != primary:
+            candidates.append((secondary, "hourly", 2))
+        candidates.append((primary, "daily", 1))
+        now = dt_util.utcnow()
+        lower = dt_util.as_local(now).replace(minute=0, second=0, microsecond=0)
+        cutoff = now + timedelta(hours=horizon_hours)
+        for entity, kind, feature in candidates:
+            if not entity:
+                continue
+            state = self.hass.states.get(entity)
+            if state is None or state.state in ("unknown", "unavailable"):
+                continue
+            supported = state.attributes.get("supported_features", 0)
+            if not isinstance(supported, int) or not supported & feature:
+                continue
+            try:
+                response = await self.hass.services.async_call(
+                    "weather", "get_forecasts", {"entity_id": entity, "type": kind},
+                    blocking=True, return_response=True,
+                )
+                rows = (response or {}).get(entity, {}).get("forecast") or ()
+                temperatures = {}
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    timestamp_str = row.get("datetime")
+                    raw_temperature = row.get("temperature")
+                    if not isinstance(timestamp_str, str) or raw_temperature is None:
+                        continue
+                    try:
+                        timestamp = dt_util.as_utc(datetime.fromisoformat(timestamp_str))
+                        temperature = float(raw_temperature)
+                    except (ValueError, TypeError, OverflowError):
+                        continue
+                    if lower <= timestamp <= cutoff and math.isfinite(temperature):
+                        temperatures[timestamp] = temperature
+                if temperatures:
+                    return sorted(temperatures.items()), {"entity_id": entity, "type": kind}
+            except Exception as err:
+                # Try the next provider now, and retry this provider next solve.
+                _LOGGER.debug("Could not read %s weather forecast from %s: %s", kind, entity, err)
+        return [], None
 
     def _compute_bucket_temp_averages(
         self,
@@ -1582,7 +1578,6 @@ class LoadEstimator:
         self._history_cache.clear()
         self._cache_time = None
         self._temp_alpha = None
-        self._get_forecasts_unsupported = False
 
     def _get_current_load(self) -> float:
         """Get current load from Home Assistant state."""

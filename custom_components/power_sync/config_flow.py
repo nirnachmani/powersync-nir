@@ -463,6 +463,7 @@ from .const import (
     # Automations - OpenWeatherMap API for weather triggers
     CONF_OPENWEATHERMAP_API_KEY,
     CONF_WEATHER_LOCATION,
+    CONF_HOURLY_WEATHER_ENTITY,
     CONF_WEATHER_ENTITY,
     CONF_WEATHER_DISPLAY_LOCATION,
     # EV Charging and OCPP configuration
@@ -8890,7 +8891,10 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
         current_weather_entity = _normalize_optional_entity(
             self._get_option(CONF_WEATHER_ENTITY, None)
         )
-        if not current_weather_entity and not self._has_weather_entities():
+        current_hourly_entity = _normalize_optional_entity(
+            self._get_option(CONF_HOURLY_WEATHER_ENTITY, None)
+        )
+        if not (current_weather_entity or current_hourly_entity or self._has_weather_entities()):
             return
 
         selector_key = vol.Optional(
@@ -8904,6 +8908,10 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
         schema_dict[selector_key] = EntitySelector(
             EntitySelectorConfig(domain="weather")
         )
+        schema_dict[vol.Optional(
+            CONF_HOURLY_WEATHER_ENTITY,
+            description={"suggested_value": current_hourly_entity} if current_hourly_entity else None,
+        )] = EntitySelector(EntitySelectorConfig(domain="weather"))
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
@@ -15870,6 +15878,9 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                 ),
                 CONF_WEATHER_ENTITY: _normalize_optional_entity(
                     user_input.get(CONF_WEATHER_ENTITY)
+                ),
+                CONF_HOURLY_WEATHER_ENTITY: _normalize_optional_entity(
+                    user_input.get(CONF_HOURLY_WEATHER_ENTITY)
                 ),
                 CONF_WEATHER_DISPLAY_LOCATION: (user_input.get(CONF_WEATHER_DISPLAY_LOCATION) or "").strip(),
                 CONF_SOLAR_FORECAST_PROVIDER: solar_forecast_provider,

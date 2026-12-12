@@ -656,6 +656,11 @@ _BACKGROUND_FORECAST_DIGESTS = {
 
 
 _AMBER_TARIFF_SHADOW_BASE = '48e312ea137aeb4b1c52fdf69e1830e1b23e5b06'
+_OVERNIGHT_WEATHER_BASE = 'c3a68f9a951fcfcdeff1fc505690888cf70f2921'
+_OVERNIGHT_WEATHER_DIGESTS = {
+    COORDINATOR: '972c337346afd124b8deb503e8f3bb2d74a736da61b23edeae683ae313e11eb1',
+    LOAD_ESTIMATOR: '045c51243ddae28c1237c77a3a75d791ed428a5c2ad7b5ef7b702dad21d2a6d0',
+}
 _AMBER_TRADE_WITNESS_MODULE = OPTIMIZATION / 'amber_trade_witness.py'
 _AMBER_TRADE_WITNESS_SHA256 = 'a61af297bfc86b14328afac7e3174e7d9df3ecef3531e8f3a2cbcb9b30b42185'
 _AMBER_TARIFF_SHADOW_DIGESTS = {
@@ -668,9 +673,30 @@ _AMBER_TARIFF_SHADOW_DIGESTS = {
 
 def _before_amber_tariff_shadow(actual: str, path: Path) -> str:
     """Peel only the detached Amber comparison and its scoped write boundary."""
+    actual = _before_overnight_weather(actual, path)
     if hashlib.sha256(actual.encode('utf-8')).hexdigest() == _AMBER_TARIFF_SHADOW_DIGESTS.get(path):
         return _git_show(_AMBER_TARIFF_SHADOW_BASE, path)
     return actual
+
+
+def _before_overnight_weather(actual: str, path: Path) -> str:
+    if hashlib.sha256(actual.encode('utf-8')).hexdigest() == _OVERNIGHT_WEATHER_DIGESTS.get(path):
+        return _git_show(_OVERNIGHT_WEATHER_BASE, path)
+    return actual
+
+
+@pytest.mark.parametrize(('path', 'guard'), [
+    (COORDINATOR, 'bridge[0] is not self._current_schedule'),
+    (COORDINATOR, 'hardware + tail_kwh / deliverable_kwh'),
+    (LOAD_ESTIMATOR, 'significant_changes_only=False'),
+    (LOAD_ESTIMATOR, 'candidates.append((secondary, "hourly", 2))'),
+])
+def test_overnight_weather_lineage_rejects_unreviewed_variants(path, guard):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_overnight_weather(actual, path) == _git_show(_OVERNIGHT_WEATHER_BASE, path)
+    assert guard in actual
+    mutated = actual.replace(guard, 'bypassed_guard', 1)
+    assert _before_overnight_weather(mutated, path) == mutated
 
 
 @pytest.mark.parametrize(('path', 'guard'), [

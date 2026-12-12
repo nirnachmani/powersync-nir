@@ -2367,11 +2367,56 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def _force_discharge_reserve_floor(self, action: Any | None = None) -> float:
         """Return the software floor used before force discharge/export commands."""
-        # Auto-Apply may update the configured optimizer reserve, but there is
-        # no second hidden home-load bridge floor. Runtime export protection
-        # therefore uses the same active reserve the solver modeled.
         floor = self._reserve_ratio(self._config.backup_reserve, 0.0) or 0.0
-        return max(0.0, min(1.0, floor))
+        return max(floor, (self._committed_export_bridge_floor(action) or 0.0) if action is not None else 0.0)
+
+    def _committed_export_bridge_floor(self, action: Any | None) -> float | None:
+        bridge = getattr(self, "_committed_export_bridge", None)
+        if (not bridge or bridge[0] is not self._current_schedule
+                or not self.auto_apply_reserve_enabled):
+            return None
+        timestamp = getattr(action, "timestamp", None)
+        return bridge[1].get(timestamp.timestamp()) if isinstance(timestamp, datetime) else None
+
+    def _check_committed_export_bridge(
+        self, result: OptimizerResult, solar_kw: list[float], load_kw: list[float],
+    ) -> dict[float, float]:
+        """Protect household load after an export stop without changing the reference reserve."""
+        if not self.auto_apply_reserve_enabled or not result.feasible or result.degraded:
+            return {}
+        actions = result.schedule.actions
+        if not actions:
+            return {}
+        count = len(actions)
+        capacity_kwh = float(self._config.battery_capacity_wh or 0) / 1000
+        efficiency = float(getattr(self._optimizer, "efficiency", 0.95) or 0.95)
+        if (capacity_kwh <= 0 or not 0 < efficiency <= 1
+                or len(solar_kw) < count or len(load_kw) < count
+                or not all(math.isfinite(x) for series in (solar_kw, load_kw) for x in series[:count])):
+            return {}
+
+        hardware = self._hardware_reserve_ratio()
+        interval_hours = self._config.interval_minutes / 60
+        deliverable_kwh = capacity_kwh * efficiency
+        tail_kwh = 0.0
+        floors = {}
+        below_floor = 0
+        for i in range(count - 1, -1, -1):
+            action = actions[i]
+            # Use the energy needed AFTER this slot. Count all subsequent home
+            # demand including gaps and later export slots that may be vetoed.
+            floor = min(1.0, hardware + tail_kwh / deliverable_kwh)
+            floors[action.timestamp.timestamp()] = floor
+            if action.action in EXPORT_ACTIONS and action.soc is not None:
+                below_floor += action.soc < floor - 0.0001
+            net_kw = max(0.0, load_kw[i]) - max(0.0, solar_kw[i])
+            # Don't count a hypothetical future export as an energy source.
+            if net_kw < -0.1 or (action.action == "charge" and action.battery_charge_w > 100):
+                tail_kwh = 0.0
+            else:
+                tail_kwh += max(0.0, net_kw) * interval_hours
+        result.lp_stats["export_bridge_planned_slots_below_floor"] = below_floor
+        return floors
 
     def _auto_export_reserve_floor(
         self,
@@ -3056,6 +3101,25 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # hardware projection above must also remain at or above the floor.
         if projected_soc is not None and projected_soc < reserve - 0.0001:
             return True, projected_soc
+        bridge_floor = self._committed_export_bridge_floor(action)
+        if (self._supports_target_export_power() and bridge_floor is not None
+                and bridge_floor > (self._reserve_ratio(self._config.backup_reserve, 0.0) or 0.0) + 0.0001):
+            # A favorable schedule projection cannot substitute for measured
+            # SoC when the battery has already fallen behind the adopted plan.
+            if soc_now is None:
+                if decision_metadata is not None:
+                    decision_metadata["reason"] = "overnight_bridge_soc_unavailable"
+                return True, None
+            capacity_wh = self._config.battery_capacity_wh
+            efficiency = getattr(self._optimizer, "efficiency", 0.95) or 0.95
+            discharge_w = max(action.power_w, getattr(action, "battery_discharge_w", 0.0))
+            live_projected = soc_now - discharge_w * self._config.interval_minutes / (60 * capacity_wh * efficiency)
+            if live_projected < reserve - 0.0001:
+                if decision_metadata is not None:
+                    decision_metadata.update(reason="overnight_bridge_projected_below_floor",
+                                             projection_basis="live_soc_planned_discharge",
+                                             projected_soc=live_projected)
+                return True, live_projected
         return False, projected_soc
 
     def _record_export_reserve_decision(
@@ -5322,18 +5386,24 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         # Initialize load estimator
         load_entity = self._get_load_entity_id()
-        from ..const import CONF_WEATHER_ENTITY
+        from ..const import CONF_HOURLY_WEATHER_ENTITY, CONF_WEATHER_ENTITY
         weather_entity = None
+        hourly_weather_entity = None
         if self._entry:
             weather_entity = self._entry.options.get(
                 CONF_WEATHER_ENTITY,
                 self._entry.data.get(CONF_WEATHER_ENTITY),
+            ) or None
+            hourly_weather_entity = self._entry.options.get(
+                CONF_HOURLY_WEATHER_ENTITY,
+                self._entry.data.get(CONF_HOURLY_WEATHER_ENTITY),
             ) or None
         self._load_estimator = LoadEstimator(
             self.hass,
             load_entity_id=load_entity,
             interval_minutes=self._config.interval_minutes,
             weather_entity_id=weather_entity,
+            hourly_weather_entity_id=hourly_weather_entity,
         )
 
         # Restore away mode timestamps from config entry (persisted across HA restarts)
@@ -9328,6 +9398,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 avoided_import_prices=cost_neutral_import_prices,
                 now=solve_timestamp,
             )
+            committed_export_bridge = self._check_committed_export_bridge(
+                result, solar_forecast, load_forecast,
+            )
             if historical_ev_generation != getattr(self, "_historical_ev_generation", 0):
                 self._schedule_settings_reoptimization()
                 return _discard_plan('historical_ev_changed')
@@ -9469,6 +9542,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if staged_reserve is not None and result.feasible and not result.degraded:
                 self._apply_auto_reserve_recommendation(reserve_reference_result)
             self._current_schedule = result.schedule
+            self._committed_export_bridge = (result.schedule, committed_export_bridge)
             self._amber_trade_witness = None
             self._committed_dispatch_revision = getattr(self, "_economic_mode_revision", 0)
             self._last_diagnostic_plan_trace_id = getattr(self, '_decision_diagnostic_trace_id', None)
@@ -10661,6 +10735,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             for scheduled in actions[start_idx:]:
                 if getattr(scheduled, "action", None) not in matching_actions:
                     break
+                if slots and getattr(scheduled, "action", None) in EXPORT_ACTIONS:
+                    floor = self._committed_export_bridge_floor(scheduled)
+                    planned_soc = getattr(scheduled, "soc", None)
+                    if floor is not None and (planned_soc is None or planned_soc < floor - 0.0001):
+                        break
                 slots += 1
             block_minutes = max(interval, slots * interval)
             if allow_boundary_overrun:
