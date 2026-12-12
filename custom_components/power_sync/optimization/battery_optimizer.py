@@ -4035,8 +4035,10 @@ class BatteryOptimizer:
                             # This is a local observer only; never turn an
                             # otherwise usable previous plan into a failure.
                             try:
-                                _LOGGER.debug("Optimizer command-mode projection failure inputs: %s", json.dumps({
-                                    "schema": "powersync_mode_projection_failure_v1",
+                                from ..regression.capture import failed_projection_snapshot
+
+                                record = {
+                                    "schema": "powersync_mode_projection_failure_v2",
                                     "pass": iteration + 1, "status": result.lp_stats.get("status"),
                                     "interval_minutes": self.interval_minutes, "soc_0": soc_0,
                                     "mode_slots": mode_slots, "required_self_use_kw": required_self_use_kw,
@@ -4050,7 +4052,14 @@ class BatteryOptimizer:
                                     "cost_neutral_earnings_cap": cost_neutral_earnings_cap,
                                     "previous_soc": [action.soc for action in last_result.schedule.actions],
                                     "previous_discharge_w": last_result._projection_discharge_w,
-                                }, allow_nan=False, separators=(",", ":")))
+                                }
+                                try:
+                                    record.update(failed_projection_snapshot(solve, self, last_result))
+                                except Exception:
+                                    # Unknown values are never stringified into logs.
+                                    record["solve_inputs_omitted"] = True
+                                _LOGGER.debug("Optimizer command-mode projection failure inputs: %s",
+                                              json.dumps(record, allow_nan=False, separators=(",", ":")))
                             except Exception:
                                 _LOGGER.debug("Optimizer projection failure inputs could not be recorded")
                         _LOGGER.warning(

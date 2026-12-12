@@ -410,6 +410,37 @@ def capture_attempt(function):
     return observed
 
 
+_PROJECTION_FIELDS = frozenset("""
+    n import_prices export_prices solar load soc_0 cost_function acquisition_cost_kwh
+    allow_battery_export block_battery_charge allow_grid_charge grid_charge_allowed
+    export_bonus_prices export_bonus_cap_kwh import_bonus_prices import_bonus_cap_kwh
+    schedule_timestamps terminal_weight_override priority_export_slots disable_idle mode_slots
+    required_self_use_kw cost_neutral_earnings_cap cost_neutral_slots cost_neutral_forecast_import_cost
+    cost_neutral_fixed_cost_allowance cost_neutral_account_for_planned_imports cost_neutral_plan
+    profit_max_solar_export_slots manual_control_slots required_charge_kw required_discharge_kw
+    ev_plan price_valid_slots negative_import_pv_slots native_ac_output_limit_kw refine_smart_slots
+    solve_time_limit projected_deadline_soc_limit
+""".split())
+
+
+def failed_projection_snapshot(solve, optimizer, previous):
+    """Encode a failed inner LP call and its previous EV series for local DEBUG."""
+    bound = signature(solve.func).bind(*solve.args, **(solve.keywords or {}))
+    bound.apply_defaults()
+    if set(bound.arguments) != _PROJECTION_FIELDS:
+        raise ContractError("unsupported_signature")
+    codec = Codec()
+    inputs = {k: codec.encode(v, k) for k, v in bound.arguments.items()}
+    state = state_snapshot(optimizer, codec)
+    return {
+        "solve_inputs": inputs,
+        "optimizer_state": state,
+        "previous_ev_charge_w": {
+            codec.alias(key): codec.encode(value) for key, value in previous.ev_charge_by_vehicle_w.items()
+        },
+    }
+
+
 @contextmanager
 def record_cycle(optimizer, recorder):
     """Local developer/test activation, restoring any previous observer."""

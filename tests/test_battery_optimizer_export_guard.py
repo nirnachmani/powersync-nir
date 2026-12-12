@@ -6020,6 +6020,10 @@ def test_live_policy_keeps_valid_projected_highs_plan_on_later_timeout(
         assert record["solar_kw"] == [0.0, 0.0] and record["load_kw"] == [0.7, 0.7]
         assert record["previous_soc"] == [action.soc for action in result.schedule.actions]
         assert len(record["mode_slots"]) == 2
+        assert record["schema"] == "powersync_mode_projection_failure_v2"
+        assert record["solve_inputs"]["import_prices"] == [0.25, 0.25]
+        assert record["solve_inputs"]["required_self_use_kw"] == [0.7, 0.7]
+        assert record["optimizer_state"]["hardware_reserve"] == optimizer.hardware_reserve
 
 
 @pytest.mark.parametrize("starting_soc", [0.24, 0.37])

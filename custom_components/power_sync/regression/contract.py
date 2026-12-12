@@ -107,7 +107,7 @@ EV_WINDOW_SOURCES = frozenset((
     "", "solar_surplus", "grid_free", "grid_negative", "grid_offpeak",
     "grid_cheap", "grid_opportunistic", "grid_deadline_fallback", "grid_peak",
     "grid_shoulder", "grid_super_offpeak", "grid_epex", "price_blocked", "demand_blocked",
-    "solar_only",
+    "solar_only", "scheduled_charging", "manual_session",
 ))
 ENUMS = frozenset((
     "", "cost", "idle", "charge", "discharge", "export", "consume",
