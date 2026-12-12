@@ -241,6 +241,28 @@ def test_solar_opportunity_real_solver_battery_floor_and_reserve(optimizer_modul
         assert result.schedule.actions[0].ev_charge_w == pytest.approx(0, abs=1)
 
 
+def test_parallel_solar_leaves_battery_reserve_in_consecutive_below_floor_slots(optimizer_module):
+    optimizer = optimizer_module.BatteryOptimizer(
+        capacity_wh=400_000, max_charge_w=10_000, max_discharge_w=10_000,
+        backup_reserve=.05, interval_minutes=60, horizon_hours=8,
+    )
+    plan = optimizer_module.EVChargePlan(
+        vehicle_id='shared_ev_profile_a', max_power_kw=(0.,) + (7.2,) * 7,
+        energy_needed_kwh=0., optional_capacity_kwh=50., optional_value_per_ac_kwh=.35,
+        min_power_kw=1.4, allow_grid=(False,) * 8, allow_battery=(False,) * 8,
+        min_start_soc=(.9,) * 8, allow_min_start_solar_exception=(True,) * 8,
+        solar_battery_reserve_kw=(3.,) * 8,
+    )
+    args = _kwargs()
+    args.update(solar_forecast=[6.] * 8, load_forecast=[0.] * 8, current_soc=.2,
+                allow_grid_charge=False, allow_battery_export=False)
+    result = optimizer.optimize(**args, ev_plan=plan)
+    assert result.feasible and not result.degraded
+    assert result.ev_charge_by_vehicle_w[plan.vehicle_id] == pytest.approx([0.] + [3000.] * 7, abs=1)
+    assert result.ev_source_by_vehicle_w[plan.vehicle_id]['grid'] == pytest.approx([0.] * 8)
+    assert result.ev_source_by_vehicle_w[plan.vehicle_id]['battery'] == pytest.approx([0.] * 8)
+
+
 def test_solar_opportunity_keeps_future_deadline_allocation(optimizer_module):
     module = optimizer_module
     optimizer = _optimizer(module, max_grid_import_w=5000)

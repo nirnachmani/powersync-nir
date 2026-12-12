@@ -6319,6 +6319,14 @@ class BatteryOptimizer:
             and p_ev_limit_grid_import[vehicle][t] and p_ev_stop_at_floor[vehicle][t]
             and p_ev_allow_battery[vehicle][t] and not p_ev_preserve_battery[vehicle][t]
         ] if ev_charge_active else []
+        parallel_solar_periods = {
+            (vehicle, t) for vehicle in range(n_ev_vehicles) for t in range(p_n)
+            if is_opportunistic_period(vehicle, t)
+            and (vehicle, t) not in ev_solar_fallback_columns
+            and p_ev_max_by_vehicle[vehicle][t] > 1e-6
+            and p_ev_allow_min_start_solar_exception[vehicle][t]
+            and p_ev_min_start_soc[vehicle][t] > 0
+        } if ev_charge_active else set()
         if ev_charge_active:
             # One soft EV energy-delivery row per cumulative deadline stage.
             A_ub_rows += len(no_grid_floor_periods)
@@ -6350,7 +6358,7 @@ class BatteryOptimizer:
             # Five source-conservation rows per period plus seventeen exact
             # charger/policy rows per vehicle-period (on, start, minimum
             # power, minimum start SOC, consume floor and preserve mode).
-            A_ub_rows += 5 * p_n + 17 * n_ev_vehicles * p_n
+            A_ub_rows += 5 * p_n + 17 * n_ev_vehicles * p_n + len(parallel_solar_periods)
             ev_solar_periods = {
                 t for t in range(p_n)
                 if p_solar[t] > 0 and any(
@@ -6943,12 +6951,22 @@ class BatteryOptimizer:
                     A_ub[
                         len(b_ub), ev_solar_exception_var(vehicle, t)
                     ] = 1.0
-                    A_ub[len(b_ub), ev_start_var(vehicle, t)] = -1.0
+                    parallel_solar = (vehicle, t) in parallel_solar_periods
+                    solar_exception_gate = ev_on_var if parallel_solar else ev_start_var
+                    A_ub[len(b_ub), solar_exception_gate(vehicle, t)] = -1.0
                     if solar_fallback is not None:
                         A_ub[len(b_ub), solar_fallback] = -1.0
                     b_ub.append(0.0)
+                    if parallel_solar:
+                        # A running below-floor Solar opportunity also needs
+                        # the exception, so it must pay the same PV reserve.
+                        floor_kwh = min_start * cap
+                        A_ub[len(b_ub), energy_var(t)] = -1.0
+                        A_ub[len(b_ub), ev_on_var(vehicle, t)] = floor_kwh
+                        A_ub[len(b_ub), ev_solar_exception_var(vehicle, t)] = -floor_kwh
+                        b_ub.append(0.0)
 
-                    # The below-minimum start exception is solar-only even if
+                    # The below-minimum exception is solar-only even if
                     # a low-level caller accidentally enables grid too.
                     A_ub[len(b_ub), ev_charge_var(vehicle, t)] = 1.0
                     A_ub[

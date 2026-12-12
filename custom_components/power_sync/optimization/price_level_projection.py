@@ -417,6 +417,8 @@ def standalone_solar_surplus_forecast(
         energy_needed_kwh=0., min_power_kw=minimum / 1000, charge_efficiency=CHARGING_EFFICIENCY,
         allow_grid=(False,) * slots, allow_battery=(False,) * slots, allow_solar=(True,) * slots,
         solar_household_buffer_kw=(float(config["household_buffer_kw"]),) * slots,
+        min_start_soc=(floor / 100 if parallel else 0.,) * slots,
+        allow_min_start_solar_exception=(parallel,) * slots,
         solar_battery_reserve_kw=(float(config["max_battery_charge_rate_kw"]) if parallel else 0.,) * slots,
         optional_capacity_kwh=remaining, optional_value_per_ac_kwh=value, forecast_only=True,
     )
