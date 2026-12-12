@@ -1666,6 +1666,74 @@ def test_unshared_solar_surplus_forecast_never_grants_dispatch(monkeypatch, back
     assert subject._last_ev_charge_by_vehicle_w is None and subject._adopted_shared_opportunity is None
 
 
+@pytest.mark.parametrize(('backend', 'no_grid', 'shared'), [
+    ('generic', False, False), ('sigenergy', True, False), ('generic', False, True),
+])
+def test_scheduled_charging_uses_retail_slots_but_grants_no_directive(monkeypatch, backend, no_grid, shared):
+    from test_ev_price_level_ownership import ev_planner
+    from test_shared_loadpoint_action_guard import _Hass, _Entry
+    from unittest.mock import AsyncMock
+
+    projection_module = importlib.import_module('power_sync.optimization.price_level_projection')
+    shared_module = importlib.import_module('power_sync.automations.shared_loadpoint')
+    optimizer_module = importlib.import_module('power_sync.optimization.battery_optimizer')
+    build = _extract_coordinator_method('_build_price_level_projection')
+    monkeypatch.setitem(build.__globals__, 'build_price_level_projection', projection_module.build_price_level_projection)
+    monkeypatch.setitem(build.__globals__, 'PriceLevelProjection', projection_module.PriceLevelProjection)
+    if not shared:
+        monkeypatch.setattr(shared_module, 'binding_for_entry', lambda _: None)
+    monkeypatch.setattr(_ha_dt, 'as_local', lambda value: value, raising=False)
+    hass, entry = _Hass(), _Entry()
+    entry.options = {**entry.options, 'sigenergy_charger_type': 'evac'}
+    data = hass.data['power_sync'][entry.entry_id]
+    data['automation_store'] = SimpleNamespace(_data={'scheduled_charging': {
+        'enabled': True, 'start_time': '23:30', 'end_time': '03:00',
+        'max_price_cents': 30, 'no_grid_import': no_grid, 'preserve_home_battery': not no_grid,
+    }})
+    loadpoint = 'generic_ev' if backend == 'generic' else 'sigenergy_charger'
+    vehicle_id = 'shared_ev_profile_a' if shared else loadpoint
+    if shared:
+        hass.states.get('sensor.connected_vehicle').last_changed = datetime(2026, 8, 21, tzinfo=timezone.utc)
+    snapshot = projection_module.PriceLevelVehicleSnapshot(
+        vehicle_id, vehicle_id, 'Car', 50, 'home', True, 90, 4000, True, 60,
+        options=(('min_power_w', 1400), ('charger_type', backend), ('solar_charging_enabled', False)),
+    )
+    monkeypatch.setattr(ev_planner, 'get_price_level_executor', lambda: SimpleNamespace(
+        _get_settings=lambda: {'enabled': False},
+        collect_projection_snapshots=AsyncMock(return_value=[snapshot]),
+        is_grid_charging_blocked_at=lambda _: False,
+    ))
+    stamps = [datetime(2026, 8, 21, 23, tzinfo=timezone.utc) + timedelta(hours=i) for i in range(5)]
+    imports = [.30, .01, .45, .05, .10]
+    subject = SimpleNamespace(hass=hass, config_entry=entry, _ev_integration_enabled=True,
+        _last_display_import_prices=imports, _last_priced_import_mask=[True, False, True, True, True],
+        _config=SimpleNamespace(interval_minutes=60), _price_timestamps=lambda _: stamps)
+    projection = asyncio.run(build(subject, 5))
+    plans = getattr(projection, 'independent_mode_plans', None)
+    assert plans and len(plans) == 1
+    plan = plans[0]
+    assert plan.forecast_only and plan.max_power_kw == (2., 0., 0., 4., 0.)
+    assert all(plan.preserve_home_battery) is not no_grid
+    assert any(plan.allow_battery) is no_grid
+    assert any(plan.allow_grid) is not no_grid
+    mode_demand = importlib.import_module('power_sync.optimization.ev_mode_demand')
+    assert mode_demand.admit_independent_mode_plans(
+        [], plans, reserved=['active_smart_profile'], canonicalize=lambda ids: dict.fromkeys(ids, loadpoint),
+    ) == []
+    subject._pending_ev_charge_plan = mode_demand.admit_independent_mode_plans(
+        [], plans, reserved=[], canonicalize=lambda ids: dict.fromkeys(ids, loadpoint),
+    )
+    result = optimizer_module.BatteryOptimizer(interval_minutes=60, horizon_hours=5).optimize(
+        import_prices=imports, export_prices=[0.] * 5, solar_forecast=[4.] * 5,
+        load_forecast=[0.] * 5, current_soc=1., allow_grid_charge=False,
+        allow_battery_export=False, ev_plan=subject._pending_ev_charge_plan, schedule_timestamps=stamps,
+    )
+    assert result.feasible and not result.degraded
+    assert result.ev_charge_by_vehicle_w[vehicle_id] == pytest.approx([2000., 0., 0., 4000., 0.])
+    _extract_coordinator_method('_adopt_solved_ev_series')(subject, result)
+    assert subject._last_ev_charge_by_vehicle_w is None and subject._adopted_shared_opportunity is None
+
+
 @pytest.mark.parametrize('price_change_phase', [
     'none', 'number', 'confirm', 'slot_rollover', 'five_min_rollover', 'dst_fold_rollover', 'optimize_recovery',
 ])

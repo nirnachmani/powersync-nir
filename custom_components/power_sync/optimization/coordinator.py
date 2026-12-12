@@ -8257,6 +8257,18 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         if rollover_prepared is not None:
                             (self._pending_shared_opportunity,
                              self._pending_ev_charge_plan) = rollover_prepared[1]['solar']
+                    mode_plans = getattr(price_projection, "independent_mode_plans", ())
+                    if mode_plans and rollover_prepared is None:
+                        from .ev_mode_demand import admit_independent_mode_plans
+
+                        self._pending_ev_charge_plan = admit_independent_mode_plans(
+                            self._pending_ev_charge_plan, mode_plans,
+                            reserved=[*ev_policy_diagnostics, *smart_components, *(
+                                key for key, values in price_projection.expected_by_loadpoint.items()
+                                if any(value > 0 for value in values)
+                            )],
+                            canonicalize=self._canonical_ev_loadpoint_ids,
+                        )
                     plan_loadpoint_ids = [
                         str(getattr(plan, "vehicle_id", "") or "")
                         for plan in (deadline_plan or ())
@@ -21757,8 +21769,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             PROFILE_A_ID, PROFILE_B_ID, binding_for_entry,
             canonical_shared_loadpoint_id, resolve_active_shared_profile,
         )
+        from ..ev_mode_settings import charging_mode_settings
         from ..solar_surplus_config import get_stored_solar_surplus_config
         from .ev_load_plan import EVChargePlan, EVOpportunisticValue
+        from .ev_mode_demand import scheduled_charging_forecast
         from .price_level_projection import (
             CHARGING_EFFICIENCY, opportunistic_headroom_kwh, price_level_joint_envelope,
             shared_forecast_settings_snapshot, solar_surplus_forecast_slots, standalone_solar_surplus_forecast,
@@ -21774,7 +21788,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         entry_data = (entry_data.data.get(DOMAIN, {}).get(entry.entry_id, {})
                       if entry is not None and entry_data is not None else {})
         solar_enabled = bool(get_stored_solar_surplus_config(entry_data).get("enabled", False))
-        if not settings.get("enabled", False) and not solar_enabled:
+        stored = getattr(entry_data.get("automation_store"), "_data", {}) or {}
+        scheduled = charging_mode_settings("scheduled_charging", stored.get("scheduled_charging"))
+        mode_enabled = entry is not None and getattr(self, "_ev_integration_enabled", False)
+        scheduled_enabled = mode_enabled and scheduled["enabled"]
+        if not settings.get("enabled", False) and not solar_enabled and not scheduled_enabled:
             return PriceLevelProjection.empty(n_intervals)
         display_prices = list(
             getattr(self, "_last_display_import_prices", None) or []
@@ -21861,6 +21879,30 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 interval_minutes=self._config.interval_minutes,
                 historical_arrivals=historical_arrivals,
             )
+            if scheduled_enabled:
+                assert entry is not None
+                local_slots = [dt_util.as_local(stamp) for stamp in timestamps]
+                evac = entry.options.get("sigenergy_charger_type", entry.data.get("sigenergy_charger_type", "evac")) == "evac"
+                mode_plans = []
+                for vehicle in snapshots:
+                    backend = dict(vehicle.options).get("charger_type")
+                    loadpoint = vehicle.loadpoint_id
+                    if binding is not None:
+                        if not (selector_current and vehicle.vehicle_id == selected
+                                and loadpoint in (selected, physical)):
+                            continue
+                        loadpoint = physical
+                    supported = ((backend == "generic" and loadpoint == "generic_ev")
+                                 or (backend == "sigenergy" and evac and loadpoint == "sigenergy_charger"))
+                    if not supported:
+                        continue
+                    plan = scheduled_charging_forecast(
+                        vehicle, scheduled, timestamps=local_slots, prices_cents=prices_cents,
+                        interval_minutes=self._config.interval_minutes,
+                    )
+                    if plan is not None:
+                        mode_plans.append(plan)
+                projection = replace(projection, independent_mode_plans=tuple(mode_plans))
             # Forecasts do not grant current authority. Slot zero stays off
             # until the regular shared arbiter supplies live intent.
             if (entry is not None and binding is None and solar_enabled

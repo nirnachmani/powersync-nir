@@ -214,6 +214,7 @@ class PriceLevelProjection:
     joint_solar_plans: tuple[EVChargePlan, ...] = ()
     joint_selector: tuple[str, str, datetime] | None = None
     shared_forecast_settings: dict[str, Any] | None = field(default=None, repr=False)
+    independent_mode_plans: tuple[EVChargePlan, ...] = ()
 
     @classmethod
     def empty(cls, length: int, warning: str | None = None) -> "PriceLevelProjection":
@@ -256,6 +257,7 @@ class PriceLevelProjection:
             joint_solar_plans=(),
             joint_selector=None,
             shared_forecast_settings=None,
+            independent_mode_plans=(),
         )
 
 
