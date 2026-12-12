@@ -1,3 +1,11 @@
+<!-- release: v2.12.2061-nir.7 -->
+
+## Stop reporting slow diagnostic writes as missing records
+
+- PowerSync waits for a diagnostic write to return instead of treating a slow reply from storage as lost data. It does not retry the same write or block battery and EV control while waiting.
+- Diagnostics distinguish records that were definitely dropped from writes whose outcome could not be confirmed. Actual errors report where they occurred without logging record contents or private exception details.
+- A log cleanup error no longer discards a valid record. Charging, battery dispatch and tariff handling are unchanged.
+
 <!-- release: v2.12.2061-nir.6 -->
 
 ## Keep planned battery charging and export on track when Amber prices update
