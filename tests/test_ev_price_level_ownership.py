@@ -5779,6 +5779,31 @@ def test_scheduled_coordinator_starts_second_tesla_when_first_already_charging(
     assert params["vehicle_vin"] == second_vin
 
 
+@pytest.mark.parametrize(('force_type', 'source', 'allowed'), [
+    ('charge', 'optimizer', True), ('charge', 'user', False), ('discharge', 'optimizer', False),
+])
+def test_price_level_reaches_its_executor_during_only_optimizer_charge(monkeypatch, force_type, source, allowed):
+    hass, entry = _FakeHass(), _FakeConfigEntry()
+    entry.options = {"sigenergy_charger_enabled": True, "sigenergy_charger_type": "evac"}
+    monkeypatch.setitem(hass.data["power_sync"][entry.entry_id], f"force_{force_type}_state",
+                        {"active": True, "source": source, "scope": "optimizer"})
+    evaluate = AsyncMock(return_value={})
+    monkeypatch.setattr(ev_planner, "get_price_level_executor", lambda: SimpleNamespace(
+        evaluate_all_vehicles=evaluate, _vehicle_states={},
+    ))
+    scheduled = AsyncMock()
+    monkeypatch.setattr(ev_planner, "get_scheduled_charging_executor", scheduled)
+    coordinator = ev_planner.EVChargingModeCoordinator(hass, entry)
+    coordinator._active_modes = ["Scheduled"]
+    asyncio.run(coordinator.evaluate({}, 5.0))
+    if allowed:
+        evaluate.assert_awaited_once_with(5.0)
+    else:
+        evaluate.assert_not_awaited()
+    scheduled.assert_not_called()
+    assert coordinator._active_modes == ["Scheduled"]
+
+
 def test_coordinator_does_not_report_price_level_after_smart_schedule_rejects_start(
     monkeypatch,
     fake_actions,

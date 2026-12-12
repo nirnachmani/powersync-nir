@@ -16074,13 +16074,15 @@ class EVChargingModeCoordinator:
             f"currently_charging={self._is_charging}"
         )
 
-        # Safety: do not start EV charging while force discharge/charge is active.
-        # Charging the car while force-discharging the house battery is counterproductive.
+        optimizer_charge_active = False
+        # Stop here for discharge or a user force. Only an optimizer-owned
+        # charge can coexist with the normal Price-Level allocation checks.
         try:
             entry_data = self.hass.data.get(self._domain, {}).get(self.config_entry.entry_id, {})
             fd_state = entry_data.get("force_discharge_state", {})
             fc_state = entry_data.get("force_charge_state", {})
-            if fd_state.get("active") or fc_state.get("active"):
+            optimizer_charge_active = bool(fc_state.get("active") and fc_state.get("source") == "optimizer")
+            if fd_state.get("active") or (fc_state.get("active") and not optimizer_charge_active):
                 force_type = "discharge" if fd_state.get("active") else "charge"
                 _LOGGER.debug(
                     "EV Coordinator: skipping — force %s active", force_type
@@ -16091,7 +16093,7 @@ class EVChargingModeCoordinator:
 
         # Get price-level executor for multi-vehicle evaluation
         price_level_exec = get_price_level_executor()
-        scheduled_exec = get_scheduled_charging_executor()
+        scheduled_exec = None if optimizer_charge_active else get_scheduled_charging_executor()
 
         # Multi-vehicle evaluation for Price-Level charging
         # This handles per-vehicle start/stop directly
@@ -16117,9 +16119,9 @@ class EVChargingModeCoordinator:
             any_price_level_charging = False
             vehicle_results = {}
 
-        scheduled_active = False
+        scheduled_active = optimizer_charge_active and "Scheduled" in self._active_modes
         scheduled_stop_unconfirmed = False
-        scheduled_reason = ""
+        scheduled_reason = self._last_reason if scheduled_active else ""
         if scheduled_exec:
             shared_before, selected_before = _selected_shared_coordinated_vehicle(
                 self.hass, self.config_entry,
