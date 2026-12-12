@@ -429,6 +429,18 @@ def test_static_tou_tariff_schedule_converts_to_sigenergy_slots(
     assert sell_by_week_start[("1-7", "16:00")] == 9.3
 
 
+def test_midnight_half_hour_does_not_leak_into_other_sigenergy_slots(sigenergy_api_module):
+    buy_slots, _ = sigenergy_api_module.convert_static_tariff_schedule_to_sigenergy({
+        "tou_periods": {
+            "MIDNIGHT": {"periods": [{"toMinute": 30}]},
+        },
+        "buy_rates": {"MIDNIGHT": 0.42, "OFF_PEAK": 0.17},
+    })
+    prices = {slot["timeRange"].split("-")[0]: slot["price"] for slot in buy_slots}
+    assert prices["00:00"] == 42.0
+    assert prices["00:30"] == prices["12:00"] == prices["23:30"] == 17.0
+
+
 def test_static_period_tariff_schedule_converts_to_sigenergy_slots(
     sigenergy_api_module,
 ):

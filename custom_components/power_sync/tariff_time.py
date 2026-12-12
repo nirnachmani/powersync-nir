@@ -23,8 +23,9 @@ def _day_range(start: int, end: int) -> set[int]:
 
 
 def _time_minutes(period: Mapping[str, Any], prefix: str, fallback_hour: int) -> int:
-    hour = int(period.get(f"{prefix}Hour", fallback_hour) or 0)
     minute = int(period.get(f"{prefix}Minute", 0) or 0)
+    # Serialized TOU periods can omit a zero hour when a minute is present.
+    hour = int(period.get(f"{prefix}Hour", 0 if minute else fallback_hour) or 0)
     return min(24 * 60, max(0, hour * 60 + minute))
 
 
