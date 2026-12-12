@@ -8192,6 +8192,11 @@ class BatteryOptimizer:
                     time_limit=solve_time_limit * 0.25, integer_indices=integer_indices,
                     solve_role="ev_independent_opportunity",
                 )
+                # A contended held solve with a required limit must be
+                # retried in isolation; don't run a primary just to discard it.
+                work = OPTIMIZATION_RUN.get()
+                if work and work.abort_limited_held_pass and cycle:
+                    work.check_held_pass(cycle["solves"], -1)
                 if (reference.success and reference.status == int(highspy.HighsModelStatus.kOptimal)
                         and _solver_point_is_feasible(
                             reference.x, A_ub, b_ub, A_eq, b_eq, reference_bounds, integer_indices,
@@ -8202,6 +8207,8 @@ class BatteryOptimizer:
                         budget=solve_time_limit * 0.25,
                     ).x
                     independent_status = "verified"
+            except OptimizerPlanSuperseded:
+                raise
             except Exception as error:
                 _LOGGER.warning("Independent EV opportunity selection failed: %s", error)
             for v, slots in independent.items():
