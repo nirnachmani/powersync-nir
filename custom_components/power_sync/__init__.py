@@ -44891,6 +44891,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     _observe_shared_loadpoint_for_direct_lease,
                     _stop_external_shared_session_guarded,
                     is_shared_stop_fenced,
+                    _try_recover_shared_evac_solar,
                     _adopt_observed_solar_surplus_shared_session,
                     _adopt_observed_scheduled_shared_session,
                     _adopt_observed_smart_schedule_shared_session,
@@ -44932,7 +44933,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     ),
                     None,
                 )
-                if isinstance(selected_params, dict) and not selected_params.get("charger_power_entity"):
+                if (binding_id == "generic_ev" and isinstance(selected_params, dict)
+                        and not selected_params.get("charger_power_entity")):
                     selected_params["charger_power_entity"] = entry.options.get(
                         "generic_charger_power_entity"
                     )
@@ -45079,6 +45081,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                             )
                     return adopted
 
+                if binding_id == "sigenergy_charger":
+                    try:
+                        await _try_recover_shared_evac_solar(hass, entry, params=selected_params)
+                    except Exception:
+                        _LOGGER.debug("Could not recover running EVAC Solar session", exc_info=True)
                 try:
                     reconciliation_state = load_reconciliation_state(hass, entry, binding_id or "")
                     await resolve_end_of_cycle_external_shared_session(

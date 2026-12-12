@@ -9,7 +9,7 @@ import inspect
 import sys
 import time
 import types
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -854,6 +854,104 @@ def test_observed_solar_adoption_creates_one_seeded_runtime_without_hardware_or_
     lease = ownership.get_ev_ownership(hass, entry, binding_id)[1]
     assert lease["owner"] == "powersync"
     assert lease["active_profile_id"] == "shared_ev_profile_a"
+
+
+@pytest.mark.parametrize("case", ["same_session", "zero_export", "idle", "wrong_limit", "stale_site", "grid_support",
+                                  "battery_support", "other_profile", "selector_changed", "another_owner"])
+def test_reload_recovers_only_a_verified_running_evac_solar_session(monkeypatch, case):
+    hass, entry = _shared_solar_preflight_setup(charger_type="sigenergy", physical_id="sigenergy_charger")
+    binding, profile = "sigenergy_charger", "shared_ev_profile_a"
+    data = hass.data["power_sync"][entry.entry_id]
+    stored = data["automation_store"]._data
+    now = datetime.now(timezone.utc)
+    hass.states.get('sensor.connected_vehicle').last_changed = now
+    stored["ev_runtime_state"] = {"saved_at": now.isoformat(), "active_ownership": {binding: {
+        "owner": "powersync", "owner_mode": "solar_surplus", "charger_type": "sigenergy",
+        "active_profile_id": profile, "session_id": "before-reload", "last_commanded_amps": 25,
+    }}}
+    ownership.restore_ev_runtime_state(hass, entry)
+    actions._dynamic_ev_state.clear()
+    data["_shared_loadpoint_cycle_context"].update(evidence="fresh_evac_state", observed_at=now, origin="external")
+    site = {"evac_site_observed_at": now, "evac_plant_observed_at": now, "evac_power_at_site_sample": 5750,
+            "battery_soc": 100, "grid_power": -650, "battery_power": 0, "solar_power": 10000,
+            "site_load_power": 9350}
+    monkeypatch.setattr(actions.dt_util, "utcnow", lambda: now, raising=False)
+    monkeypatch.setattr(actions, "_get_tesla_live_status", AsyncMock(return_value=site))
+    from test_ev_price_level_ownership import ev_planner
+    monkeypatch.setattr(ev_planner, "_read_shared_solar_evac_connection", AsyncMock(return_value=True))
+    monkeypatch.setattr(actions, "_get_current_ev_export_price", lambda *_: 1.)
+    monkeypatch.setattr(actions, "_dynamic_ev_full_soc_reason", AsyncMock(return_value=None))
+    monkeypatch.setattr(actions, "_sigenergy_charger_config", lambda *_: {"host": "test"})
+    controller = SimpleNamespace(read_state=AsyncMock(return_value=SimpleNamespace(
+        charger_type="evac", raw_state=5, is_connected=True, is_charging=True, power_kw=5.75,
+    )), read_evac_charging_amps=AsyncMock(return_value=25), disconnect=AsyncMock())
+    if case == "idle":
+        data["_shared_loadpoint_cycle_context"]["physical_active"] = False
+    elif case == "zero_export":
+        site.update(grid_power=0, site_load_power=10000, native_zero_export=True)
+    elif case == "wrong_limit":
+        controller.read_evac_charging_amps.return_value = 26
+    elif case == "stale_site":
+        site["evac_site_observed_at"] = site["evac_plant_observed_at"] = now - timedelta(minutes=1)
+    elif case == "grid_support":
+        site.update(grid_power=500, site_load_power=10500)
+    elif case == "battery_support":
+        site.update(battery_power=500, site_load_power=9850)
+    elif case == "other_profile":
+        data["_shared_loadpoint_cycle_context"]["active_profile_id"] = "shared_ev_profile_b"
+    elif case == "selector_changed":
+        async def moved_selector():
+            hass.states.get('sensor.connected_vehicle').last_changed = now + timedelta(seconds=1)
+            return 25
+        controller.read_evac_charging_amps.side_effect = moved_selector
+    elif case == "another_owner":
+        ownership.claim_ev_ownership(hass, entry, binding, owner_mode="manual")
+    monkeypatch.setattr(actions, "_new_sigenergy_charger", lambda *_: controller)
+    timer = MagicMock()
+    monkeypatch.setattr(actions, "async_track_time_interval", timer)
+    start_session = AsyncMock(return_value=SimpleNamespace(id="after-reload"))
+    manager = SimpleNamespace(active_sessions={}, start_session=start_session)
+    sessions = types.ModuleType("power_sync.automations.ev_charging_session")
+    setattr(sessions, "get_session_manager", lambda: manager)
+    monkeypatch.setitem(sys.modules, sessions.__name__, sessions)
+
+    recover = getattr(actions, "_try_recover_shared_evac_solar", None)
+    assert recover is not None, "running shared EVAC Solar has no reload recovery path"
+    async def recover_and_resolve_cycle():
+        result = await recover(hass, entry, params=stored["vehicle_charging_configs"][0])
+        if case == "same_session":
+            # The exact incident path saw fresh external-looking power after
+            # the restart marker aged out. Do not let override send Stop.
+            reconciler = importlib.import_module("power_sync.automations.external_session_reconciler")
+            stop = AsyncMock()
+            await reconciler.resolve_end_of_cycle_external_shared_session(
+                binding_id=binding, active_profile_id=profile,
+                selected_params=stored["vehicle_charging_configs"][0],
+                state=reconciler.ReconciliationState(origin="external", physical_active=True, observed_at=now),
+                cycle_context=data["_shared_loadpoint_cycle_context"], now=now,
+                external_control_policy="override", cycle_ledger={},
+                get_lease=lambda: ownership.get_ev_ownership(hass, entry, binding)[1],
+                ensure_external_ownership=AsyncMock(), stop_and_confirm=stop,
+            )
+            stop.assert_not_awaited()
+        return result
+
+    expected = case in {"same_session", "zero_export"}
+    assert asyncio.run(recover_and_resolve_cycle()) is expected
+    hass.services.async_call.assert_not_awaited()
+    if not expected:
+        assert not actions._dynamic_ev_state.get(entry.entry_id, {}).get(binding)
+        start_session.assert_not_awaited()
+        timer.assert_not_called()
+        return
+    runtime = actions._dynamic_ev_state[entry.entry_id][binding]
+    assert runtime["charging_started"] and runtime["current_amps"] == 25
+    assert runtime["active_profile_id"] == profile and runtime["session_id"] == "after-reload"
+    assert ownership.get_ev_ownership(hass, entry, binding)[1]["owner"] == "powersync"
+    assert not data.get("ev_recovered_ownership")
+    timer.assert_called_once()
+    start_session.assert_awaited_once()
+    hass.services.async_call.assert_not_awaited()
 
 
 @pytest.mark.parametrize(

@@ -16,7 +16,7 @@ import threading
 import statistics
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timedelta, timezone
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Callable
 
 from homeassistant.util import dt as dt_util
 from enum import Enum
@@ -589,6 +589,7 @@ class ChargingSessionManager:
         start_soc_time: Optional[str] = None,
         start_soc_source: Optional[str] = None,
         pending: bool = False,
+        continuation_guard: Callable[[], bool] | None = None,
     ) -> ChargingSession:
         """Start a new charging session.
 
@@ -608,6 +609,13 @@ class ChargingSessionManager:
             if self._closing:
                 raise RuntimeError("Charging session manager is closing")
             session_key = loadpoint_id or vehicle_id
+
+            # Reload recovery may only open a new history segment for an
+            # unclaimed loadpoint whose live proof still matches after load.
+            if continuation_guard is not None and (
+                session_key in self.active_sessions or not continuation_guard()
+            ):
+                raise RuntimeError("Charging session recovery no longer matches the loadpoint")
 
             # End any existing session for this physical loadpoint.
             if session_key in self.active_sessions:

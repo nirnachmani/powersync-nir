@@ -7482,6 +7482,188 @@ def _record_automated_shared_loadpoint_decision(
         pass
 
 
+async def _try_recover_shared_evac_solar(hass, config_entry, *, params) -> bool:
+    """Rebuild a previously managed native Solar controller without an EVSE write."""
+    if not isinstance(params, Mapping) or params.get("charger_type") != "sigenergy":
+        return False
+    async with _start_dynamic_lock:
+        return await _recover_shared_evac_solar_locked(hass, config_entry, params=params)
+
+
+@_shared_physical_io
+async def _recover_shared_evac_solar_locked(hass, config_entry, *, params) -> bool:
+    from .ev_charging_session import get_session_manager
+    from .ev_ownership import (claim_ev_ownership, consume_recovered_ev_ownership,
+                               get_ev_ownership, manual_stop_hold_reason,
+                               RECOVERED_OWNERSHIP_MAX_AGE_SECONDS)
+    from .shared_loadpoint import binding_for_entry, canonical_shared_loadpoint_id, resolve_active_shared_profile
+
+    physical = "sigenergy_charger"
+    entry_id = config_entry.entry_id
+    data = hass.data.get(DOMAIN, {}).get(entry_id, {})
+    recovered = data.get("ev_recovered_ownership", {}).get(physical)
+    context = data.get("_shared_loadpoint_cycle_context") or {}
+    profile = params.get("vehicle_id")
+    binding = binding_for_entry(config_entry)
+    selector_entity = binding.connected_vehicle_entity if binding else None
+    changed = getattr(hass.states.get(selector_entity), "last_changed", None) if selector_entity else None
+    stored = getattr(data.get("automation_store"), "_data", {}) or {}
+    solar_settings = dict(stored.get("solar_surplus_config") or {})
+    selector_policy = dict(params)
+    if (isinstance(recovered, Mapping) and context.get("binding_id") == physical
+            and context.get("evidence") == "fresh_evac_state"
+            and is_current_ev_power_observation(context.get("observed_at"), max_age=timedelta(seconds=30))
+            and (context.get("physical_active") is False or context.get("active_profile_id") != recovered.get("active_profile_id"))):
+        # A proven idle interval or different profile ends this physical episode.
+        data["ev_recovered_ownership"].pop(physical, None)
+        return False
+    if (not isinstance(recovered, Mapping) or not profile or changed is None
+            or canonical_shared_loadpoint_id(config_entry, profile) != physical
+            or recovered.get("owner") != "powersync" or recovered.get("owner_mode") != "solar_surplus"
+            or recovered.get("charger_type") != "sigenergy" or recovered.get("active_profile_id") != profile
+            or not recovered.get("session_id") or recovered.get("stop_settling")
+            or context.get("binding_id") != physical or context.get("active_profile_id") != profile
+            or context.get("physical_active") is not True or context.get("evidence") != "fresh_evac_state"
+            or context.get("origin") not in {"powersync", "external"}):
+        return False
+    observed_at = context.get("observed_at")
+    expected_amps = _coerce_positive_int(recovered.get("last_commanded_amps"))
+    try:
+        saved_at = datetime.fromisoformat(data["ev_recovered_ownership_saved_at"])
+        if not 0 <= (dt_util.utcnow() - saved_at).total_seconds() <= RECOVERED_OWNERSHIP_MAX_AGE_SECONDS:
+            return False
+    except (KeyError, TypeError, ValueError):
+        return False
+    if expected_amps is None or not is_current_ev_power_observation(observed_at, max_age=timedelta(seconds=30)):
+        return False
+
+    runtime_params = _with_sigenergy_charger_capabilities(config_entry, {
+        **selector_policy, "vehicle_id": physical, "vehicle_vin": physical,
+        "active_logical_vehicle_id": profile, "shared_loadpoint_binding": True,
+        "owner_mode": "solar_surplus", "dynamic_mode": "solar_surplus",
+        "min_charge_amps": params.get("min_amps", params.get("min_charge_amps", 5)),
+        "max_charge_amps": params.get("max_amps", params.get("max_charge_amps", 32)),
+        "voltage": params.get("voltage") or 240, "phases": params.get("phases") or 1,
+    }, hass)
+    _refresh_solar_surplus_runtime_params(hass, entry_id, runtime_params)
+    if (runtime_params.get("sigenergy_charger_type") != "evac"
+            or not _effective_min_charge_amps(runtime_params, hass) <= expected_amps <= _effective_max_charge_amps(runtime_params, hass)
+            or _phase_load_management_applies(hass, config_entry, runtime_params)):
+        return False
+
+    def still_current():
+        configs = getattr(data.get("automation_store"), "_data", {}) or {}
+        ledger = (data.get(_AUTOMATED_SHARED_DECISION_LEDGER_KEY) or {}).get(physical, {})
+        return (hass.data.get(DOMAIN, {}).get(entry_id) is data
+                and data.get("_shared_loadpoint_cycle_context") is context
+                and data.get("ev_recovered_ownership", {}).get(physical) is recovered
+                and 0 <= (dt_util.utcnow() - saved_at).total_seconds() <= RECOVERED_OWNERSHIP_MAX_AGE_SECONDS
+                and is_current_ev_power_observation(observed_at, max_age=timedelta(seconds=30))
+                and any(c == selector_policy for c in configs.get("vehicle_charging_configs", []))
+                and configs.get("solar_surplus_config") == solar_settings
+                and resolve_active_shared_profile(hass, config_entry) == profile
+                and getattr(hass.states.get(selector_entity), "last_changed", None) == changed
+                and not any(r.get("allowed") and r.get("responsible_mode") != "solar_surplus" for r in ledger.values())
+                and not _dynamic_ev_state.get(entry_id, {}).get(physical)
+                and get_ev_ownership(hass, config_entry, physical)[1] is None
+                and not is_shared_stop_fenced(hass, config_entry, physical)
+                and not manual_stop_hold_reason(hass, config_entry, physical))
+
+    if not still_current() or not (await _preflight_shared_solar_surplus_decision(hass, config_entry) or {}).get("allowed"):
+        return False
+    if await _dynamic_ev_full_soc_reason(hass, config_entry, physical, runtime_params) or not still_current():
+        return False
+    config = _sigenergy_charger_config(config_entry, runtime_params)
+    if not config.get("host"):
+        return False
+    controller = _new_sigenergy_charger(config)
+    try:
+        raw = await controller.read_state()
+        read_at = dt_util.utcnow()
+        limit = await controller.read_evac_charging_amps()
+    finally:
+        await controller.disconnect()
+    raw_kw = raw.power_kw if raw is not None else None
+    if (raw is None or raw.charger_type != "evac" or raw.raw_state not in (4, 5)
+            or not raw.is_connected or not raw.is_charging or limit != expected_amps
+            or not isinstance(raw_kw, (int, float)) or isinstance(raw_kw, bool)
+            or not math.isfinite(raw_kw) or raw_kw <= .05):
+        return False
+    live = await _get_tesla_live_status(hass, config_entry)
+    if not live or not still_current() or live.get("ac_production_curtailed"):
+        return False
+    draw = _evac_meter_kw_at_site_sample(live)
+    site_at = live.get("evac_site_observed_at")
+    if (draw is None or not isinstance(site_at, datetime)
+            or abs((read_at - site_at).total_seconds()) > 15 or abs(raw_kw - draw) > .25):
+        return False
+    grid, battery, solar, soc = (live.get(k) for k in ("grid_power", "battery_power", "solar_power", "battery_soc"))
+    load = live.get("site_load_power")
+    if load is None and live.get("home_load_basis", "includes_ev") == "includes_ev":
+        load = live.get("load_power")
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+               for v in (grid, battery, solar, soc, load)):
+        return False
+    grid, battery, solar, soc, load = (float(v) for v in (grid, battery, solar, soc, load))
+    if (grid > 100 or battery > 50 or not runtime_params["min_battery_soc"] <= soc <= 100
+            or load < draw * 1000 - 150 or abs(solar + grid + battery - load) > 150):
+        return False
+    if (not _shared_solar_uses_joint_plan(hass, config_entry, physical, runtime_params)
+            and not solar_surplus_price_allows_charging(_get_current_ev_export_price(hass, entry_id), runtime_params)):
+        return False
+    charge_kw = max(0., -battery / 1000)
+    method = runtime_params["surplus_calculation"]
+    parallel = _parallel_battery_reserve_kw(live, runtime_params, method, charge_kw, site_data=data)
+    reserve_kw = max(charge_kw + parallel if method == "direct" else max(charge_kw, parallel),
+                     _optimizer_planned_battery_charge_kw(hass, config_entry) or 0.)
+    pv_kw, _ = _smart_grid_share_live_sources_kw(live, reserve_kw, ev_kw_at_sample=draw)
+    # A zero-export limit can hide unused PV: require proof of the existing
+    # measured load there, not spare generation for an unrequested increase.
+    buffer_kw = 0. if live.get("native_zero_export") is True else get_household_buffer_kw(runtime_params)
+    if pv_kw + .1 < draw + buffer_kw:
+        return False
+
+    manager = data.get("session_manager") or get_session_manager()
+    if manager is None:
+        return False
+    def recovery_guard():
+        return (still_current() and (data.get("session_manager") or get_session_manager()) is manager
+                and is_current_ev_power_observation(site_at, at=dt_util.utcnow(), max_age=timedelta(seconds=15)))
+
+    if not recovery_guard():
+        return False
+    session = await manager.start_session(
+        vehicle_id=profile, logical_vehicle_id=profile, loadpoint_id=physical, mode="solar_surplus",
+        start_time=observed_at, continuation_guard=recovery_guard,
+        **_logical_session_soc_provenance(hass, config_entry, profile),
+    )
+    # start_session checks the guard after its last await, while holding the
+    # history lock. There is no yield before we claim the matching controller.
+    consume_recovered_ev_ownership(hass, config_entry, physical, expected_owner_family="solar_surplus")
+    state = {"active": True, "active_profile_id": profile, "charging_started": True,
+             "params": runtime_params, "current_amps": expected_amps, "target_amps": expected_amps,
+             "paused": False, "paused_reason": None, "session_id": session.id,
+             "priority": params.get("priority", 1), "vehicle_name": params.get("display_name"),
+             "reason": "Resumed running Solar Surplus session after reload", "_evac_solar_recovered": True,
+             "_evac_solar_recovery_waiting_for_plan": True}
+    vehicles = _dynamic_ev_state.setdefault(entry_id, {})
+    vehicles[physical] = state
+    data["dynamic_ev_state"] = vehicles
+    state["ownership"] = claim_ev_ownership(
+        hass, config_entry, physical, owner_mode="solar_surplus", session_id=session.id,
+        reason=state["reason"], command="resume_solar_surplus", extra={"active_profile_id": profile,
+            "charger_type": "sigenergy", "last_commanded_amps": expected_amps},
+    )
+
+    async def periodic_update(_now):
+        if _dynamic_ev_state.get(entry_id, {}).get(physical) is state:
+            await _dynamic_ev_update(hass, config_entry, entry_id, physical)
+
+    state["cancel_timer"] = async_track_time_interval(hass, periodic_update, timedelta(seconds=30))
+    _LOGGER.info("Resumed the running Sigenergy Solar session at %d A without a charger write", expected_amps)
+    return True
+
+
 async def _adopt_observed_solar_surplus_shared_session(
     hass: HomeAssistant,
     config_entry: ConfigEntry,
@@ -15338,16 +15520,18 @@ async def _dynamic_ev_update_surplus_impl(
     if params.get("owner_mode") == "solar_surplus" and params.get("shared_loadpoint_binding"):
         live_scope = _running_ev_gap_scope(hass, config_entry, vehicle_id, params, state)
 
-    def awaiting_solar_plan():
+    def solar_request_considered():
         request = entry_data.get('_shared_opportunity_request') or {}
         bound = {**params, '_opportunity_generation': request.get('generation')}
         if request.get('economic_solar') is not None:
             winner = _shared_economic_opportunity_mode(entry_data, request)
             if winner is not None:
                 bound['owner_mode'] = winner
-        considered = (request.get('solar_session') == solar_session
-                      and _shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, bound, allow_zero=True))
-        return (getattr(coordinator, '_enabled', False) and not considered
+        return (request.get('solar_session') == solar_session
+                and _shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, bound, allow_zero=True))
+
+    def awaiting_solar_plan():
+        return (getattr(coordinator, '_enabled', False) and not solar_request_considered()
                 and not _shared_smart_intent(hass, config_entry, vehicle_id, params)
                 and _shared_solar_discovery_allowed_at_zero(hass, config_entry, vehicle_id, params))
 
@@ -15797,6 +15981,14 @@ async def _dynamic_ev_update_surplus_impl(
         and not getattr(headroom, 'lease', None) and not entry_data.get('solar_ev_load_probe')
         and awaiting_solar_plan()
     )
+    if state.get("_evac_solar_recovery_waiting_for_plan"):
+        if getattr(coordinator, '_enabled', False) and not solar_request_considered():
+            # A generic schedule or an old positive row cannot permit a ramp.
+            # The existing continuation bridge may keep or reduce the proven rate.
+            if not live_plan_bridge:
+                planned_ev_charge_kw = 0.0
+        else:
+            state.pop("_evac_solar_recovery_waiting_for_plan", None)
     if live_plan_bridge:
         planned_ev_charge_kw = None  # An unmodeled slot is neither a Stop nor an increase grant.
         if (zero_export_deficit_kw is None and grid_power_kw <= grid_import_tolerance_kw

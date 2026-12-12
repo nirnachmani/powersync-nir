@@ -833,6 +833,27 @@ async def reconcile_selected_shared_loadpoint_cycle(
     else:
         return None
 
+    if loadpoint_id == "sigenergy_charger" and runtime and evac_idle_power_confirmed:
+        runtime.pop("_evac_solar_recovered", None)
+    if (loadpoint_id == "sigenergy_charger" and runtime and runtime.get("_evac_solar_recovered")
+            and session_id and state.origin == "external" and fresh_start_power and state.physical_active):
+        from .actions import is_shared_stop_fenced
+        from .ev_ownership import get_ev_ownership
+
+        _, lease = get_ev_ownership(hass, config_entry, loadpoint_id)
+        if (isinstance(lease, Mapping) and lease.get("owner") == "powersync"
+                and lease.get("owner_mode") == "solar_surplus" and not lease.get("stop_settling")
+                and lease.get("active_profile_id") == active_profile_id
+                and lease.get("session_id") == session_id == runtime.get("session_id")
+                and runtime.get("active_profile_id") == active_profile_id
+                and runtime.get("charging_started") and not runtime.get("paused")
+                and entry_data.get("dynamic_ev_state", {}).get(loadpoint_id) is runtime
+                and getattr(manager, "active_sessions", {}).get(loadpoint_id) is session
+                and resolve_active_shared_profile(hass, config_entry) == active_profile_id
+                and getattr(hass.states.get(selector_entity), "last_changed", None) == selection_changed
+                and not is_shared_stop_fenced(hass, config_entry, loadpoint_id)):
+            state.origin = "powersync"
+
     receipt = None
     status_observed_at = None
     waiting = runtime.get("_shared_start_waiting") if runtime is not None else None

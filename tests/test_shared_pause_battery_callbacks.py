@@ -101,12 +101,12 @@ def test_active_shared_zero_export_uses_net_error_not_nominal_ev_power(rig, monk
         assert call is not None and 0 <= call.args[3] < amps
 
 
-@pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
+@pytest.mark.parametrize('backend,recovered', [('generic', False), ('sigenergy', False), ('sigenergy', True)])
 @pytest.mark.parametrize('policy', ['surplus', 'economic'])
 @pytest.mark.parametrize('deficit,adopted_session,expected', [
     (0, None, None), (2210, None, 11), (0, 'previous', None), (0, 'running', 0), (4424, None, 0),
 ])
-def test_established_solar_uses_live_rate_until_considered(rig, monkeypatch, backend, policy, deficit, adopted_session, expected):
+def test_established_solar_uses_live_rate_until_considered(rig, monkeypatch, backend, recovered, policy, deficit, adopted_session, expected):
     from test_shared_pause_evac_behavior import FakeEvac
     controller = FakeEvac()
     physical = 'generic_ev'
@@ -124,6 +124,8 @@ def test_established_solar_uses_live_rate_until_considered(rig, monkeypatch, bac
     now = datetime.now(timezone.utc)
     rig.hass.states.get('sensor.connected_vehicle').last_changed = now
     rig.runtime.update(current_amps=20, target_amps=20, session_id='running')
+    if recovered:
+        rig.runtime['_evac_solar_recovery_waiting_for_plan'] = True
     monkeypatch.setattr(actions.dt_util, 'now', lambda: now, raising=False)
     rig.entry.options = {**rig.entry.options, 'solar_opportunistic_policy': policy}
     if deficit == 4424:
