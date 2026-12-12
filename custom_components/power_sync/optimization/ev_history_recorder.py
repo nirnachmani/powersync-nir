@@ -1,6 +1,7 @@
 """Local, opt-in EV history acquisition; no provider reads or vehicle wakeups."""
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import logging
@@ -112,6 +113,8 @@ def normalize_history(raw, sources, now):
     home_states = sorted(raw.get(sources.home, []), key=lambda s: s.last_changed)
     events = sorted({s.last_changed for s in [*soc_states, *home_states]
                      if s.last_changed.tzinfo is not None and s.last_changed < now})
+    soc_times = [s.last_changed for s in soc_states]
+    tolerance = timedelta(minutes=30)
     points = []
     soc_index = home_index = -1
     for stamp in events:
@@ -129,9 +132,11 @@ def normalize_history(raw, sources, now):
             # Providers can publish the location and arrival SOC a few seconds
             # apart. Choose the nearest measured SOC, bounded to 30 minutes;
             # never interpret a stale work SOC as a measured arrival SOC.
-            nearby = [s for s in soc_states
-                      if abs((s.last_changed - stamp).total_seconds()) <= 1800
-                      and s.last_changed < now and valid_soc(s.state) is not None]
+            # Keep both endpoints and the original stable order for ties.
+            lo = bisect_left(soc_times, stamp - tolerance)
+            hi = bisect_right(soc_times, stamp + tolerance, lo)
+            nearby = [s for s in soc_states[lo:hi]
+                      if s.last_changed < now and valid_soc(s.state) is not None]
             soc = valid_soc(min(nearby, key=lambda s: abs((s.last_changed - stamp).total_seconds())).state) if nearby else None
         points.append(EVHistoryPoint(stamp, soc, home))
     return points

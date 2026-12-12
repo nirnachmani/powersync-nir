@@ -32,6 +32,34 @@ def state(value, stamp=NOW):
     return types.SimpleNamespace(state=str(value), last_changed=stamp, last_updated=stamp)
 
 
+def test_arrival_lookup_bounds_work_and_preserves_nearest_ties(recorder_module):
+    source = recorder_module.EVHistorySources('soc', 'home')
+    stamp = NOW - timedelta(hours=1)
+    reads = 0
+
+    class OldSample:
+        state = '95'
+
+        @property
+        def last_changed(self):
+            nonlocal reads
+            reads += 1
+            return stamp - timedelta(hours=18)
+
+    raw = {
+        'soc': [OldSample() for _ in range(100)] + [
+            state(50, stamp + timedelta(minutes=30)), state('unavailable', stamp),
+            state(40, stamp - timedelta(minutes=30)), state(45, stamp - timedelta(minutes=30)),
+            state(90, NOW),
+        ],
+        'home': [state('home', stamp + timedelta(seconds=i)) for i in range(80)],
+    }
+    points = {p.timestamp: p for p in recorder_module.normalize_history(raw, source, NOW)}
+    assert points[stamp].soc == 40
+    assert points[stamp + timedelta(seconds=1)].soc == 50
+    assert reads < 1000, 'unrelated SOC samples were scanned for every home update'
+
+
 def test_backfill_survives_purge_then_actual_arrival_removes_prediction(recorder_module, monkeypatch):
     module = recorder_module
     raw = {'sensor.car_soc': [], 'device_tracker.car_location': []}
