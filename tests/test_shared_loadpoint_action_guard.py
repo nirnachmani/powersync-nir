@@ -909,8 +909,18 @@ def test_reload_recovers_only_a_verified_running_evac_solar_session(monkeypatch,
     monkeypatch.setattr(actions, "_new_sigenergy_charger", lambda *_: controller)
     timer = MagicMock()
     monkeypatch.setattr(actions, "async_track_time_interval", timer)
-    start_session = AsyncMock(return_value=SimpleNamespace(id="after-reload"))
-    manager = SimpleNamespace(active_sessions={}, start_session=start_session)
+    manager = SimpleNamespace(active_sessions={})
+
+    async def create_session(**kwargs):
+        session = SimpleNamespace(id="after-reload", pending=False, **{
+            key: kwargs[key] for key in ("loadpoint_id", "logical_vehicle_id")
+        })
+        manager.active_sessions[binding] = session
+        return session
+
+    start_session = AsyncMock(side_effect=create_session)
+    manager.start_session = start_session
+    data["session_manager"] = manager
     sessions = types.ModuleType("power_sync.automations.ev_charging_session")
     setattr(sessions, "get_session_manager", lambda: manager)
     monkeypatch.setitem(sys.modules, sessions.__name__, sessions)
@@ -934,6 +944,22 @@ def test_reload_recovers_only_a_verified_running_evac_solar_session(monkeypatch,
                 ensure_external_ownership=AsyncMock(), stop_and_confirm=stop,
             )
             stop.assert_not_awaited()
+
+            # A later native poll must still see ownership after all command
+            # evidence expires; physical idle ends that exception.
+            ownership.get_ev_last_commands(hass, entry).clear()
+            context = await reconciler.reconcile_selected_shared_loadpoint_cycle(
+                hass, entry, now=now, read_evac_state=controller.read_state,
+            )
+            assert context["origin"] == "powersync" and context["physical_active"] is True
+            idle_read = AsyncMock(return_value=SimpleNamespace(
+                charger_type="evac", raw_state=3, is_charging=False, is_connected=True, power_kw=0,
+            ))
+            await reconciler.reconcile_selected_shared_loadpoint_cycle(hass, entry, read_evac_state=idle_read)
+            context = await reconciler.reconcile_selected_shared_loadpoint_cycle(
+                hass, entry, read_evac_state=controller.read_state,
+            )
+            assert context["origin"] == "external" and context["physical_active"] is True
         return result
 
     expected = case in {"same_session", "zero_export"}
