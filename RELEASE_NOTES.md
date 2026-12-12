@@ -1,3 +1,11 @@
+<!-- release: v2.12.2061-nir.10 -->
+
+## Faster planning for future EV charging
+
+- Overlap repeated independent EV checks with site planning after a timeout on eligible multi-core systems. The first check stays serial. Wait for all workers, replay the chain when evidence changes, and never use a timeout as charging permission.
+- Stop a speculative solar comparison earlier when an independent EV check has already forced a retry. Keep the full planning horizon, departure requirements and site limits.
+- Speed up historical arrival matching using the same inclusive 30-minute window. Add private request timing, history costs, worker limits and retry counters to the existing opt-in optimizer diagnostics.
+
 <!-- release: v2.12.2061-nir.9 -->
 
 ## Keep a running Sigenergy Solar Surplus charge through a restart
