@@ -2123,7 +2123,7 @@ def test_tesla_grid_export_respects_explicit_non_tesla_option():
 
 
 def test_tesla_stop_accepts_numbered_teslemetry_charge_switch(monkeypatch):
-    vin = "LRWYHCEKXTC687964"
+    vin = "5YJTEST0000000301"
     device = SimpleNamespace(
         id="device-yf88",
         name="",
@@ -12286,7 +12286,7 @@ def test_automation_stop_context_routes_to_charging_ble_tesla():
         "fleet-b": SimpleNamespace(
             id="fleet-b",
             name="Tesla YF88",
-            identifiers={("teslemetry", "LRWYHCEKXTC687964")},
+            identifiers={("teslemetry", "5YJTEST0000000301")},
         ),
     }
     hass = _Hass(

@@ -3763,19 +3763,19 @@ def _dual_registered_devices():
             id="device-fleet",
             name="TESSY",
             name_by_user=None,
-            identifiers={("tesla_fleet", "LRWYHCEK3PC907290")},
+            identifiers={("tesla_fleet", "5YJTEST0000000101")},
         ),
         "device-teslemetry": SimpleNamespace(
             id="device-teslemetry",
             name="TESSY",
             name_by_user=None,
-            identifiers={("teslemetry", "LRWYHCEK3PC907290")},
+            identifiers={("teslemetry", "5YJTEST0000000101")},
         ),
         "device-second-car": SimpleNamespace(
             id="device-second-car",
             name="W3RT1E",
             name_by_user=None,
-            identifiers={("tesla_fleet", "LRWYHCEK8TC828420")},
+            identifiers={("tesla_fleet", "5YJTEST0000000201")},
         ),
         "device-powerwall": SimpleNamespace(
             id="device-powerwall",
@@ -3804,7 +3804,7 @@ def test_one_car_registered_by_two_integrations_is_one_vehicle():
     )
 
     vins = sorted(vehicle["vin"] for vehicle in vehicles)
-    assert vins == ["LRWYHCEK3PC907290", "LRWYHCEK8TC828420"]
+    assert vins == ["5YJTEST0000000101", "5YJTEST0000000201"]
 
 
 def test_a_powerwall_never_supplies_an_ev_battery_level():
@@ -3841,7 +3841,7 @@ def test_a_powerwall_never_supplies_an_ev_battery_level():
     executor.config_entry = _Entry()
     executor._domain = "power_sync"
 
-    soc = asyncio.run(executor._get_ev_soc("LRWYHCEK3PC907290"))
+    soc = asyncio.run(executor._get_ev_soc("5YJTEST0000000101"))
 
     assert soc != 37, "the home battery's SoC was returned as the car's"
     assert soc is None
