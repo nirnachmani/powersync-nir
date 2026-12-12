@@ -7649,9 +7649,11 @@ async def _recover_shared_evac_solar_locked(hass, config_entry, *, params) -> bo
     vehicles = _dynamic_ev_state.setdefault(entry_id, {})
     vehicles[physical] = state
     data["dynamic_ev_state"] = vehicles
+    # Reattaching a controller is not a command. Do not extend the command
+    # ledger's grace period, which could misclassify a later external charge.
     state["ownership"] = claim_ev_ownership(
         hass, config_entry, physical, owner_mode="solar_surplus", session_id=session.id,
-        reason=state["reason"], command="resume_solar_surplus", extra={"active_profile_id": profile,
+        reason=state["reason"], extra={"active_profile_id": profile,
             "charger_type": "sigenergy", "last_commanded_amps": expected_amps},
     )
 

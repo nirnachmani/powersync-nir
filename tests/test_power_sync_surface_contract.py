@@ -786,7 +786,7 @@ def test_shared_solar_reservation_lineage_rejects_guard_mutations(old, new):
 
 
 _EVAC_SOLAR_RESTART_BASE = 'c1c8fbbdd00a8dd73cbaf3e9b4c87262a115eb62'
-_EVAC_SOLAR_RESTART_ACTIONS_SHA256 = '4f31c6bb295908493bfef086cec115f0112650bec3b4d688b195fd1a02272733'
+_EVAC_SOLAR_RESTART_ACTIONS_SHA256 = 'e9a0ee33267715d0db883a75030737a64b0b47c25add8e402248381526e09c3b'
 
 
 def _before_evac_solar_restart(actual: str, path: Path) -> str:

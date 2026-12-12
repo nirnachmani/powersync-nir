@@ -870,6 +870,7 @@ def test_reload_recovers_only_a_verified_running_evac_solar_session(monkeypatch,
         "active_profile_id": profile, "session_id": "before-reload", "last_commanded_amps": 25,
     }}}
     ownership.restore_ev_runtime_state(hass, entry)
+    restart_marker = ownership.get_ev_last_commands(hass, entry).get(binding)
     actions._dynamic_ev_state.clear()
     data["_shared_loadpoint_cycle_context"].update(evidence="fresh_evac_state", observed_at=now, origin="external")
     site = {"evac_site_observed_at": now, "evac_plant_observed_at": now, "evac_power_at_site_sample": 5750,
@@ -930,6 +931,7 @@ def test_reload_recovers_only_a_verified_running_evac_solar_session(monkeypatch,
     async def recover_and_resolve_cycle():
         result = await recover(hass, entry, params=stored["vehicle_charging_configs"][0])
         if case == "same_session":
+            assert ownership.get_ev_last_commands(hass, entry).get(binding) is restart_marker
             # The exact incident path saw fresh external-looking power after
             # the restart marker aged out. Do not let override send Stop.
             reconciler = importlib.import_module("power_sync.automations.external_session_reconciler")
