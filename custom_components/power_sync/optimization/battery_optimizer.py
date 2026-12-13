@@ -12040,6 +12040,44 @@ class BatteryOptimizer:
         # that extra recharge into the emitted schedule as well as the check.
         deadline_native_charge_slots: set[int] = set()
 
+        def _home_hold_needed(slot: int, current_soc: float, planned_kwh: float) -> bool:
+            # Reserve clipping can leave more stored energy than the solver
+            # actually held. Serving this slot from that excess costs nothing.
+            draw = min(self.max_discharge_kw, house_load[slot] - solar[slot]) * dt
+            if (planned_kwh <= self_consumption_floor * cap + 1e-6
+                    or (current_soc * cap - planned_kwh) * eff + 1e-6 >= draw):
+                return False
+            if current_soc > optimizer_reserve or import_prices is None:
+                return True
+            # Below the export reserve, a later high price does not imply
+            # scarcity. Can the battery cover both loads before an already
+            # selected cheaper refill? Don't assume spare capacity through
+            # another commitment or invent a new charge window.
+            remaining = (current_soc - self_consumption_floor) * cap * eff - draw
+            # Do not spend the same spare charge capacity twice when several
+            # adjacent holds are converted to natural use in one pass.
+            needed = draw + max(0., planned_kwh - current_soc * cap) * eff
+            for k in range(slot + 1, n):
+                if remaining < -1e-6 or manual_control_slots[k] or (
+                    load[k] > house_load[k] + 1e-6 or grid_export[k] > threshold_kw
+                ):
+                    return True
+                remaining -= battery_discharge[k] * dt
+                if battery_charge[k] <= threshold_kw:
+                    continue
+                if remaining < -1e-6:
+                    return True
+                if grid_import[k] > max(0., load[k] - solar[k]) + threshold_kw:
+                    if import_prices[k] >= import_prices[slot] * self.economic_round_trip_efficiency:
+                        return True
+                    if grid_charge_allowed[k] and not block_battery_charge[k]:
+                        spare = self._charge_limit_kw(load[k], solar[k], True) - battery_charge[k]
+                        needed -= max(0., spare) * dt * eff**2
+                        if needed <= 1e-6:
+                            return False
+                remaining += battery_charge[k] * dt * eff**2
+            return True
+
         def _future_grid_charge_planned(
             start_idx: int,
             *,
@@ -12269,7 +12307,12 @@ class BatteryOptimizer:
                 deadline_native_charge_slots.update(expanded_native_charge_slots)
             return hold_required
 
+        # Keep solver intent separate from the command trajectory. An early
+        # export clipped by reserve can leave *more* stored energy than the
+        # solver held. Spending that excess cannot undermine the later use.
+        planned_kwh = soc_0 * cap
         for t in range(n):
+            planned_kwh += (battery_charge[t] * eff - battery_discharge[t] / eff) * dt
             ts = (
                 schedule_timestamps[t]
                 if schedule_timestamps and t < len(schedule_timestamps)
@@ -12467,7 +12510,8 @@ class BatteryOptimizer:
                         (soc > self_consumption_floor
                          and house_load[t] - solar[t] > threshold_kw
                          and load[t] - house_load[t] <= 1e-6
-                         and future_home_use_price[t] > import_prices[t] + 0.001)
+                         and future_home_use_price[t] > import_prices[t] + 0.001
+                         and _home_hold_needed(t, soc, planned_kwh))
                         or (economic_hold and future_joint_price
                             and load[t] - house_load[t] > 1e-6
                             and future_joint_price[t] > import_prices[t] + 0.001)

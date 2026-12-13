@@ -6120,6 +6120,50 @@ def test_cost_neutral_failed_projection_preserves_plan_with_ev_list(
         assert "example_vehicle" not in payload
 
 
+@pytest.mark.parametrize("raw_export, expected", [(4., "self_consumption"), (3., "self_consumption"), (1., "idle")])
+def test_export_reserve_clipping_does_not_invent_a_household_hold(
+    battery_optimizer_module, raw_export, expected,
+):
+    # The raw plan spends down to 5/15/35%. Export settlement stops at 35%.
+    # If that correction alone covers this hour, the car-free house can use
+    # the surplus without borrowing any energy reserved by the solver.
+    o = battery_optimizer_module.BatteryOptimizer(
+        capacity_wh=10000, max_charge_w=5000, max_discharge_w=5000,
+        backup_reserve=.35, hardware_reserve=.05, interval_minutes=60,
+        horizon_hours=4, efficiency=1.,
+    )
+    schedule = o._build_schedule(
+        4, grid_import=[0., 1., 1., 0.], grid_export=[raw_export, 0., 0., 0.],
+        battery_charge=[0., 0., 1., 0.], battery_discharge=[raw_export, 0., 0., 1.],
+        solar=[0.]*4, load=[0., 1., 0., 1.], soc_0=.45,
+        import_prices=[.51, .30, .32, .45], export_prices=[.50, .03, .03, .03],
+    )
+    assert schedule.actions[0].soc == pytest.approx(.35)
+    assert schedule.actions[1].action == expected
+    assert schedule.actions[3].battery_discharge_w == pytest.approx(1000.)
+
+
+@pytest.mark.parametrize("initial, last_charge, expected", [
+    (.09, 1., "idle"), (.35, 1., "self_consumption"), (.35, 5., "idle"),
+])
+def test_below_reserve_home_hold_needs_shortfall_before_refill(
+    battery_optimizer_module, initial, last_charge, expected,
+):
+    o = battery_optimizer_module.BatteryOptimizer(
+        capacity_wh=30000, max_charge_w=5000, max_discharge_w=5000,
+        backup_reserve=.53, hardware_reserve=.05, interval_minutes=60,
+        horizon_hours=5, efficiency=1.,
+    )
+    schedule = o._build_schedule(
+        5, grid_import=[1., 0., 0., 5., last_charge], grid_export=[0.]*5,
+        battery_charge=[0., 0., 2., 5., last_charge], battery_discharge=[0., 1., 0., 0., 0.],
+        solar=[0., 0., 2., 0., 0.], load=[1., 1., 0., 0., 0.], soc_0=initial,
+        import_prices=[.30, .36, .31, .13, .14], export_prices=[.03]*5,
+    )
+    assert schedule.actions[0].action == expected
+    assert schedule.actions[1].battery_discharge_w == pytest.approx(1000.)
+
+
 @pytest.mark.parametrize("planned", [False, True])
 def test_export_price_alone_cannot_hold_house_load(battery_optimizer_module, planned):
     opt = battery_optimizer_module.BatteryOptimizer(
