@@ -116,8 +116,8 @@ ENUMS = frozenset((
     "grid", "solar", "battery", "combined", "manual", "smart_schedule",
     "profit_max_solar_export", "rte_economic_hold",
 ))
-# Emitted by the optimizer when preserving usable battery energy for the house.
-SCHEDULE_REASON_CODES = frozenset(("future_home_use_hold",))
+# Economic holds are schedule reasons, not general text or control sources.
+SCHEDULE_REASON_CODES = frozenset(("future_home_use_hold", "ev_grid_battery_hold"))
 SCHEDULE_FIELDS = (
     "timestamp", "action", "power_w", "soc", "battery_charge_w",
     "battery_discharge_w", "ev_charge_w", "reason", "control_source", "control_action",

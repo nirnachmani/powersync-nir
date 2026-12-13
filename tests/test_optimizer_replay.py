@@ -202,6 +202,22 @@ def test_current_opportunity_survives_capture_and_strict_replay(api):
     assert repeated is not None
 
 
+def test_grid_ev_hold_is_a_schedule_reason_only(api):
+    module, _, contract = api
+    _, bundle, _ = capture_one(api)
+    row = bundle['result']['schedule'][0]
+    reason = module.EV_GRID_BATTERY_HOLD_REASON
+    row['reason'] = reason
+    trusted.validate_bundle(resign(bundle))
+    row['control_source'] = reason
+    with pytest.raises(trusted.ContractError, match='unsupported_text'):
+        trusted.validate_bundle(resign(bundle))
+    row['control_source'] = None
+    row['reason'] = reason + '_unreviewed'
+    with pytest.raises(contract.ContractError, match='unsupported_text'):
+        contract.validate_bundle(resign(bundle))
+
+
 def test_economic_horizon_and_charge_now_survive_strict_replay(api):
     module, _, contract = api
     plan = module.EVChargePlan(
