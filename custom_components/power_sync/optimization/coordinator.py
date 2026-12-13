@@ -8950,6 +8950,30 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         )))
                 return result
 
+            def _discard_plan(reason: str) -> bool:
+                # Observation must not affect what gets published.
+                _LOGGER.debug("Optimizer plan discarded before publication: %s", reason)
+                if diagnostic_observer is not None:
+                    try:
+                        diagnostic_observer.emit('optimizer', {
+                            'event': 'optimizer_plan_discarded',
+                            'reason': reason,
+                            'trace_id': getattr(self, '_decision_diagnostic_trace_id', None),
+                            'decision_at': solve_timestamp.isoformat() if solve_timestamp else None,
+                            'slot_start': schedule_timestamps[0].isoformat() if schedule_timestamps else None,
+                        })
+                    except Exception:
+                        pass
+                return False
+
+            # Arm only after the snapshot is complete. The publication guards
+            # below remain authoritative, including for non-listener changes.
+            planning_run.tracking_ev_inputs = True
+            if getattr(self, '_pending_shared_opportunity', None) and ev_charge_plan and all(
+                getattr(p, 'optional_only', False) for p in ev_charge_plan
+            ):
+                planning_run.interrupt_native_on_supersede = True
+
             async def _run_optimizer_once(
                 reserve_floor: float | None = None,
                 export_reserve_floor: float | list[float] | None = None,
@@ -8959,6 +8983,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 ev_plan_override=None,
             ) -> OptimizerResult:
                 nonlocal parallel_solar, parallel_solar_used
+                if (planning_run.tracking_ev_inputs and
+                        getattr(self, '_historical_ev_generation', 0) != historical_ev_generation):
+                    planning_run.ev_timing['history_superseded'] = 1
+                    planning_run.superseded.set()
                 planning_run.check_current()
 
                 def require_live_ev_slot():
@@ -9255,22 +9283,6 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     )
                 ]
             used_reference_override = solve_reserve_override is not None
-
-            def _discard_plan(reason: str) -> bool:
-                # Observation must not affect what gets published.
-                _LOGGER.debug("Optimizer plan discarded before publication: %s", reason)
-                if diagnostic_observer is not None:
-                    try:
-                        diagnostic_observer.emit('optimizer', {
-                            'event': 'optimizer_plan_discarded',
-                            'reason': reason,
-                            'trace_id': getattr(self, '_decision_diagnostic_trace_id', None),
-                            'decision_at': solve_timestamp.isoformat() if solve_timestamp else None,
-                            'slot_start': schedule_timestamps[0].isoformat() if schedule_timestamps else None,
-                        })
-                    except Exception:
-                        pass
-                return False
 
             def _prepare_schedule(
                 result: OptimizerResult, reserve_floor: float,
@@ -9616,6 +9628,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     return _discard_plan('solar_rollover_commit_rejected')
             if staged_reserve is not None and result.feasible and not result.degraded:
                 self._apply_auto_reserve_recommendation(reserve_reference_result)
+            planning_run.tracking_ev_inputs = False
             self._current_schedule = result.schedule
             self._committed_export_bridge = (result.schedule, committed_export_bridge)
             self._amber_trade_witness = None
@@ -9927,6 +9940,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return True
 
         except OptimizerPlanSuperseded:
+            if planning_run.ev_timing.get('history_superseded'):
+                self._schedule_settings_reoptimization()
+                return _discard_plan('historical_ev_changed')
             return False
         except Exception as e:
             _LOGGER.error("Optimization failed: %s", e, exc_info=True)
@@ -21129,6 +21145,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         and self._historical_ev_numeric_soc(old) is not None
                         and self._historical_ev_numeric_soc(new) is not None
                     )
+                    # Never infer charge from time elapsed or the size of a jump.
+                    # The replacement reads current entity state, not the callback
+                    # payload (which can already be behind another observation).
+                    run = getattr(self, '_active_optimization_run', None)
+                    if run is not None and run.tracking_ev_inputs:
+                        run.ev_timing['history_superseded'] = 1
+                        run.superseded.set()
                     self._record_historical_ev_invalidation(_event, old, new, keep_live_allocation=keep_live)
                     self._historical_ev_generation = getattr(self, "_historical_ev_generation", 0) + 1
                     self._historical_ev_forecasts = {}

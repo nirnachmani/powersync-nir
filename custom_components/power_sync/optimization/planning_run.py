@@ -85,6 +85,7 @@ class OptimizationRun:
     ev_timing: dict[str, int] = field(default_factory=dict, repr=False)
     abort_limited_held_pass: bool = False
     interrupt_native_on_supersede: bool = False
+    tracking_ev_inputs: bool = False
 
     def check_held_pass(self, solves, first_solve):
         if self.abort_limited_held_pass:

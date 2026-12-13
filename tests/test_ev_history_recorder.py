@@ -226,6 +226,10 @@ def test_return_or_setting_change_during_solve_cannot_publish_old_visit(changed)
 @pytest.mark.parametrize('entity, value, retain', [
     ('sensor.ev_soc', '40', True),
     ('sensor.ev_soc', '41', True),
+    ('sensor.ev_soc', '43', True),
+    ('sensor.ev_soc', '45', True),
+    ('sensor.ev_soc', '50', True),
+    ('sensor.ev_soc', '34', True),
     ('sensor.ev_soc', 'unavailable', False),
     ('sensor.ev_soc', '101', False),
     ('sensor.vehicle_selector', '41', False),
@@ -247,6 +251,9 @@ def test_trip_listener_preserves_live_allocation_only_for_valid_soc_updates(enti
     observed = []
     coordinator._record_historical_ev_invalidation = lambda event, old, new, **kw: observed.append(
         (old.state, new.state, kw['keep_live_allocation']))
+    from threading import Event
+    active = coordinator._active_optimization_run = types.SimpleNamespace(
+        tracking_ev_inputs=True, superseded=Event(), ev_timing={})
     namespace = {'self': coordinator}
     numeric_soc = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
                        and node.name == '_historical_ev_numeric_soc')
@@ -255,9 +262,11 @@ def test_trip_listener_preserves_live_allocation_only_for_valid_soc_updates(enti
     coordinator._historical_ev_numeric_soc = namespace[numeric_soc.name]
     exec(compile(ast.Module(body=[callback], type_ignores=[]), '<trip listener>', 'exec'), namespace)
     old = 'home' if entity == 'device_tracker.ev' else '40'
-    event = types.SimpleNamespace(data={'entity_id': entity, 'old_state': state(old), 'new_state': state(value)})
+    age = timedelta(seconds=5 if value == '41' else 600)
+    event = types.SimpleNamespace(data={'entity_id': entity, 'old_state': state(old, NOW-age), 'new_state': state(value)})
     asyncio.run(namespace[callback.name](event))
     changed = value != old
+    assert active.superseded.is_set() == changed
     assert coordinator._historical_ev_generation == int(changed)
     assert bool(coordinator._historical_ev_plans) is (not changed)
     assert queued == ([True] if changed else [])
