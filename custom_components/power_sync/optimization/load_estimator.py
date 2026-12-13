@@ -118,6 +118,7 @@ class _LoadHistorySnapshot:
     historical_temps: list[tuple[datetime, float]]
     bucket_temp_avgs: dict[tuple[int, int, int], float] | None
     alpha: float | None
+    cooling_data: tuple[dict[datetime, float], ...] | None = None
 
 
 class LoadEstimator:
@@ -152,6 +153,7 @@ class LoadEstimator:
         self.interval_minutes = interval_minutes
         self.weather_entity_id = weather_entity_id
         self.hourly_weather_entity_id = hourly_weather_entity_id
+        self.cooling = None
         # Optional EV charger power sensor entity ids. When set (by the
         # coordinator, only for battery brands whose home-load sensor does NOT
         # already exclude EV charging), their recorded power is subtracted from
@@ -173,6 +175,14 @@ class LoadEstimator:
         self._history_retry_at: datetime | None = None
         self._history_retry_key: tuple[int, _LoadHistorySource] | None = None
         self._temp_alpha: float | None = None
+
+    def configure_cooling(self, entry_id, mode, sensors):
+        """Unconfigured entries retain the native path, including no extra I/O."""
+        if all(sensors) and len(set(sensors)) == 3 and self.load_entity_id not in sensors:
+            from homeassistant.helpers.storage import Store
+            from .cooling import Cooling
+
+            self.cooling = Cooling(mode, sensors, Store(self.hass, 1, f"power_sync.cooling.{entry_id}"))
 
     @property
     def away_mode(self) -> bool:
@@ -478,7 +488,12 @@ class LoadEstimator:
             try:
                 forecast_temps = None
                 temperature_source = None
-                if history_snapshot.alpha is not None:
+                cooling = self.cooling if not self.away_mode else None
+                embedded = []
+                pair = None
+                if cooling and history_snapshot.cooling_data:
+                    pair = (history_snapshot.cooling_data[0], embedded)
+                if history_snapshot.alpha is not None or pair:
                     forecast_temps, temperature_source = await self._fetch_forecast_temperatures(horizon_hours)
                 forecast = await self.hass.async_add_executor_job(
                     functools.partial(
@@ -488,13 +503,30 @@ class LoadEstimator:
                         bucket_temp_averages=history_snapshot.bucket_temp_avgs,
                         alpha=history_snapshot.alpha,
                         historical_temps=history_snapshot.historical_temps or None,
+                        **({"cooling_pair": pair} if pair else {}),
                     )
                 )
+                diagnostics = {"mode": "off", "status": "not_configured"}
+                if self.cooling:
+                    diagnostics = self.cooling.status("away")
+                    if (cooling and history_snapshot.generation == self._history_generation
+                            and history_snapshot.source == self._history_source()):
+                        try:
+                            forecast, diagnostics = await cooling.apply(
+                                dt_util.as_local(forecast_start), self.interval_minutes,
+                                forecast, embedded, history_snapshot.cooling_data,
+                                forecast_temps or [], temperature_source,
+                            )
+                        except Exception:
+                            _LOGGER.warning("Cooling correction unavailable; using native load", exc_info=True)
+                            diagnostics = cooling.status("error")
+                # Recheck after all awaits, including the optional reference store.
                 if (history_snapshot.generation == self._history_generation
                         and history_snapshot.source == self._history_source()):
                     self._temp_alpha = history_snapshot.alpha
                     self._history_diagnostics = {
                         **history_snapshot.diagnostics,
+                        "cooling": diagnostics,
                         "snapshot_as_of": history_snapshot.as_of.isoformat(),
                         "snapshot_age_seconds": max(0, int((dt_util.utcnow() - history_snapshot.as_of).total_seconds())),
                         "temperature_history_entity": self.weather_entity_id,
@@ -520,6 +552,9 @@ class LoadEstimator:
             "local_scale_max": 1.0,
             "adjusted_slot_count": 0,
         }
+        self._history_diagnostics["cooling"] = (
+            self.cooling.status("native_fallback") if self.cooling else {"mode": "off", "status": "not_configured"}
+        )
         return self._simple_forecast(self._get_current_load(), forecast_start, n_intervals)
 
     def _history_source(self) -> _LoadHistorySource:
@@ -590,9 +625,17 @@ class LoadEstimator:
             worker._history_diagnostics["weather_fit_unavailable"] = True
         else:
             self._history_retry_key = self._history_retry_at = None
+        cooling_data = None
+        if self.cooling and not self.away_mode and history:
+            try:
+                cooling_data = await self.cooling.read(self.hass, as_of, history[0][0])
+            except Exception:
+                _LOGGER.warning("Cooling statistics unavailable; using native load", exc_info=True)
+            if key != (self._history_generation, self._history_source()):
+                return
         self._history_snapshot = _LoadHistorySnapshot(
             generation, source, as_of, history, worker._history_diagnostics,
-            historical_temps, bucket_temp_avgs, alpha,
+            historical_temps, bucket_temp_avgs, alpha, cooling_data,
         )
 
     async def async_stop_history_refresh(self) -> None:
@@ -775,6 +818,7 @@ class LoadEstimator:
         bucket_temp_averages: dict | None = None,
         alpha: float | None = None,
         historical_temps: list[tuple[datetime, float]] | None = None,
+        cooling_pair: tuple[dict[datetime, float], list[float]] | None = None,
     ) -> list[float]:
         """Generate forecast using historical pattern matching with optional temperature scaling.
 
@@ -825,6 +869,7 @@ class LoadEstimator:
                 current_time,
             )
 
+            scale = 1.0
             # Temperature scaling
             if temp_map and bucket_temp_averages is not None and alpha is not None:
                 slot_hour = local_cur.replace(minute=0, second=0, microsecond=0)
@@ -835,6 +880,11 @@ class LoadEstimator:
                     scale = max(0.5, min(2.5, 1.0 + alpha * delta_t))
                     base = base * scale
 
+            if cooling_pair is not None:
+                paired, projected = cooling_pair
+                projected.append(scale * self._history_bucket_forecast(
+                    pattern, all_samples, dow, hour, half_hour, current_time, paired,
+                ))
             forecast.append(base)
             current_time += timedelta(minutes=self.interval_minutes)
 
@@ -873,6 +923,12 @@ class LoadEstimator:
                 value * recent_scales[index]
                 for index, value in enumerate(forecast)
             ]
+
+            if cooling_pair is not None:
+                values = cooling_pair[1]
+                values[:] = [w * factor for w, factor in zip(
+                    self._smooth_forecast(values), recent_scales, strict=True
+                )]
 
         return forecast
 
@@ -1190,6 +1246,7 @@ class LoadEstimator:
         hour: int,
         half_hour: int,
         reference_time: datetime,
+        component: dict[datetime, float] | None = None,
     ) -> float:
         """Return robust weighted load estimate for a day/time bucket."""
         key = (dow, hour, half_hour)
@@ -1197,19 +1254,20 @@ class LoadEstimator:
             self._distinct_date_samples(pattern.get(key, []))
         )
         if len(exact_samples) >= MIN_EXACT_BUCKET_SAMPLES:
-            exact = self._weighted_average(exact_samples, reference_time)
+            exact = self._weighted_average(exact_samples, reference_time, component)
             if exact is not None:
                 return exact
 
         same_type_days = [5, 6] if dow >= 5 else [0, 1, 2, 3, 4]
         if len(exact_samples) == 1:
-            exact = self._weighted_average(exact_samples, reference_time)
+            exact = self._weighted_average(exact_samples, reference_time, component)
             fallback = self._weighted_average_for_days(
                 pattern,
                 [d for d in same_type_days if d != dow],
                 hour,
                 half_hour,
                 reference_time,
+                component,
             )
             if exact is not None and fallback is not None:
                 return (
@@ -1223,6 +1281,7 @@ class LoadEstimator:
             hour,
             half_hour,
             reference_time,
+            component,
         )
         if fallback is not None:
             return fallback
@@ -1233,12 +1292,13 @@ class LoadEstimator:
             hour,
             half_hour,
             reference_time,
+            component,
         )
         if fallback is not None:
             return fallback
 
-        global_average = self._weighted_average(all_samples, reference_time)
-        return global_average if global_average is not None else 500.0
+        global_average = self._weighted_average(all_samples, reference_time, component)
+        return global_average if global_average is not None else (500.0 if component is None else math.nan)
 
     def _weighted_average_for_days(
         self,
@@ -1247,6 +1307,7 @@ class LoadEstimator:
         hour: int,
         half_hour: int,
         reference_time: datetime,
+        component: dict[datetime, float] | None = None,
     ) -> float | None:
         """Return robust weighted average for matching days at a time bucket."""
         samples: list[tuple[datetime, float]] = []
@@ -1255,12 +1316,14 @@ class LoadEstimator:
         return self._weighted_average(
             self._distinct_date_samples(samples),
             reference_time,
+            component,
         )
 
     def _weighted_average(
         self,
         samples: list[tuple[datetime, float]],
         reference_time: datetime,
+        component: dict[datetime, float] | None = None,
     ) -> float | None:
         """Calculate a robust recency-weighted average for load samples."""
         clipped = self._clip_outliers(samples)
@@ -1278,6 +1341,10 @@ class LoadEstimator:
                 sample_time = sample_time.replace(tzinfo=None)
             age_days = max(0.0, (ref_time - sample_time).total_seconds() / 86400.0)
             weight = 0.5 ** (age_days / RECENCY_HALF_LIFE_DAYS)
+            # Clip/select on the native house series, then project the paired
+            # component using exactly those survivors and recency weights.
+            if component is not None:
+                value = min(component.get(ts, math.nan), value)
             weighted_total += value * weight
             weight_total += weight
 

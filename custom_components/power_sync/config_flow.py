@@ -464,6 +464,9 @@ from .const import (
     CONF_OPENWEATHERMAP_API_KEY,
     CONF_WEATHER_LOCATION,
     CONF_HOURLY_WEATHER_ENTITY,
+    CONF_COOLING_MODE,
+    COOLING_MODES,
+    COOLING_SENSORS,
     CONF_WEATHER_ENTITY,
     CONF_WEATHER_DISPLAY_LOCATION,
     # EV Charging and OCPP configuration
@@ -15843,6 +15846,18 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
     ) -> FlowResult:
         """Weather and solar forecast configuration in options flow."""
         errors: dict[str, str] = {}
+        mode = (user_input or {}).get(CONF_COOLING_MODE, self._get_option(CONF_COOLING_MODE, "off"))
+        sensors = {
+            key: _normalize_optional_entity(
+                user_input.get(key) if user_input is not None else self._get_option(key, None)
+            ) for key in COOLING_SENSORS
+        }
+        if user_input is not None and mode != "off" and (
+            mode not in COOLING_MODES or not all(sensors.values())
+            or len(set(sensors.values())) != len(sensors)
+            or not (user_input.get(CONF_WEATHER_ENTITY) or user_input.get(CONF_HOURLY_WEATHER_ENTITY))
+        ):
+            errors[CONF_COOLING_MODE] = "cooling_inputs"
         solcast_url = ""
         verify_ssl = self._get_option(CONF_SOLCAST_VERIFY_SSL, DEFAULT_SOLCAST_VERIFY_SSL) is not False
         if user_input is not None:
@@ -15864,6 +15879,8 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
 
             # Store weather and Solcast settings
             weather_options = {
+                CONF_COOLING_MODE: mode,
+                **sensors,
                 CONF_SOLAR_SITE_MODEL_ENABLED: user_input.get(
                     CONF_SOLAR_SITE_MODEL_ENABLED,
                     self._get_option(CONF_SOLAR_SITE_MODEL_ENABLED, False),
@@ -15945,6 +15962,16 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
             ): TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD)),
         }
         self._add_weather_entity_selector(schema_dict)
+        schema_dict[vol.Required(CONF_COOLING_MODE, default=mode)] = SelectSelector(
+            SelectSelectorConfig(
+                options=[SelectOptionDict(value=k, label=v) for k, v in COOLING_MODES.items()],
+                mode=SelectSelectorMode.DROPDOWN,
+            )
+        )
+        for key, current in sensors.items():
+            schema_dict[vol.Optional(
+                key, description={"suggested_value": current} if current else None,
+            )] = EntitySelector(EntitySelectorConfig(domain="sensor"))
         schema_dict.update(
             {
                 vol.Optional(

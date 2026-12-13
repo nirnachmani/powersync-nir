@@ -72,6 +72,13 @@ CONF_OPENWEATHERMAP_API_KEY = "openweathermap_api_key"
 CONF_WEATHER_LOCATION = "weather_location"
 CONF_WEATHER_ENTITY = "weather_entity"
 CONF_HOURLY_WEATHER_ENTITY = "hourly_weather_entity"
+CONF_COOLING_MODE = "cooling_mode"
+COOLING_MODES = {
+    "off": "Off — no AC correction",
+    "retained_heat": "1 — Retained Heat (48 hours)",
+    "hot_evening": "2 — Hot Afternoon & Evening",
+}
+COOLING_SENSORS = ("cooling_power", "cooling_outdoor", "cooling_dew_point")
 CONF_WEATHER_DISPLAY_LOCATION = "weather_display_location"
 CONF_SOLAR_NOWCAST_ENABLED = "solar_nowcast_enabled"
 DEFAULT_SOLAR_NOWCAST_ENABLED = False

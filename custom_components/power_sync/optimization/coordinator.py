@@ -5407,6 +5407,14 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             weather_entity_id=weather_entity,
             hourly_weather_entity_id=hourly_weather_entity,
         )
+        if self._entry:
+            from ..const import CONF_COOLING_MODE, COOLING_SENSORS
+
+            self._load_estimator.configure_cooling(
+                self._entry.entry_id,
+                self._entry.options.get(CONF_COOLING_MODE, "off"),
+                tuple(self._entry.options.get(key) for key in COOLING_SENSORS),
+            )
 
         # Restore away mode timestamps from config entry (persisted across HA restarts)
         if self._entry:

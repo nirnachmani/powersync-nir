@@ -4126,3 +4126,67 @@ def test_switch_only_price_level_priority_options_round_trip():
     for path in (STRINGS_PATH, TRANSLATIONS_PATH):
         fields = json.loads(path.read_text())["options"]["step"]["ev_charging"]
         assert key in fields["data"] and key in fields["data_description"]
+
+
+def test_weather_cooling_selector_roundtrip():
+    import voluptuous as vol
+
+    step = _options_flow_method("async_step_weather_options")
+    ns: dict = {
+        "vol": vol,
+        "_normalize_optional_entity": lambda x: x or None,
+        "validate_solcast_endpoint": lambda url, ssl: url,
+        "SelectOptionDict": dict,
+        "SelectSelectorMode": SimpleNamespace(DROPDOWN="dropdown"),
+        "TextSelectorType": SimpleNamespace(TEXT="text", PASSWORD="password"),
+    }
+    for name in ("Boolean", "Text", "Select", "Entity"):
+        ns[name + "SelectorConfig"] = dict
+        ns[name + "Selector"] = lambda config=None: vol.Any(object)
+    for node in ast.walk(step):
+        if isinstance(node, ast.Name) and node.id.isupper():
+            ns[node.id] = node.id.removeprefix("CONF_").lower()
+    ns.update(
+        SOLAR_FORECAST_PROVIDERS={"auto": "Auto"}, SOLCAST_ESTIMATE_TYPES={"a": "A"}
+    )
+    for node in ast.parse(CONST_PATH.read_text()).body:
+        if isinstance(node, ast.Assign) and getattr(
+            node.targets[0], "id", ""
+        ).startswith("COOLING_"):
+            exec(compile(ast.Module(body=[node], type_ignores=[]), "const", "exec"), ns)
+    exec(compile(ast.Module(body=[step], type_ignores=[]), "weather", "exec"), ns)
+    opts = {}
+    flow = SimpleNamespace(
+        _get_option=opts.get,
+        _from_menu=True,
+        _remove_legacy_data_keys=lambda x: None,
+        _add_weather_entity_selector=lambda schema: None,
+        async_show_form=lambda **kw: kw,
+        _save_and_finish=lambda x: x,
+    )
+
+    def submit(data=None):
+        return asyncio.run(ns["async_step_weather_options"](flow, data))
+
+    mode = "cooling_mode"
+    assert submit()["data_schema"]({})[mode] == "off"
+    assert set(ns["COOLING_MODES"]) == {"off", "retained_heat", "hot_evening"}
+    for value in ("retained_heat", "hot_evening", "off"):
+        if value != "off":
+            assert mode in submit({mode: value})["errors"]
+        opts.update(
+            submit(
+                {
+                    mode: value,
+                    "weather_entity": "weather.local",
+                    **{k: "sensor." + k for k in ns["COOLING_SENSORS"]},
+                }
+            )
+        )
+        assert submit()["data_schema"]({})[mode] == value
+        for key in ns["COOLING_SENSORS"]:
+            assert opts[key] == "sensor." + key
+    for path in (STRINGS_PATH, TRANSLATIONS_PATH):
+        fields = json.loads(path.read_text())["options"]["step"]["weather_options"]
+        for key in (mode, *ns["COOLING_SENSORS"]):
+            assert fields["data"][key] and fields["data_description"][key]

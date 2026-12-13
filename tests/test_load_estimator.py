@@ -2397,3 +2397,229 @@ def test_optimizer_stop_cancels_inflight_history_refresh(monkeypatch):
         assert estimator._history_refresh_task is None
 
     _run(run())
+
+
+def test_cooling_both_models_and_weather_gaps(monkeypatch):
+    _load_estimator_module(monkeypatch)
+    from power_sync.optimization.cooling import targets
+
+    day = [30.0] * 12
+    hourly = [25.0] * 5 + [23.0] * 5
+    prior = [20.0] * 48
+    both = targets(day, prior, [12.0] * 4, hourly)
+    assert both == pytest.approx(
+        {"retained_heat": 11.37760881, "hot_evening": 11.17222734}
+    )
+    prior[-1] = 34.0
+    b = targets(day, prior, [12.0] * 4, hourly)
+    assert b["retained_heat"] - both["retained_heat"] == pytest.approx(
+        0.109636889 * 2 ** (-0.5 / 24)
+    )
+    assert b["hot_evening"] == both["hot_evening"]
+    assert targets(day, [], [12.0] * 4, hourly[:5]) == {
+        "hot_evening": both["hot_evening"]
+    }
+    assert not targets(day, prior, [], hourly)
+    assert not targets(day, prior, [12.0] * 4, [float("nan")] + hourly[1:])
+    assert not targets([24.0] * 12, prior, [12.0] * 4, hourly)
+
+
+def test_cooling_budget_does_not_reallocate_elapsed_or_double_count(monkeypatch):
+    _load_estimator_module(monkeypatch)
+    from power_sync.optimization.cooling import allocate
+
+    initial, add_w = allocate(10, [0.0] * 120, [], 5)
+    assert sum(initial) == pytest.approx(10)
+    assert sum(initial[60:]) == pytest.approx(3.7)
+    assert sum(add_w) / 12000 == pytest.approx(10)
+    assert initial[12] > initial[0] > initial[-1]
+    # A high early native estimate consumes budget even if later bins are low.
+    plan, add_w = allocate(10, [1800.0] * 60 + [0.0] * 60, [], 5)
+    assert sum(plan) == pytest.approx(10)
+    assert sum(add_w[:60]) == 0
+    remaining, watts = allocate(10, [0.0] * 60, plan[:60], 5)
+    assert sum(watts) / 12000 == pytest.approx(1.0)
+    assert sum(remaining) == pytest.approx(10)
+    assert sum(allocate(10, [0.0] * 60, [0.0] * 60, 5)[1]) / 12000 == pytest.approx(3.7)
+    assert sum(allocate(10, [1000.0] * 120, [], 5)[1]) == 0
+    with pytest.raises(ValueError):
+        allocate(10, [float("nan")] * 120, [], 5)
+
+
+def test_cooling_projection_uses_house_outliers_and_temperature_scale(monkeypatch):
+    m = _load_estimator_module(monkeypatch)
+    est = m.LoadEstimator(SimpleNamespace(), interval_minutes=30)
+    t = datetime(2026, 12, 18, 22, tzinfo=timezone.utc)
+    history = [
+        (t - timedelta(weeks=i), w) for i, w in enumerate((1000, 1000, 1000, 9000), 1)
+    ]
+    # Unpaired outlier must be clipped by house weights, not AC values.
+    paired = {stamp: 200.0 for stamp, _ in history[:-1]}
+    est._recent_load_scales = lambda *a, **kw: [1.2]
+    embedded = []
+    result = est._forecast_from_history(
+        history,
+        t,
+        1,
+        [(t, 30)],
+        {(t.weekday(), 22, 0): 20},
+        0.05,
+        cooling_pair=(paired, embedded),
+    )
+    assert result == pytest.approx([1800])
+    assert embedded == pytest.approx([360])
+    paired.clear()
+    embedded.clear()
+    assert est._forecast_from_history(
+        history, t, 1, cooling_pair=(paired, embedded)
+    ) == pytest.approx([1200])
+    assert embedded[0] != embedded[0]  # unavailable, not zero
+
+
+def test_cooling_statistics_utc_bins_and_local_forecast_alignment(monkeypatch):
+    _load_estimator_module(monkeypatch)
+    from power_sync.optimization.cooling import observations, reference
+    from zoneinfo import ZoneInfo
+
+    start = datetime(2026, 12, 20, 21, 30, tzinfo=ZoneInfo("Australia/Adelaide"))
+    sensors = ("sensor.ac", "sensor.outdoor", "sensor.dew")
+
+    def hours(i):
+        return (start + timedelta(hours=i)).timestamp()
+
+    rows = {
+        sensors[0]: [
+            {"start": hours(-5), "mean": 0.4},
+            {"start": hours(-4), "mean": 0},
+        ],
+        sensors[1]: [
+            {"start": hours(i), "mean": 20 if i < -15 else 30} for i in range(-63, -3)
+        ],
+        sensors[2]: [{"start": hours(i), "mean": 12} for i in range(-7, -3)],
+    }
+    observed = observations(rows, sensors, 1000)
+    assert observed[0][start - timedelta(hours=4, minutes=30)] == 400
+    assert observed[0][start - timedelta(hours=4)] == 0
+    fc = [
+        (datetime.fromtimestamp(hours(i), timezone.utc), 25 if i < 5 else 23)
+        for i in range(10)
+    ]
+    ref = reference(start, observed, fc)
+    assert ref["targets_kwh"]["retained_heat"] == pytest.approx(11.37760881)
+    assert ref["targets_kwh"]["hot_evening"] == pytest.approx(11.17222734)
+    assert not reference(start, observed, fc[1:])["targets_kwh"]
+    assert not reference(start, observations({}, sensors, 1), fc)["targets_kwh"]
+
+
+@pytest.mark.parametrize("mode", ["off", "hot_evening", "retained_heat"])
+def test_cooling_forecast_to_restart_and_rollover(monkeypatch, mode):
+    from unittest.mock import AsyncMock
+    from zoneinfo import ZoneInfo
+
+    m = _load_estimator_module(monkeypatch)
+    from power_sync.optimization.cooling import Cooling
+
+    zone = ZoneInfo("Australia/Adelaide")
+    start = datetime(2026, 12, 20, 21, 30, tzinfo=zone)
+    now = start - timedelta(minutes=35)
+    monkeypatch.setattr(m.dt_util, "as_local", lambda d: d.astimezone(zone))
+    monkeypatch.setattr(m.dt_util, "utcnow", lambda: now.astimezone(timezone.utc))
+    history = [
+        (start - timedelta(days=7) + timedelta(minutes=30 * i), 1000.0)
+        for i in range(-2, 26)
+    ]
+    obs = (
+        {ts: 200.0 for ts, _ in history},
+        {start + timedelta(hours=i): 20 if i < -15 else 30 for i in range(-63, -3)},
+        {start + timedelta(hours=i): 12 for i in range(-7, -3)},
+    )
+    store = SimpleNamespace(
+        async_load=AsyncMock(return_value=None), async_save=AsyncMock()
+    )
+    fc = [(start + timedelta(hours=i), 25 if i < 5 else 23) for i in range(10)]
+
+    def build():
+        est = m.LoadEstimator(
+            SimpleNamespace(async_add_executor_job=_fake_executor), "sensor.house"
+        )
+        est.cooling = Cooling(mode, ("sensor.ac", "sensor.temp", "sensor.dew"), store)
+        est.request_history_refresh = lambda: m._LoadHistorySnapshot(
+            0, est._history_source(), now, history, {}, [], None, None, obs
+        )
+        est._fetch_forecast_temperatures = AsyncMock(
+            return_value=(fc, {"type": "hourly", "entity_id": "weather.local"})
+        )
+        est._recent_load_scales = lambda *a, **k: [1.0] * 144
+        return est
+
+    est = build()
+    out = _run(est.get_forecast(12, now))
+    dg = est._history_diagnostics["cooling"]
+    assert dg["mode"] == mode and dg["embedded_kwh"] == pytest.approx(2)
+    assert dg["targets_kwh"]["retained_heat"] == pytest.approx(11.37760881)
+    assert dg["hourly_start"] == start.isoformat()
+    assert dg["observed_until"] == (start - timedelta(hours=3)).isoformat()
+    assert dg["forecast_start"] == start.isoformat()
+    assert sum(dg["hourly_added_kwh"]) == pytest.approx(dg["added_kwh"], abs=0.0001)
+    assert sum(dg["hourly_embedded_kwh"]) == pytest.approx(
+        dg["embedded_kwh"], abs=0.0001
+    )
+    goal = dg["targets_kwh"].get(mode, 2.0)
+    assert dg["added_kwh"] == pytest.approx(goal - 2)
+    assert sum(out[7:127]) / 12000 == pytest.approx(8 + goal)
+    assert out[:7] + out[127:] == pytest.approx([1000.0] * 24)
+    store.async_load.return_value = store.async_save.call_args.args[0]
+    now = start + timedelta(hours=5)
+    fc.clear()
+    restarted = build()
+    later = _run(restarted.get_forecast(12, now))
+    assert later[:60] == pytest.approx(out[67:127])
+    assert later[60:] == pytest.approx([1000.0] * 84)
+    assert restarted._history_diagnostics["cooling"]["issued_at"] == dg["issued_at"]
+    store.async_load.return_value = None
+    assert _run(build().get_forecast(12, now)) == pytest.approx([1000.0] * 144)
+    # Invalidation while persisting an evening reference must discard stale load.
+    now = start - timedelta(minutes=35)
+    fc.extend((start + timedelta(hours=i), 25) for i in range(10))
+    changing = build()
+    store.async_save.side_effect = lambda data: changing.invalidate_cache()
+    changing._get_current_load = lambda: 400.0
+    changing._simple_forecast = lambda *args: [400.0] * 144
+    assert _run(changing.get_forecast(12, now)) == [400.0] * 144
+
+
+def test_cooling_setup_from_options_and_recorder(monkeypatch):
+    from unittest.mock import Mock
+
+    m = _load_estimator_module(monkeypatch)
+    storage = types.ModuleType("homeassistant.helpers.storage")
+    storage.Store = Mock()
+    monkeypatch.setitem(sys.modules, "homeassistant.helpers.storage", storage)
+    sensors = ("sensor.ac", "sensor.temp", "sensor.dew")
+    calls = {}
+    _install_fake_recorder(monkeypatch, {}, calls)
+    hass = SimpleNamespace(
+        states=SimpleNamespace(
+            get=lambda key: SimpleNamespace(
+                attributes={"unit_of_measurement": "W" if key == sensors[0] else "°C"}
+            )
+        )
+    )
+    estimator = m.LoadEstimator(hass, "sensor.house")
+    estimator.configure_cooling("abc", "off", (None, None, None))
+    assert estimator.cooling is None
+    estimator.configure_cooling("abc", "retained_heat", sensors)
+    assert estimator.cooling.mode == "retained_heat"
+    storage.Store.assert_called_once_with(hass, 1, "power_sync.cooling.abc")
+    now = m.dt_util.utcnow()
+    assert _run(estimator.cooling.read(hass, now, now - timedelta(days=30))) == (
+        {},
+        {},
+        {},
+    )
+    assert calls["statistics_period"] == "hour"
+    assert calls["statistics_types"] == {"mean"}
+    assert (
+        "self._load_estimator.configure_cooling("
+        in (COMPONENT_ROOT / "optimization/coordinator.py").read_text()
+    )
