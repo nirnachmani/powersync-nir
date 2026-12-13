@@ -685,7 +685,7 @@ _ARCHIVE_PINS = {
 
 
 _NET_METER_BASE = '7a896a435dfaca06df2bab5ab38fd4902e633b0a'
-_NET_METER_REVIEWED = 'fd5b894c21aeaf0f92c388f682bcf1e65871d696'
+_NET_METER_REVIEWED = 'e25be38dd2a3f9efd83fb076d8beace1a63831af'
 
 
 def _before_net_meter(actual: str, path: Path) -> str:
@@ -698,7 +698,7 @@ def _before_net_meter(actual: str, path: Path) -> str:
     (BATTERY_OPTIMIZER, 'can_export and sell > buy'),
     (BATTERY_OPTIMIZER, 'and retains_ev_energy(trial, result)'),
     (BATTERY_OPTIMIZER, 'soc > self_consumption_floor'),
-    (BATTERY_OPTIMIZER, 'native_ac_output_limit_kw + net_dc'),
+    (BATTERY_OPTIMIZER, 'outlet + net_dc'),
     (BATTERY_OPTIMIZER, 'EV_SCHEDULE_W_DECIMALS = 1'),
     (COORDINATOR, 'planned and len(planned) == len(self._last_solar_forecast)'),
 ])
