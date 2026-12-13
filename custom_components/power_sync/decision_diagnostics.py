@@ -396,6 +396,7 @@ class AsyncDecisionWriter:
                     'deadline_target_kwh', 'deadline_capacity_remaining_kwh', 'energy_needed_kwh',
                     'max_charge_kw', 'capacity_kwh', 'efficiency', 'deadline_slot', 'max_grid_import_w',
                     'min_battery_soc', 'pause_battery_soc', 'allocated_surplus_kw', 'available_amps',
+                    'ac_limit_w', 'ac_headroom_kw', 'ac_ceiling_amps',
                     'executable_amps', 'optimizer_ceiling_amps', 'stop_delay_minutes', 'sustained_minutes',
                     'power_kw', 'observation_age_seconds', 'ev_soc', 'price_cents', 'recovery_soc',
                     'recovery_price_cents', 'opportunity_price_cents', 'target_soc', 'solar_power_w',
@@ -421,7 +422,7 @@ class AsyncDecisionWriter:
         date_fields = ('window_start', 'window_end', 'target_time', 'stop_dispatched_at')
         if check_schema is not None:
             date_fields = tuple(sorted(check_schema[4]))
-        elif event['event'] == 'battery_target_decision':
+        elif event['event'] in ('battery_target_decision', 'solar_rate_decision'):
             date_fields += ('plant_sample_at', 'paired_site_sample_at')
         if plan_discard:
             date_fields += ('slot_start', 'decision_at')
@@ -531,7 +532,7 @@ class AsyncDecisionWriter:
                                       'no_soc', 'away', 'unplugged', 'complete', 'no_plan', 'waiting',
                                       'stopped', 'soc_unavailable', 'forecast_ready', 'started', 'wants_charge', 'normal', 'curtailed'}:
             snapshot['reported_state'] = event['reported_state']
-        for key in ('selected', 'allow_grid_charge', 'allow_parallel', 'power_available', 'stop_charging', 'runtime_pause', 'should_charge', 'is_charging', 'success', 'allowed', 'time_critical', 'export_uneconomic', 'ev_headroom', 'write_pending', 'price_fallback'):
+        for key in ('solar_trial_active', 'selected', 'allow_grid_charge', 'allow_parallel', 'power_available', 'stop_charging', 'runtime_pause', 'should_charge', 'is_charging', 'success', 'allowed', 'time_critical', 'export_uneconomic', 'ev_headroom', 'write_pending', 'price_fallback'):
             if type(event.get(key)) is bool:
                 snapshot[key] = event[key]
         for key in ('future_capacity_kwh', 'future_solar_capacity_kwh', 'future_grid_capacity_kwh',

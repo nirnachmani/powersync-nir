@@ -16,6 +16,7 @@ from test_shared_pause_evac_behavior import FakeEvac
     (26, 'rollover'), (26, 'deadline'), (26, 'deficit'), (26, 'no_trial'), (70, 'early'),
     (26, 'adopt_positive'), (26, 'adopt_zero'), (26, 'severe_deficit'), (26, 'no_pair'),
     (26, 'ess_pending'), (26, 'ess_fresh_stop'),
+    (70, 'ac_grace'), (70, 'ac_lower'), (70, 'ac_lag'), (70, 'ac_reduce'), (70, 'ac_ramp'), (70, 'ac_stale'), (70, 'ac_low_load'),
 ])
 def test_active_solar_respects_remaining_grant_window(rig, monkeypatch, backend, remaining, scenario):
     session = 'test-session'
@@ -105,6 +106,51 @@ def test_active_solar_respects_remaining_grant_window(rig, monkeypatch, backend,
         coordinator._adopted_shared_opportunity = {'request': request, 'schedule_updated': at}
         bound = {**rig.runtime['params'], '_opportunity_generation': request['generation']}
         assert actions._shared_opportunity_handover_adopted(rig.hass, rig.entry, physical, bound)
+        if scenario.startswith('ac_'):
+            # The site meter includes the physical EV once. A large DC surplus
+            # does not give the hybrid another AC output path.
+            rig.entry.options.update(battery_system='sigenergy',
+                optimization_native_ac_output_single_hybrid_attested=True,
+                optimization_native_ac_output_limit_w=9000 if scenario == 'ac_lower' else 10000)
+            coordinator._last_ev_charge_by_vehicle_w = {profile: [7442.6, 0]}
+            ramp = scenario in ('ac_ramp', 'ac_stale')
+            ev = 1509 if ramp else 7030
+            home = 2250 if scenario == 'ac_low_load' else 6780
+            if scenario == 'ac_grace':
+                home = 10100
+                params.update(min_charge_amps=6, stop_delay_minutes=2)
+            load = ev + home
+            grid = max(0, load - 10000)
+            sample(ev, 16500, grid, load)
+            rig.live.update(battery_power=load-grid-16500, site_load_power=load,
+                            load_power=home, home_load_basis='excludes_ev',
+                            native_zero_export=False, is_curtailed=False)
+            if scenario == 'ac_lag':
+                rig.live['evac_power_at_site_sample'] = 1500
+            if scenario == 'ac_stale':
+                rig.live['evac_site_observed_at'] -= timedelta(minutes=2)
+            if not ramp:
+                rig.runtime.update(current_amps=31, target_amps=31)
+            data['solar_ev_headroom'].request = AsyncMock(return_value=False)
+            await tick()
+            decision = next(e for e in reversed(events) if e['event']=='solar_rate_decision')
+            if backend == 'generic' and scenario == 'ac_grace':
+                assert decision['requested_amps'] == 25  # existing grid-based budget
+            elif backend == 'sigenergy' and scenario == 'ac_grace':
+                assert decision['requested_amps'] == 6 and rate.await_args.args[3] == 6
+                assert rig.runtime['low_surplus_start']
+            elif backend == 'sigenergy' and scenario == 'ac_lower':
+                assert decision['requested_amps'] == 9 and rate.await_args.args[3] == 9
+            elif backend == 'generic' or scenario in ('ac_low_load', 'ac_lag'):
+                assert decision['requested_amps'] == 31
+            elif scenario == 'ac_stale':
+                assert decision['requested_amps'] == 7
+                rate.assert_not_awaited()
+            else:
+                assert decision['requested_amps'] == 13
+                assert decision['ac_headroom_kw'] == pytest.approx(3.22)
+                assert rate.await_args.args[3] == 13
+            return
         if scenario == 'no_trial':
             data['_active_solar_retest_after'] = float('inf')
         if ess_case:

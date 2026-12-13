@@ -503,11 +503,15 @@ def test_nonfinite_numbers_do_not_erase_entire_event(tmp_path):
         writer = module.AsyncDecisionWriter(tmp_path)
         writer.start()
         assert writer.emit('ev', {'event': 'solar_rate_decision', 'reason': 'optimizer_zero',
+                                  'ac_limit_w': 10000, 'ac_ceiling_amps': 13, 'ac_headroom_kw': 3.22,
+                                  'solar_trial_active': False, 'plant_sample_at': '2026-01-01T01:00:00+00:00',
                                   'battery_soc': float('nan'), 'requested_amps': 0})
         await writer.close()
         assert writer.errors == 0
     asyncio.run(run())
     row = json.loads(next(tmp_path.glob('ev-*.jsonl')).read_text())
+    assert row['ac_limit_w'] == 10000 and row['ac_headroom_kw'] == 3.22 and row['ac_ceiling_amps'] == 13
+    assert row['solar_trial_active'] is False and row['plant_sample_at'].startswith('2026-01-01')
     assert row['battery_soc'] is None and row['requested_amps'] == 0
     assert row['invalid_numeric_fields'] == ['battery_soc']
 

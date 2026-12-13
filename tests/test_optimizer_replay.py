@@ -1239,6 +1239,7 @@ def test_real_coordinator_closure_records_override_and_restores_on_error(api):
     assert isinstance(factory, ast.FunctionDef)
     wrapper.body.insert(0, native_limit)
     factory.body[-1:-1] = [solver_prices, arguments, *shadow_helpers, method]
+    namespace["__package__"] = "power_sync.optimization"
     exec(compile(wrapper, "coordinator-closure", "exec"), namespace)
     run_optimizer_once = namespace["make_solver"]()
     rec = capture.CaptureRecorder(source_binding(COMPONENT, module), currency="AUD")

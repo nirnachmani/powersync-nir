@@ -11974,6 +11974,35 @@ _SMART_MIXED_EVAC_REACH_LIMIT = timedelta(seconds=30)
 _SMART_MIXED_EVAC_POLL_SECONDS = 5
 
 
+def _solar_ac_ceiling(entry, live, state, observed_kw, current, watts_per_amp, evidence):
+    """Limit total running EVAC demand, not the increment or the DC charge rate."""
+    from types import SimpleNamespace
+    from ..native_ac_output import native_ac_output_limit
+
+    limit = native_ac_output_limit(entry, SimpleNamespace(vehicle_id="sigenergy_charger"), None)
+    if limit is None:
+        return None
+    evidence.update(ac_limit_w=limit,
+                    plant_sample_at=_diagnostic_iso(live.get('evac_plant_observed_at')),
+                    paired_site_sample_at=_diagnostic_iso(live.get('evac_site_observed_at')))
+    draw = _evac_meter_kw_at_site_sample(live)
+    load = live.get('site_load_power')
+    if load is None and live.get('home_load_basis') == 'includes_ev':
+        load = live.get('load_power')
+    # Never manufacture spare capacity from a missing or mixed-vintage meter.
+    # Keep reductions (and existing stop policies) available while waiting.
+    if (draw is None or observed_kw is None or abs(draw - observed_kw) > .25
+            or type(load) not in (int, float) or not math.isfinite(load)
+            or load < draw * 1000 - 150 or watts_per_amp <= 0
+            or abs(live['solar_power'] + live['grid_power'] + live['battery_power'] - load) > 150
+            or _site_sample_predates_ev_rate_change(live, state)):
+        return current
+    other_w = max(0., load - draw * 1000)
+    headroom_w = max(0., limit - other_w)
+    evidence.update(home_load_kw=other_w / 1000, ac_headroom_kw=headroom_w / 1000)
+    return math.floor(headroom_w / watts_per_amp)
+
+
 def _evac_meter_kw_at_site_sample(live_status, *, tolerance_kw=0.1, allow_idle=False):
     """Return the exact EVAC draw only when it fits a fresh site balance."""
     sample_at = live_status.get("evac_site_observed_at")
@@ -16394,6 +16423,22 @@ async def _dynamic_ev_update_surplus_impl(
             if optimizer_ceiling_amps is not None:
                 executable_available_amps = min(executable_available_amps, optimizer_ceiling_amps)
 
+    # The existing surplus path already deducts the household buffer and
+    # protected ESS charging. Intersect with the physical AC path only after
+    # any live hold/optimizer cap, before normal minimum-current hysteresis.
+    candidate = headroom.lease.get('candidate') if headroom and headroom.lease else None
+    trial_active = bool(load_probe_amps or retest_offer or state.get('_zero_export_active_retest')
+                        or retest_rollback or (candidate and candidate[0] == vehicle_id and candidate[1] is state))
+    ac_evidence = {'solar_trial_active': trial_active}
+    if (not trial_active and effective_current_amps > 0 and vehicle_id == 'sigenergy_charger'
+            and owner in ('solar_surplus', 'smart_schedule_solar_surplus')):
+        ceiling = _solar_ac_ceiling(config_entry, live_status, state,
+                                   observed_current_power_kw if current_vehicle_power_available else None,
+                                   effective_current_amps, voltage * phases, ac_evidence)
+        if ceiling is not None:
+            ac_evidence['ac_ceiling_amps'] = ceiling
+            executable_available_amps = min(executable_available_amps, ceiling)
+
     new_amps = int(round(max(0, min(max_amps, executable_available_amps))))
     if available_amps + 1e-9 >= min_amps:
         state.pop("smart_solar_stop_delay_elapsed", None)
@@ -16665,7 +16710,7 @@ async def _dynamic_ev_update_surplus_impl(
                 'event': 'solar_rate_decision', 'trace_id': _current_decision_trace(), 'reason': decision_reason,
                 'owner_mode': params.get('owner_mode'), 'battery_soc': battery_soc,
                 'battery_power_kw': battery_power_kw, 'grid_power_kw': grid_power_kw,
-                'available_power_kw': raw_surplus_kw, 'solar_surplus_kw': surplus_kw,
+                **ac_evidence, 'available_power_kw': raw_surplus_kw, 'solar_surplus_kw': surplus_kw,
                 'allocated_surplus_kw': my_surplus_kw, 'available_amps': available_amps,
                 'executable_amps': executable_available_amps, 'current_amps': effective_current_amps,
                 'requested_amps': new_amps, 'min_amps': min_amps, 'max_amps': max_amps,
