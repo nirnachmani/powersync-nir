@@ -3799,6 +3799,38 @@ def _native_ac_pv_inputs(*, limit_w=None, grid_export_w=None):
     )
 
 
+@pytest.mark.parametrize("with_ev", [False, True])
+@pytest.mark.parametrize("disable_idle", [False, True])
+@pytest.mark.parametrize("pv", [0., .17])
+def test_premium_export_is_net_of_site_load_on_every_pass(
+    optimizer_module, monkeypatch, with_ev, disable_idle, pv,
+):
+    mod = optimizer_module
+    optimizer = _native_ac_output_optimizer(mod, grid_export_w=10000)
+    plan = mod.EVChargePlan(
+        vehicle_id="ac_ev", max_power_kw=(2.,), energy_needed_kwh=2.,
+        charge_efficiency=1., allow_grid=(True,), allow_solar=(True,), allow_battery=(True,),
+    ) if with_ev else None
+    flows = []
+    original = optimizer._build_schedule
+
+    def observe(n, grid_import, grid_export, *args, **kwargs):
+        flows.append((grid_import[0], grid_export[0]))
+        return original(n, grid_import, grid_export, *args, **kwargs)
+
+    monkeypatch.setattr(optimizer, "_build_schedule", observe)
+    result = optimizer.optimize(
+        import_prices=[.34], export_prices=[.47], solar_forecast=[pv],
+        load_forecast=[3.3], current_soc=1., allow_battery_export=True,
+        disable_idle=disable_idle, acquisition_cost_known_zero=True,
+        native_ac_output_limit_w=10000, ev_plan=plan,
+    )
+    assert result.feasible and flows
+    assert all(min(buy, sell) < 1e-6 for buy, sell in flows), flows
+    assert result.schedule.actions[0].ev_charge_w == pytest.approx(2000 if with_ev else 0, abs=1)
+    assert result.grid_export_w[0] == pytest.approx(4700 if with_ev else 6700, abs=1)
+
+
 def test_native_ac_output_ceiling_keeps_dc_battery_charge_out_of_ac_limit(optimizer_module):
     """14 kW PV = 4 kW native DC battery + 2 kW house + 8 kW PCC at 10 kW AC."""
     result = _native_ac_output_optimizer(optimizer_module).optimize(

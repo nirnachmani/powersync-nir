@@ -4994,7 +4994,7 @@ class BatteryOptimizer:
         bonus_import_offset = next_offset
         if bonus_import_active:
             next_offset += p_n
-        direction_binary_active = bool(
+        guard_all_directions = bool(
             (cost_neutral_active
              and cost_neutral_plan.forecast_natural_export_earnings_by_day)
             or getattr(self, "_prevent_simultaneous_grid_flow", False)
@@ -5004,9 +5004,16 @@ class BatteryOptimizer:
             if self.max_grid_import_w is not None
             else 100.0
         )
-        grid_direction_offset = next_offset
-        if direction_binary_active:
-            next_offset += p_n
+        # Gross buys and sells are not independently settled at one meter.
+        # Keep existing full-direction guards, but add binary columns only
+        # where ordinary tariffs or eligible bonuses can reward counterflow.
+        direction_columns = {}
+        for t in range(p_n):
+            buy = p_import[t] - (max(0., p_import_bonus[t]) if bonus_import_active else 0.)
+            sell = p_export[t] + (max(0., p_export_bonus[t]) if bonus_export_active else 0.)
+            if guard_all_directions or sell > buy:
+                direction_columns[t] = next_offset
+                next_offset += 1
         grid_charge_cap_binary_offset = next_offset
         if grid_charge_cap_active:
             next_offset += p_n
@@ -5679,9 +5686,6 @@ class BatteryOptimizer:
         def energy_var(t: int) -> int:
             return energy_offset + t
 
-        def grid_direction_var(t: int) -> int:
-            return grid_direction_offset + t
-
         def grid_charge_cap_binary_var(t: int) -> int:
             return grid_charge_cap_binary_offset + t
 
@@ -6231,8 +6235,7 @@ class BatteryOptimizer:
                 else 1
             )
             A_ub_rows += len(bonus_import_periods) + import_bonus_cap_rows
-        if direction_binary_active:
-            A_ub_rows += 2 * p_n
+        A_ub_rows += 2 * len(direction_columns)
         if grid_charge_cap_active:
             A_ub_rows += 5 * p_n
         if paired_priority_recharge_periods:
@@ -6533,21 +6536,18 @@ class BatteryOptimizer:
                     A_ub[len(b_ub), battery_to_grid_var(t)] = -1.0
                     b_ub.append(max(0.0, p_solar[t] - p_load[t]))
 
-            if direction_binary_active:
-                # y=1 selects import, y=0 selects export.  This conditional
-                # MILP guard is used only for quota tariffs where import can
-                # be cheaper than export and passthrough arbitrage would
-                # otherwise be mathematically profitable.
+            if t in direction_columns:
+                # y=1 selects import, y=0 selects export.
                 slot_export_limit_kw = self._grid_export_limit_kw_for_range(
                     periods[t].start,
                     periods[t].end,
                     default_kw=100.0,
                 )
                 A_ub[len(b_ub), grid_import_var(t)] = 1.0
-                A_ub[len(b_ub), grid_direction_var(t)] = -max_grid_kw
+                A_ub[len(b_ub), direction_columns[t]] = -max_grid_kw
                 b_ub.append(0.0)
                 A_ub[len(b_ub), grid_export_var(t)] = 1.0
-                A_ub[len(b_ub), grid_direction_var(t)] = slot_export_limit_kw
+                A_ub[len(b_ub), direction_columns[t]] = slot_export_limit_kw
                 b_ub.append(slot_export_limit_kw)
 
         if native_ac_output_limit_active:
@@ -7986,9 +7986,7 @@ class BatteryOptimizer:
                 bonus_limit_kw = max_grid_kw if p_import_bonus[t] > 0 else 0.0
                 bounds.append((0, bonus_limit_kw))
 
-        if direction_binary_active:
-            for _t in range(p_n):
-                bounds.append((0.0, 1.0))
+        bounds.extend((0.0, 1.0) for _ in direction_columns)
 
         if grid_charge_cap_active:
             for _t in range(p_n):
@@ -8194,13 +8192,7 @@ class BatteryOptimizer:
         integer_indices.extend(smart_used_columns.values())
         integer_indices.extend(ev_solar_fallback_columns.values())
         integer_indices.extend(solar_price_floor_columns.values())
-        if direction_binary_active:
-            integer_indices.extend(
-                range(
-                    grid_direction_offset,
-                    grid_direction_offset + p_n,
-                )
-            )
+        integer_indices.extend(direction_columns.values())
         if grid_charge_cap_active:
             integer_indices.extend(
                 range(
