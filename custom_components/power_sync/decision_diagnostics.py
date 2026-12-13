@@ -644,6 +644,11 @@ class AsyncDecisionWriter:
                     event, recorder = event
                     try:
                         event['capture'] = await asyncio.to_thread(recorder.export)
+                        try:
+                            if writer := getattr(self, 'archive_writer', None):
+                                writer.offer('plan', event, getattr(recorder, 'archive_context', {}))
+                        except Exception:
+                            pass
                     finally:
                         recorder.close()
                 stage = 'append'

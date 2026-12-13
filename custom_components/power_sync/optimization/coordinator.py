@@ -8064,6 +8064,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if diagnostic_observer is not None:
                     from uuid import uuid4
                     self._decision_diagnostic_trace_id = uuid4().hex
+                    self._archive_prices = None
                     diagnostic_recorder = diagnostic_observer.new_solver_recorder(self.hass.config.currency)
                     regression_recorder = diagnostic_recorder
             except Exception:
@@ -9988,6 +9989,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     ))
                 except Exception:
                     _LOGGER.debug("Failed to record optimizer timing", exc_info=True)
+                try:
+                    if getattr(diagnostic_observer, "archive_writer", None) is not None:
+                        from ..research_archive import attach
+                        attach(diagnostic_recorder, self, fixed_ev_load_w, native_home_load_w)
+                except Exception:
+                    pass
                 try:
                     diagnostic_observer.emit_solver_capture(diagnostic_recorder, trace_id=getattr(self, '_decision_diagnostic_trace_id', None))
                 except Exception:
@@ -20692,6 +20699,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 "enabled": True,
                                 **confidence_diagnostics,
                             }
+                        if _provider == "amber":
+                            try:
+                                self._archive_prices = (tuple(price_timestamps), tuple(import_prices),
+                                    tuple(display_export_raw), tuple(export_prices), data.get("last_update"))
+                            except Exception:
+                                self._archive_prices = None
                         if confidence_used:
                             export_prices, _ = self._apply_export_boost(
                                 display_export_raw,

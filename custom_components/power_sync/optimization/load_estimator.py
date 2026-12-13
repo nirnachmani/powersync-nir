@@ -482,6 +482,7 @@ class LoadEstimator:
         Returns:
             List of load values in Watts for each interval
         """
+        self._archive_load = self._archive_weather = None
         forecast_start: datetime = start_time if start_time is not None else dt_util.now()
         n_intervals = horizon_hours * 60 // self.interval_minutes
 
@@ -508,6 +509,12 @@ class LoadEstimator:
                         **({"cooling_pair": pair} if pair else {}),
                     )
                 )
+                try:
+                    self._archive_load = (forecast_start, self.interval_minutes, tuple(forecast))
+                    if forecast_temps:
+                        self._archive_weather = (dt_util.utcnow().timestamp(), tuple(forecast_temps))
+                except Exception:
+                    self._archive_load = self._archive_weather = None
                 diagnostics = {"mode": "off", "status": "not_configured"}
                 if self.cooling:
                     diagnostics = self.cooling.status("away")

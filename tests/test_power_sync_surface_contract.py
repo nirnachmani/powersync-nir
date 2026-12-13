@@ -675,7 +675,37 @@ _SLOT_PATHS = {COORDINATOR, _PLANNING_RUN_MODULE, OPTIMIZATION.parent / 'automat
                OPTIMIZATION.parent / 'decision_diagnostics.py'}
 
 
+# Only the three exact passive observer deltas may precede the older guards.
+_ARCHIVE_BASE = '73cbd672d3a69eb7010509a73493796ebcb09b5b'
+_ARCHIVE_PINS = {
+    COORDINATOR: '2383f2d9ec4bf2a8ecab1132fe544b75df3c197ba54fe188d35e591831f7d8e0',
+    LOAD_ESTIMATOR: '36c087de77e64afd0ba9b080b8e2c44a8754f887e0825c6a6d5cf1c56db63cf0',
+    OPTIMIZATION.parent / 'decision_diagnostics.py': 'ca5f91cae2bc008842ff81415479ea88a8323ebfe6a942f414157ce6b0916af6',
+}
+
+
+def _before_archive(actual: str, path: Path) -> str:
+    if path in _ARCHIVE_PINS and hashlib.sha256(actual.encode()).hexdigest() == _ARCHIVE_PINS[path]:
+        return _git_show(_ARCHIVE_BASE, path)
+    return actual
+
+
+@pytest.mark.parametrize('path, guard', [
+    (COORDINATOR, 'attach(diagnostic_recorder, self, fixed_ev_load_w, native_home_load_w)'),
+    (LOAD_ESTIMATOR, 'tuple(forecast_temps)'),
+    (OPTIMIZATION.parent / 'decision_diagnostics.py', "writer.offer('plan', event"),
+])
+def test_passive_archive_lineage_rejects_mutations(path, guard):
+    source = (ROOT / path).read_text(encoding='utf-8')
+    assert guard in source
+    assert hashlib.sha256(source.encode()).hexdigest() == _ARCHIVE_PINS[path]
+    assert _before_archive(source, path) == _git_show(_ARCHIVE_BASE, path)
+    changed = source.replace(guard, 'unreviewed', 1)
+    assert _before_archive(changed, path) == changed
+
+
 def _before_slot_coordination(actual: str, path: Path) -> str:
+    actual = _before_archive(actual, path)
     if path in _SLOT_PATHS and actual == _git_show(_SLOT_REVIEWED, path):
         return _git_show(_SLOT_BASE, path)
     return actual
@@ -696,7 +726,7 @@ def _before_slot_coordination(actual: str, path: Path) -> str:
 ])
 def test_slot_reserve_lineage_rejects_unreviewed_changes(path, guard):
     source = (ROOT / path).read_text(encoding='utf-8')
-    assert source == _git_show(_SLOT_REVIEWED, path)
+    assert _before_archive(source, path) == _git_show(_SLOT_REVIEWED, path)
     if path in _SLOT_PATHS:
         assert _before_slot_coordination(source, path) == _git_show(_SLOT_BASE, path)
     changed = source.replace(guard, 'unreviewed', 1)
@@ -737,7 +767,7 @@ def _before_cooling(actual: str, path: Path) -> str:
 def test_cooling_lineage_rejects_unreviewed_changes(path, guard):
     source = (ROOT / path).read_text(encoding='utf-8')
     if path == LOAD_ESTIMATOR:
-        assert source == _git_show(_COOLING_CUTOFF_REVIEWED, path)
+        assert _before_archive(source, path) == _git_show(_COOLING_CUTOFF_REVIEWED, path)
     assert _before_cooling_cutoff(_before_slot_coordination(source, path), path) == _git_show(_COOLING_REVIEWED, path)
     assert guard in source
     if path != _COOLING_MODULE:

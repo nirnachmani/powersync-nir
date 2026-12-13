@@ -24836,6 +24836,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     hass.async_create_task(diagnostics.close())
 
             entry.async_on_unload(_close_decision_diagnostics)
+            if amber_coordinator is not None:
+                try:
+                    from .research_archive import start as start_archive
+                    start_archive(hass, entry, amber_coordinator, diagnostics)
+                except Exception:
+                    _LOGGER.warning("NAS research observer unavailable", exc_info=True)
     except Exception:
         _LOGGER.warning("PowerSync decision logging could not be started")
 

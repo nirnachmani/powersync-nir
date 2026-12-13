@@ -1286,3 +1286,59 @@ def test_closing_observation_erases_pending_copies_without_waiting_for_solver_lo
     finally:
         release.set();thread.join(2)
     assert not thread.is_alive()
+
+def test_archive_solver_and_commands_unchanged_during_nas_stall(api, tmp_path, monkeypatch):
+    import threading
+    import time
+    from power_sync import research_archive as archive
+    from power_sync.decision_diagnostics import AsyncDecisionWriter
+    module, capture, _ = api
+    n = 24
+    times = [NOW + timedelta(minutes=5*i) for i in range(n)]
+    values = dict(import_prices=[0.09]*12+[0.45]*12, export_prices=[0.02]*n,
+                  solar_forecast=[1.0]*n, load_forecast=[1.1]*n,
+                  current_soc=0.6, schedule_timestamps=times,
+                  ev_plan=[module.EVChargePlan(vehicle_id='PRIVATE_TEST', max_power_kw=(7.36,)*n,
+                          energy_needed_kwh=2.0, deadline_requirements=((16,2.0),))])
+    outputs=[]
+    ready=threading.Event()
+    release=threading.Event()
+    def write(ts, tables):
+        outputs.append(tables)
+        ready.set()
+        release.wait(5)
+    monkeypatch.setattr(archive,'write',write)
+    async def run(mode):
+        opt=module.BatteryOptimizer(interval_minutes=5,horizon_hours=2)
+        rec=capture.CaptureRecorder(None,currency='AUD',local_diagnostics=True)
+        with capture.record_cycle(opt,rec):
+            result=opt.optimize(**copy.deepcopy(values))
+            rec.record_stage('committed',result.schedule,result=result)
+            rec.finish_cycle('committed')
+        diag=AsyncDecisionWriter(tmp_path/mode)
+        if mode!='disabled':
+            diag.archive_writer=archive.Writer()
+            opt._archive_prices=(times,values['import_prices'],values['export_prices'],values['export_prices'],NOW)
+            archive.attach(rec,opt)
+        diag.start()
+        start=time.monotonic()
+        assert diag.emit_solver_capture(rec)
+        elapsed=time.monotonic()-start
+        await asyncio.wait_for(diag.close(),timeout=2)
+        assert diag.errors==0 and elapsed<0.1
+        if mode!='disabled':
+            assert ready.wait(2)
+            release.set()
+            diag.archive_writer.tasks.join()
+            assert not diag.archive_writer.errors
+        data=json.loads(next((tmp_path/mode).glob('optimizer*.jsonl')).read_text())['capture']['cycles'][-1]
+        return data['stages'][-1],data['attempts'][-1]['state']['backup_reserve']
+    baseline=asyncio.run(run('disabled'))
+    try:
+        assert asyncio.run(run('blocked'))==baseline
+        ready.clear()
+        assert asyncio.run(run('enabled'))==baseline
+    finally:release.set()
+    assert 'PRIVATE_TEST' not in json.dumps(outputs)
+    assert outputs[0]['plan_slots'][0]['raw_buy']==0.09
+    assert outputs[0]['plan_slots'][0]['aligned']
