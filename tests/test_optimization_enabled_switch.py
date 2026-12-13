@@ -333,7 +333,8 @@ def test_auto_apply_reserve_recommendation_uses_manual_reference_floor():
         '(staged_reserve is not None or used_reference_override)\n'
         '                and not getattr(result, "degraded", False)'
     ) in coordinator_source
-    assert "result = await _run_optimizer_once(staged_reserve)" in coordinator_source
+    assert "parallel_reserve.solve_held(lambda: _run_optimizer_once(solve_reserve_override))" in coordinator_source
+    assert "rerun_result = await _run_optimizer_once(staged_reserve, reserve_worker=parallel_reserve)" in coordinator_source
     assert "result = self._optimizer.reconcile_result_with_schedule(" in coordinator_source
     assert "self._set_active_export_reserve_floor_slots(None, None)" in coordinator_source
 
