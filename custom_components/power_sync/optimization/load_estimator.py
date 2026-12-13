@@ -932,6 +932,29 @@ class LoadEstimator:
             pattern[key].append(sample)
             all_samples.append(sample)
 
+        # A restart can admit 25 minutes of the *current* house half-hour
+        # before Recorder can publish the hourly circuit statistic. Do not
+        # use the prediction interval itself as an unpaired historical peer:
+        # a single NaN would discard the entire remaining cooling budget.
+        # Select the same completed peers for house and circuit, leaving the
+        # raw history intact for recent-load scaling and the temperature fit.
+        if cooling_pair and self.cooling and self.cooling.mode != "off" and start_time.tzinfo:
+            local_start = dt_util.as_local(start_time)
+            clock = local_start.hour * 60 + local_start.minute
+            if (local_start.month in (11, 12, 1, 2, 3)
+                    and (clock >= 21 * 60 + 30 or clock < 7 * 60 + 30)):
+                current = local_start.replace(
+                    minute=30 if local_start.minute >= 30 else 0, second=0, microsecond=0,
+                )
+                key = (current.weekday(), current.hour, current.minute // 30)
+                samples = pattern.get(key, [])
+                paired, _ = cooling_pair
+                if current not in paired and any(ts == current for ts, _ in samples):
+                    peers = [(ts, w) for ts, w in samples if ts < current]
+                    if (len(peers) >= MIN_EXACT_BUCKET_SAMPLES
+                            and all(ts in paired for ts, _ in peers)):
+                        pattern[key] = peers
+
         # Build hourly forecast-temp lookup (slot_local_hour -> temp_c) for O(1) per slot
         temp_map: dict[datetime, float] = {}
         if forecast_temps and alpha is not None and bucket_temp_averages is not None:

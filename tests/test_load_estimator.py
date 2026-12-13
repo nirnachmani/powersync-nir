@@ -2446,6 +2446,42 @@ def test_cooling_budget_does_not_reallocate_elapsed_or_double_count(monkeypatch)
         allocate(10, [float("nan")] * 120, [], 5)
 
 
+@pytest.mark.parametrize("mode", ["retained_heat", "hot_evening", "off"])
+def test_cooling_open_house_bucket_is_not_closed_history(monkeypatch, mode):
+    from zoneinfo import ZoneInfo
+
+    m = _load_estimator_module(monkeypatch)
+    from power_sync.optimization.cooling import Cooling
+
+    zone = ZoneInfo("Australia/Adelaide")
+    monkeypatch.setattr(m.dt_util, "as_local", lambda t: t.astimezone(zone))
+    est = m.LoadEstimator(SimpleNamespace(), interval_minutes=5)
+    est.cooling = Cooling(mode, ("sensor.ac", "sensor.temp", "sensor.dew"), None)
+    current = datetime(2026, 12, 13, 23, 30, tzinfo=zone).astimezone(timezone.utc)
+    start = current + timedelta(minutes=25)
+    history = [(current - timedelta(weeks=i) + timedelta(minutes=j), 1000.)
+               for i in (3, 2, 1) for j in (0, 30)]
+    meter = {ts: 200. for ts, _ in history}
+    # Raw house data reaches the 25-minute minimum while the matching
+    # circuit statistic cannot exist until the end of the UTC hour.
+    history.append((current, 1300.))
+    est._recent_load_scales = lambda *a, **k: [1.] * 6
+    base = est._forecast_from_history(history, start, 6)
+    assert base[0] > 1000.
+    embedded = []
+    result = est._forecast_from_history(history, start, 6, cooling_pair=(meter, embedded))
+    if mode == "off":
+        assert result == base
+        return
+    assert embedded == pytest.approx([200.] * 6)
+    assert result == pytest.approx([1000.] * 6)
+    # A missing completed sample is not silently dropped or imputed.
+    del meter[history[0][0]]
+    missing = []
+    assert est._forecast_from_history(history, start, 6, cooling_pair=(meter, missing)) == base
+    assert missing[0] != missing[0]
+
+
 def test_cooling_projection_uses_house_outliers_and_temperature_scale(monkeypatch):
     m = _load_estimator_module(monkeypatch)
     est = m.LoadEstimator(SimpleNamespace(), interval_minutes=30)
