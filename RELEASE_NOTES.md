@@ -1,3 +1,13 @@
+<!-- release: v2.12.2096-nir.6 -->
+
+## Long-term energy history on a NAS
+
+PowerSync can now save Amber price forecasts, weather and meter readings alongside committed optimisation plans. This lets you compare what PowerSync knew when it made a decision with what happened later. This release does not change optimisation, battery dispatch or EV charging rules.
+
+Collection requires Amber, decision diagnostics and a preconfigured NAS archive with site-specific sensor mappings. If storage is unavailable, samples can be lost rather than queued on Home Assistant’s disk. No new Home Assistant database or DuckDB dependency is required.
+
+Separate server tools verify Parquet files before deleting the corresponding compressed batches, retain two calendar years of history, support DuckDB queries and report archive health to Uptime Kuma. HACS does not install those tools. See `scripts/private-fork/ARCHIVE.md` for setup and query examples.
+
 <!-- release: v2.12.2096-nir.5 -->
 
 ## Refresh overnight AC inputs when the afternoon ends
