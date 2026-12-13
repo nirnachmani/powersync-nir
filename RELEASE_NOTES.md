@@ -1,3 +1,14 @@
+<!-- release: v2.12.2096-nir.7 -->
+
+## Grid and battery planning with EV charging
+
+- Treat Battery Boost as permission to use stored energy, not a requirement. With Idle enabled, eligible grid EV holds on Sigenergy prevent site discharge while still allowing solar charging. Battery-assisted charging uses normal self-consumption, not forced export. Manual commands and explicit battery protections stay separate.
+- Distinguish the export reserve from the inverter’s self-consumption floor. Use planned future household demand and refills rather than a price spike alone to decide when to save energy.
+- With No Idle enabled, allow one bounded extra joint solve for a cheaper household top-up. Retain the alternative only after checking cost, EV delivery and battery constraints.
+- Prevent profitable simultaneous grid imports and exports and account for native inverter AC headroom in each five-minute projection. Reconcile EV allocations at the precision of the published schedule.
+
+No new setting is needed for Sigenergy EV discharge prevention. Existing Idle preferences are unchanged by installation.
+
 <!-- release: v2.12.2096-nir.6 -->
 
 ## Long-term energy history on a NAS
