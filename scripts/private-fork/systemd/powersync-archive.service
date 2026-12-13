@@ -1,0 +1,10 @@
+[Unit]
+Description=powersync-archive
+[Service]
+Type=oneshot
+WorkingDirectory=%h/powersync-archive
+ExecStart=%h/powersync-archive/venv/bin/python -B %h/powersync-archive/archive_warehouse.py convert
+TimeoutStartSec=1800
+Nice=10
+NoNewPrivileges=yes
+UMask=0027

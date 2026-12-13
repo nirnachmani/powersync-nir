@@ -1,0 +1,8 @@
+[Unit]
+Description=powersync-archive-watch scheduled run
+[Timer]
+OnStartupSec=1min
+OnUnitActiveSec=120s
+AccuracySec=3s
+[Install]
+WantedBy=timers.target

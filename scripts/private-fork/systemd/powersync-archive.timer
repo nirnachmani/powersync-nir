@@ -1,0 +1,8 @@
+[Unit]
+Description=powersync-archive scheduled run
+[Timer]
+OnCalendar=*-*-* 03:25:00 Australia/Adelaide
+Persistent=true
+AccuracySec=3s
+[Install]
+WantedBy=timers.target
