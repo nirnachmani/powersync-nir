@@ -3680,18 +3680,19 @@ class BatteryOptimizer:
         solve: Callable[..., OptimizerResult],
         *,
         joint: bool,
+        priced: list[bool] | None,
         retains_ev_energy: Callable[[OptimizerResult, OptimizerResult], bool],
     ) -> OptimizerResult:
         """Replace expensive imports exposed by projected native self-use."""
         n = len(import_prices)
         dt = self.dt_hours
 
-        def cost(plan: OptimizerResult) -> float:
+        def cost(plan: OptimizerResult, valid_only: bool = False) -> float:
             return math.fsum(
                 buy * imp - sell * exp
-                for buy, sell, imp, exp in zip(
+                for idx, (buy, sell, imp, exp) in enumerate(zip(
                     import_prices, export_prices, plan.grid_import_w, plan.grid_export_w, strict=True,
-                )
+                )) if not valid_only or priced is None or priced[idx]
             ) * dt / 1000
 
         # One opportunity only for a joint solve: never iterate an expensive
@@ -3711,6 +3712,7 @@ class BatteryOptimizer:
                 slot for slot in range(n)
                 if modes[slot] == "self_use" and load[slot] - solar[slot] > 0.05
                 and house_grid_w[slot] > ACTION_THRESHOLD_W
+                and (priced is None or priced[slot])
             ]
             if not shortfalls:
                 break
@@ -3744,7 +3746,10 @@ class BatteryOptimizer:
                 opened = True
             if not opened:
                 break
-            trial = solve(mode_slots=modes, required_self_use_kw=required)
+            trial = solve(
+                mode_slots=modes, required_self_use_kw=required,
+                **({"solve_time_limit": 3.0} if joint else {}),
+            )
             if not (
                 trial.feasible and trial.solver_used == "highs" and not trial.degraded
                 and self._schedule_meets_effective_deadline(trial.schedule, result.lp_stats)
@@ -3754,6 +3759,9 @@ class BatteryOptimizer:
                 and self._verify_retained_deadline_plan(trial, solar, load)
                 and self._smart_boost_sources_remain_eligible(trial, trial.schedule, trial.grid_import_w)
                 and cost(trial) < cost(result) - 0.005
+                # A padded tail must neither veto a real morning opportunity
+                # nor supply the savings needed to accept an EV retry.
+                and (not joint or priced is None or cost(trial, True) < cost(result, True) - 0.005)
             ):
                 break
             trial.lp_stats = {**result.lp_stats, **trial.lp_stats, "no_idle_charge_expanded": True}
@@ -3921,8 +3929,7 @@ class BatteryOptimizer:
             def finish_projection(result: OptimizerResult) -> OptimizerResult:
                 if (
                     not disable_idle or not allow_grid_charge
-                    or (ev_plan is not None and (not can_rank_projections
-                        or projected_deadline_soc_limit is not None
+                    or (ev_plan is not None and (projected_deadline_soc_limit is not None
                         or not result.lp_stats.get("mode_converged")))
                     or cost_neutral_earnings_cap is not None or cost_neutral_plan is not None
                     or any(import_bonus_prices) or any(export_bonus_prices or ())
@@ -3937,7 +3944,8 @@ class BatteryOptimizer:
                 ]
                 return self._expand_no_idle_charge_slots(
                     result, import_prices, export_prices, solar, load, eligible, solve,
-                    joint=ev_plan is not None, retains_ev_energy=retains_ev_energy,
+                    joint=ev_plan is not None, priced=price_valid_slots,
+                    retains_ev_energy=retains_ev_energy,
                 )
 
             def retain_deadline_plan(retry: OptimizerResult, iterations: int) -> OptimizerResult | None:

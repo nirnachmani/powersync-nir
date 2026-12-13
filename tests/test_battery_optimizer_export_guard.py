@@ -6155,8 +6155,9 @@ def test_household_hold_needs_usable_energy_before_recharge(battery_optimizer_mo
 @pytest.mark.parametrize("with_ev", [False, True])
 @pytest.mark.parametrize("disable_idle", [False, True])
 @pytest.mark.parametrize("initial", [.05, .30, .40])
+@pytest.mark.parametrize("priced", [36, 48])
 def test_dark_morning_top_up_preserves_later_car(
-    battery_optimizer_module, with_ev, disable_idle, initial,
+    battery_optimizer_module, with_ev, disable_idle, initial, priced,
 ):
     mod = battery_optimizer_module
     n = 48
@@ -6175,6 +6176,7 @@ def test_dark_morning_top_up_preserves_later_car(
         import_prices=[.12]*6+[.11]*6+[.45]*24+[.15]*12, export_prices=[.04]*n,
         load_forecast=[1.]*12+[1.5]*24+[0.]*12, solar_forecast=[0.]*n,
         current_soc=initial, disable_idle=disable_idle, allow_grid_charge=True, ev_plan=car,
+        price_valid_slots=[t < priced for t in range(n)],
     )
     assert result.feasible and not result.degraded
     assert max(result.grid_import_w) < 6000.1
