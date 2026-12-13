@@ -16,6 +16,7 @@ self-consumption behavior.
 """
 from __future__ import annotations
 
+import heapq
 import json
 import logging
 import math
@@ -11938,17 +11939,25 @@ class BatteryOptimizer:
         grid_charge_cap_active = allow_grid_charge and grid_charge_soc_cap < 0.999
 
         # Preserve the existing joint EV valuation separately. Only a planned
-        # household discharge before the next refill justifies a home hold.
+        # household discharge that later charging cannot cover justifies a
+        # home hold. Credit intervening charge to the dearest future use
+        # first. A partial top-up need not erase the need for stored energy.
         future_home_use_price = [float("-inf")] * n
         future_joint_price = [float("-inf")] * n if grid_ev_hold_slots else []
-        best_home_use_price = best_joint_price = float("-inf")
+        pending_home: list[tuple[float, float]] = []  # (-price, deliverable kWh)
+        best_joint_price = float("-inf")
         if import_prices is not None:
             for idx in range(n - 1, -1, -1):
                 if future_joint_price:
                     future_joint_price[idx] = best_joint_price
-                if battery_charge[idx] > threshold_kw:
-                    best_home_use_price = float("-inf")
-                future_home_use_price[idx] = best_home_use_price
+                credit = battery_charge[idx] * dt * eff**2
+                while pending_home and credit > 1e-9:
+                    price, energy = heapq.heappop(pending_home)
+                    if energy > credit + 1e-9:
+                        heapq.heappush(pending_home, (price, energy - credit))
+                    credit -= energy
+                if pending_home:
+                    future_home_use_price[idx] = -pending_home[0][0]
                 if (battery_discharge[idx] > threshold_kw
                         and load[idx] - solar[idx] > threshold_kw
                         and grid_export[idx] <= threshold_kw):
@@ -11959,7 +11968,8 @@ class BatteryOptimizer:
                                else load[idx] - house_load[idx])
                     if (house_load[idx] - solar[idx] > threshold_kw
                             and battery_discharge[idx] - ev_draw > threshold_kw):
-                        best_home_use_price = max(best_home_use_price, import_prices[idx])
+                        house_kw = min(house_load[idx] - solar[idx], battery_discharge[idx] - ev_draw)
+                        heapq.heappush(pending_home, (-import_prices[idx], house_kw * dt))
 
         # The joint solve already values holding for household demand or export.
         # Distinguish its economically justified EV hold from ordinary standby.
