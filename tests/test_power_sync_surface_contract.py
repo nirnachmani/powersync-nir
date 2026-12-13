@@ -707,11 +707,18 @@ def test_slot_reserve_lineage_rejects_unreviewed_changes(path, guard):
 _COOLING_BASE = '5765611dc99f61c23951a6d74deb0880f48e2899'
 _COOLING_REVIEWED = '8a2a33a220f541061e49b7a9da04381c21835c81'
 _COOLING_MODULE = OPTIMIZATION / 'cooling.py'
+_COOLING_CUTOFF_REVIEWED = '7bd5c450af4d63ee08b3662390ca1cf6ac5946f6'
+
+
+def _before_cooling_cutoff(actual: str, path: Path) -> str:
+    if path == LOAD_ESTIMATOR and actual == _git_show(_COOLING_CUTOFF_REVIEWED, path):
+        return _git_show(_COOLING_REVIEWED, path)
+    return actual
 
 
 def _before_cooling(actual: str, path: Path) -> str:
     """Peel only the reviewed estimator pairing and opt-in configuration."""
-    actual = _before_slot_coordination(actual, path)
+    actual = _before_cooling_cutoff(_before_slot_coordination(actual, path), path)
     if path in (COORDINATOR, LOAD_ESTIMATOR) and actual == _git_show(_COOLING_REVIEWED, path):
         return _git_show(_COOLING_BASE, path)
     return actual
@@ -721,12 +728,17 @@ def _before_cooling(actual: str, path: Path) -> str:
     (COORDINATOR, 'self._entry.options.get(CONF_COOLING_MODE, "off")'),
     (LOAD_ESTIMATOR, 'cooling = self.cooling if not self.away_mode else None'),
     (LOAD_ESTIMATOR, 'min(component.get(ts, math.nan), value)'),
+    (LOAD_ESTIMATOR, 'if last in outdoor and last in dew:'),
+    (LOAD_ESTIMATOR, 'or self._history_snapshot is not snapshot'),
+    (LOAD_ESTIMATOR, 'fresh = (previous[0], fresh[1], fresh[2])'),
     (_COOLING_MODULE, 'target - sum(elapsed)'),
     (_COOLING_MODULE, 'not all(math.isfinite(v) and v >= 0 for v in native)'),
 ])
 def test_cooling_lineage_rejects_unreviewed_changes(path, guard):
     source = (ROOT / path).read_text(encoding='utf-8')
-    assert _before_slot_coordination(source, path) == _git_show(_COOLING_REVIEWED, path)
+    if path == LOAD_ESTIMATOR:
+        assert source == _git_show(_COOLING_CUTOFF_REVIEWED, path)
+    assert _before_cooling_cutoff(_before_slot_coordination(source, path), path) == _git_show(_COOLING_REVIEWED, path)
     assert guard in source
     if path != _COOLING_MODULE:
         assert _before_cooling(source, path) == _git_show(_COOLING_BASE, path)
