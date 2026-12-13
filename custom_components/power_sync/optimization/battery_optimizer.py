@@ -11982,12 +11982,23 @@ class BatteryOptimizer:
             for idx in range(n - 1, -1, -1):
                 if future_joint_price:
                     future_joint_price[idx] = best_joint_price
-                credit = battery_charge[idx] * dt * eff**2
-                while pending_home and credit > 1e-9:
-                    price, energy = heapq.heappop(pending_home)
-                    if energy > credit + 1e-9:
-                        heapq.heappush(pending_home, (price, energy - credit))
-                    credit -= energy
+                if pending_home and battery_charge[idx] > 0:
+                    # Surplus PV replaces stored energy. A paid refill only
+                    # reduces its value to the replacement cost: discharging
+                    # and buying it back at the same price wastes energy.
+                    grid_kw = min(battery_charge[idx], max(
+                        0., grid_import[idx] - max(0., load[idx] - solar[idx]),
+                    ))
+                    replacement = import_prices[idx] / self.economic_round_trip_efficiency
+                    for kw, value in ((battery_charge[idx] - grid_kw, 0.), (grid_kw, replacement)):
+                        credit = kw * dt * eff**2
+                        while pending_home and credit > 1e-9 and -pending_home[0][0] > value:
+                            price, energy = heapq.heappop(pending_home)
+                            if energy > credit + 1e-9:
+                                heapq.heappush(pending_home, (price, energy - credit))
+                            if value > 0.:
+                                heapq.heappush(pending_home, (-value, min(credit, energy)))
+                            credit -= energy
                 if pending_home:
                     future_home_use_price[idx] = -pending_home[0][0]
                 if (battery_discharge[idx] > threshold_kw

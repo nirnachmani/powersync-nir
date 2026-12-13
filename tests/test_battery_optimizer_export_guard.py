@@ -6139,7 +6139,7 @@ def test_export_price_alone_cannot_hold_house_load(battery_optimizer_module, pla
 @pytest.mark.parametrize("case, hold", [
     ("house", True), ("at_floor", False), ("no_idle", False), ("cheaper_later", False),
     ("ev_now", False), ("ev_later", False), ("ev_later_above_reserve", False),
-    ("pv_refill", False), ("grid_refill", False), ("no_discharge", False),
+    ("pv_refill", False), ("grid_refill", False), ("paid_refill", True), ("no_discharge", False),
 ])
 def test_household_hold_needs_usable_energy_before_recharge(battery_optimizer_module, case, hold):
     o = battery_optimizer_module.BatteryOptimizer(
@@ -6148,16 +6148,16 @@ def test_household_hold_needs_usable_energy_before_recharge(battery_optimizer_mo
         horizon_hours=3, efficiency=1.,
     )
     later_ev = case.startswith("ev_later")
-    recharge = case in ("pv_refill", "grid_refill")
+    recharge = case in ("pv_refill", "grid_refill", "paid_refill")
     draw = [float(case == "ev_now"), 0., float(later_ev)]
     soc = .05 if case == "at_floor" else .84 if case.endswith("above_reserve") else .15
     schedule = o._build_schedule(
-        3, grid_import=[1.+draw[0], 8.5 if case == "grid_refill" else 0., float(case == "no_discharge")],
+        3, grid_import=[1.+draw[0], 8.5 if case in ("grid_refill", "paid_refill") else 0., float(case == "no_discharge")],
         grid_export=[0.]*3, battery_charge=[0., 8.5 if recharge else 0., 0.],
         battery_discharge=[0., 0., float(case != "no_discharge")],
         solar=[0., 8.5 if case == "pv_refill" else 0., 0.],
         load=[1., 0., float(not later_ev)], soc_0=soc, ev_charge_kw=draw,
-        import_prices=[.29, .22, .25 if case == "cheaper_later" else .36],
+        import_prices=[.29, .32 if case == "paid_refill" else .22, .25 if case == "cheaper_later" else .36],
         export_prices=[.03]*3, disable_idle=case == "no_idle",
     )
     first = schedule.actions[0]
@@ -6165,7 +6165,7 @@ def test_household_hold_needs_usable_energy_before_recharge(battery_optimizer_mo
     if hold:
         assert first.reason == "future_home_use_hold"
         assert first.soc == pytest.approx(.15)
-        assert schedule.actions[-1].soc == pytest.approx(.05)
+        assert schedule.actions[-1].soc == pytest.approx(.90 if recharge else .05)
 
 
 @pytest.mark.parametrize("with_ev", [False, True])
