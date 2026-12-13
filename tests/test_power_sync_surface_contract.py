@@ -688,7 +688,12 @@ _NET_METER_BASE = '7a896a435dfaca06df2bab5ab38fd4902e633b0a'
 _NET_METER_REVIEWED = 'b35551bf619a2b91b4844d41861d701b24b98a6f'
 
 
+_OPEN_COOLING_REVIEWED = '8e11eeefed8c28ddd05625df83a8449fa6a76983'
+
+
 def _before_net_meter(actual: str, path: Path) -> str:
+    if path == LOAD_ESTIMATOR and actual == _git_show(_OPEN_COOLING_REVIEWED, path):
+        return _git_show(_OPEN_COOLING_REVIEWED + '^', path)
     if path in (COORDINATOR, BATTERY_OPTIMIZER) and actual == _git_show(_NET_METER_REVIEWED, path):
         return _git_show(_NET_METER_BASE, path)
     return actual
@@ -721,6 +726,7 @@ def _before_archive(actual: str, path: Path) -> str:
 @pytest.mark.parametrize('path, guard', [
     (COORDINATOR, 'attach(diagnostic_recorder, self, fixed_ev_load_w, native_home_load_w)'),
     (LOAD_ESTIMATOR, 'tuple(forecast_temps)'),
+    (LOAD_ESTIMATOR, 'and all(ts in paired for ts, _ in peers)'),
     (OPTIMIZATION.parent / 'decision_diagnostics.py', "writer.offer('plan', event"),
 ])
 def test_passive_archive_lineage_rejects_mutations(path, guard):

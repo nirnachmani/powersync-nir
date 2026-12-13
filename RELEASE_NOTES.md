@@ -1,3 +1,11 @@
+<!-- release: v2.12.2096-nir.8 -->
+
+## Keep overnight cooling in restart forecasts
+
+A restart or history refresh late in a half-hour could drop the remaining overnight cooling allowance. The household meter already had enough data for that interval, but the matching hourly AC statistic was not yet available.
+
+When there are enough fully paired historical samples, PowerSync now uses those same completed samples for both forecasts instead of using the interval it is still predicting. Missing historical readings still disable the correction. The saved nightly target, elapsed budget, cooling formulas and Idle settings are unchanged. Includes the battery and EV planning corrections in v2.12.2096-nir.7.
+
 <!-- release: v2.12.2096-nir.7 -->
 
 ## Grid and battery planning with EV charging
