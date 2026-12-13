@@ -668,12 +668,45 @@ _UPSTREAM_2096_MUTATIONS = [
 _UPSTREAM_2096_PATHS = {path for path, _, _ in _UPSTREAM_2096_MUTATIONS}
 
 
+_COOLING_BASE = '5765611dc99f61c23951a6d74deb0880f48e2899'
+_COOLING_REVIEWED = '8a2a33a220f541061e49b7a9da04381c21835c81'
+_COOLING_MODULE = OPTIMIZATION / 'cooling.py'
+
+
+def _before_cooling(actual: str, path: Path) -> str:
+    """Peel only the reviewed estimator pairing and opt-in configuration."""
+    if path in (COORDINATOR, LOAD_ESTIMATOR) and actual == _git_show(_COOLING_REVIEWED, path):
+        return _git_show(_COOLING_BASE, path)
+    return actual
+
+
+@pytest.mark.parametrize('path, guard', [
+    (COORDINATOR, 'self._entry.options.get(CONF_COOLING_MODE, "off")'),
+    (LOAD_ESTIMATOR, 'cooling = self.cooling if not self.away_mode else None'),
+    (LOAD_ESTIMATOR, 'min(component.get(ts, math.nan), value)'),
+    (_COOLING_MODULE, 'target - sum(elapsed)'),
+    (_COOLING_MODULE, 'not all(math.isfinite(v) and v >= 0 for v in native)'),
+])
+def test_cooling_lineage_rejects_unreviewed_changes(path, guard):
+    source = (ROOT / path).read_text(encoding='utf-8')
+    assert source == _git_show(_COOLING_REVIEWED, path)
+    assert guard in source
+    if path != _COOLING_MODULE:
+        assert _before_cooling(source, path) == _git_show(_COOLING_BASE, path)
+    changed = source.replace(guard, 'True', 1)
+    assert changed != _git_show(_COOLING_REVIEWED, path)
+    assert _before_cooling(changed, path) == changed
+
+
 def _is_reviewed_2096_source(actual: str, path: Path) -> bool:
+    actual = _before_cooling(actual, path)
     reviewed = _MANUAL_FORECAST_REVIEWED if path in _MANUAL_FORECAST_PATHS else _UPSTREAM_2096_REVIEWED
     return path in _UPSTREAM_2096_PATHS and actual == _git_show(reviewed, path)
 
 
 def _before_2096_ports(actual: str, path: Path) -> str:
+    if path == LOAD_ESTIMATOR:
+        return _before_cooling(actual, path)
     if path != _EV_MODE_DEMAND and _is_reviewed_2096_source(actual, path):
         return _git_show(_UPSTREAM_2096_PREVIOUS, path)
     return actual
@@ -2707,6 +2740,10 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
         and path.relative_to(ROOT) != _PLANNING_RUN_MODULE
         and path.relative_to(ROOT) != _AMBER_TRADE_WITNESS_MODULE
         and path.relative_to(ROOT) != _EV_MODE_DEMAND
+        and path.relative_to(ROOT) != _COOLING_MODULE
+    )
+    assert (ROOT / _COOLING_MODULE).read_text(encoding='utf-8') == _git_show(
+        _COOLING_REVIEWED, _COOLING_MODULE,
     )
 
     assert _is_reviewed_2096_source((ROOT / _EV_MODE_DEMAND).read_text(encoding='utf-8'), _EV_MODE_DEMAND)

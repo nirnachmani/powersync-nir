@@ -3,6 +3,13 @@
 This is a source-maintenance inventory for the private fork. It describes the
 current repository only; it is not a deployment or upstream-update procedure.
 
+## Overnight AC forecast (fork only)
+
+- Advanced settings → Weather & solar forecast: `cooling_mode` defaults to `off`. With all three measurement sensors configured, compute both targets even when off. Retained Heat (48 hours) uses decaying prior degree-hours and both overnight halves; Hot Afternoon & Evening uses a stronger joint afternoon/evening response. These are fixed, site-specific fits, not general HVAC control.
+- `optimization/cooling.py` uses local November–March days with at least 20 degree-hours above 24°C during 06:30–18:30, afternoon dew point, and issued hourly weather. Hourly observations assume UTC hour boundaries align with local :30. Prepare before 21:30, then use the saved reference through 07:30. Missing required inputs or away mode leave native demand unchanged.
+- `LoadEstimator` projects hourly circuit means through the house history selection, clipping, weighting and adjustment path. Add at most the remaining deficit to native watts; never subtract load or redistribute elapsed demand. The 63/37 early/pre-dawn target split is not a second reserve. Do not apply a second correction to EV overlays, schedules or inverter dispatch.
+- Preserve `history_diagnostics.cooling` on load forecast sensors. `targets_kwh` are alternative estimates, `projected_kwh` includes the native component and any top-up, and elapsed plan energy is not an actual meter reading. Keep the pre-night issue distinct from later replans. Tests: `test_load_estimator.py`, `test_config_flow_weather_options.py`, `test_power_sync_surface_contract.py`.
+
 ## Reviewed upstream baseline
 
 - The reviewed upstream baseline is `v2.12.1363` /
