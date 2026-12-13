@@ -2623,3 +2623,187 @@ def test_cooling_setup_from_options_and_recorder(monkeypatch):
         "self._load_estimator.configure_cooling("
         in (COMPONENT_ROOT / "optimization/coordinator.py").read_text()
     )
+
+
+@pytest.mark.parametrize("mode", ["retained_heat", "hot_evening", "off"])
+def test_cooling_cutoff_refreshes_weather_without_refitting_house(monkeypatch, mode):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from zoneinfo import ZoneInfo
+
+    m = _load_estimator_module(monkeypatch)
+    from power_sync.optimization.cooling import Cooling
+
+    zone = ZoneInfo("Australia/Adelaide")
+    cutoff = datetime(2026, 12, 13, 18, 30, tzinfo=zone)
+    hour = timedelta(hours=1)
+    now = cutoff - timedelta(minutes=8)
+    monkeypatch.setattr(m.dt_util, "as_local", lambda d: d.astimezone(zone))
+    monkeypatch.setattr(m.dt_util, "utcnow", lambda: now.astimezone(timezone.utc))
+    history = [(cutoff - 168 * hour + i * hour / 2, 1000.0) for i in range(30)]
+    meter = {t: 200.0 for t, _ in history}
+    outdoor = {cutoff - i * hour: 30 if i <= 12 else 20 for i in range(1, 61)}
+    dew = {cutoff - i * hour: 12 for i in range(1, 5)}
+    stale = (
+        meter,
+        {t: v for t, v in outdoor.items() if t < cutoff - hour},
+        {t: v for t, v in dew.items() if t < cutoff - hour},
+    )
+    fc = [(cutoff + (i + 3) * hour, 25 if i < 5 else 23) for i in range(10)]
+    store = SimpleNamespace(
+        async_load=AsyncMock(return_value=None), async_save=AsyncMock()
+    )
+    est = m.LoadEstimator(
+        SimpleNamespace(
+            async_create_background_task=asyncio.create_task,
+            async_add_executor_job=_fake_executor,
+        ),
+        "sensor.house",
+    )
+    est.cooling = Cooling(mode, ("sensor.ac", "sensor.temp", "sensor.dew"), store)
+    # Exercise a delayed dew-point bin and a temporary Recorder failure too.
+    delayed = {"off": OSError("unavailable"), "hot_evening": (meter, outdoor, stale[2])}
+    est.cooling.read = AsyncMock(
+        side_effect=[stale, delayed.get(mode, stale), ({}, outdoor, dew)]
+    )
+    est._fetch_forecast_temperatures = AsyncMock(
+        return_value=(fc, {"type": "hourly", "entity_id": "weather.test"})
+    )
+    get_history = AsyncMock(return_value=history)
+    monkeypatch.setattr(m.LoadEstimator, "_get_load_history", get_history)
+    monkeypatch.setattr(
+        m.LoadEstimator,
+        "_fit_history_temperature",
+        AsyncMock(return_value=([], None, None)),
+    )
+
+    async def run():
+        nonlocal now
+        assert est.request_history_refresh() is None
+        await est._history_refresh_task
+        original = est._history_snapshot
+        now = cutoff - timedelta(seconds=1)
+        assert (
+            est.request_history_refresh() is original
+            and est._history_refresh_task.done()
+        )
+        now = cutoff
+        assert est.request_history_refresh() is original
+        task = est._history_refresh_task
+        assert not task.done(), (
+            "18:22 snapshot must not defer the 18:30 observation to 19:22"
+        )
+        assert (
+            est.request_history_refresh() is original
+            and est._history_refresh_task is task
+        )
+        await task  # Recorder has not published 17:30–18:30 yet.
+        now += timedelta(seconds=15)
+        await est.get_forecast(14, now)
+        assert est._history_diagnostics["cooling"]["status"] == "missing_inputs"
+        assert est._history_refresh_task is task
+        now = cutoff + timedelta(minutes=2)
+        est.request_history_refresh()
+        await est._history_refresh_task
+        now += timedelta(minutes=5)
+        out = await est.get_forecast(14, now)
+        dg = est._history_diagnostics["cooling"]
+        assert (dg["day_hours"], dg["dew_hours"], dg["prior_hours"]) == (12, 4, 48)
+        assert dg["status"] == ("off" if mode == "off" else "ready")
+        assert dg["embedded_kwh"] == pytest.approx(2.0)
+        assert dg["added_kwh"] == pytest.approx(dg["targets_kwh"].get(mode, 2.0) - 2.0)
+        assert sum(out) / 12000 == pytest.approx(14 + dg["added_kwh"])
+        assert est._history_snapshot.as_of == original.as_of
+        assert est._history_refresh_task.done() and est.cooling.read.await_count == 3
+        get_history.assert_awaited_once()
+        # The normal hourly refresh still runs on the original cadence.
+        now = original.as_of + hour
+        est.cooling.read = AsyncMock(return_value=(meter, outdoor, dew))
+        est.request_history_refresh()
+        await est._history_refresh_task
+        assert get_history.await_count == 2 and est._history_snapshot.as_of == now
+
+    _run(run())
+
+
+def test_cooling_cutoff_uses_ready_read_in_same_solve_and_discards_obsolete_work(
+    monkeypatch,
+):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from zoneinfo import ZoneInfo
+
+    m = _load_estimator_module(monkeypatch)
+    from power_sync.optimization.cooling import Cooling
+
+    zone = ZoneInfo("Australia/Adelaide")
+    cutoff = datetime(2026, 12, 13, 18, 30, tzinfo=zone)
+    hour = timedelta(hours=1)
+    now = cutoff + timedelta(minutes=2)
+    monkeypatch.setattr(m.dt_util, "as_local", lambda d: d.astimezone(zone))
+    monkeypatch.setattr(m.dt_util, "utcnow", lambda: now.astimezone(timezone.utc))
+    history = [(cutoff - 168 * hour + i * hour / 2, 1000.0) for i in range(30)]
+    meter = {t: 200.0 for t, _ in history}
+    available = (
+        {},
+        {cutoff - i * hour: 30.0 for i in range(1, 61)},
+        {cutoff - i * hour: 12.0 for i in range(1, 5)},
+    )
+    store = SimpleNamespace(
+        async_load=AsyncMock(return_value=None), async_save=AsyncMock()
+    )
+    est = m.LoadEstimator(
+        SimpleNamespace(
+            async_create_background_task=asyncio.create_task,
+            async_add_executor_job=_fake_executor,
+        ),
+        "sensor.house",
+    )
+    est.cooling = Cooling(
+        "retained_heat", ("sensor.ac", "sensor.temp", "sensor.dew"), store
+    )
+    est.cooling.read = AsyncMock(return_value=available)
+    est._history_requested_source = est._history_source()
+    cached = m._LoadHistorySnapshot(
+        0,
+        est._history_source(),
+        cutoff - timedelta(minutes=8),
+        history,
+        {},
+        [],
+        None,
+        None,
+        (meter, {}, {}),
+    )
+    est._history_snapshot = cached
+
+    async def weather(_):
+        await asyncio.sleep(0)
+        return [(cutoff + (3 + i) * hour, 23.0) for i in range(10)], {
+            "type": "hourly",
+            "entity_id": "weather.test",
+        }
+
+    est._fetch_forecast_temperatures = weather
+
+    async def run():
+        await est.get_forecast(14, now)
+        dg = est._history_diagnostics["cooling"]
+        assert dg["status"] == "ready" and dg["added_kwh"] > 0
+        assert dg["observations_as_of"] == now.astimezone(timezone.utc).isoformat()
+        est._history_snapshot = cached
+        gate = asyncio.Event()
+
+        async def blocked(*args):
+            await gate.wait()
+            return available
+
+        est.cooling.read = blocked
+        await asyncio.wait_for(est.get_forecast(14, now), timeout=0.5)
+        assert est._history_diagnostics["cooling"]["added_kwh"] == 0
+        est.invalidate_cache()
+        gate.set()
+        await est._history_refresh_task
+        assert est._history_snapshot is None
+
+    _run(run())

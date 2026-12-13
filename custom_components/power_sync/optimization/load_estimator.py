@@ -17,7 +17,7 @@ import inspect
 import logging
 import math
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
@@ -119,6 +119,8 @@ class _LoadHistorySnapshot:
     bucket_temp_avgs: dict[tuple[int, int, int], float] | None
     alpha: float | None
     cooling_data: tuple[dict[datetime, float], ...] | None = None
+    cooling_as_of: datetime | None = None
+    cooling_retry_at: datetime | None = None
 
 
 class LoadEstimator:
@@ -511,12 +513,22 @@ class LoadEstimator:
                     diagnostics = self.cooling.status("away")
                     if (cooling and history_snapshot.generation == self._history_generation
                             and history_snapshot.source == self._history_source()):
+                        # A cutoff refresh can finish during weather acquisition or
+                        # the forecast build. Never wait on Recorder or mix fits.
+                        latest = self._history_snapshot
+                        if (latest is not None and latest.history is history_snapshot.history
+                                and latest.cooling_data and pair and latest.cooling_data[0] is pair[0]):
+                            history_snapshot = latest
                         try:
                             forecast, diagnostics = await cooling.apply(
                                 dt_util.as_local(forecast_start), self.interval_minutes,
                                 forecast, embedded, history_snapshot.cooling_data,
                                 forecast_temps or [], temperature_source,
                             )
+                            if history_snapshot.cooling_data:
+                                diagnostics["observations_as_of"] = (
+                                    history_snapshot.cooling_as_of or history_snapshot.as_of
+                                ).isoformat()
                         except Exception:
                             _LOGGER.warning("Cooling correction unavailable; using native load", exc_info=True)
                             diagnostics = cooling.status("error")
@@ -575,8 +587,9 @@ class LoadEstimator:
         if snapshot is not None and snapshot.generation == generation and snapshot.source == source:
             age = now - snapshot.as_of
         key = (generation, source)
-        if (age is not None and timedelta(0) <= age < self._cache_duration
+        if (snapshot is not None and age is not None and timedelta(0) <= age < self._cache_duration
                 and self._history_retry_key != key):
+            self._request_cooling_refresh(snapshot, now)
             return snapshot
         task = self._history_refresh_task
         if (source[0] and (task is None or task.done())
@@ -587,6 +600,77 @@ class LoadEstimator:
                 name="powersync_load_history_refresh",
             )
         return snapshot if age is not None and timedelta(0) <= age < HISTORY_SNAPSHOT_MAX_AGE else None
+
+    def _request_cooling_refresh(
+        self, snapshot: _LoadHistorySnapshot, now: datetime
+    ) -> None:
+        """Refresh late Recorder bins without aging or rebuilding the house fit."""
+        task = self._history_refresh_task
+        if not self.cooling or self.away_mode or (task and not task.done()):
+            return
+        local = dt_util.as_local(now)
+        cutoff = local.replace(hour=18, minute=30, second=0, microsecond=0)
+        if local.month not in (
+            11,
+            12,
+            1,
+            2,
+            3,
+        ) or not cutoff <= local < cutoff + timedelta(hours=3):
+            return
+        if snapshot.cooling_retry_at and now < snapshot.cooling_retry_at:
+            return
+        observed = snapshot.cooling_data
+        checked = snapshot.cooling_as_of or snapshot.as_of
+        if checked >= cutoff:
+            if observed:
+                _, outdoor, dew = observed
+                last = cutoff - timedelta(hours=1)
+                if last in outdoor and last in dew:
+                    return
+            # The hourly statistics job can finish just after the first solve.
+            if now - checked < timedelta(minutes=1):
+                return
+        self._history_refresh_task = self.hass.async_create_background_task(
+            self._refresh_cooling_snapshot(snapshot, now),
+            name="powersync_cooling_refresh",
+        )
+
+    async def _refresh_cooling_snapshot(
+        self, snapshot: _LoadHistorySnapshot, now: datetime
+    ) -> None:
+        """Share the history worker slot, including shutdown and invalidation fences."""
+        cooling = self.cooling
+        if not cooling:
+            return
+        previous = snapshot.cooling_data
+        try:
+            # Cooling.read always covers at least 72 h. Keep the original circuit
+            # history paired with the exact same household samples and weights.
+            fresh = await cooling.read(
+                self.hass, now, now if previous else snapshot.history[0][0]
+            )
+        except Exception:
+            _LOGGER.warning(
+                "Cooling cutoff refresh failed; retaining native load", exc_info=True
+            )
+            fresh = None
+        if (
+            self.cooling is not cooling
+            or self._history_snapshot is not snapshot
+            or snapshot.generation != self._history_generation
+            or snapshot.source != self._history_source()
+            or self.away_mode
+        ):
+            return
+        if fresh and previous:
+            fresh = (previous[0], fresh[1], fresh[2])
+        if fresh:
+            self._history_snapshot = replace(
+                snapshot, cooling_data=fresh, cooling_as_of=now, cooling_retry_at=None
+            )
+        else:
+            self._history_snapshot = replace(snapshot, cooling_retry_at=now + timedelta(minutes=1))
 
     async def _refresh_history_snapshot(
         self, generation: int, source: _LoadHistorySource, as_of: datetime,
