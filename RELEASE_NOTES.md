@@ -1,3 +1,11 @@
+<!-- release: v2.12.2096-nir.2 -->
+
+## Count manual EV charging correctly in the battery plan
+
+- PowerSync forecasts a fixed-rate manual charge on Generic and Sigenergy EVAC only when fresh charger measurements confirm the car is drawing power. A still-plugged car with a nonzero current setting or an active timer is not enough.
+- On a shared charger, Solar Surplus and Price-Level forecasts no longer hide an active manual charge. A prior automatic request for that charger cannot replace the manual session in the plan.
+- This changes EV load forecasting, not how a manual charge starts or stops. It includes the [other changes from `v2.12.2096-nir.1`](https://github.com/nirnachmani/powersync-nir/releases/tag/v2.12.2096-nir.1).
+
 <!-- release: v2.12.2096-nir.1 -->
 
 ## EV forecasts, battery control and tariff fixes
