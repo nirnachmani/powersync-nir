@@ -98,6 +98,66 @@ def _optimizer(module, *, max_grid_import_w=16_100):
     )
 
 
+@pytest.mark.parametrize('peak,disable_idle', [(True, False), (False, False), (True, True)])
+def test_boost_permission_respects_joint_dispatch_near_export_reserve(
+    optimizer_module, peak, disable_idle,
+):
+    module = optimizer_module
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    window = (True,) * 24 + (False,) * 48
+    car = module.EVChargePlan(
+        vehicle_id='car', max_power_kw=(7.,) * 24 + (0.,) * 48,
+        energy_needed_kwh=13., min_power_kw=1.38, charge_efficiency=1.,
+        allow_grid=window, allow_battery=window, allow_solar=window,
+        smart_boost_cutoff_soc=.40, window_source=('grid_cheapest',) * 24 + ('',) * 48,
+    )
+    optimizer = module.BatteryOptimizer(
+        capacity_wh=40_000, max_charge_w=20_000, max_discharge_w=10_000,
+        max_grid_import_w=14_200, backup_reserve=.81, hardware_reserve=.05,
+        interval_minutes=5, horizon_hours=6,
+    )
+    result = optimizer.optimize(
+        import_prices=([.12] * 24 + [.45] * 48) if peak else ([.45] * 24 + [.12] * 48),
+        export_prices=[0.] * 72, solar_forecast=[0.] * 72,
+        load_forecast=[1.] * 24 + [8. if peak else 1.] * 48,
+        current_soc=.80 if peak else .95, allow_grid_charge=True, disable_idle=disable_idle,
+        schedule_timestamps=[start + timedelta(minutes=i * 5) for i in range(72)],
+        ev_plan=car, native_ac_output_limit_w=10_000,
+    )
+    assert result.feasible and not result.degraded
+    actions = [a for a in result.schedule.actions[:24] if a.ev_charge_w > 0]
+    assert sum(a.ev_charge_w for a in actions) / 12000 == pytest.approx(13., abs=.001)
+    sources = result.ev_source_by_vehicle_w['car']
+    if disable_idle:
+        assert not any(a.action == 'idle' for a in actions)
+    elif peak:
+        assert sum(sources['grid']) / 12000 == pytest.approx(13., abs=.001)
+        holds = [a for a in actions if a.action != 'charge']
+        assert holds and all(a.action == 'idle' and a.reason == 'ev_grid_battery_hold'
+                             and a.battery_discharge_w == 0 for a in holds)
+    else:
+        assert sum(sources['battery']) > 1000
+        assert all(a.action == 'self_consumption' for a, w in zip(
+            result.schedule.actions, sources['battery']) if w > 100)
+
+
+def test_ev_grid_refill_hold_preserves_solar_not_manual_standby(optimizer_module):
+    optimizer = _optimizer(optimizer_module)
+    schedule = optimizer._build_schedule(
+        n=4, grid_import=[5., 5., 1., 4.], grid_export=[0.] * 4,
+        battery_charge=[0., 0., 0., 3.], battery_discharge=[0.] * 4,
+        solar=[0.] * 4, load=[1.] * 4, soc_0=.60, import_prices=[.20] * 4,
+        export_prices=[0.] * 4, ev_charge_kw=[4., 4., 0., 0.],
+        grid_ev_hold_slots=[True, True, False, False],
+        manual_control_slots=[None, 'idle', None, None],
+    )
+    ev, manual, home, refill = schedule.actions
+    assert ev.action == 'idle' and ev.reason == 'ev_grid_battery_hold'
+    assert manual.action == 'idle' and manual.reason is None
+    assert home.action == 'idle' and home.reason == optimizer_module.RTE_ECONOMIC_HOLD_REASON
+    assert refill.action == 'charge'
+
+
 @pytest.mark.parametrize('peak,disable_idle,expect_hold', [
     (True, False, True), (False, False, False), (True, True, False),
 ])

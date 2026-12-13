@@ -12459,6 +12459,16 @@ class BatteryOptimizer:
                 elif disable_idle:
                     action = "self_consumption"
                 elif (
+                    grid_ev_hold_slots and grid_ev_hold_slots[t]
+                    and not charge_blocked and soc > self_consumption_floor
+                    and import_prices is not None
+                    and future_battery_value[t] > import_prices[t] + 0.001
+                ):
+                    # The joint solve bought EV energy and held the whole site
+                    # for a more valuable discharge. The export reserve is not
+                    # a physical self-use floor, even with Boost permitted.
+                    action = "idle"
+                elif (
                     economic_hold
                     and import_prices is not None
                     and export_prices is not None
@@ -12560,9 +12570,11 @@ class BatteryOptimizer:
                 else:
                     power_w = 0.0
 
+            # Select the actuator *after* the economic decision. A hold to
+            # avoid round-trip losses also needs discharge prevention, even
+            # without a later peak. Keep manual Standby and PV blocks intact.
             if (action == "idle" and grid_ev_hold_slots and grid_ev_hold_slots[t]
-                    and not disable_idle and manual_mode is None and import_prices is not None
-                    and future_battery_value[t] > import_prices[t] + 0.001):
+                    and not disable_idle and manual_mode is None and not charge_blocked):
                 action_reason = EV_GRID_BATTERY_HOLD_REASON
             if (preserve_ev_slots and preserve_ev_slots[t]
                     and manual_mode is None and action != "charge"):
