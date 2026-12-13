@@ -668,6 +668,40 @@ _UPSTREAM_2096_MUTATIONS = [
 _UPSTREAM_2096_PATHS = {path for path, _, _ in _UPSTREAM_2096_MUTATIONS}
 
 
+_SLOT_BASE = '30ed826c43b1ae3e38775aa071e39243621d1685'
+_SLOT_REVIEWED = '2c3a4fbba54916782d0cefcbf1c11906956ad3cc'
+_AC_PATH = OPTIMIZATION.parent / 'native_ac_output.py'
+_SLOT_PATHS = {COORDINATOR, _PLANNING_RUN_MODULE, OPTIMIZATION.parent / 'automations/actions.py',
+               OPTIMIZATION.parent / 'decision_diagnostics.py'}
+
+
+def _before_slot_coordination(actual: str, path: Path) -> str:
+    if path in _SLOT_PATHS and actual == _git_show(_SLOT_REVIEWED, path):
+        return _git_show(_SLOT_BASE, path)
+    return actual
+
+
+@pytest.mark.parametrize('path, guard', [
+    (COORDINATOR, 'if await self._join_ev_boundary(boundary_timing):'),
+    (COORDINATOR, "if site.get('_shared_opportunity_request') is not request:"),
+    (COORDINATOR, 'await parallel_reserve.drain(discard=True)'),
+    (_PLANNING_RUN_MODULE, 'self.before.backup_reserve != optimizer.backup_reserve'),
+    (_PLANNING_RUN_MODULE, "not stats.get('mode_converged')"),
+    (_PLANNING_RUN_MODULE, 'not plan.smart_overlap and not plan.deadline_requirements'),
+    (OPTIMIZATION.parent / 'automations/actions.py', 'min(executable_available_amps, ceiling)'),
+    (_AC_PATH, 'optimization_native_ac_output_single_hybrid_attested'),
+    (OPTIMIZATION.parent / 'decision_diagnostics.py', 'amber_trade_price_changed_during_solve'),
+])
+def test_slot_reserve_lineage_rejects_unreviewed_changes(path, guard):
+    source = (ROOT / path).read_text(encoding='utf-8')
+    assert source == _git_show(_SLOT_REVIEWED, path)
+    if path in _SLOT_PATHS:
+        assert _before_slot_coordination(source, path) == _git_show(_SLOT_BASE, path)
+    changed = source.replace(guard, 'unreviewed', 1)
+    assert changed != _git_show(_SLOT_REVIEWED, path)
+    assert _before_slot_coordination(changed, path) == changed
+
+
 _COOLING_BASE = '5765611dc99f61c23951a6d74deb0880f48e2899'
 _COOLING_REVIEWED = '8a2a33a220f541061e49b7a9da04381c21835c81'
 _COOLING_MODULE = OPTIMIZATION / 'cooling.py'
@@ -675,6 +709,7 @@ _COOLING_MODULE = OPTIMIZATION / 'cooling.py'
 
 def _before_cooling(actual: str, path: Path) -> str:
     """Peel only the reviewed estimator pairing and opt-in configuration."""
+    actual = _before_slot_coordination(actual, path)
     if path in (COORDINATOR, LOAD_ESTIMATOR) and actual == _git_show(_COOLING_REVIEWED, path):
         return _git_show(_COOLING_BASE, path)
     return actual
@@ -689,7 +724,7 @@ def _before_cooling(actual: str, path: Path) -> str:
 ])
 def test_cooling_lineage_rejects_unreviewed_changes(path, guard):
     source = (ROOT / path).read_text(encoding='utf-8')
-    assert source == _git_show(_COOLING_REVIEWED, path)
+    assert _before_slot_coordination(source, path) == _git_show(_COOLING_REVIEWED, path)
     assert guard in source
     if path != _COOLING_MODULE:
         assert _before_cooling(source, path) == _git_show(_COOLING_BASE, path)
@@ -705,6 +740,7 @@ def _is_reviewed_2096_source(actual: str, path: Path) -> bool:
 
 
 def _before_2096_ports(actual: str, path: Path) -> str:
+    actual = _before_slot_coordination(actual, path)
     if path == LOAD_ESTIMATOR:
         return _before_cooling(actual, path)
     if path != _EV_MODE_DEMAND and _is_reviewed_2096_source(actual, path):

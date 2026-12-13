@@ -3,6 +3,13 @@
 This is a source-maintenance inventory for the private fork. It describes the
 current repository only; it is not a deployment or upstream-update procedure.
 
+## EV planning latency and solar AC headroom (fork only)
+
+- A routine poll can wait up to the first three seconds of its slot for a recent shared opportunity to refresh. The resulting joint solve builds fresh inputs. Cached dispatch, user requests and price updates do not wait. An invalidated EV snapshot must not publish or continue to another expensive pass. No percentage deadband or new telemetry timeout applies.
+- On four or more available CPUs an optional, standalone Solar Priority plan can try one isolated second pass at the last committed reserve. The manual-baseline calculation still selects the reserve. Require a matching floor, same effective inputs, converged and optimal proof, and the existing publication checks. Never overlap a hold comparison, deadline or Recovery with this prediction. Changed initial solar inventory is immaterial only under the guarded EV plus grid-charge path, where both export-budget consumers exclude it. Keep the current ledger.
+- For an attested single Sigenergy hybrid with native EVAC, ordinary running solar-only rates also respect measured AC capacity after other demand. Count physical EV draw once; missing paired evidence cannot raise the rate. Preserve minimum-current grace, bounded hidden-PV trials, separate paid charging and the existing write fences.
+- Local diagnostics distinguish a joined poll, supersession, reserve prediction and result, and measured AC ceiling. Preserve the Amber repricing discard reason; do not infer missing historical values.
+
 ## Overnight AC forecast (fork only)
 
 - Advanced settings → Weather & solar forecast: `cooling_mode` defaults to `off`. With all three measurement sensors configured, compute both targets even when off. Retained Heat (48 hours) uses decaying prior degree-hours and both overnight halves; Hot Afternoon & Evening uses a stronger joint afternoon/evening response. These are fixed, site-specific fits, not general HVAC control.
