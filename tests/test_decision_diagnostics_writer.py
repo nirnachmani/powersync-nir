@@ -25,7 +25,8 @@ def test_optimizer_timing_closed_contract(tmp_path):
                  history_ms=253, history_reads=1, history_rows=7000, history_read_ms=92,
                  history_normalize_ms=140, early_ev_retry=1, checks_started=3,
                  checks_completed=2, check_limits=1, worker_errors=1, chain_retries=1,
-                 proof_replays=1, workers=3, independent='unproven')
+                 proof_replays=1, workers=3, independent='unproven', history_superseded=1,
+                 boundary_wait_ms=1928, boundary_joined=True)
 
     async def exercise():
         writer = load_writer().AsyncDecisionWriter(tmp_path)

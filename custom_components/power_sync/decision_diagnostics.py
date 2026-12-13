@@ -358,13 +358,13 @@ class AsyncDecisionWriter:
         if isinstance(generation, str) and re.fullmatch(r'[0-9a-f]{32}(?:-solar|-price)?', generation):
             snapshot['opportunity_generation'] = generation
         if timing:
-            for key in ('request_ms', 'lock_ms', 'history_ms', 'history_reads', 'history_rows',
+            for key in ('request_ms', 'lock_ms', 'history_ms', 'history_reads', 'history_rows', 'history_superseded', 'boundary_wait_ms',
                         'history_read_ms', 'history_normalize_ms', 'history_errors', 'early_ev_retry',
                         'workers', 'checks_started', 'checks_completed', 'check_limits',
                         'worker_errors', 'chain_retries', 'proof_replays'):
                 if type(event.get(key)) is int and event[key] >= 0:
                     snapshot[key] = event[key]
-            for key in ('published', 'feasible', 'degraded'):
+            for key in ('published', 'feasible', 'degraded', 'boundary_joined'):
                 if type(event.get(key)) is bool:
                     snapshot[key] = event[key]
             if event.get('independent') in ('verified', 'unproven'):

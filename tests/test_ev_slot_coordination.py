@@ -26,7 +26,8 @@ def test_boundary_joins_fresh_ev_replan_without_taking_optimizer_lock(opt_module
         c._config = NS(interval_minutes=5)
         c._energy_telemetry_ready = lambda: False
         run = c._run_optimization
-        async def fresh(*, force, execution_trigger=None):
+        async def fresh(*, force, execution_trigger=None, boundary=None):
+            assert boundary and boundary[0] == "fresh" and boundary[1] >= 0
             assert execution_trigger == 'poll'
             requests.append((force, data['_shared_opportunity_request']['generation']))
         c._run_optimization = fresh

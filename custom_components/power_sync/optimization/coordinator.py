@@ -2177,7 +2177,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._economic_replan_pending = True
             self._schedule_settings_reoptimization()
 
-    async def _join_ev_boundary(self) -> bool:
+    async def _join_ev_boundary(self, timing=None) -> bool:
         """Give a recent shared request one bounded chance to refresh before polling.
 
         The previous observation is a scheduling hint only, never an allocation.
@@ -2201,13 +2201,16 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if remaining <= 0 or when.timestamp() >= boundary.timestamp():
             return False
         ready = asyncio.Event()
-        self._ev_poll_ready = (ready, entry, old)
+        started = monotonic()
+        self._ev_poll_ready = (ready, entry, old, started, boundary)
         try:
             await asyncio.wait_for(ready.wait(), timeout=remaining)
         except TimeoutError:
             pass
         finally:
             self._ev_poll_ready = None
+        if timing is not None:
+            timing.update(boundary_wait_ms=round((monotonic() - started) * 1000), boundary_joined=False)
         return ready.is_set()
 
     async def _run_settings_reoptimization(self) -> None:
@@ -2219,15 +2222,21 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._settings_reoptimize_requested = False
                 poll = getattr(self, '_ev_poll_ready', None)
                 if poll:
-                    ready, entry, old = poll
+                    ready, entry, old, started, slot = poll
                     request = entry.get('_shared_opportunity_request')
                 if (poll and not ready.is_set() and isinstance(request, dict)
-                        and request.get('generation') != old.get('generation')
+                        and request.get('generation') and request.get('generation') != old.get('generation')
+                        and isinstance(request.get('decided_at'), datetime)
+                        and request['decided_at'].tzinfo is not None
+                        and slot.timestamp() <= request['decided_at'].timestamp() < slot.timestamp() + 3
+                        and monotonic() - started <= 3
+                        and request.get('mode') == old.get('mode')
                         and request.get('profile') == old.get('profile')
                         and request.get('selection_changed') == old.get('selection_changed')):
                     ready.set()
                     _LOGGER.debug("Combining routine boundary with pending replan")
-                    await self._run_optimization(force=True, execution_trigger="poll")
+                    await self._run_optimization(force=True, execution_trigger="poll",
+                                                 boundary=(request['generation'], monotonic() - started))
                 else:
                     await self._run_optimization(force=True)
         finally:
@@ -7984,6 +7993,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         force: bool = False,
         *,
         execution_trigger: str | None = None,
+        boundary: tuple[str, float] | None = None,
     ) -> bool:
         """Run the built-in LP optimizer with current forecast data.
 
@@ -7996,8 +8006,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not force and getattr(self, "_economic_replan_pending", False):
             return False
         lifecycle_generation = getattr(self, "_lifecycle_generation", 0)
+        boundary_timing = {}
+        if boundary is not None:
+            boundary_timing.update(boundary_wait_ms=round(boundary[1] * 1000), boundary_joined=True,
+                                   trigger_opportunity_generation=boundary[0])
         if execution_trigger == "poll" and not force:
-            if await self._join_ev_boundary():
+            if await self._join_ev_boundary(boundary_timing):
                 return False
             if not self._enabled or lifecycle_generation != getattr(self, "_lifecycle_generation", 0):
                 return False
@@ -9922,7 +9936,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     timing = published_timing or dict(planning_run.ev_timing, published=False,
                                                       request_ms=round((monotonic() - request_started) * 1000))
                     diagnostic_observer.emit('optimizer', dict(
-                        timing, event='optimizer_timing', lock_ms=round(lock_wait_seconds * 1000),
+                        timing, **boundary_timing, event='optimizer_timing', lock_ms=round(lock_wait_seconds * 1000),
                         trace_id=getattr(self, '_decision_diagnostic_trace_id', None),
                     ))
                 except Exception:
@@ -21097,6 +21111,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         and self._historical_ev_numeric_soc(old) is not None
                         and self._historical_ev_numeric_soc(new) is not None
                     )
+                    # A deferred numeric callback may trail a newer state whose
+                    # own change has already retired the old snapshot. Compare HA
+                    # state versions, not the vehicle clock or percentage delta.
+                    if keep_live and getattr(self, 'hass', None) is not None:
+                        current = self.hass.states.get(_event.data['entity_id'])
+                        if (current is not None and current is not new
+                                and getattr(current, 'last_updated', None) and getattr(new, 'last_updated', None)
+                                and current.last_updated > new.last_updated):
+                            return
                     # Never infer charge from time elapsed or the size of a jump.
                     # The replacement reads current entity state, not the callback
                     # payload (which can already be behind another observation).

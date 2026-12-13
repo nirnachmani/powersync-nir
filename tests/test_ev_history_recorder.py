@@ -230,6 +230,7 @@ def test_return_or_setting_change_during_solve_cannot_publish_old_visit(changed)
     ('sensor.ev_soc', '45', True),
     ('sensor.ev_soc', '50', True),
     ('sensor.ev_soc', '34', True),
+    ('sensor.ev_soc', '39', True),  # older callback behind an already updated HA state
     ('sensor.ev_soc', 'unavailable', False),
     ('sensor.ev_soc', '101', False),
     ('sensor.vehicle_selector', '41', False),
@@ -264,8 +265,11 @@ def test_trip_listener_preserves_live_allocation_only_for_valid_soc_updates(enti
     old = 'home' if entity == 'device_tracker.ev' else '40'
     age = timedelta(seconds=5 if value == '41' else 600)
     event = types.SimpleNamespace(data={'entity_id': entity, 'old_state': state(old, NOW-age), 'new_state': state(value)})
+    if value == '39':
+        coordinator.hass = types.SimpleNamespace(states=types.SimpleNamespace(
+            get=lambda _: state('45', NOW + timedelta(seconds=1))))
     asyncio.run(namespace[callback.name](event))
-    changed = value != old
+    changed = value != old and value != '39'
     assert active.superseded.is_set() == changed
     assert coordinator._historical_ev_generation == int(changed)
     assert bool(coordinator._historical_ev_plans) is (not changed)
