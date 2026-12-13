@@ -426,6 +426,7 @@ class AsyncDecisionWriter:
         if plan_discard:
             date_fields += ('slot_start', 'decision_at')
             if event.get('reason') in (
+                'amber_trade_price_changed_during_solve',
                 'historical_ev_changed', 'smart_availability_changed', 'reserve_inputs_changed',
                 'joint_forecast_settings_changed', 'selector_episode_changed', 'opportunity_replaced',
                 'opportunity_selector_changed', 'opportunity_not_recent', 'opportunity_slot_expired',

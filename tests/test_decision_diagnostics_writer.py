@@ -59,9 +59,10 @@ def test_dispatch_hold_reaches_disk_with_plan_effective_mode_and_expiry(tmp_path
     assert {k: record[k] for k in event} == event
 
 
-def test_discard_reaches_disk_with_reason_and_both_clocks(tmp_path):
+@pytest.mark.parametrize('reason', ['opportunity_slot_expired', 'amber_trade_price_changed_during_solve'])
+def test_discard_reaches_disk_with_reason_and_both_clocks(tmp_path, reason):
     event = {
-        'event': 'optimizer_plan_discarded', 'reason': 'opportunity_slot_expired',
+        'event': 'optimizer_plan_discarded', 'reason': reason,
         'trace_id': 'b' * 32, 'slot_start': '2026-12-08T08:00:00+10:30',
         'decision_at': '2026-12-08T08:03:52+10:30',
     }
