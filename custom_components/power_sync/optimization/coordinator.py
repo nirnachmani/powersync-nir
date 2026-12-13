@@ -2225,6 +2225,39 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._economic_replan_pending = True
             self._schedule_settings_reoptimization()
 
+    async def _join_ev_boundary(self) -> bool:
+        """Give a recent shared request one bounded chance to refresh before polling.
+
+        The previous observation is a scheduling hint only, never an allocation.
+        The forced replan builds a new snapshot and retains the poll dispatch guard.
+        """
+        if (not getattr(self, '_ev_integration_enabled', False) or not getattr(self, '_entry', None)
+                or self._optimization_lock.locked() or getattr(self, '_ev_poll_ready', None)):
+            return False
+        entry = self.hass.data.get('power_sync', {}).get(self._entry.entry_id, {})
+        old = entry.get('_shared_opportunity_request')
+        if not isinstance(old, dict) or not old.get('generation'):
+            return False
+        from ..automations.shared_opportunity import opportunity_is_recent
+        now = dt_util.now()
+        interval = self._config.interval_minutes
+        when = old.get('decided_at')
+        if not interval or not opportunity_is_recent(now, when):
+            return False
+        boundary = now.replace(minute=now.minute // interval * interval, second=0, microsecond=0)
+        remaining = 3.0 - (now.timestamp() - boundary.timestamp())
+        if remaining <= 0 or when.timestamp() >= boundary.timestamp():
+            return False
+        ready = asyncio.Event()
+        self._ev_poll_ready = (ready, entry, old)
+        try:
+            await asyncio.wait_for(ready.wait(), timeout=remaining)
+        except TimeoutError:
+            pass
+        finally:
+            self._ev_poll_ready = None
+        return ready.is_set()
+
     async def _run_settings_reoptimization(self) -> None:
         """Run settings-triggered optimizer refreshes after the API response."""
         try:
@@ -2232,7 +2265,19 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self, "_enabled", False
             ):
                 self._settings_reoptimize_requested = False
-                await self._run_optimization(force=True)
+                poll = getattr(self, '_ev_poll_ready', None)
+                if poll:
+                    ready, entry, old = poll
+                    request = entry.get('_shared_opportunity_request')
+                if (poll and not ready.is_set() and isinstance(request, dict)
+                        and request.get('generation') != old.get('generation')
+                        and request.get('profile') == old.get('profile')
+                        and request.get('selection_changed') == old.get('selection_changed')):
+                    ready.set()
+                    _LOGGER.debug("Combining routine boundary with pending replan")
+                    await self._run_optimization(force=True, execution_trigger="poll")
+                else:
+                    await self._run_optimization(force=True)
         finally:
             self._economic_replan_pending = False
             self._settings_reoptimize_task = None
@@ -7999,6 +8044,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not force and getattr(self, "_economic_replan_pending", False):
             return False
         lifecycle_generation = getattr(self, "_lifecycle_generation", 0)
+        if execution_trigger == "poll" and not force:
+            if await self._join_ev_boundary():
+                return False
+            if not self._enabled or lifecycle_generation != getattr(self, "_lifecycle_generation", 0):
+                return False
         if not self._energy_telemetry_ready():
             _LOGGER.info(
                 "Optimizer: battery telemetry is not ready — skipping this run"
