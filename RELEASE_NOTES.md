@@ -1,3 +1,17 @@
+<!-- release: v2.12.2096-nir.3 -->
+
+## Choose an overnight AC forecast
+
+Under **Advanced settings → Weather & solar forecast → Overnight AC correction**, choose:
+
+- **Off** (default): keep the original household forecast.
+- **1 — Retained Heat (48 hours)**: account for heat accumulated over two days and temperatures in both halves of the night.
+- **2 — Hot Afternoon & Evening**: respond more strongly when a hot afternoon is followed by a warm evening.
+
+Select a dedicated AC circuit power sensor (W or kW, already included in house load), outdoor temperature and dew point (°C), with hourly Recorder statistics and hourly weather forecasts. Configure before 21:30. Leave the sensors selected in Off to compare both predictions without adding load.
+
+These site-specific models cover hot November–March nights from 21:30 to 07:30 local time, with half-hour-offset local statistics. Only demand missing from the native forecast is added. Missing required inputs or away mode leave the original load unchanged. The load forecast sensor’s `history_diagnostics.cooling` shows both estimates, the selected mode and the actual adjustment. This does not switch the AC or change battery reserve settings.
+
 <!-- release: v2.12.2096-nir.2 -->
 
 ## Count manual EV charging correctly in the battery plan
