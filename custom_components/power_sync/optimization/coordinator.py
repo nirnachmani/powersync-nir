@@ -24239,10 +24239,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 idx < len(getattr(self, "_last_solar_forecast", []) or [])
                 and idx < len(getattr(self, "_last_load_forecast", []) or [])
             ):
-                solar_w = max(
-                    0.0,
-                    float(self._last_solar_forecast[idx] or 0.0) * 1000.0,
-                )
+                planned = getattr(self, "_last_planned_solar_forecast", None)
+                solar_kw = (planned[idx] if planned and len(planned) == len(self._last_solar_forecast)
+                            else self._last_solar_forecast[idx])
+                solar_w = max(0.0, float(solar_kw or 0.0) * 1000.0)
                 load_w = max(
                     0.0,
                     float(self._last_load_forecast[idx] or 0.0) * 1000.0,

@@ -13380,6 +13380,18 @@ def test_export_reserve_floor_bridges_after_contiguous_export_run(opt_module):
     assert metadata["home_load_bridge_until"] == actions[5].timestamp.isoformat()
 
 
+def test_schedule_display_respects_planned_solar_clipping(opt_module):
+    coordinator = _coordinator(opt_module, "flow_power", profit_max=True)
+    coordinator._last_solar_forecast = [10.225]
+    coordinator._last_planned_solar_forecast = [10.0]
+    coordinator._last_load_forecast = [2.0]
+    imports, exports = coordinator._display_grid_arrays_from_schedule(
+        {"timestamps": ["a"], "ev_charging_w": [1000.]}, [0.], [7000.],
+    )
+    assert imports == [0.]
+    assert exports == [7000.]
+
+
 def test_schedule_display_grid_export_uses_post_processed_battery_export(opt_module):
     coordinator = _coordinator(opt_module, "flow_power", profit_max=True)
     coordinator._last_solar_forecast = [0.0, 0.0, 1.5]

@@ -9091,14 +9091,17 @@ class BatteryOptimizer:
         solar_curtailment = self._expand_period_values(
             periods, period_solar_curtailment, n
         )
+        available_solar = solar
+        if native_ac_output_limit_active:
+            solar = [max(0., value - solar_curtailment[t]) for t, value in enumerate(solar)]
         if negative_import_pv_slots:
             # The LP already chose curtailment. The emitted schedule and grid
             # calculations must use generation remaining after that choice.
             solar = [
                 (max(0.0, value - solar_curtailment[t]) if battery_charge[t] > 0.001 else 0.0)
                 if t < len(negative_import_pv_slots) and negative_import_pv_slots[t]
-                else value
-                for t, value in enumerate(solar)
+                else solar[t]
+                for t, value in enumerate(available_solar)
             ]
         battery_to_grid = self._expand_period_values(
             periods, period_battery_to_grid, n
@@ -9290,6 +9293,7 @@ class BatteryOptimizer:
             boost_slot_grid_kw=boost_slot_grid_kw,
             projection_discharge_w=projection_discharge_w,
             grid_ev_hold_slots=grid_ev_hold_slots,
+            native_ac_output_limit_kw=native_ac_output_limit_kw,
             battery_export_permission=(
                 allow_battery_export if ev_charge_active and not cost_neutral_active else None
             ),
@@ -9329,6 +9333,15 @@ class BatteryOptimizer:
             earnings_caps_by_day=effective_cost_neutral_caps,
             planned_earnings_by_day=planned_cost_neutral_by_day,
         )
+
+        if native_ac_output_limit_active:
+            # The LP enforces the rating on period means. Settle each base
+            # slot with its own PV and emitted DC charge, not the mean. Only
+            # unused PV is clipped; DC charge does not use AC headroom.
+            for t, action in enumerate(schedule.actions):
+                net_dc = (action.battery_charge_w - action.battery_discharge_w) / 1000
+                solar[t] = min(solar[t], max(0., native_ac_output_limit_kw + net_dc))
+                solar_curtailment[t] = max(0., available_solar[t] - solar[t])
 
         # Settlement may alter individual actions; retain their actual dispatch.
         for i, action in enumerate(schedule.actions[:len(projection_discharge_w)]):
@@ -11851,6 +11864,7 @@ class BatteryOptimizer:
         projection_discharge_w: list[float] | None = None,
         grid_ev_hold_slots: list[bool] | None = None,
         battery_export_permission: list[bool] | None = None,
+        native_ac_output_limit_kw: float | None = None,
     ) -> OptimizationSchedule:
         """
         Map LP solution to battery actions.
@@ -12658,6 +12672,17 @@ class BatteryOptimizer:
                         power_w = max(
                             0.0, solar[t] - load[t] + reported_discharge_w / 1000.0,
                         ) * 1000.0
+
+            if native_ac_output_limit_kw is not None:
+                # Native self-use can replace a zero-discharge LP hold. Limit
+                # the actual draw before it enters SoC and the next projection.
+                room_w = max(0.0, native_ac_output_limit_kw - solar[t]) * 1000
+                if reported_discharge_w > room_w:
+                    reported_discharge_w = room_w
+                    if action == "self_consumption":
+                        power_w = reported_discharge_w
+                if action in ("export", "discharge", "solar_export"):
+                    power_w = min(power_w, max(0., native_ac_output_limit_kw - load[t]) * 1000)
 
             source_charge_room_kw = max(0.0, (1.0 - soc) * cap / (eff * dt))
             effective_charge_kw = reported_charge_w / 1000
