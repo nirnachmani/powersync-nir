@@ -3677,6 +3677,9 @@ class BatteryOptimizer:
         load: list[float],
         eligible: list[bool],
         solve: Callable[..., OptimizerResult],
+        *,
+        joint: bool,
+        retains_ev_energy: Callable[[OptimizerResult, OptimizerResult], bool],
     ) -> OptimizerResult:
         """Replace expensive imports exposed by projected native self-use."""
         n = len(import_prices)
@@ -3690,16 +3693,23 @@ class BatteryOptimizer:
                 )
             ) * dt / 1000
 
-        for _ in range(NO_IDLE_CHARGE_EXPANSION_PASSES):
-            if not result.feasible or result.solver_used != "highs":
+        # One opportunity only for a joint solve: never iterate an expensive
+        # EV search merely to polish a projected household shortfall.
+        for _ in range(1 if joint else NO_IDLE_CHARGE_EXPANSION_PASSES):
+            if not result.feasible or result.degraded or result.solver_used != "highs":
                 break
             modes, required = self._schedule_mode_constraints(
-                result.schedule, n, discharge_w=result._projection_discharge_w,
+                result.schedule, n, result.ev_source_by_vehicle_w, result._projection_discharge_w,
             )
+            # A car deliberately using grid is not an unmet household load.
+            house_grid_w = list(result.grid_import_w)
+            for sources in result.ev_source_by_vehicle_w.values():
+                for idx, watts in enumerate(sources.get("grid", ())):
+                    house_grid_w[idx] -= watts
             shortfalls = [
                 slot for slot in range(n)
                 if modes[slot] == "self_use" and load[slot] - solar[slot] > 0.05
-                and result.grid_import_w[slot] > ACTION_THRESHOLD_W
+                and house_grid_w[slot] > ACTION_THRESHOLD_W
             ]
             if not shortfalls:
                 break
@@ -3711,7 +3721,7 @@ class BatteryOptimizer:
             while end < n and import_prices[end] > limit:
                 end += 1
             needed = sum(
-                min(result.grid_import_w[slot] / 1000, load[slot] - solar[slot]) * dt
+                min(house_grid_w[slot] / 1000, load[slot] - solar[slot]) * dt
                 for slot in shortfalls if start <= slot < end
             ) / self.efficiency**2
             candidates = sorted(
@@ -3723,7 +3733,8 @@ class BatteryOptimizer:
             for slot in candidates:
                 if needed <= 0:
                     break
-                capacity = self._charge_limit_kw(load[slot], solar[slot], True)
+                ev_kw = result.schedule.actions[slot].ev_charge_w / 1000.0
+                capacity = self._charge_limit_kw(load[slot] + ev_kw, solar[slot], True)
                 if capacity <= 0:
                     continue
                 modes[slot] = "charge"
@@ -3737,7 +3748,10 @@ class BatteryOptimizer:
                 trial.feasible and trial.solver_used == "highs" and not trial.degraded
                 and self._schedule_meets_effective_deadline(trial.schedule, result.lp_stats)
                 and trial.schedule.actions[-1].soc >= result.schedule.actions[-1].soc - 0.001
+                and not trial.lp_stats.get("smart_solar_projection_ineligible")
+                and retains_ev_energy(trial, result)
                 and self._verify_retained_deadline_plan(trial, solar, load)
+                and self._smart_boost_sources_remain_eligible(trial, trial.schedule, trial.grid_import_w)
                 and cost(trial) < cost(result) - 0.005
             ):
                 break
@@ -3905,7 +3919,10 @@ class BatteryOptimizer:
 
             def finish_projection(result: OptimizerResult) -> OptimizerResult:
                 if (
-                    not disable_idle or not allow_grid_charge or ev_plan is not None
+                    not disable_idle or not allow_grid_charge
+                    or (ev_plan is not None and (not can_rank_projections
+                        or projected_deadline_soc_limit is not None
+                        or not result.lp_stats.get("mode_converged")))
                     or cost_neutral_earnings_cap is not None or cost_neutral_plan is not None
                     or any(import_bonus_prices) or any(export_bonus_prices or ())
                     or any(mode is not None for mode in fixed_manual_modes)
@@ -3919,6 +3936,7 @@ class BatteryOptimizer:
                 ]
                 return self._expand_no_idle_charge_slots(
                     result, import_prices, export_prices, solar, load, eligible, solve,
+                    joint=ev_plan is not None, retains_ev_energy=retains_ev_energy,
                 )
 
             def retain_deadline_plan(retry: OptimizerResult, iterations: int) -> OptimizerResult | None:

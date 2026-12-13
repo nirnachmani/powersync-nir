@@ -6152,6 +6152,50 @@ def test_household_hold_needs_usable_energy_before_recharge(battery_optimizer_mo
         assert schedule.actions[-1].soc == pytest.approx(.05)
 
 
+@pytest.mark.parametrize("with_ev", [False, True])
+@pytest.mark.parametrize("disable_idle", [False, True])
+@pytest.mark.parametrize("initial", [.05, .30, .40])
+def test_dark_morning_top_up_preserves_later_car(
+    battery_optimizer_module, with_ev, disable_idle, initial,
+):
+    mod = battery_optimizer_module
+    n = 48
+    o = mod.BatteryOptimizer(
+        capacity_wh=10000, max_charge_w=5000, max_discharge_w=5000,
+        max_grid_import_w=6000, max_grid_export_w=5000, backup_reserve=.81,
+        hardware_reserve=.05, efficiency=.95, interval_minutes=5,
+        horizon_hours=4, allow_greedy_fallback=False, terminal_weight=0,
+    )
+    car = mod.EVChargePlan(
+        vehicle_id="selected", max_power_kw=(0.,)*36+(3.,)*12,
+        energy_needed_kwh=2., charge_efficiency=1., allow_grid=(True,)*n,
+        allow_solar=(False,)*n, allow_battery=(False,)*n,
+    ) if with_ev else None
+    result = o.optimize(
+        import_prices=[.12]*6+[.11]*6+[.45]*24+[.15]*12, export_prices=[.04]*n,
+        load_forecast=[1.]*12+[1.5]*24+[0.]*12, solar_forecast=[0.]*n,
+        current_soc=initial, disable_idle=disable_idle, allow_grid_charge=True, ev_plan=car,
+    )
+    assert result.feasible and not result.degraded
+    assert max(result.grid_import_w) < 6000.1
+    actions = result.schedule.actions
+    assert min(s.soc for s in actions) >= .05
+    if with_ev:
+        assert not any(s.ev_charge_w for s in actions[:36])
+        assert sum(s.ev_charge_w for s in actions[36:])/12000 == pytest.approx(2., abs=.001)
+        assert not any(result.ev_source_by_vehicle_w["selected"]["battery"])
+    if initial == .05:
+        assert sum(s.battery_charge_w for s in actions[:12])/12000 > 3.
+        assert not result.lp_stats.get("no_idle_charge_expanded")
+    if disable_idle:
+        assert all(s.action != "idle" for s in actions)
+        if initial > .05:
+            assert result.lp_stats.get("no_idle_charge_expanded")
+    else:
+        assert not result.lp_stats.get("no_idle_charge_expanded")
+    assert sum(result.grid_import_w[12:36])/12000 < .11
+
+
 @pytest.mark.parametrize("starting_soc", [0.24, 0.37])
 @pytest.mark.parametrize("disable_idle", [False, True])
 def test_hold_cheap_charge_for_later_home_import_peak(
