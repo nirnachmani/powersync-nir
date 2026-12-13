@@ -685,7 +685,7 @@ _ARCHIVE_PINS = {
 
 
 _NET_METER_BASE = '7a896a435dfaca06df2bab5ab38fd4902e633b0a'
-_NET_METER_REVIEWED = 'e25be38dd2a3f9efd83fb076d8beace1a63831af'
+_NET_METER_REVIEWED = 'ffd1108534378e51927b74cdfff5ac1ee7763887'
 
 
 def _before_net_meter(actual: str, path: Path) -> str:
