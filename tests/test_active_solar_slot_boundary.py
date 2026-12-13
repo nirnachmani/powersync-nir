@@ -11,6 +11,20 @@ from test_shared_pause_battery_callbacks import actions, ownership, rig  # noqa:
 from test_shared_pause_evac_behavior import FakeEvac
 
 
+@pytest.fixture(autouse=True)
+def _isolated_planner_import(monkeypatch):
+    # Load the real planner and load estimator without booting HA's executor.
+    # Do not depend on the price-level suite having imported them first.
+    import sys
+    from pathlib import Path
+    from types import ModuleType
+
+    if 'power_sync.optimization' not in sys.modules:
+        package = ModuleType('power_sync.optimization')
+        package.__path__ = [str(Path(actions.__file__).parents[1] / 'optimization')]
+        monkeypatch.setitem(sys.modules, package.__name__, package)
+
+
 @pytest.mark.parametrize('backend', ['sigenergy', 'generic'])
 @pytest.mark.parametrize('remaining, scenario', [
     (26, 'rollover'), (26, 'deadline'), (26, 'deficit'), (26, 'no_trial'), (70, 'early'),

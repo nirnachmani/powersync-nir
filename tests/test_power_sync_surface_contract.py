@@ -689,7 +689,9 @@ def _before_slot_coordination(actual: str, path: Path) -> str:
     (_PLANNING_RUN_MODULE, "not stats.get('mode_converged')"),
     (_PLANNING_RUN_MODULE, 'not plan.smart_overlap and not plan.deadline_requirements'),
     (OPTIMIZATION.parent / 'automations/actions.py', 'min(executable_available_amps, ceiling)'),
-    (_AC_PATH, 'optimization_native_ac_output_single_hybrid_attested'),
+    (_AC_PATH, 'values.get("optimization_native_ac_output_single_hybrid_attested") is not True'),
+    (_AC_PATH, 'canonical_shared_loadpoint_id(entry, vehicle) != "sigenergy_charger"'),
+    (COORDINATOR, 'return native_ac_output_limit(entry, ev_charge_plan, fixed_ev_load_w)'),
     (OPTIMIZATION.parent / 'decision_diagnostics.py', 'amber_trade_price_changed_during_solve'),
 ])
 def test_slot_reserve_lineage_rejects_unreviewed_changes(path, guard):
@@ -909,6 +911,9 @@ def test_background_forecast_lineage_rejects_unreviewed_variants(path, guard, mu
 def test_native_ac_topology_and_ceiling_lineage_rejects_guard_mutations(path, guard):
     actual = (ROOT / path).read_text(encoding='utf-8')
     assert _before_native_ac_limit(actual, path) == _git_show(_NATIVE_AC_PREDECESSORS[path], path)
+    # The topology checks now live in native_ac_output.py, pinned and mutated
+    # above. Also retain the original mutations on their coordinator ancestor.
+    actual = _before_slot_coordination(actual, path)
     mutated = actual.replace(guard, 'False', 1)
     assert mutated != actual
     assert _before_native_ac_limit(mutated, path) == mutated
