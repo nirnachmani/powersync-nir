@@ -6120,6 +6120,22 @@ def test_cost_neutral_failed_projection_preserves_plan_with_ev_list(
         assert "example_vehicle" not in payload
 
 
+@pytest.mark.parametrize("planned", [False, True])
+def test_export_price_alone_cannot_hold_house_load(battery_optimizer_module, planned):
+    opt = battery_optimizer_module.BatteryOptimizer(
+        capacity_wh=20000, max_charge_w=5000, max_discharge_w=5000,
+        backup_reserve=.81, hardware_reserve=.05, interval_minutes=60,
+        horizon_hours=2, efficiency=1.,
+    )
+    schedule = opt._build_schedule(
+        2, grid_import=[1., 0.], grid_export=[0., 1.], battery_charge=[0., 0.],
+        battery_discharge=[0., float(planned)], load=[1., 0.],
+        solar=[0., float(not planned)], soc_0=.95, import_prices=[.29, .32],
+        export_prices=[.02, .50],
+    )
+    assert schedule.actions[0].action == ("idle" if planned else "self_consumption")
+
+
 @pytest.mark.parametrize("case, hold", [
     ("house", True), ("at_floor", False), ("no_idle", False), ("cheaper_later", False),
     ("ev_now", False), ("ev_later", False), ("ev_later_above_reserve", False),

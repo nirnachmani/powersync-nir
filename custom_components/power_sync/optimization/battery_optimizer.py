@@ -12462,10 +12462,15 @@ class BatteryOptimizer:
                     # Look ahead up to 6 hours for a worthwhile export window
                     lookahead = min(n, t + 6 * 60 // self.interval_minutes)
                     best_export = max(
-                        (export_prices[k] for k in range(t, lookahead)),
+                        (export_prices[k] for k in range(t + 1, lookahead)
+                         if grid_export[k] > threshold_kw
+                         and battery_discharge[k] - max(0., load[k] - solar[k]) > threshold_kw),
                         default=0,
                     )
-                    if best_export >= min_export_premium:
+                    # Preserve a current premium hold in a charge-blocked
+                    # window. A later quote alone is not a battery export.
+                    if (best_export >= min_export_premium
+                            or (charge_blocked and export_prices[t] >= min_export_premium)):
                         action = "idle"
                     else:
                         action = "self_consumption"
