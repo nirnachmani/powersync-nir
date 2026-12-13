@@ -26,7 +26,8 @@ def test_optimizer_timing_closed_contract(tmp_path):
                  history_normalize_ms=140, early_ev_retry=1, checks_started=3,
                  checks_completed=2, check_limits=1, worker_errors=1, chain_retries=1,
                  proof_replays=1, workers=3, independent='unproven', history_superseded=1,
-                 boundary_wait_ms=1928, boundary_joined=True)
+                 boundary_wait_ms=1928, boundary_joined=True, reserve_prediction_pct=59,
+                 reserve_actual_pct=65, reserve_worker_ms=9081, reserve_outcome='wrong_floor')
 
     async def exercise():
         writer = load_writer().AsyncDecisionWriter(tmp_path)

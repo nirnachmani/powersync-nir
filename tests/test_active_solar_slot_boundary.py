@@ -16,7 +16,7 @@ from test_shared_pause_evac_behavior import FakeEvac
     (26, 'rollover'), (26, 'deadline'), (26, 'deficit'), (26, 'no_trial'), (70, 'early'),
     (26, 'adopt_positive'), (26, 'adopt_zero'), (26, 'severe_deficit'), (26, 'no_pair'),
     (26, 'ess_pending'), (26, 'ess_fresh_stop'),
-    (70, 'ac_grace'), (70, 'ac_lower'), (70, 'ac_lag'), (70, 'ac_reduce'), (70, 'ac_ramp'), (70, 'ac_stale'), (70, 'ac_low_load'),
+    (70, 'ac_curtail'), (70, 'ac_recover'), (70, 'ac_grace'), (70, 'ac_lower'), (70, 'ac_lag'), (70, 'ac_reduce'), (70, 'ac_ramp'), (70, 'ac_stale'), (70, 'ac_low_load'),
 ])
 def test_active_solar_respects_remaining_grant_window(rig, monkeypatch, backend, remaining, scenario):
     session = 'test-session'
@@ -113,7 +113,7 @@ def test_active_solar_respects_remaining_grant_window(rig, monkeypatch, backend,
                 optimization_native_ac_output_single_hybrid_attested=True,
                 optimization_native_ac_output_limit_w=9000 if scenario == 'ac_lower' else 10000)
             coordinator._last_ev_charge_by_vehicle_w = {profile: [7442.6, 0]}
-            ramp = scenario in ('ac_ramp', 'ac_stale')
+            ramp = scenario in ('ac_ramp', 'ac_stale', 'ac_curtail', 'ac_recover')
             ev = 1509 if ramp else 7030
             home = 2250 if scenario == 'ac_low_load' else 6780
             if scenario == 'ac_grace':
@@ -125,6 +125,8 @@ def test_active_solar_respects_remaining_grant_window(rig, monkeypatch, backend,
             rig.live.update(battery_power=load-grid-16500, site_load_power=load,
                             load_power=home, home_load_basis='excludes_ev',
                             native_zero_export=False, is_curtailed=False)
+            if scenario == 'ac_curtail':
+                rig.live.update(native_zero_export=True, is_curtailed=True)
             if scenario == 'ac_lag':
                 rig.live['evac_power_at_site_sample'] = 1500
             if scenario == 'ac_stale':
@@ -134,7 +136,10 @@ def test_active_solar_respects_remaining_grant_window(rig, monkeypatch, backend,
             data['solar_ev_headroom'].request = AsyncMock(return_value=False)
             await tick()
             decision = next(e for e in reversed(events) if e['event']=='solar_rate_decision')
-            if backend == 'generic' and scenario == 'ac_grace':
+            if scenario == 'ac_curtail':
+                assert decision['requested_amps'] == 8 and decision['solar_trial_active']
+                assert rig.runtime['_zero_export_active_retest']['amps'] == 7
+            elif backend == 'generic' and scenario == 'ac_grace':
                 assert decision['requested_amps'] == 25  # existing grid-based budget
             elif backend == 'sigenergy' and scenario == 'ac_grace':
                 assert decision['requested_amps'] == 6 and rate.await_args.args[3] == 6
@@ -150,6 +155,14 @@ def test_active_solar_respects_remaining_grant_window(rig, monkeypatch, backend,
                 assert decision['requested_amps'] == 13
                 assert decision['ac_headroom_kw'] == pytest.approx(3.22)
                 assert rate.await_args.args[3] == 13
+                assert not decision['solar_trial_active']
+                if scenario == 'ac_recover':
+                    rig.runtime['_ev_rate_changed_at'] = datetime.now(timezone.utc) - timedelta(seconds=30)
+                    sample(3000, 16500, 0, 5250)
+                    rig.live.update(load_power=2250, site_load_power=5250, battery_power=-11250,
+                                    native_zero_export=False, is_curtailed=False)
+                    await tick()
+                    assert [c.args[3] for c in rate.await_args_list] == [13, 31]
             return
         if scenario == 'no_trial':
             data['_active_solar_retest_after'] = float('inf')

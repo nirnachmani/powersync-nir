@@ -9,7 +9,8 @@ import pytest
 from test_optimizer_ev_cooptimization import optimizer_module  # noqa: F401
 
 
-@pytest.mark.parametrize('live_ev,expired_at_start', [(True, True), (True, False), (False, False)])
+@pytest.mark.parametrize('live_ev,expired_at_start', [(True, True), (True, False), (False, False),
+                                                       ('history', False), ('smart', False), ('request', False)])
 def test_expired_shared_first_slot_does_not_launch_another_solve(optimizer_module, tmp_path, live_ev, expired_at_start):
     import ast
     import importlib
@@ -48,7 +49,14 @@ def bind(self, planning_run, solve_arguments, schedule_timestamps, dt_util, requ
     def optimize():
         nonlocal now
         calls.append(now)
-        now = end
+        if live_ev == 'history':
+            subject._historical_ev_generation = 1
+        elif live_ev == 'smart':
+            subject._smart_availability_generation = 1
+        elif live_ev == 'request':
+            subject.hass.data['power_sync']['site']['_shared_opportunity_request'] = None
+        else:
+            now = end
         return object()
 
     async def job(fn, *args):
@@ -62,6 +70,9 @@ def bind(self, planning_run, solve_arguments, schedule_timestamps, dt_util, requ
                               _optimizer=SimpleNamespace(optimize=optimize),
                               _schedule_settings_reoptimization=lambda: replan.append(now),
                               hass=SimpleNamespace(async_add_executor_job=job))
+    subject.config_entry = SimpleNamespace(entry_id='site')
+    subject.hass.data = {'power_sync': {'site': {'_shared_opportunity_request': subject._pending_shared_opportunity}}}
+    namespace.update(historical_ev_generation=0, smart_availability_generation=0, DOMAIN='power_sync')
     namespace['OptimizerPlanSuperseded'] = planning_run.OptimizerPlanSuperseded
     namespace['monotonic'] = lambda: 302.
     namespace['_LOGGER'] = logging.getLogger(__name__)
@@ -69,9 +80,15 @@ def bind(self, planning_run, solve_arguments, schedule_timestamps, dt_util, requ
     async def run():
         writer = load_writer().AsyncDecisionWriter(tmp_path)
         writer.start()
-        solve = namespace['bind'](subject, planning_run.OptimizationRun(), lambda *a: (), [start, end],
+        work = planning_run.OptimizationRun(tracking_ev_inputs=True)
+        solve = namespace['bind'](subject, work, lambda *a: (), [start, end],
                                   SimpleNamespace(now=lambda: now), 0., writer, 25.)
         try:
+            if isinstance(live_ev, str):
+                with pytest.raises(planning_run.OptimizerPlanSuperseded):
+                    await solve()
+                assert work.superseded.is_set()
+                return
             if not live_ev:
                 await solve()
                 await solve()
@@ -84,6 +101,8 @@ def bind(self, planning_run, solve_arguments, schedule_timestamps, dt_util, requ
 
     asyncio.run(run())
     assert calls == ([] if expired_at_start else [start] if live_ev else [start, end])
+    if isinstance(live_ev, str):
+        return  # The enclosing coordinator schedules the replacement.
     assert replan == ([end] if live_ev else [])
     records = [json.loads(line) for path in tmp_path.glob('ev-*.jsonl') for line in path.read_text().splitlines()]
     assert len(records) == int(live_ev)
@@ -392,3 +411,62 @@ def test_speculative_held_stops_at_first_limited_required_pass(optimizer_module,
             assert worker_run.superseded.is_set()
 
     asyncio.run(scenario())
+
+
+
+@pytest.mark.parametrize('change', ['match', 'miss', 'config', 'price', 'deadline', 'recovery', 'hold',
+                                    'inventory_matters', 'timeout', 'denied', 'failed', 'no_floor', 'one_cpu'])
+def test_reserve_overlap_is_only_an_exact_optional_second_pass(optimizer_module, change, monkeypatch):
+    from power_sync.optimization.planning_run import OptimizationRun, ReserveComparison
+    from datetime import datetime, timezone
+    from types import SimpleNamespace as NS
+
+    class Solver:
+        def __init__(self):
+            self.backup_reserve = .65
+            self.capacity_kwh = 50
+            self._initial_solar_energy_kwh = 2.
+
+        def update_config(self, backup_reserve):
+            self.backup_reserve = backup_reserve
+
+        def optimize(self, import_prices, current_soc, allow_grid_charge, ev_plan, initial_solar_energy_kwh):
+            self._initial_solar_energy_kwh = initial_solar_energy_kwh
+            if change == 'failed':
+                raise RuntimeError('worker failed')
+            return NS(feasible=True, degraded=False, solver_used='highs', modeled_backup_reserve=self.backup_reserve,
+                      lp_stats={'mode_converged': True, 'ev_charge_now_joint': {'adoptable': change != 'denied'},
+                                'cycle': {'solves': [{'message': 'Time limit reached' if change == 'timeout' else 'Optimal'}]}})
+
+    async def check():
+        run = OptimizationRun()
+        opt = Solver()
+        plan = NS(optional_only=change != 'deadline', opportunity_power_kw=7, smart_overlap=None,
+                  solar_priority_now=True, recovery_threshold_kwh=0., deadline_requirements=())
+        request = {'mode': 'price_level_recovery' if change == 'recovery' else 'solar_surplus'}
+        monkeypatch.setattr(ReserveComparison, 'cpu_available', staticmethod(lambda: change != 'one_cpu'))
+        previous = NS(feasible=True, degraded=False, modeled_backup_reserve=.65)
+        eligible = ReserveComparison.eligible(opt, [plan], request, previous, None if change == 'no_floor' else .2,
+                                              [change == 'hold'])
+        if change in ('hold', 'no_floor', 'deadline', 'recovery', 'one_cpu'):
+            assert not eligible
+            return
+        assert eligible
+        submit = lambda fn,*args: asyncio.get_running_loop().run_in_executor(None, fn, *args)
+        args = ([.11], .90, change != 'inventory_matters', [plan], 3.)
+        worker = ReserveComparison.start(run, opt, args, .65, submit, decision_time=datetime.now(timezone.utc))
+        if change == 'price':
+            args[0][0] = .12
+        if change == 'config':
+            opt.capacity_kwh = 51
+        if change == 'miss':
+            opt.update_config(.59)
+        value = await worker.consume(opt, (*args[:-1], 3.01), submit)
+        await worker.drain(discard=value is None)
+        assert worker.worker.done()
+        assert (value is not None) == (change == 'match')
+        assert opt._initial_solar_energy_kwh == (3.01 if value else 2.)
+        assert run.ev_timing['reserve_outcome'] == ('accepted' if value else {
+            'miss': 'wrong_floor', 'failed': 'worker_error', 'denied': 'unproven', 'timeout': 'unproven',
+        }.get(change, 'inputs_changed'))
+    asyncio.run(check())

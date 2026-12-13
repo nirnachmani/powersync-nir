@@ -8043,7 +8043,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return False
             _LOGGER.debug("Optimization in progress — queuing forced re-optimization")
         from .ev_return_prompt import modeled_powers
-        from .planning_run import OptimizationRun, OptimizerPlanSuperseded, SolarComparison
+        from .planning_run import OptimizationRun, OptimizerPlanSuperseded, ReserveComparison, SolarComparison
 
         request_started = monotonic()
         await self._optimization_lock.acquire()
@@ -8053,6 +8053,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         amber_shadow_inputs = {}
         amber_shadow_commit = None
         parallel_solar = None
+        parallel_reserve = None
         parallel_solar_used = False
         regression_recorder = getattr(self, "_regression_recorder", None)
         diagnostic_recorder = None
@@ -8947,15 +8948,26 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 solar_export_slots: list[bool] | None = None,
                 grid_charge_slots: list[bool] | None = None,
                 ev_plan_override=None,
+                *, reserve_worker=None,
             ) -> OptimizerResult:
                 nonlocal parallel_solar, parallel_solar_used
-                if (planning_run.tracking_ev_inputs and
-                        getattr(self, '_historical_ev_generation', 0) != historical_ev_generation):
-                    planning_run.ev_timing['history_superseded'] = 1
-                    planning_run.superseded.set()
-                planning_run.check_current()
 
                 def require_live_ev_slot():
+                    planning_run.check_current()
+                    if planning_run.tracking_ev_inputs:
+                        request = getattr(self, '_pending_shared_opportunity', None)
+                        if getattr(self, '_historical_ev_generation', 0) != historical_ev_generation:
+                            planning_run.ev_timing['history_superseded'] = 1
+                            planning_run.ev_discard_reason = 'historical_ev_changed'
+                        elif getattr(self, '_smart_availability_generation', 0) != smart_availability_generation:
+                            planning_run.ev_discard_reason = 'smart_availability_changed'
+                        elif rollover_prepared is None and isinstance(request, dict):
+                            site = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id, {})
+                            if site.get('_shared_opportunity_request') is not request:
+                                planning_run.ev_discard_reason = 'opportunity_replaced'
+                        if planning_run.ev_discard_reason:
+                            planning_run.superseded.set()
+                            raise OptimizerPlanSuperseded(planning_run.ev_discard_reason)
                     # A solve with live EV inputs cannot publish once its
                     # first slot expires. Abandon it at the worker boundary,
                     # before launching an optional comparison or reserve pass.
@@ -8997,15 +9009,16 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         arguments = solve_arguments(plan, export_reserve_floor, charge_blocked_slots,
                                                     solar_export_slots, grid_charge_slots)
                         shadow_snapshot = detach_amber_inputs(arguments)
-                        if parallel_solar is not None and solar_export_slots is not None:
-                            worker = parallel_solar
+                        worker = reserve_worker or (parallel_solar if solar_export_slots is not None else None)
+                        if worker is not None:
                             cached = await worker.consume(self._optimizer, arguments,
                                                           self.hass.async_add_executor_job)
                             await worker.drain(discard=cached is None)
-                            parallel_solar = None
+                            if worker is parallel_solar:
+                                parallel_solar = None
+                                parallel_solar_used = cached is not None
                             require_live_ev_slot()
                             if cached is not None:
-                                parallel_solar_used = True
                                 return remember_amber_inputs(cached, shadow_snapshot)
                             # Re-read the ordinary path's inputs after waiting
                             # on stale or unproven speculative work.
@@ -9057,8 +9070,33 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 except Exception:
                     _LOGGER.debug("Could not start speculative solar solve", exc_info=True)
 
-            # Run LP in executor thread to avoid blocking event loop
-            if parallel_solar is None:
+            # Run LP in executor thread to avoid blocking event loop.
+            # No nested speculation: only a live Solar Priority request without
+            # a hold, rollover, manual override or shared preference budget.
+            if (parallel_solar is None and schedule_timestamps and rollover_prepared is None
+                    and cost_neutral_plan is None and cost_neutral_cap is None
+                    and not manual_control_payload and not any(fixed_ev_load_w or ())
+                    and solve_reserve_override is not None and ev_charge_plan):
+                try:
+                    if ReserveComparison.eligible(
+                        self._optimizer, ev_charge_plan, getattr(self, '_pending_shared_opportunity', None),
+                        self._last_optimizer_result, solve_reserve_override, profit_max_solar_export_slots,
+                    ):
+                        parallel_reserve = ReserveComparison.start(
+                            planning_run, self._optimizer, solve_arguments(ev_charge_plan),
+                            self._config.backup_reserve, self.hass.async_add_executor_job,
+                            decision_time=dt_util.now(),
+                        )
+                except OptimizerPlanSuperseded:
+                    raise
+                except Exception:
+                    _LOGGER.debug('Reserve precomputation unavailable', exc_info=True)
+            if parallel_reserve is not None:
+                result = await parallel_reserve.solve_held(lambda: _run_optimizer_once(solve_reserve_override))
+                if parallel_reserve.worker_run.superseded.is_set():
+                    planning_run.ev_timing['reserve_outcome'] = 'reference_retry'
+                    parallel_reserve = None
+            elif parallel_solar is None:
                 result: OptimizerResult = await _run_optimizer_once(solve_reserve_override)
             else:
                 result = await parallel_solar.solve_held(
@@ -9411,7 +9449,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     staged_reserve if staged_reserve is not None
                     else self._reserve_ratio(self._config.backup_reserve, 0.0) or 0.0
                 )
-                rerun_result = await _run_optimizer_once(staged_reserve)
+                rerun_result = await _run_optimizer_once(staged_reserve, reserve_worker=parallel_reserve)
+                parallel_reserve = None
                 if (
                     not rerun_result.feasible and result.feasible
                     and not used_reference_override
@@ -9443,6 +9482,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             round(applied_reserve_floor * 100)
                         )
                         result.reserve_recommendation = final_recommendation
+            if parallel_reserve is not None:
+                await parallel_reserve.drain(discard=True)
+                parallel_reserve = None
             result, external_allocation, external_ledger = await self._prepare_external_energy_plan(
                 result,
                 timestamps=schedule_timestamps,
@@ -9906,15 +9948,20 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return True
 
         except OptimizerPlanSuperseded:
-            if planning_run.ev_timing.get('history_superseded'):
+            if planning_run.ev_discard_reason:
                 self._schedule_settings_reoptimization()
-                return _discard_plan('historical_ev_changed')
+                return _discard_plan(planning_run.ev_discard_reason)
             return False
         except Exception as e:
             _LOGGER.error("Optimization failed: %s", e, exc_info=True)
             return False
         finally:
             cancelled_during_drain = False
+            if parallel_reserve is not None:
+                try:
+                    await parallel_reserve.drain(discard=True)
+                except asyncio.CancelledError:
+                    cancelled_during_drain = True
             if parallel_solar is not None:
                 # Join unused work before releasing the lock on every exit.
                 try:
@@ -21126,6 +21173,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     run = getattr(self, '_active_optimization_run', None)
                     if run is not None and run.tracking_ev_inputs:
                         run.ev_timing['history_superseded'] = 1
+                        run.ev_discard_reason = 'historical_ev_changed'
                         run.superseded.set()
                     self._record_historical_ev_invalidation(_event, old, new, keep_live_allocation=keep_live)
                     self._historical_ev_generation = getattr(self, "_historical_ev_generation", 0) + 1

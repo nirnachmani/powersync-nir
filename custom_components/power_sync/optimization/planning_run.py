@@ -82,10 +82,11 @@ class OptimizationRun:
     # worker owns a separate OptimizationRun; no solver result crosses runs.
     native_proofs: dict[bytes, Any] = field(default_factory=dict, repr=False)
     overlap_ev_checks: bool = True
-    ev_timing: dict[str, int] = field(default_factory=dict, repr=False)
+    ev_timing: dict[str, int | str] = field(default_factory=dict, repr=False)
     abort_limited_held_pass: bool = False
     interrupt_native_on_supersede: bool = False
     tracking_ev_inputs: bool = False
+    ev_discard_reason: str | None = None
 
     def check_held_pass(self, solves, first_solve):
         if self.abort_limited_held_pass:
@@ -188,6 +189,8 @@ class SolarComparison:
     arguments: tuple
     decision_time: datetime | None
 
+    interrupt_worker = False
+
     @staticmethod
     def worth_precomputing(plans, prior_inventory, current_inventory, previous_result=None) -> bool:
         """Prefer the normal serial comparison on a moving opportunity-only input.
@@ -227,7 +230,7 @@ class SolarComparison:
         after.__dict__ = deepcopy(vars(before))
         arguments = deepcopy(arguments)
         # The coordinator excludes Cost Neutral: its budget must not be raced.
-        worker_run = OptimizationRun(parent=run)
+        worker_run = OptimizationRun(parent=run, interrupt_native_on_supersede=cls.interrupt_worker)
         worker = asyncio.ensure_future(submit(worker_run.solve, after.optimize, *deepcopy(arguments)))
         return cls(run, worker_run, worker, before, after, arguments, decision_time)
 
@@ -326,3 +329,98 @@ class SolarComparison:
             pass
         except Exception:
             _LOGGER.debug("Discarded speculative solar solve failed", exc_info=True)
+
+
+
+class ReserveComparison(SolarComparison):
+    """One optional second pass. Only the ordinary reference sets the floor."""
+
+    interrupt_worker = True
+
+    @staticmethod
+    def cpu_available():
+        return (getattr(os, 'process_cpu_count', os.cpu_count)() or 1) >= 4
+
+    @classmethod
+    def eligible(cls, optimizer, plans, request, previous, reference_floor, hold):
+        # Restrict to the measured standalone Solar Priority shape. No
+        # deadline, post-departure Recovery, paired pricing or hold branches.
+        if (not cls.cpu_available() or reference_floor is None or any(hold or ())
+                or not isinstance(request, dict) or request.get('mode') != 'solar_surplus'
+                or not plans or len(plans) != 1 or not previous or not previous.feasible
+                or previous.degraded or getattr(optimizer, '_below_reserve_recovery_target', None) is not None):
+            return False
+        plan = plans[0]
+        return (plan.optional_only and plan.opportunity_power_kw > 0 and plan.solar_priority_now
+                and not plan.smart_overlap and not plan.deadline_requirements
+                and not plan.recovery_threshold_kwh
+                and 0 <= reference_floor < optimizer.backup_reserve <= 1
+                and getattr(previous, 'modeled_backup_reserve', None) == optimizer.backup_reserve)
+
+    @classmethod
+    def start(cls, run, optimizer, arguments, reserve, submit, *, decision_time=None):
+        started = time.monotonic()
+        worker = super().start(run, optimizer, arguments, reserve, submit, decision_time=decision_time)
+        run.ev_timing.update(reserve_prediction_pct=round(100 * reserve), reserve_outcome='unused')
+
+        def finished(_):
+            run.ev_timing['reserve_worker_ms'] = round((time.monotonic() - started) * 1000)
+
+        worker.worker.add_done_callback(finished)
+        return worker
+
+    def _compatible_arguments(self, optimizer, arguments):
+        if self.matches(optimizer, arguments):
+            return True
+        # Both LP and projection call _initial_solar_export_budget, which
+        # ignores opening solar when grid charging is permitted or EVs are
+        # modeled. Require both; never generalize to a battery-only solve.
+        bind = signature(optimizer.optimize).bind
+        original, current = bind(*self.arguments), bind(*arguments)
+        values = current.arguments
+        if values.get('allow_grid_charge') is not True or not values.get('ev_plan'):
+            return False
+        inventory = values.get('initial_solar_energy_kwh')
+        if type(inventory) not in (int, float) or not 0 <= inventory <= values['current_soc'] * optimizer.capacity_kwh:
+            return False
+        original.arguments['initial_solar_energy_kwh'] = inventory
+        if original.args != arguments:
+            return False
+        return self.matches(optimizer, self.arguments)
+
+    async def consume(self, optimizer, arguments, submit):
+        timing = self.run.ev_timing
+        timing['reserve_actual_pct'] = round(optimizer.backup_reserve * 100)
+        if self.before.backup_reserve != optimizer.backup_reserve:
+            timing['reserve_outcome'] = 'wrong_floor'
+            return None
+        timing['reserve_outcome'] = 'inputs_changed'
+        try:
+            if not self._compatible_arguments(optimizer, arguments):
+                return None
+            result = await self.run.await_worker(self.worker)
+            if not self._compatible_arguments(optimizer, arguments):
+                return None
+            stats = result.lp_stats
+            timing['reserve_outcome'] = 'unproven'
+            if (not stats.get('mode_converged') or not (stats.get('ev_charge_now_joint') or {}).get('adoptable')
+                    or stats.get('ev_independent_opportunity') not in (None, 'verified')
+                    or result.modeled_backup_reserve != optimizer.backup_reserve):
+                return None
+            if self.arguments != arguments:
+                # Preserve the effective serial input in the diagnostic capture
+                # and the live optimizer, never copy the worker's old ledger.
+                self.arguments = deepcopy(arguments)
+                self.after._initial_solar_energy_kwh = signature(optimizer.optimize).bind(
+                    *arguments).arguments['initial_solar_energy_kwh']
+            accepted = await super().consume(optimizer, arguments, submit)
+            if accepted is not None:
+                timing['reserve_outcome'] = 'accepted'
+            return accepted
+        except OptimizerPlanSuperseded:
+            self.run.check_current()
+            timing['reserve_outcome'] = 'interrupted'
+        except Exception:
+            timing['reserve_outcome'] = 'worker_error'
+            _LOGGER.debug('Reserve worker unavailable; falling back to serial', exc_info=True)
+        return None

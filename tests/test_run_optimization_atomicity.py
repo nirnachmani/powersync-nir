@@ -235,9 +235,12 @@ def _publication_pipeline(*, rerun=True, rollover_prepared=None, rollover_result
                and node.test.func.attr == "isEnabledFor")
     function = ast.parse(
         "async def pipeline(self, result, _run_optimizer_once, resolved_parameters):\n"
+        "    parallel_reserve = None\n"
         "    reserve_inputs = self._auto_reserve_inputs()\n"
     ).body[0]
     assert isinstance(function, ast.AsyncFunctionDef)
+    function.body.append(copy.deepcopy(next(n for n in body if isinstance(n, ast.FunctionDef)
+                                            and n.name == '_discard_plan')))
     function.body.extend(copy.deepcopy(body[start:end]))
     namespace: dict[str, object] = dict.fromkeys((
         "import_prices", "export_prices", "spread_import_blocked", "solar_forecast",
@@ -501,7 +504,8 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
             assert subject._force_discharge_reserve_floor() == 0.2
             assert reserve_writes == []
 
-        async def solve_again(reserve_floor=None):
+        async def solve_again(reserve_floor=None, *, reserve_worker=None):
+            assert reserve_worker is None
             assert rerun
             await asyncio.sleep(0)
             assert_previous_plan()
