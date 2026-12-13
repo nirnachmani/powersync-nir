@@ -3837,15 +3837,16 @@ def test_premium_export_is_net_of_site_load_on_every_pass(
     assert result.grid_export_w[0] == pytest.approx(4700 if with_ev else 6700, abs=1)
 
 
-def test_native_ac_limit_in_expanded_five_minute_slots(optimizer_module):
+@pytest.mark.parametrize("export_kw", [10., 7.])
+def test_native_ac_limit_in_expanded_five_minute_slots(optimizer_module, export_kw):
     # Equal net surplus means a coarse period can hide the PV peak.
     o = optimizer_module.BatteryOptimizer(
         capacity_wh=20000, max_charge_w=4000, max_discharge_w=12000,
-        max_grid_export_w=10000, backup_reserve=0, interval_minutes=5,
+        max_grid_export_w=export_kw * 1000, backup_reserve=0, interval_minutes=5,
         horizon_hours=7, allow_greedy_fallback=False,
     )
     pv = [0.] * 72 + [10.25, 9.75] * 6
-    home = [0.] * 72 + [2.25, 1.75] * 6
+    home = [0.] * 72 + ([2.25, 1.75] if export_kw == 10. else [2., 2.]) * 6
     r = o.optimize(import_prices=[.30]*84, export_prices=[.10]*84,
                    solar_forecast=pv, load_forecast=home, current_soc=1.,
                    allow_battery_export=False, native_ac_output_limit_w=10000)
@@ -3858,8 +3859,9 @@ def test_native_ac_limit_in_expanded_five_minute_slots(optimizer_module):
         assert max(_native_ac_output_w(r, home, j) for j in range(72, 84)) <= 10000.1
     for j in range(72, 84):
         assert _native_ac_output_w(r, home, j) <= 10000.1
-        assert r.solar_curtailment_w[j] == pytest.approx(max(0., pv[j]-10)*1000, abs=.1)
-        assert r.grid_export_w[j] == pytest.approx((min(pv[j], 10)-home[j])*1000, abs=.1)
+        usable = min(pv[j], 10., home[j] + export_kw)
+        assert r.solar_curtailment_w[j] == pytest.approx((pv[j] - usable)*1000, abs=.1)
+        assert r.grid_export_w[j] == pytest.approx((usable - home[j])*1000, abs=.1)
 
 
 def test_native_ac_settlement_cannot_round_up_headroom(optimizer_module):

@@ -9125,7 +9125,15 @@ class BatteryOptimizer:
         )
         available_solar = solar
         if native_ac_output_limit_active:
-            solar = [max(0., value - solar_curtailment[t]) for t, value in enumerate(solar)]
+            # A gross LP discharge can displace PV even though native
+            # self-use will not execute that discharge. Do not turn this
+            # provisional clipping into new inelastic household demand on
+            # the next pass. Preserve economic curtailment separately.
+            solar = [
+                max(0., value - solar_curtailment[t])
+                if import_prices[t] <= 0 or export_prices[t] < 0 else value
+                for t, value in enumerate(solar)
+            ]
         if negative_import_pv_slots:
             # The LP already chose curtailment. The emitted schedule and grid
             # calculations must use generation remaining after that choice.
@@ -9374,7 +9382,11 @@ class BatteryOptimizer:
             # unused PV is clipped; DC charge does not use AC headroom.
             for t, action in enumerate(schedule.actions):
                 net_dc = (action.battery_charge_w - action.battery_discharge_w) / 1000
-                solar[t] = min(solar[t], max(0., native_ac_output_limit_kw + net_dc))
+                limit = self._grid_export_limit_kw_for_range(t, t + 1)
+                outlet = native_ac_output_limit_kw
+                if limit is not None:
+                    outlet = min(outlet, load[t] + action.ev_charge_w / 1000 + limit)
+                solar[t] = min(solar[t], max(0., outlet + net_dc))
                 solar_curtailment[t] = max(0., available_solar[t] - solar[t])
 
         # Settlement may alter individual actions; retain their actual dispatch.
