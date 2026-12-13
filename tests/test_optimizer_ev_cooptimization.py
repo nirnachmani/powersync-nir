@@ -3862,6 +3862,24 @@ def test_native_ac_limit_in_expanded_five_minute_slots(optimizer_module):
         assert r.grid_export_w[j] == pytest.approx((min(pv[j], 10)-home[j])*1000, abs=.1)
 
 
+def test_native_ac_settlement_cannot_round_up_headroom(optimizer_module):
+    opt = _native_ac_output_optimizer(optimizer_module)
+    from dataclasses import replace
+    pv, home = [1.00004], [2.]
+    r = opt.optimize(import_prices=[.30], export_prices=[.10], solar_forecast=pv,
+                     load_forecast=home, current_soc=1., native_ac_output_limit_w=10000,
+                     allow_battery_export=False)
+    assert _native_ac_output_w(r, home) <= 10000.000001
+    overlay = replace(r.schedule, actions=[replace(
+        r.schedule.actions[0], action="export", power_w=9000., battery_discharge_w=10000.,
+    )])
+    r = opt.reconcile_result_with_schedule(
+        r, overlay, solar=pv, load=home, initial_soc=1.,
+        import_prices=[.30], export_prices=[.10],
+    )
+    assert _native_ac_output_w(r, home) <= 10000.000001
+
+
 def test_native_ac_limit_during_natural_draw(optimizer_module):
     o = _native_ac_output_optimizer(optimizer_module)
     r = o.optimize(import_prices=[.30], export_prices=[.10], solar_forecast=[0.],

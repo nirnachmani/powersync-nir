@@ -13652,9 +13652,11 @@ class BatteryOptimizer:
                 if ac_limit is not None:
                     # A spread/bridge can increase discharge or remove the
                     # DC charge that made the original solar output possible.
-                    discharge_w = min(discharge_w, max(0., ac_limit * 1000 - solar_w))
+                    # Round available headroom down to emitted tenths of a watt.
+                    headroom_w = max(0., ac_limit * 1000 - solar_w)
+                    discharge_w = min(discharge_w, math.floor(headroom_w * 10 + 1e-8) / 10)
                     if idx < len(solar):
-                        solar[idx] = min(solar[idx], ac_limit + charge_w / 1000.)
+                        solar[idx] = min(solar[idx], ac_limit + round(charge_w, 1) / 1000.)
 
                 if action.action in ("export", "discharge"):
                     # Preserve local load first, then cap the intentional battery
