@@ -343,6 +343,42 @@ def test_no_idle_fills_battery_while_the_logical_ev_charges(battery_optimizer_mo
     assert all(i in ev_slots or w == 0 for i, w in enumerate(draw))
 
 
+@pytest.mark.parametrize(
+    "watts, emitted, grid_allowed, valid",
+    [
+        ([3157.93234], 3157.9, True, True),
+        ([1000.049, 1000.049], 2000.1, True, True),  # Round the sum, not each EV.
+        ([3157.93234], 3158.0, True, False),
+        ([3157.93234], 3157.9, False, False),  # Rounding cannot replace source proof.
+    ],
+)
+def test_retained_ev_draw_matches_emitted_precision(
+    battery_optimizer_module, watts, emitted, grid_allowed, valid,
+):
+    mod = battery_optimizer_module
+    optimizer = mod.BatteryOptimizer(interval_minutes=5, horizon_hours=1, max_grid_import_w=4000)
+    now = datetime(2026, 12, 8, 12, tzinfo=timezone.utc)
+    draw = {f"car_{i}": [power] for i, power in enumerate(watts)}
+    action = mod.ScheduleAction(
+        timestamp=now, action="self_consumption", power_w=0, soc=0.5, ev_charge_w=emitted,
+    )
+    result = mod.OptimizerResult(
+        schedule=mod.OptimizationSchedule(
+            actions=[action], predicted_cost=0, predicted_savings=0, last_updated=now,
+        ),
+        solver_used="highs", grid_import_w=[sum(watts)], grid_export_w=[0],
+        ev_charge_by_vehicle_w=draw,
+        ev_source_by_vehicle_w={car: {"grid": list(series)} for car, series in draw.items()}
+        if grid_allowed else {},
+        ev_grid_reallocation_allowed={car: [grid_allowed] for car in draw},
+    )
+    assert optimizer._verify_retained_deadline_plan(result, [0.0], [0.0]) is valid
+    if valid:
+        assert result.lp_stats["ev_sources_reconciled_to_schedule"]
+        for car, series in draw.items():
+            assert result.ev_source_by_vehicle_w[car]["grid"] == pytest.approx(series)
+
+
 @pytest.mark.parametrize("earlier", ["valid", "unverified", "over_limit", "later_ev"])
 def test_no_idle_cycle_only_keeps_cheaper_verified_projection(battery_optimizer_module, monkeypatch, earlier):
     mod = battery_optimizer_module

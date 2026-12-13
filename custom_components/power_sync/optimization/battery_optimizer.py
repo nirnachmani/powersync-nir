@@ -1246,6 +1246,7 @@ def _solve_lp_highs(
 
 # Action detection threshold (W) — below this, treat as idle to avoid rapid switching
 ACTION_THRESHOLD_W = 100.0
+EV_SCHEDULE_W_DECIMALS = 1
 # Automatic Cost Neutral exports below half a kilowatt are not worth a forced
 # mode change. Keep this separate from flow detection and user-owned controls.
 COST_NEUTRAL_MIN_BATTERY_EXPORT_W = 500.0
@@ -4240,7 +4241,9 @@ class BatteryOptimizer:
             return True
         draw = result.ev_charge_by_vehicle_w
         for slot, action in enumerate(result.schedule.actions):
-            if abs(action.ev_charge_w - sum(power[slot] for power in draw.values())) > 1e-3:
+            # Only the emitted aggregate is rounded. Reconcile sources at full precision.
+            expected_w = round(sum(power[slot] for power in draw.values()), EV_SCHEDULE_W_DECIMALS)
+            if not math.isclose(action.ev_charge_w, expected_w, rel_tol=0, abs_tol=1e-3):
                 return False
         sources = _reconcile_ev_sources_to_schedule(
             {vehicle: [power / 1000 for power in series] for vehicle, series in draw.items()},
@@ -12717,7 +12720,7 @@ class BatteryOptimizer:
                 ev_charge_w=round(
                     max(0.0, (ev_charge_kw[t] if ev_charge_kw and t < len(ev_charge_kw) else 0.0))
                     * 1000,
-                    1,
+                    EV_SCHEDULE_W_DECIMALS,
                 ),
             ))
 
