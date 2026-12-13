@@ -5040,7 +5040,10 @@ class BatteryOptimizer:
         for t in range(p_n):
             buy = p_import[t] - (max(0., p_import_bonus[t]) if bonus_import_active else 0.)
             sell = p_export[t] + (max(0., p_export_bonus[t]) if bonus_export_active else 0.)
-            if guard_all_directions or sell > buy:
+            # With no surplus and no battery-export permission the export
+            # bound is already zero; leave such LPs continuous.
+            can_export = p_solar[t] > p_load[t] or p_allow_export[t]
+            if guard_all_directions or (can_export and sell > buy):
                 direction_columns[t] = next_offset
                 next_offset += 1
         grid_charge_cap_binary_offset = next_offset

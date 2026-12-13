@@ -2964,8 +2964,14 @@ def test_smart_solve_can_select_future_slot_the_legacy_draft_omitted(
 
     result = solve(ev_plan=intent)
     assert result.feasible and not result.degraded
-    assert result.ev_charge_by_vehicle_w[profile] == pytest.approx([0] * 5 + [6000, 0, 0], abs=1)
-    if solar_only:
+    # Cost mode buys at 8c and sells the following PV at 14c. Buying
+    # at 6c while exporting the same site's PV is not a feasible option.
+    if not solar_only:
+        assert result.ev_charge_by_vehicle_w[profile] == pytest.approx([0] * 4 + [6000, 0, 0, 0], abs=1)
+        assert result.grid_import_w[4:6] == pytest.approx([6000, 0], abs=1)
+        assert result.grid_export_w[4:6] == pytest.approx([0, 6000], abs=1)
+    else:
+        assert result.ev_charge_by_vehicle_w[profile] == pytest.approx([0] * 5 + [6000, 0, 0], abs=1)
         assert result.ev_source_by_vehicle_w[profile]['solar'][5] == pytest.approx(6000)
         assert not any(result.ev_source_by_vehicle_w[profile]['grid'])
     # An unavailable solver must not turn the added forecast slots into an

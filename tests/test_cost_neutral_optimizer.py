@@ -1612,9 +1612,10 @@ def test_joint_ev_solar_budget_keeps_curtailment_separate(optimizer_module):
     assert result.ev_source_by_vehicle_w["solar_car"]["solar"] == pytest.approx([0, 3000])
 
 
-@pytest.mark.parametrize("use_highs", [True, False], ids=["lp-then-greedy", "greedy"])
+@pytest.mark.parametrize("use_highs, lose_source", [(True, True), (False, False), (True, False)],
+                         ids=["lp-then-greedy", "greedy", "net-meter"])
 def test_unreconciled_cost_neutral_ev_plan_cannot_force_grid_charge(
-    optimizer_module, monkeypatch, use_highs,
+    optimizer_module, monkeypatch, use_highs, lose_source,
 ):
     """An invalid joint plan must not authorize a paid battery dispatch."""
     module = optimizer_module
@@ -1634,6 +1635,17 @@ def test_unreconciled_cost_neutral_ev_plan_cannot_force_grid_charge(
         allow_battery=(True, True, True, False, True, False, True, True),
         initially_charging=True,
     )
+    if lose_source:
+        # Reproduce a real post-solve loss of discharge; the net-meter
+        # formulation no longer produces an invalid ledger on its own.
+        build = optimizer._build_schedule
+
+        def without_battery(*args, **kwargs):
+            schedule = build(*args, **kwargs)
+            schedule.actions[1] = replace(schedule.actions[1], battery_discharge_w=0.)
+            return schedule
+
+        monkeypatch.setattr(optimizer, "_build_schedule", without_battery)
     import_prices = [0.31, 0.65, 1.02, 0.8, 0.0, 0.45, 0.31, 0.8]
     export_prices = [0.0, 0.01, 1.0, 1.0, 0.01, 0.0, 0.01, 0.8]
     solar = [0.0, 0.0, 4.5, 4.5, 4.5, 0.0, 8.2, 8.2]
@@ -1648,6 +1660,15 @@ def test_unreconciled_cost_neutral_ev_plan_cannot_force_grid_charge(
         ],
     )
 
+    if use_highs and not lose_source:
+        assert result.feasible and result.solver_used == "highs"
+        assert result.lp_stats["ev_sources_reconciled_to_schedule"] is True
+        assert result.grid_export_w[3] == pytest.approx(0.)
+        assert result.grid_import_w[3] == pytest.approx(1380.)
+        assert result.ev_source_by_vehicle_w["car"]["grid"][3] == pytest.approx(1380.)
+        assert not any(a.action == "charge" and price > 0
+                       for a, price in zip(result.schedule.actions, import_prices))
+        return
     assert result.lp_stats["ev_sources_reconciled_to_schedule"] is False
     if use_highs:
         assert result.lp_stats["message"] == (
