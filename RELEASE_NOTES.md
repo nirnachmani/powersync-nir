@@ -1,3 +1,11 @@
+<!-- release: v2.12.2096-nir.5 -->
+
+## Refresh overnight AC inputs when the afternoon ends
+
+PowerSync now checks for the final outdoor temperature and dew-point readings on the first forecast request from 18:30 local time, even if the household history was cached just before then. If Home Assistant is still preparing the hourly statistics, later forecast requests retry at least a minute apart until the readings arrive or the 21:30 window closes.
+
+The refresh runs in the background. A solve uses the new data if ready, otherwise the next solve can use it. No changes to cooling formulas, existing selections, battery controls or the EV planning and Solar AC limits from `v2.12.2096-nir.4`. The load forecast sensor now reports `history_diagnostics.cooling.observations_as_of` separately from the household snapshot time.
+
 <!-- release: v2.12.2096-nir.3 -->
 
 ## Choose an overnight AC forecast
