@@ -632,6 +632,8 @@ _UPSTREAM_2061_PATHS = {path for path, _, _ in _UPSTREAM_2061_MUTATIONS}
 _UPSTREAM_2096_PREVIOUS = '2aa244ba4baa5fc9a3c1d33d4734919d3b9916a5'
 _UPSTREAM_2096_REVIEWED = 'c7e572d05c1382f6361422384c9f27b32a43a321'
 _EV_MODE_DEMAND = OPTIMIZATION / 'ev_mode_demand.py'
+_MANUAL_FORECAST_REVIEWED = '9cc02f69f3a33a665eabd8f9da0d10273547f049'
+_MANUAL_FORECAST_PATHS = {COORDINATOR, _EV_MODE_DEMAND, COORDINATOR.parent.parent / 'automations/ev_charging_planner.py'}
 _UPSTREAM_2096_MUTATIONS = [
     (BATTERY_OPTIMIZER, 'and (vehicle, t) not in ev_solar_fallback_columns', 'and True'),
     (BATTERY_OPTIMIZER, 'solar_exception_gate = ev_on_var if parallel_solar else ev_start_var',
@@ -654,12 +656,21 @@ _UPSTREAM_2096_MUTATIONS = [
      'window_source=(source,) * n, forecast_only=False,'),
     (_EV_MODE_DEMAND, 'if physical not in occupied:', 'if True:'),
     (_EV_MODE_DEMAND, 'runtime.get("ownership") is not lease', 'False'),
+    (_EV_MODE_DEMAND,
+     'if not requested or not _running_charger_confirms_availability(hass, entry, loadpoint, params, runtime):',
+     'if not requested:'),
+    (COORDINATOR, "and owner_family(lease.get('owner_mode')) == 'manual'):\n                # An automatic request",
+     "and False):\n                # An automatic request"),
+    (COORDINATOR.parent.parent / 'automations/ev_charging_planner.py',
+     'and lease.get("active_profile_id") == vehicle_id\n                            and owner_family(lease.get("owner_mode")) == "manual"',
+     'and owner_family(lease.get("owner_mode")) == "manual"'),
 ]
 _UPSTREAM_2096_PATHS = {path for path, _, _ in _UPSTREAM_2096_MUTATIONS}
 
 
 def _is_reviewed_2096_source(actual: str, path: Path) -> bool:
-    return path in _UPSTREAM_2096_PATHS and actual == _git_show(_UPSTREAM_2096_REVIEWED, path)
+    reviewed = _MANUAL_FORECAST_REVIEWED if path in _MANUAL_FORECAST_PATHS else _UPSTREAM_2096_REVIEWED
+    return path in _UPSTREAM_2096_PATHS and actual == _git_show(reviewed, path)
 
 
 def _before_2096_ports(actual: str, path: Path) -> str:

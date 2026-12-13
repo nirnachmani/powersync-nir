@@ -403,6 +403,15 @@ canonical identity and ownership checks; they are not API payload bypasses.
 
 ## Unified EV and site energy planning
 
+- On shared Generic and Sigenergy EVAC, a fixed-rate manual forecast needs
+  fresh measured draw as well as the exact running physical lease and matching
+  selected profile. A retained pilot, an armed timer, or a plugged-in idle
+  car is insufficient. Use the physical manual lease to exclude competing
+  Solar Surplus and Price-Level forecasts for that charger, including a prior
+  automatic request still within its time window. This changes site demand
+  only: the solver's manual series grants no charger command authority and
+  does not replace a Smart departure plan or an external load forecast.
+
 - Upstream `87a8e006`: supported Generic and Sigenergy EVAC Smart Schedules
   migrate to one vehicle-wide Charge from policy. Weekday departure times,
   independent vehicle settings/SoC, and the selected physical loadpoint guard
