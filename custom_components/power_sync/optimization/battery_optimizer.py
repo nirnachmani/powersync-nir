@@ -1359,6 +1359,7 @@ class OptimizerResult:
     ev_solver_deadlines: dict[str, list[tuple[int, float, float]]] = field(default_factory=dict)
     # Internal command-projection witness. Published schedule watts stay rounded.
     _projection_discharge_w: list[float] = field(default_factory=list, repr=False)
+    _native_ac_limit_kw: float | None = field(default=None, repr=False)
     _boost_source_limits: dict[str, dict[int, tuple[float, float, float]]] = field(default_factory=dict, repr=False)
 
 
@@ -4258,6 +4259,7 @@ class BatteryOptimizer:
             return False
         if not result.ev_charge_by_vehicle_w:
             return True
+        solar = self._projected_solar(result, solar)
         draw = result.ev_charge_by_vehicle_w
         for slot, action in enumerate(result.schedule.actions):
             # Only the emitted aggregate is rounded. Reconcile sources at full precision.
@@ -9546,6 +9548,7 @@ class BatteryOptimizer:
             ev_smart_overlap_slots=ev_smart_overlap_slots,
             ev_solver_deadlines=smart_deadline_evidence,
             _projection_discharge_w=projection_discharge_w,
+            _native_ac_limit_kw=native_ac_output_limit_kw,
             _boost_source_limits=boost_source_limits,
             ev_charge_by_vehicle_w={
                 vehicle_id: [value * 1000 for value in series]
@@ -13378,6 +13381,15 @@ class BatteryOptimizer:
                     return False
         return True
 
+    @staticmethod
+    def _projected_solar(result: OptimizerResult, forecast: list[float]) -> list[float]:
+        """Apply native AC curtailment once, relative to the original forecast."""
+        cuts = result.solar_curtailment_w
+        if result._native_ac_limit_kw is None or not cuts:
+            return forecast
+        return [max(0., kw - cuts[t] / 1000.) if t < len(cuts) else kw
+                for t, kw in enumerate(forecast)]
+
     @_record_schedule_stage("schedule_reconciliation_time_s")
     def reconcile_result_with_schedule(
         self,
@@ -13409,6 +13421,10 @@ class BatteryOptimizer:
         ):
             # A later coordinator overlay cannot re-authorize a rejected plan.
             return result
+
+        available_solar = solar
+        solar = self._projected_solar(result, available_solar)
+        ac_limit = result._native_ac_limit_kw
 
         if cost_neutral_plan is None:
             cost_neutral_plan = CostNeutralPlan.from_legacy(
@@ -13622,6 +13638,13 @@ class BatteryOptimizer:
                     discharge_room_w,
                 )
 
+                if ac_limit is not None:
+                    # A spread/bridge can increase discharge or remove the
+                    # DC charge that made the original solar output possible.
+                    discharge_w = min(discharge_w, max(0., ac_limit * 1000 - solar_w))
+                    if idx < len(solar):
+                        solar[idx] = min(solar[idx], ac_limit + charge_w / 1000.)
+
                 if action.action in ("export", "discharge"):
                     # Preserve local load first, then cap the intentional battery
                     # export to the remaining site and battery export headroom.
@@ -13772,6 +13795,10 @@ class BatteryOptimizer:
         schedule.predicted_cost = round(predicted_cost, 2)
         schedule.predicted_savings = round(baseline_cost - predicted_cost, 2)
         result.schedule = schedule
+        if ac_limit is not None:
+            result.solar_curtailment_w = [
+                max(0., available_solar[t] - value) * 1000 for t, value in enumerate(solar)
+            ]
         result.grid_import_w = [value * 1000 for value in grid_import]
         result.grid_export_w = [value * 1000 for value in grid_export]
         prior_by_vehicle = dict(result.ev_charge_by_vehicle_w or {})
@@ -13982,7 +14009,7 @@ class BatteryOptimizer:
             result = self._finalize_cost_neutral_micro_exports(
                 result, plan=cost_neutral_plan,
                 import_prices=import_prices, export_prices=export_prices,
-                solar=solar, load=load, initial_soc=initial_soc,
+                solar=available_solar, load=load, initial_soc=initial_soc,
                 optimizer_reserve=optimizer_reserve,
                 block_battery_charge=block_battery_charge,
                 export_bonus_prices=export_bonus_prices,

@@ -3844,6 +3844,12 @@ def test_native_ac_limit_in_expanded_five_minute_slots(optimizer_module):
                    solar_forecast=pv, load_forecast=home, current_soc=1.,
                    allow_battery_export=False, native_ac_output_limit_w=10000)
     assert r.feasible and not r.degraded
+    for _ in range(2):
+        r = o.reconcile_result_with_schedule(
+            r, r.schedule, solar=pv, load=home, initial_soc=1.,
+            import_prices=[.30]*84, export_prices=[.10]*84,
+        )
+        assert max(_native_ac_output_w(r, home, j) for j in range(72, 84)) <= 10000.1
     for j in range(72, 84):
         assert _native_ac_output_w(r, home, j) <= 10000.1
         assert r.solar_curtailment_w[j] == pytest.approx(max(0., pv[j]-10)*1000, abs=.1)
