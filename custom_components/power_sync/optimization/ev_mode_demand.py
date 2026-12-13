@@ -135,7 +135,7 @@ def manual_session_forecast(
     """Account for a confirmed fixed-rate session until its timer or full SoC."""
     from ..automations.actions import (
         _coerce_positive_int, _effective_max_charge_amps, _effective_min_charge_amps,
-        _running_ev_gap_scope,
+        _running_charger_confirms_availability,
     )
     from ..automations.ev_ownership import get_ev_ownership, owner_family
 
@@ -145,7 +145,8 @@ def manual_session_forecast(
             or params.get("no_grid_import") or runtime.get("_policy_input_gaps")):
         return None
     requested = _coerce_positive_int(params.get("fixed_charge_amps"))
-    if not requested or _running_ev_gap_scope(hass, entry, loadpoint, params, runtime) is None:
+    # A retained pilot or manual timer is not evidence that the car is drawing.
+    if not requested or not _running_charger_confirms_availability(hass, entry, loadpoint, params, runtime):
         return None
     _, lease = get_ev_ownership(hass, entry, loadpoint)
     if (not lease or runtime.get("ownership") is not lease

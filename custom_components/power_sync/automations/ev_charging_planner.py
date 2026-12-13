@@ -13469,6 +13469,7 @@ class PriceLevelChargingExecutor:
         """
         from .ev_ownership import (
             get_active_ev_owner_mode,
+            get_ev_ownership,
             manual_stop_hold_reason,
             owner_family,
         )
@@ -13807,6 +13808,14 @@ class PriceLevelChargingExecutor:
                 owner_mode = get_active_ev_owner_mode(
                     self.hass, self.config_entry, loadpoint_id
                 )
+                if logical_profile and vehicle_id == selected and physical:
+                    # A manual session owns the physical charger, not the
+                    # profile key used to publish the forecast.
+                    lease_id, lease = get_ev_ownership(self.hass, self.config_entry, physical)
+                    if (lease_id == physical and lease and lease.get("owner") == "powersync"
+                            and lease.get("active_profile_id") == vehicle_id
+                            and owner_family(lease.get("owner_mode")) == "manual"):
+                        owner_mode = lease["owner_mode"]
             except Exception:
                 owner_mode = None
             blocked_by = None

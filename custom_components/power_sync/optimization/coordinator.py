@@ -11242,6 +11242,14 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 schedule_timestamps, now=now, decided_at=request['decided_at'],
             ):
                 return plans
+            from ..automations.ev_ownership import get_ev_ownership, owner_family
+
+            lease_id, lease = get_ev_ownership(self.hass, self.config_entry, physical)
+            if (lease_id == physical and lease and lease.get('owner') == 'powersync'
+                    and owner_family(lease.get('owner_mode')) == 'manual'):
+                # An automatic request can still be within its time window
+                # after manual control has taken over the physical charger.
+                return plans
             price_request = request["mode"].startswith("price_level_")
             options = {**self.config_entry.data, **self.config_entry.options}
             timing = options.get("price_level_timing", "charge_now")

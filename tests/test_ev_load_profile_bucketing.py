@@ -449,7 +449,9 @@ def _run_overlay(coordinator: _FakeOverlayCoordinator, load: list[float]) -> lis
     source = _ev_overlay_block_source()
     wrapped = ("async def _run(load):\n    solar = []\n    native_home_load_w = list(load)\n"
                + textwrap.indent(source, "    ") + "\n    return load\n")
-    namespace = {
+    namespace: dict[str, Any] = {
+        "__name__": "power_sync.optimization._ev_overlay_test",
+        "__package__": "power_sync.optimization",
         "self": coordinator,
         "DOMAIN": "power_sync",
         "_LOGGER": SimpleNamespace(
@@ -1734,8 +1736,10 @@ def test_scheduled_charging_uses_retail_slots_but_grants_no_directive(monkeypatc
     assert subject._last_ev_charge_by_vehicle_w is None and subject._adopted_shared_opportunity is None
 
 
-@pytest.mark.parametrize('blocked', [None, 'stop', 'other_profile', 'no_fixed_rate', 'expired', 'zero_current'])
-def test_manual_charge_forecast_uses_only_the_exact_running_session(monkeypatch, blocked):
+@pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
+@pytest.mark.parametrize('blocked', [None, 'stop', 'other_profile', 'no_fixed_rate', 'expired', 'zero_current',
+                                    'idle_meter', 'stale_meter', 'missing_meter'])
+def test_manual_charge_forecast_uses_only_the_exact_running_session(monkeypatch, backend, blocked):
     from test_ev_price_level_ownership import ev_planner
     from test_shared_loadpoint_action_guard import _Hass, _Entry, _generic_params, actions, ownership
     from unittest.mock import AsyncMock
@@ -1747,21 +1751,43 @@ def test_manual_charge_forecast_uses_only_the_exact_running_session(monkeypatch,
     monkeypatch.setitem(build.__globals__, 'PriceLevelProjection', mod.PriceLevelProjection)
     now = datetime(2026, 8, 21, 18, tzinfo=timezone.utc)
     monkeypatch.setattr(_ha_dt, 'now', lambda: now)
+    power_module = importlib.import_module('power_sync.ev_load')
+    monkeypatch.setattr(power_module, 'utc_now', lambda: now)
     hass, entry = _Hass(selector_state='tesla' if blocked == 'other_profile' else 'tank'), _Entry()
-    hass.states.get('sensor.connected_vehicle').last_changed = now - timedelta(minutes=1)
+    hass.states.get('sensor.connected_vehicle').last_changed = now - timedelta(minutes=3)
     profile = 'shared_ev_profile_a'
-    params = {**_generic_params(), 'owner_mode': 'manual', 'voltage': 240, 'phases': 1,
+    physical = 'sigenergy_charger' if backend == 'sigenergy' else 'generic_ev'
+    sample_at = now - timedelta(minutes=2) if blocked == 'stale_meter' else now
+    power_kw = 0. if blocked == 'idle_meter' else 1.44
+    if backend == 'sigenergy':
+        entry.options = {**entry.options, 'generic_charger_enabled': False,
+                         'sigenergy_charger_enabled': True, 'sigenergy_charger_type': 'evac'}
+        if blocked != 'missing_meter':
+            hass.data['power_sync'][entry.entry_id].update(
+                observed_sigenergy_charger_state_at=sample_at,
+                observed_sigenergy_charger_state=SimpleNamespace(
+                    charger_type='evac', is_connected=True, is_charging=power_kw > 0,
+                    status='c1' if power_kw > 0 else 'b2', power_kw=power_kw,
+                ),
+            )
+    elif blocked != 'missing_meter':
+        old_state_get = hass.states.get
+        hass.states.get = lambda entity: SimpleNamespace(
+            state=str(power_kw), attributes={'unit_of_measurement': 'kW'}, last_reported=sample_at,
+        ) if entity == 'sensor.shared_ev_power' else old_state_get(entity)
+    params = {**_generic_params(), 'charger_type': backend, 'sigenergy_charger_type': 'evac',
+              'owner_mode': 'manual', 'voltage': 240, 'phases': 1,
               'active_logical_vehicle_id': profile, 'fixed_charge_amps': None if blocked == 'no_fixed_rate' else 4,
               'expires_at': (now + timedelta(minutes=-1 if blocked == 'expired' else 90)).isoformat()}
-    lease = ownership.claim_ev_ownership(hass, entry, 'generic_ev', owner_mode='manual',
+    lease = ownership.claim_ev_ownership(hass, entry, physical, owner_mode='manual',
         session_id='test-session', extra={'active_profile_id': profile})
     state = {'params': params, 'active': True, 'charging_started': True, 'session_id': 'test-session',
              'active_profile_id': profile, 'current_amps': 0 if blocked == 'zero_current' else 6,
              'ownership': lease, 'pending_stop': blocked == 'stop'}
-    monkeypatch.setattr(actions, '_dynamic_ev_state', {entry.entry_id: {'generic_ev': state}})
+    monkeypatch.setattr(actions, '_dynamic_ev_state', {entry.entry_id: {physical: state}})
     snapshot = mod.PriceLevelVehicleSnapshot(
         profile, profile, 'Car', 50, 'home', True, 70, 4000, True, 60,
-        options=(('min_power_w', 1440), ('charger_type', 'generic')), blocked_by='manual',
+        options=(('min_power_w', 1440), ('charger_type', backend)), blocked_by='manual',
     )
     monkeypatch.setattr(ev_planner, 'get_price_level_executor', lambda: SimpleNamespace(
         _get_settings=lambda: {'enabled': False}, collect_projection_snapshots=AsyncMock(return_value=[snapshot]),
@@ -1785,6 +1811,99 @@ def test_manual_charge_forecast_uses_only_the_exact_running_session(monkeypatch,
     )
     assert result.feasible and not result.degraded
     assert result.ev_charge_by_vehicle_w[profile] == pytest.approx([1440., 720., 0., 0.])
+    _extract_coordinator_method('_adopt_solved_ev_series')(subject, result)
+    assert subject._last_ev_charge_by_vehicle_w is None and subject._adopted_shared_opportunity is None
+    hass.services.async_call.assert_not_awaited()
+
+
+@pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
+@pytest.mark.parametrize('opportunity', ['price', 'solar', 'both', 'prior_request'])
+def test_measured_manual_load_reaches_site_plan_before_opportunistic_forecasts(monkeypatch, backend, opportunity):
+    from unittest.mock import AsyncMock
+    from test_ev_price_level_ownership import ev_planner
+    from test_shared_loadpoint_action_guard import _Hass, _Entry, _generic_params, actions, ownership
+
+    mod = importlib.import_module('power_sync.optimization.price_level_projection')
+    opt = importlib.import_module('power_sync.optimization.battery_optimizer')
+    build = _extract_coordinator_method('_build_price_level_projection')
+    monkeypatch.setitem(build.__globals__, 'build_price_level_projection', mod.build_price_level_projection)
+    monkeypatch.setitem(build.__globals__, 'PriceLevelProjection', mod.PriceLevelProjection)
+    now = datetime(2026, 8, 21, 18, tzinfo=timezone.utc)
+    monkeypatch.setattr(_ha_dt, 'now', lambda: now)
+    power_module = importlib.import_module('power_sync.ev_load')
+    monkeypatch.setattr(actions, 'is_current_ev_power_observation',
+                        lambda stamp: power_module.is_current_ev_power_observation(stamp, at=now))
+    hass, entry = _Hass(), _Entry()
+    selected_at = now - timedelta(minutes=3)
+    hass.states.get('sensor.connected_vehicle').last_changed = selected_at
+    physical = 'sigenergy_charger' if backend == 'sigenergy' else 'generic_ev'
+    profile = 'shared_ev_profile_a'
+    data = hass.data['power_sync'][entry.entry_id]
+    data['automation_store'] = SimpleNamespace(_data={
+        'price_level_charging': {'enabled': opportunity != 'solar'},
+        'solar_surplus_config': {'enabled': opportunity in {'solar', 'both', 'prior_request'}},
+        'vehicle_charging_configs': [{'vehicle_id': profile, 'charger_type': backend,
+                                      'max_charge_amps': 32, 'battery_capacity_kwh': 37.1}],
+    })
+    if backend == 'sigenergy':
+        entry.options = {**entry.options, 'generic_charger_enabled': False,
+                         'sigenergy_charger_enabled': True, 'sigenergy_charger_type': 'evac'}
+        data.update(observed_sigenergy_charger_state_at=now, observed_sigenergy_charger_state=SimpleNamespace(
+            charger_type='evac', is_connected=True, is_charging=True, status='c1', power_kw=3.84,
+        ))
+        monkeypatch.setattr(ev_planner, '_read_sigenergy_charger_plugged_state', AsyncMock(return_value=True))
+    else:
+        entry.options = {**entry.options, 'generic_charger_status_entity': 'sensor.shared_ev_status'}
+        old_get = hass.states.get
+        physical_states = {
+            'sensor.shared_ev_power': SimpleNamespace(state='3840', attributes={'unit_of_measurement': 'W'}, last_reported=now),
+            'sensor.shared_ev_status': SimpleNamespace(state='charging'),
+        }
+        hass.states.get = lambda entity: physical_states.get(entity) or old_get(entity)
+    lease = ownership.claim_ev_ownership(hass, entry, physical, owner_mode='manual',
+        session_id='active-manual', extra={'active_profile_id': profile})
+    runtime = dict(active=True, active_profile_id=profile, charging_started=True,
+                   current_amps=16, session_id='active-manual', ownership=lease,
+                   params={**_generic_params(), 'charger_type': backend, 'sigenergy_charger_type': 'evac',
+                           'owner_mode': 'manual', 'active_logical_vehicle_id': profile, 'fixed_charge_amps': 16,
+                           'min_charge_amps': 6, 'max_charge_amps': 32, 'voltage': 240, 'phases': 1,
+                           'expires_at': (now + timedelta(minutes=90)).isoformat()})
+    monkeypatch.setattr(actions, '_dynamic_ev_state', {entry.entry_id: {physical: runtime}})
+    monkeypatch.setattr(ev_planner, 'discover_all_tesla_vehicles', AsyncMock(return_value=[]))
+    monkeypatch.setattr(ev_planner, '_configured_ble_prefixes', lambda *a, **k: [])
+    monkeypatch.setattr(ev_planner, 'get_auto_schedule_executor', lambda: None)
+    executor = ev_planner.PriceLevelChargingExecutor(hass, entry)
+    monkeypatch.setattr(executor, '_get_ev_soc', AsyncMock(return_value=75))
+    monkeypatch.setattr(executor, '_get_home_battery_soc', AsyncMock(return_value=65))
+    monkeypatch.setattr(executor, 'is_grid_charging_blocked_at', lambda _: False)
+    monkeypatch.setattr(ev_planner, 'get_price_level_executor', lambda: executor)
+    if opportunity == 'prior_request':
+        # It is still within the time/selector check, but the manual lease has since taken over.
+        data['_shared_opportunity_request'] = dict(
+            generation='outgoing', profile=profile, selection_changed=selected_at,
+            decided_at=now, mode='price_level_opportunity', allow_grid=True, allow_battery=True,
+            power_kw=3.84, min_power_kw=1.44, price_cents=4.,
+        )
+    subject: Any = _FakeOverlayCoordinator(external_forecast=None, internal_forecast=None, ev_integration_enabled=True)
+    subject.hass, subject.config_entry, subject._entry = hass, entry, entry
+    subject._config.interval_minutes = 60
+    slots = [now + timedelta(hours=i) for i in range(4)]
+    subject._price_timestamps = lambda _: slots
+    subject._last_display_import_prices = [.04, .40, .02, .40]
+    subject._build_price_level_projection = lambda n: build(subject, n)
+    for method in ('_canonical_ev_loadpoint_ids', '_admit_joint_price_plans', '_merge_shared_opportunity'):
+        setattr(subject, method, _extract_coordinator_method(method).__get__(subject))
+    _run_overlay(subject, [1000.] * 4)
+    plan, = subject._pending_ev_charge_plan
+    assert plan.forecast_only and set(plan.window_source) == {'manual_session'}
+    assert plan.opportunity_power_kw == 0 and subject._pending_shared_opportunity is None
+    result = opt.BatteryOptimizer(interval_minutes=60, horizon_hours=4).optimize(
+        import_prices=subject._last_display_import_prices, export_prices=[0.] * 4,
+        solar_forecast=[0.] * 4, load_forecast=[1.] * 4, current_soc=1., allow_grid_charge=False,
+        allow_battery_export=False, ev_plan=[plan], schedule_timestamps=slots,
+    )
+    assert result.feasible and not result.degraded
+    assert result.ev_charge_by_vehicle_w[profile] == pytest.approx([3840., 1920., 0., 0.])
     _extract_coordinator_method('_adopt_solved_ev_series')(subject, result)
     assert subject._last_ev_charge_by_vehicle_w is None and subject._adopted_shared_opportunity is None
     hass.services.async_call.assert_not_awaited()
