@@ -6120,6 +6120,38 @@ def test_cost_neutral_failed_projection_preserves_plan_with_ev_list(
         assert "example_vehicle" not in payload
 
 
+@pytest.mark.parametrize("case, hold", [
+    ("house", True), ("at_floor", False), ("no_idle", False), ("cheaper_later", False),
+    ("ev_now", False), ("ev_later", False), ("ev_later_above_reserve", False),
+    ("pv_refill", False), ("grid_refill", False), ("no_discharge", False),
+])
+def test_household_hold_needs_usable_energy_before_recharge(battery_optimizer_module, case, hold):
+    o = battery_optimizer_module.BatteryOptimizer(
+        capacity_wh=10000, max_charge_w=10000, max_discharge_w=10000,
+        backup_reserve=.81, hardware_reserve=.05, interval_minutes=60,
+        horizon_hours=3, efficiency=1.,
+    )
+    later_ev = case.startswith("ev_later")
+    recharge = case in ("pv_refill", "grid_refill")
+    draw = [float(case == "ev_now"), 0., float(later_ev)]
+    soc = .05 if case == "at_floor" else .84 if case.endswith("above_reserve") else .15
+    schedule = o._build_schedule(
+        3, grid_import=[1.+draw[0], 8.5 if case == "grid_refill" else 0., float(case == "no_discharge")],
+        grid_export=[0.]*3, battery_charge=[0., 8.5 if recharge else 0., 0.],
+        battery_discharge=[0., 0., float(case != "no_discharge")],
+        solar=[0., 8.5 if case == "pv_refill" else 0., 0.],
+        load=[1., 0., float(not later_ev)], soc_0=soc, ev_charge_kw=draw,
+        import_prices=[.29, .22, .25 if case == "cheaper_later" else .36],
+        export_prices=[.03]*3, disable_idle=case == "no_idle",
+    )
+    first = schedule.actions[0]
+    assert first.action == ("idle" if hold else "self_consumption")
+    if hold:
+        assert first.reason == "future_home_use_hold"
+        assert first.soc == pytest.approx(.15)
+        assert schedule.actions[-1].soc == pytest.approx(.05)
+
+
 @pytest.mark.parametrize("starting_soc", [0.24, 0.37])
 @pytest.mark.parametrize("disable_idle", [False, True])
 def test_hold_cheap_charge_for_later_home_import_peak(

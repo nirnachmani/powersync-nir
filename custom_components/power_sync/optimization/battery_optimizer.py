@@ -9293,6 +9293,8 @@ class BatteryOptimizer:
             boost_slot_grid_kw=boost_slot_grid_kw,
             projection_discharge_w=projection_discharge_w,
             grid_ev_hold_slots=grid_ev_hold_slots,
+            ev_battery_kw=[sum(s["battery"][t] for s in ev_source_kw_by_vehicle.values())
+                           for t in range(n)] if ev_source_kw_by_vehicle else None,
             native_ac_output_limit_kw=native_ac_output_limit_kw,
             battery_export_permission=(
                 allow_battery_export if ev_charge_active and not cost_neutral_active else None
@@ -11864,6 +11866,7 @@ class BatteryOptimizer:
         projection_discharge_w: list[float] | None = None,
         grid_ev_hold_slots: list[bool] | None = None,
         battery_export_permission: list[bool] | None = None,
+        ev_battery_kw: list[float] | None = None,
         native_ac_output_limit_kw: float | None = None,
     ) -> OptimizationSchedule:
         """
@@ -11888,6 +11891,7 @@ class BatteryOptimizer:
             max(future_export_source_floor_slots, default=0.0) * cap
             if future_export_source_floor_slots else 0.0
         )
+        house_load = load
         # The car is home load. The LP's grid_import already contains its
         # draw, so classifying actions against house-only load misreads an
         # importing car as grid charging, splits export/home service wrong,
@@ -11933,25 +11937,33 @@ class BatteryOptimizer:
         )
         grid_charge_cap_active = allow_grid_charge and grid_charge_soc_cap < 0.999
 
-        # A zero-discharge LP slot can be saving energy for expensive home
-        # imports, even when export prices never justify a hold. Preserve that
-        # intent across the full horizon, including peaks more than six hours
-        # away. Use planned home discharge, not a higher price alone.
+        # Preserve the existing joint EV valuation separately. Only a planned
+        # household discharge before the next refill justifies a home hold.
         future_home_use_price = [float("-inf")] * n
-        best_home_use_price = float("-inf")
+        future_joint_price = [float("-inf")] * n if grid_ev_hold_slots else []
+        best_home_use_price = best_joint_price = float("-inf")
         if import_prices is not None:
             for idx in range(n - 1, -1, -1):
+                if future_joint_price:
+                    future_joint_price[idx] = best_joint_price
+                if battery_charge[idx] > threshold_kw:
+                    best_home_use_price = float("-inf")
                 future_home_use_price[idx] = best_home_use_price
-                if (
-                    battery_discharge[idx] > 0.1
-                    and load[idx] - solar[idx] > 0.1
-                    and grid_export[idx] <= 0.1
-                ):
-                    best_home_use_price = max(best_home_use_price, import_prices[idx])
+                if (battery_discharge[idx] > threshold_kw
+                        and load[idx] - solar[idx] > threshold_kw
+                        and grid_export[idx] <= threshold_kw):
+                    best_joint_price = max(best_joint_price, import_prices[idx])
+                    # Without an explicit source split, assume the car can
+                    # account for its entire draw, not that it is house load.
+                    ev_draw = (ev_battery_kw[idx] if ev_battery_kw is not None
+                               else load[idx] - house_load[idx])
+                    if (house_load[idx] - solar[idx] > threshold_kw
+                            and battery_discharge[idx] - ev_draw > threshold_kw):
+                        best_home_use_price = max(best_home_use_price, import_prices[idx])
 
         # The joint solve already values holding for household demand or export.
         # Distinguish its economically justified EV hold from ordinary standby.
-        future_battery_value = future_home_use_price.copy() if grid_ev_hold_slots else []
+        future_battery_value = future_joint_price.copy()
         if future_battery_value and export_prices is not None:
             best_export_value = float("-inf")
             for idx in range(n - 1, -1, -1):
@@ -12382,9 +12394,19 @@ class BatteryOptimizer:
                     action = "idle"
                     action_reason = RTE_ECONOMIC_HOLD_REASON
                 elif (
-                    economic_hold
-                    and import_prices is not None
-                    and future_home_use_price[t] > import_prices[t] + 0.001
+                    import_prices is not None
+                    and (
+                        # Export reserve is not the floor for energy the
+                        # inverter may supply to the house. Do not extend
+                        # this permission to an EV charging interval.
+                        (soc > self_consumption_floor
+                         and house_load[t] - solar[t] > threshold_kw
+                         and load[t] - house_load[t] <= 1e-6
+                         and future_home_use_price[t] > import_prices[t] + 0.001)
+                        or (economic_hold and future_joint_price
+                            and load[t] - house_load[t] > 1e-6
+                            and future_joint_price[t] > import_prices[t] + 0.001)
+                    )
                 ):
                     action = "idle"
                     action_reason = FUTURE_HOME_USE_HOLD_REASON
