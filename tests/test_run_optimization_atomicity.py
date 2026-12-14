@@ -250,6 +250,7 @@ def _publication_pipeline(*, rerun=True, rollover_prepared=None, rollover_result
         "priority_export_slots", "profit_max_solar_export_slots",
     ), [])
     namespace.update(solve_reserve_override=0.0 if rerun else None, soc=0.8, reference_reserve_floor=0.0,
+                     idle_import=None,
                      __package__=package, DOMAIN="power_sync",
                      manual_control_projection=None, octopus_revision=None,
                      cost_neutral_cap=None, cost_neutral_forecast_import_cost=None,
@@ -345,6 +346,7 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
             _enabled=True, _lifecycle_generation=0,
             _current_schedule=old_schedule, _last_optimizer_result=old_result,
             _committed_export_bridge=(old_schedule, {0.: .25}),
+            _committed_idle_import=(old_schedule, (old_time, 31.0)),
             _last_published_optimizer_parameters=old_parameters,
             _last_battery_export_allowed_slots=[False, True],
             _last_priority_export_slots=[False, True],
@@ -487,6 +489,7 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
 
         def assert_previous_plan():
             assert subject._committed_export_bridge == (old_schedule, {0.: .25})
+            assert subject._committed_idle_import == (old_schedule, (old_time, 31.0))
             assert subject._current_schedule is old_schedule
             assert subject._last_optimizer_result is old_result
             assert subject._last_published_optimizer_parameters is old_parameters
@@ -624,6 +627,7 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
         publish = _publication_pipeline(rerun=rerun, rollover_prepared=rollover, package=package,
             joint_selector=joint_selector,
             solve_inputs={'schedule_timestamps': [slot_start, slot_end],
+                          'idle_import': (slot_end, 32.0),
                           'amber_trade_rates': {amber_side: (slot_start, 12.)} if amber_side else {},
                           'planning_run': SimpleNamespace(check_current=check_current),
                           **({'solve_reserve_override': None, 'reference_reserve_floor': 0.2}
@@ -678,6 +682,7 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
             expected = final if rerun and failure_stage != 'failed_optional_reserve_replan' else reference
             assert subject._current_schedule is expected.schedule
             assert subject._committed_export_bridge == (expected.schedule, {1.: .35})
+            assert subject._committed_idle_import == (expected.schedule, (slot_end, 32.0))
             assert subject._last_optimizer_result is expected
             assert subject._last_published_optimizer_parameters is resolved_parameters
             assert subject._last_update_time != old_time

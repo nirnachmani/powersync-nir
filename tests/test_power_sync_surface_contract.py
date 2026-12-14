@@ -1376,7 +1376,9 @@ def _before_amber_tariff_corrections(actual: str) -> str:
 def test_amber_tariff_correction_allowlist_rejects_tariff_or_dispatch_mutations():
     actual = (ROOT / COORDINATOR).read_text(encoding='utf-8')
     assert _before_amber_tariff_corrections(actual) != actual
-    for needle in ("rates.add(f'{end}:{channel}:{price!r}')",
+    for needle in ("rates.add(f'{identity}:{channel}:{price or 0.0!r}:",
+                   'row.get("estimate") is False',
+                   'identity = parsed.timestamp() if parsed else end',
                    'await self._run_optimization(force=True, execution_trigger="price_update")'):
         assert needle in actual
         edited = actual.replace(needle, 'pass', 1)
