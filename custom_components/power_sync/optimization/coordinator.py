@@ -10276,10 +10276,44 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return
             await self._execute_current_action_and_publish(action, execution_trigger="idle_price_timeout")
 
+    def _evac_hold_action(self, action: Any) -> str | None:
+        """Resolve only a committed EV-only hold, never a manual or household action."""
+        result = getattr(self, "_last_optimizer_result", None)
+        candidates = getattr(result, "_ev_hold_candidates", None)
+        if (not candidates or result is None or getattr(self, "battery_system", None) != "sigenergy"
+                or getattr(result, "degraded", False)
+                or getattr(result, "schedule", None) is not getattr(self, "_current_schedule", None)
+                or getattr(action, "control_source", None) == "manual"
+                or not getattr(action, "ev_charge_w", 0)
+                or not isinstance(getattr(action, "timestamp", None), datetime)
+                or (action.action, getattr(action, "reason", None)) not in (
+                    ("idle", EV_GRID_BATTERY_HOLD_REASON), ("self_consumption", None))):
+            return None
+        cutoff = candidates.get(action.timestamp.timestamp())
+        if cutoff is None or not any(item is action for item in result.schedule.actions):
+            return None
+        from ..automations.live_status import coordinator_snapshot_is_usable, _snapshot_age, _snapshot_max_age
+
+        # _get_battery_state defaults missing readings to 50%. Never release
+        # a discharge guard on the strength of that fallback or stale telemetry.
+        energy = self.energy_coordinator
+        now = dt_util.utcnow()
+        if coordinator_snapshot_is_usable(energy, now):
+            level = energy.data.get("battery_level")
+            stamps = energy.data.get("telemetry_observed_at", {})
+            observed = (stamps.get("battery_level", energy.data.get("last_update"))
+                        if isinstance(stamps, dict) else None)
+            if (isinstance(observed, datetime)
+                    and -timedelta(seconds=5) <= _snapshot_age(now, observed) <= _snapshot_max_age(energy)
+                    and type(level) in (float, int) and 0 <= level <= 100 and level / 100 <= cutoff):
+                return "self_consumption"
+        return "idle"
+
     def _idle_hold_kind_changed(self, action: Any, action_name: str | None) -> bool:
         if action_name != "idle":
             return bool(getattr(self, "_idle_no_discharge_active", False))
-        wanted = getattr(action, "reason", None) == EV_GRID_BATTERY_HOLD_REASON
+        wanted = (getattr(action, "reason", None) == EV_GRID_BATTERY_HOLD_REASON
+                  or self._evac_hold_action(action) == "idle")
         applied = bool(getattr(self, "_idle_ev_grid_hold_applied", False))
         return wanted != applied or (
             not wanted and getattr(self, "_idle_no_discharge_active", False)
@@ -10304,7 +10338,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not current_action or not planned_action:
             return
         action_name = self._effective_runtime_action(
-            planned_action,
+            self._evac_hold_action(current_action) or planned_action,
             getattr(current_action, "timestamp", None),
         )
         if action_name in ("charge", "idle") and self._demand_protection_active():
@@ -14327,8 +14361,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         execution_schedule = getattr(self, "_current_schedule", None)
         execution_plan_time = getattr(self, "_last_update_time", None)
 
+        evac_action = self._evac_hold_action(action)
         runtime_action = self._effective_runtime_action(
-            getattr(action, "action", None),
+            evac_action or getattr(action, "action", None),
         )
         demand_protected = self._demand_protection_active()
         if demand_protected and runtime_action in ("charge", "idle"):
@@ -15414,7 +15449,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # They remain useful near reserve; natural self-use would spend
             # the energy the planner deliberately preserved for later.
             economic_hold = (
-                getattr(action, "reason", None)
+                evac_action == "idle" or getattr(action, "reason", None)
                 in (RTE_ECONOMIC_HOLD_REASON, FUTURE_HOME_USE_HOLD_REASON, EV_GRID_BATTERY_HOLD_REASON)
             )
             if effective_action == "idle" and not economic_hold:
@@ -15493,7 +15528,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
             ev_grid_hold = (
                 effective_action == "idle"
-                and getattr(action, "reason", None) == EV_GRID_BATTERY_HOLD_REASON
+                and (evac_action == "idle" or getattr(action, "reason", None) == EV_GRID_BATTERY_HOLD_REASON)
             )
             if (effective_action == "charge" and getattr(self, "_mains_limit_charge_hold", False)
                     and getattr(self, "_idle_no_discharge_active", False) and self._mains_limited_hold_allowed()):

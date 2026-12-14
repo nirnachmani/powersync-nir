@@ -15495,3 +15495,53 @@ def test_auto_reserve_credits_only_planned_replenishment(opt_module, stored_kw, 
     c._config.backup_reserve = .20
     c._current_schedule = None
     assert c._force_discharge_reserve_floor(actions[3]) == pytest.approx(.20)
+
+
+@pytest.mark.parametrize('initial', ['idle', 'self_consumption'])
+def test_evac_hold_rechecks_cutoff_on_cached_dispatch(opt_module, initial):
+    c = _execution_coordinator(opt_module, _FakeBattery(), soc=.3)
+    class MeteredEnergy(_FakeEnergyCoordinator):
+        last_update_success = True
+        data: dict = dict(grid_power=1., solar_power=2., battery_power=0., battery_level=30.,
+                          last_update=opt_module.dt_util.utcnow())
+
+    energy = MeteredEnergy()
+    c._enabled = True
+    c.battery_system = 'sigenergy'
+    c.energy_coordinator = energy
+    action = SimpleNamespace(timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc), action=initial,
+                             ev_charge_w=1380., power_w=0.,
+                             reason='ev_grid_battery_hold' if initial == 'idle' else None)
+    c._get_current_action = lambda: action
+    c._current_schedule = SimpleNamespace(actions=[action])
+    c._last_optimizer_result = SimpleNamespace(schedule=c._current_schedule,
+        _ev_hold_candidates={action.timestamp.timestamp(): .4})
+
+    async def run():
+        await c._execute_optimizer_action(action)
+        assert c._last_executed_action == 'self_consumption'
+        assert not energy.no_discharge_calls
+        energy.data['battery_level'] = 41.
+        await c._execute_cached_current_action_if_changed()
+        await c._execute_cached_current_action_if_changed()
+        assert c._last_executed_action == 'idle'
+        assert energy.no_discharge_calls == 1
+        energy.data['battery_level'] = 40.
+        await c._execute_cached_current_action_if_changed()
+        assert c._last_executed_action == 'self_consumption'
+        assert energy.restore_no_discharge_calls == 1
+        energy.data['telemetry_observed_at'] = {'battery_level': None}
+        assert c._evac_hold_action(action) == 'idle'
+        energy.data['telemetry_observed_at']['battery_level'] = opt_module.dt_util.utcnow() - timedelta(hours=1)
+        assert c._evac_hold_action(action) == 'idle'
+        energy.data['telemetry_observed_at']['battery_level'] = opt_module.dt_util.utcnow()
+        assert c._evac_hold_action(action) == 'self_consumption'
+        energy.data['battery_level'] = float('nan')
+        assert c._evac_hold_action(action) == 'idle'
+        action.control_source = 'manual'
+        assert c._evac_hold_action(action) is None
+        action.control_source = None
+        c._current_schedule = None
+        assert c._evac_hold_action(action) is None
+
+    asyncio.run(run())

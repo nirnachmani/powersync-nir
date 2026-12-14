@@ -1361,6 +1361,8 @@ class OptimizerResult:
     _projection_discharge_w: list[float] = field(default_factory=list, repr=False)
     _native_ac_limit_kw: float | None = field(default=None, repr=False)
     _boost_source_limits: dict[str, dict[int, tuple[float, float, float]]] = field(default_factory=dict, repr=False)
+    # Only slots where the sole reason for a site hold is EV battery access.
+    _ev_hold_candidates: dict[float, float] = field(default_factory=dict, repr=False)
 
 
 class BatteryOptimizer:
@@ -9154,6 +9156,8 @@ class BatteryOptimizer:
         ev_smart_overlap_slots: dict[str, list[bool]] = {}
         preserve_ev_slots = [False] * n
         grid_ev_hold_slots = [False] * n if ev_charge_active and not disable_idle else None
+        ev_hold_cutoffs: dict[int, float | None] = {}
+        ev_hold_candidates: dict[float, float] = {}
         boost_source_limits: dict[str, dict[int, tuple[float, float, float]]] = {}
         boost_slot_grid_kw = [0.] * n if boost_source_slots else None
         if boost_slot_grid_kw is not None:
@@ -9192,6 +9196,14 @@ class BatteryOptimizer:
                             and p_ev_battery_floor_soc[vehicle][period_index] <= 0.0
                             and x[ev_grid_source_var(vehicle, period_index)] > 1e-6):
                         grid_ev_hold_slots[period.start:period.end] = [True] * period.slot_count
+                        # Only a proven direct-grid EVAC path can isolate the EV.
+                        # Use the actual hardware cutoff, not the higher LP floor.
+                        cutoff = (ev_plans_lp[vehicle].smart_boost_cutoff_soc
+                                  if (vehicle, period_index) in boost_source_slots else None)
+                        for slot in range(period.start, period.end):
+                            previous = ev_hold_cutoffs.get(slot, cutoff)
+                            ev_hold_cutoffs[slot] = (min(previous, cutoff)
+                                                     if previous is not None and cutoff is not None else None)
                 vehicle_id = str(ev_plans_lp[vehicle].vehicle_id)
                 if vehicle in overlap_branches:
                     ev_smart_overlap_slots[vehicle_id] = [power > 1e-6 for power in expanded]
@@ -9333,6 +9345,7 @@ class BatteryOptimizer:
             boost_slot_grid_kw=boost_slot_grid_kw,
             projection_discharge_w=projection_discharge_w,
             grid_ev_hold_slots=grid_ev_hold_slots,
+            ev_hold_cutoffs=ev_hold_cutoffs, ev_hold_candidates=ev_hold_candidates,
             ev_battery_kw=[sum(s["battery"][t] for s in ev_source_kw_by_vehicle.values())
                            for t in range(n)] if ev_source_kw_by_vehicle else None,
             native_ac_output_limit_kw=native_ac_output_limit_kw,
@@ -9573,6 +9586,7 @@ class BatteryOptimizer:
             _projection_discharge_w=projection_discharge_w,
             _native_ac_limit_kw=native_ac_output_limit_kw,
             _boost_source_limits=boost_source_limits,
+            _ev_hold_candidates=ev_hold_candidates,
             ev_charge_by_vehicle_w={
                 vehicle_id: [value * 1000 for value in series]
                 for vehicle_id, series in ev_charge_kw_by_vehicle.items()
@@ -11910,6 +11924,8 @@ class BatteryOptimizer:
         boost_slot_grid_kw: list[float] | None = None,
         projection_discharge_w: list[float] | None = None,
         grid_ev_hold_slots: list[bool] | None = None,
+        ev_hold_cutoffs: dict[int, float | None] | None = None,
+        ev_hold_candidates: dict[float, float] | None = None,
         battery_export_permission: list[bool] | None = None,
         ev_battery_kw: list[float] | None = None,
         native_ac_output_limit_kw: float | None = None,
@@ -12459,16 +12475,6 @@ class BatteryOptimizer:
                 elif disable_idle:
                     action = "self_consumption"
                 elif (
-                    grid_ev_hold_slots and grid_ev_hold_slots[t]
-                    and not charge_blocked and soc > self_consumption_floor
-                    and import_prices is not None
-                    and future_battery_value[t] > import_prices[t] + 0.001
-                ):
-                    # The joint solve bought EV energy and held the whole site
-                    # for a more valuable discharge. The export reserve is not
-                    # a physical self-use floor, even with Boost permitted.
-                    action = "idle"
-                elif (
                     economic_hold
                     and import_prices is not None
                     and export_prices is not None
@@ -12511,6 +12517,28 @@ class BatteryOptimizer:
                     # the existing natural-use behavior.
                     action = "idle"
                     action_reason = RTE_ECONOMIC_HOLD_REASON
+                elif (
+                    grid_ev_hold_slots and grid_ev_hold_slots[t]
+                    and not charge_blocked and soc > self_consumption_floor
+                    and import_prices is not None
+                    and future_battery_value[t] > import_prices[t] + 0.001
+                ):
+                    # A grid-fed EV does not need a whole-site discharge block
+                    # while EVAC itself excludes the battery. Retain independent
+                    # household scarcity, recovery and explicit preservation.
+                    action = "idle"
+                    cutoff = (ev_hold_cutoffs or {}).get(t)
+                    if (cutoff is not None and boost_slot_grid_kw and boost_slot_grid_kw[t] > 0.
+                            and not (preserve_ev_slots and preserve_ev_slots[t])
+                            and not (ev_battery_kw and ev_battery_kw[t] > 1e-6)):
+                        home_hold = (house_load[t] - solar[t] > threshold_kw
+                                     and future_home_use_price[t] > import_prices[t] + 0.001
+                                     and _home_hold_needed(t, soc, planned_kwh))
+                        if not home_hold:
+                            if ev_hold_candidates is not None:
+                                ev_hold_candidates[ts.timestamp()] = cutoff
+                            if soc <= cutoff:
+                                action = "self_consumption"
                 elif (
                     import_prices is not None
                     and (

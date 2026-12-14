@@ -4064,3 +4064,46 @@ def test_native_ac_output_ceiling_refuses_unmodeled_greedy_fallback(optimizer_mo
     assert result.degraded
     assert result.schedule.actions == []
     assert result.lp_stats["fallback_reason"] == "native_ac_output_limit_requires_highs"
+
+
+@pytest.mark.parametrize('soc,cutoff,expected', [(.25, .40, 'self_consumption'),
+                                                 (.40, .40, 'self_consumption'),
+                                                 (.41, .40, 'idle'), (.25, None, 'idle')])
+def test_evac_cutoff_only_blocks_ev_hold_not_home_consumption(optimizer_module, soc, cutoff, expected):
+    optimizer = _optimizer(optimizer_module)
+    optimizer.backup_reserve = .57
+    optimizer.hardware_reserve = .05
+    optimizer.hardware_reserve_known = True
+    candidates = {}
+    schedule = optimizer._build_schedule(
+        n=3, grid_import=[2.38, 0., 0.], grid_export=[0., 0., 1.],
+        battery_charge=[0., 2., 0.], battery_discharge=[0., 0., 1.],
+        solar=[0., 2., 0.], load=[1., 0., 0.], soc_0=soc, import_prices=[.33] * 3,
+        export_prices=[.04, .04, .70], ev_charge_kw=[1.38, 0., 0.],
+        boost_slot_grid_kw=[1.38, 0., 0.], grid_ev_hold_slots=[True, False, False],
+        ev_hold_cutoffs={0: cutoff}, ev_hold_candidates=candidates,
+    )
+    first = schedule.actions[0]
+    assert first.action == expected
+    assert first.battery_discharge_w == (1000 if expected == 'self_consumption' else 0)
+    assert first.ev_charge_w == 1380
+    assert candidates == ({} if cutoff is None else {first.timestamp.timestamp(): cutoff})
+
+
+@pytest.mark.parametrize('reason', ['refill', 'scarcity', 'manual', 'preserve'])
+def test_evac_cutoff_retains_independent_holds(optimizer_module, reason):
+    o = _optimizer(optimizer_module)
+    candidates = {}
+    actions = o._build_schedule(
+        n=3, grid_import=[2.38, 0., 3.], grid_export=[0., 2. if reason == 'refill' else 0., 0.],
+        battery_charge=[0., 0., 3.], battery_discharge=[0., 2., 0.],
+        solar=[0.] * 3, load=[1., 0. if reason == 'refill' else 2., 0.], soc_0=.25,
+        import_prices=[.20, .60, .20],
+        export_prices=[0. if reason == 'refill' else .1, .6, .1], ev_charge_kw=[1.38, 0., 0.],
+        boost_slot_grid_kw=[1.38, 0., 0.], grid_ev_hold_slots=[True, False, False],
+        manual_control_slots=['idle' if reason == 'manual' else None, None, None],
+        preserve_ev_slots=[reason == 'preserve', False, False],
+        ev_hold_cutoffs={0:.4}, ev_hold_candidates=candidates,
+    ).actions
+    assert actions[0].action == ('no_discharge' if reason == 'preserve' else 'idle')
+    assert not candidates
