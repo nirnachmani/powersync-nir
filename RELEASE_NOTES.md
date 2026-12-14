@@ -1,3 +1,11 @@
+<!-- release: v2.12.2096-nir.9 -->
+
+## Earlier Amber prices and fewer brief household battery holds
+
+PowerSync still plans ahead using forecasts. Before starting a new household Idle hold, it now waits for a plan that used the confirmed five-minute import price. If the price is still missing two minutes into the interval, it can use the latest valid plan. A price already being processed is not permission to start an older plan. Ongoing holds, exits, EV protection and battery trade rules are unchanged.
+
+**Optional:** In PowerSync’s Amber Electric options, turn on **Use earlier confirmed prices from Home Assistant Amber**. Leave both sensors blank for automatic same-site matching or choose the native current import and feed-in sensors. This is off by default. PowerSync still retrieves its own prices and forecasts. The supplementary source only fills missing confirmations; matching reports do not request another optimisation. Direct WebSocket and Sigenergy export curtailment controls are unchanged.
+
 <!-- release: v2.12.2096-nir.8 -->
 
 ## Keep overnight cooling in restart forecasts

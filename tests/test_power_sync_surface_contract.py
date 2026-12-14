@@ -691,7 +691,12 @@ _NET_METER_REVIEWED = 'b35551bf619a2b91b4844d41861d701b24b98a6f'
 _OPEN_COOLING_REVIEWED = '8e11eeefed8c28ddd05625df83a8449fa6a76983'
 
 
+_AMBER_READY_REVIEWED = 'ba12df2d5f676c364da32d26502a3af18ec27482'
+
+
 def _before_net_meter(actual: str, path: Path) -> str:
+    if path == COORDINATOR and actual == _git_show(_AMBER_READY_REVIEWED, path):
+        actual = _git_show(_AMBER_READY_REVIEWED + '^', path)
     if path == LOAD_ESTIMATOR and actual == _git_show(_OPEN_COOLING_REVIEWED, path):
         return _git_show(_OPEN_COOLING_REVIEWED + '^', path)
     if path in (COORDINATOR, BATTERY_OPTIMIZER) and actual == _git_show(_NET_METER_REVIEWED, path):
@@ -707,6 +712,9 @@ def _before_net_meter(actual: str, path: Path) -> str:
     (BATTERY_OPTIMIZER, 'outlet + net_dc'),
     (BATTERY_OPTIMIZER, 'EV_SCHEDULE_W_DECIMALS = 1'),
     (COORDINATOR, 'planned and len(planned) == len(self._last_solar_forecast)'),
+    (COORDINATOR, 'owner is not schedule or used != live'),
+    (COORDINATOR, 'if now >= start + timedelta(seconds=120)'),
+    (COORDINATOR, 'self._committed_idle_import = (result.schedule, idle_import)'),
 ])
 def test_net_meter_lineage_rejects_mutations(path, guard):
     actual = (ROOT / path).read_text(encoding='utf-8')
