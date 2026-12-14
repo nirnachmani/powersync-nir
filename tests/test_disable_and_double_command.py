@@ -1026,3 +1026,16 @@ def test_shutdown_retries_interrupted_executor_restore(opt_module, interruption)
         assert attempts == [(True, False), (interruption != "new_manual_owner", True)]
 
     asyncio.run(run())
+
+
+def test_amber_confirmation_is_a_generation_but_equivalent_end_times_are_not(opt_module):
+    price, _ = _price_update_coordinator(opt_module, current_interval_end="2026-09-04T09:50:00Z", last_generation=None)
+    price.price_coordinator = type("AmberPriceCoordinator", (), {"data": price.price_coordinator.data})()
+    row = price.price_coordinator.data["current"][0]
+    row.update(perKwh=30, estimate=True)
+    provisional = price._price_update_generation_key()
+    row.update(estimate=False)
+    live = price._price_update_generation_key()
+    assert live != provisional
+    row.update(nemTime="2026-09-04T19:50:00+10:00")
+    assert price._price_update_generation_key() == live

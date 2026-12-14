@@ -2309,6 +2309,9 @@
         "description": "Configure TOU sync, export boost, spike protection, and curtailment. Changes apply after the next sync cycle.",
         "data": {
           "update_amber_token": "Update Amber API token",
+          "amber_ha_enabled": "Use earlier confirmed prices from Home Assistant Amber",
+          "amber_ha_general": "Amber import price sensor",
+          "amber_ha_feed_in": "Amber feed-in price sensor",
           "amber_site_id": "Amber site",
           "auto_sync_enabled": "Sync TOU schedule automatically",
           "amber_forecast_type": "Amber price forecast",
@@ -2338,6 +2341,9 @@
         "data_description": {
           "inverter_entity_prefix": "Prefix used by GoodWe Experimental entities. For sensor.goodwe_pv_power, enter goodwe.",
           "update_amber_token": "Paste a new Amber API token to rotate it. Leave blank to keep your current token.",
+          "amber_ha_enabled": "Use the first confirmed five-minute price for each channel. PowerSync still fetches its own prices and forecasts. Direct export curtailment is unchanged.",
+          "amber_ha_general": "Leave blank to detect the matching site's current general price sensor.",
+          "amber_ha_feed_in": "Leave blank to detect the matching site's current feed-in price sensor.",
           "amber_site_id": "Choose the Amber site that should supply electricity prices for this installation.",
           "auto_sync_enabled": "When enabled, PowerSync uploads a new TOU tariff schedule to your battery every 5 minutes based on current Amber prices.",
           "amber_forecast_type": "Predicted is balanced. Low assumes cheaper prices (more aggressive charging). High assumes expensive prices (more conservative).",

@@ -120,7 +120,7 @@ def prices(entries, ts, source, received=None, selected=None):
             {
                 "ts": ts,
                 "source": source,
-                "received": received,
+                "received": epoch(e.get("_observed_at")) or received,
                 "issued": epoch(e.get("issuedAt")),
                 "target": end - 60 * duration,
                 "end": end,
@@ -620,7 +620,12 @@ def start(hass, entry, amber, diagnostics):
                         name,
                         stamp,
                         tuple(
-                            {**e, "advancedPrice": dict(e.get("advancedPrice") or {})}
+                            {
+                                **e,
+                                "advancedPrice": dict(e.get("advancedPrice") or {}),
+                                "_observed_at": (d.get("confirmed_observed_at", {}).get(e.get("channelType"))
+                                                 if name == "current" else None),
+                            }
                             for e in entries or ()
                             if isinstance(e, dict)
                         ),

@@ -159,3 +159,11 @@ def test_snapshot_never_replaces_missing_meter_with_zero():
         1, {"ac": ("unavailable", "Wh", 1), "charge": ("2", "MWh", 1)}, "live"
     )["site_5m"][0]
     assert row["ac"] is None and row["charge"] == 2000
+
+
+def test_supplementary_current_time_is_not_previous_rest_request():
+    row = dict(channelType="general", type="CurrentInterval", duration=5,
+               endTime="2026-12-12T00:05:00Z", perKwh=32)
+    observed = "2026-12-12T00:00:32Z"
+    rows = a.prices([row, dict(row, channelType="feedIn", _observed_at=observed)], 10, "current", 4)
+    assert [r["received"] for r in rows] == [4, a.epoch(observed)]

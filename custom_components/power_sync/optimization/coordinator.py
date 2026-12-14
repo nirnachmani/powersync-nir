@@ -1039,6 +1039,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # complete and re-command the battery after disable() already
         # restored normal operation.
         self._price_reoptimize_task: asyncio.Task | None = None
+        self._idle_price_task: asyncio.Task | None = None
+        self._pending_idle_import: tuple[datetime, float] | None = None
+        self._committed_idle_import = (None, None)
         self._price_replan_pending = False
 
     def _monitoring_mode_active(self) -> bool:
@@ -5977,6 +5980,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             and (end := row.get("nemTime") or row.get("valid_to") or row.get("end"))
         }
         if type(self.price_coordinator).__name__ == 'AmberPriceCoordinator':
+            from ..amber_supplement import instant
+
             rates = set()
             for row in current:
                 if not isinstance(row, dict) or row.get('type') != 'CurrentInterval':
@@ -5990,7 +5995,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 except (KeyError, TypeError, ValueError, OverflowError):
                     continue
                 if math.isfinite(price):
-                    rates.add(f'{end}:{channel}:{price!r}')
+                    parsed = instant(end)
+                    identity = parsed.timestamp() if parsed else end
+                    rates.add(f'{identity}:{channel}:{price or 0.0!r}:{row.get("estimate") is False}')
             if rates:
                 return tuple(sorted(rates))
         return tuple(sorted(ends)) or None
@@ -6713,7 +6720,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         pending_tasks = []
         for attr in ("_polling_task", "_owned_export_boundary_task", "_initial_opt_task", "_deferred_restore_task",
                      "_settings_reoptimize_task", "_price_reoptimize_task", "_site_model_load_task",
-                     "_amber_trade_price_task", "_amber_trade_shadow_task"):
+                     "_amber_trade_price_task", "_amber_trade_shadow_task", "_idle_price_task"):
             task = getattr(self, attr, None)
             if task is not None and task is not asyncio.current_task() and not task.done():
                 task.cancel()
@@ -8176,6 +8183,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._last_optimizer_price_valid_slots = None
             amber_trade_rates = self._amber_current_trade_rates()
             prices = await self._get_price_forecast()
+            idle_import = getattr(self, "_pending_idle_import", None) if prices else None
             if prices:
                 self._last_acquisition_reference_import_prices = (
                     self._provider_priced_reference_prices()
@@ -9639,6 +9647,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._apply_auto_reserve_recommendation(reserve_reference_result)
             planning_run.tracking_ev_inputs = False
             self._current_schedule = result.schedule
+            self._committed_idle_import = (result.schedule, idle_import)
             self._committed_export_bridge = (result.schedule, committed_export_bridge)
             self._amber_trade_witness = None
             self._committed_dispatch_revision = getattr(self, "_economic_mode_revision", 0)
@@ -10132,6 +10141,68 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             except Exception as e:
                 _LOGGER.error("Error in schedule polling: %s", e)
                 await asyncio.sleep(60)
+
+    def _new_household_idle(self, action) -> bool:
+        """Match autonomous household entry only, including fixed and solved EV exclusions."""
+        if (getattr(action, "reason", None) != FUTURE_HOME_USE_HOLD_REASON
+                or getattr(action, "control_source", None) == "manual"
+                or not getattr(self, "_is_dynamic_pricing", False)
+                or self._electricity_provider() != "amber" or self._config.interval_minutes != 5
+                or (self._last_executed_action == "idle" and not self._idle_hold_kind_changed(action, "idle"))
+                or getattr(action, "ev_charge_w", 0)):
+            return False
+        schedule = getattr(self, "_current_schedule", None)
+        index = next((i for i, item in enumerate(getattr(schedule, "actions", ())) if item is action), None)
+        ev = getattr(self, "_last_planned_ev_load_forecast_w", None) or ()
+        return index is None or index >= len(ev) or not ev[index]
+
+    def _defer_household_idle(self, action) -> bool:
+        """Only the accepted plan that used the current price can start a hold."""
+        if not self._new_household_idle(action):
+            return False
+        from ..amber_supplement import BLOCK, confirmed
+
+        schedule = getattr(self, "_current_schedule", None)
+        start = self._as_utc_datetime(getattr(action, "timestamp", None))
+        now = dt_util.utcnow()
+        if (not schedule or self._get_current_action() is not action
+                or start is None or not start <= now < start + BLOCK
+                or getattr(self, "_committed_dispatch_revision", 0) != getattr(self, "_economic_mode_revision", 0)):
+            return True
+        data = getattr(getattr(self, "price_coordinator", None), "data", None) or {}
+        # A current export price or a provisional import is not confirmation.
+        live = next((key for row in data.get("current") or ()
+                     if isinstance(row, dict) and row.get("channelType") == "general"
+                     and (key := confirmed(row, now))), None)
+        if live is not None:
+            owner, used = getattr(self, "_committed_idle_import", (None, None))
+            return owner is not schedule or used != live or live[0] != start + BLOCK
+        if now >= start + timedelta(seconds=120):
+            return False
+        task = getattr(self, "_idle_price_task", None)
+        if task is None or task.done():
+            self._idle_price_task = self.hass.async_create_background_task(
+                self._retry_household_idle(start), "powersync_household_idle_price"
+            )
+        return True
+
+    async def _retry_household_idle(self, start) -> None:
+        """Wake once at the block deadline. Never replay a captured action."""
+        remaining = (start + timedelta(seconds=120) - dt_util.utcnow()).total_seconds()
+        if remaining > 0:
+            await asyncio.sleep(remaining)
+        async with self._optimization_lock:
+            if not self._enabled or dt_util.utcnow() >= start + timedelta(minutes=5):
+                return
+            action = self._get_current_action()
+            if (action is None or action.action != "idle"
+                    or not self._new_household_idle(action)
+                    or self._as_utc_datetime(action.timestamp) != start
+                    or self._last_executed_action == "idle"
+                    or getattr(self, "_economic_replan_pending", False)
+                    or self._defer_household_idle(action)):
+                return
+            await self._execute_current_action_and_publish(action, execution_trigger="idle_price_timeout")
 
     def _idle_hold_kind_changed(self, action: Any, action_name: str | None) -> bool:
         if action_name != "idle":
@@ -15344,6 +15415,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if not await self._release_scheduled_ev_no_discharge_mode("preserve inactive"):
                     return
 
+            if effective_action == "idle" and self._defer_household_idle(action):
+                _LOGGER.debug("Deferring new household Idle until Amber import price is incorporated")
+                effective_action = "self_consumption"
+
             ev_grid_hold = (
                 effective_action == "idle"
                 and getattr(action, "reason", None) == EV_GRID_BATTERY_HOLD_REASON
@@ -15939,6 +16014,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     )
                     return
             elif effective_action == "idle":
+                # A correction can arrive during the awaited mode cleanup above.
+                if self._defer_household_idle(action):
+                    return
                 if await self._set_idle_hold_mode(
                     battery,
                     preserve_charge=ev_grid_hold or self._should_disable_idle_schedule(),
@@ -20116,6 +20194,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         For dynamic providers (Amber, Flow Power): reads from price_coordinator.
         For static TOU providers (GloBird, etc.): generates from tariff_schedule.
         """
+        self._pending_idle_import = None
         self._pending_amber_spike_labels: tuple[list[str | None], list[str | None], str] | None = None
         self._pending_amber_forecast_confidence = {
             "enabled": self.amber_forecast_confidence_enabled,
@@ -20510,6 +20589,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 # median that values unknown carry-over energy.
                                 # Discord #71.
                                 continue
+                        if _provider == "amber" and start_idx == 0:
+                            # Track the row that actually wins the first slot, not the
+                            # coordinator state when the asynchronous solve finishes.
+                            from ..amber_supplement import confirmed
+
+                            key = confirmed(e, now) if id(e) in amber_current_ids else None
+                            self._pending_idle_import = key if key and key[1] / 100 == price_dollar else None
                         for pos in range(start_idx, end_idx):
                             import_slots[pos] = price_dollar
                             priced_mask[pos] = True

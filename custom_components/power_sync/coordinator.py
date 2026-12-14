@@ -2134,6 +2134,22 @@ class AmberPriceCoordinator(DataUpdateCoordinator):
             update_interval=UPDATE_INTERVAL_PRICES,
         )
 
+    def publish_supplement(self, states) -> None:
+        """Notify normal consumers only, without resetting the independent refresh timer."""
+        from .amber_supplement import merge
+
+        if not self.data:
+            return
+        result = merge(self.data, self.data, dt_util.utcnow(), states=states)
+        if result is not self.data:
+            self.data = result
+            self.async_update_listeners()
+
+    def merge_current_prices(self, result):
+        from .amber_supplement import merge
+
+        return merge(self.data, result, dt_util.utcnow())
+
     async def _fetch_forecast_with_cache(
         self,
         *,
@@ -2287,7 +2303,7 @@ class AmberPriceCoordinator(DataUpdateCoordinator):
                 "last_update": dt_util.utcnow(),
             }
             self._record_forecast_accuracy(result["forecast"], forecast_5min)
-            return result
+            return self.merge_current_prices(result)
 
         except UpdateFailed:
             raise  # Re-raise UpdateFailed exceptions

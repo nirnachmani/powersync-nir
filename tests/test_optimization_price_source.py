@@ -4073,3 +4073,19 @@ def test_dynamic_tail_keeps_carry_for_short_and_missing_forecasts(opt_module):
     sparse = [0.1] + [None] * 289 + [0.43] + [None] * 285
     assert fill(sparse, 288)[291:] == [0.43] * 285
     assert fill([None] * 10, 288) == []
+
+
+def test_amber_idle_evidence_is_from_the_actual_import_slot(opt_module, monkeypatch):
+    start = datetime(2026, 5, 3, 8, 30, tzinfo=timezone.utc)
+    monkeypatch.setattr(opt_module.dt_util, "now", lambda: start)
+    end = start + timedelta(minutes=5)
+    row = dict(type="CurrentInterval", channelType="general", perKwh=31.4, estimate=False,
+               duration=5, nemTime=end.isoformat())
+    forecast = [_dynamic_price_entry(start, 42, "general", advanced_price=42),
+                _dynamic_price_entry(start, 6, "feedIn", advanced_price=-6)]
+    c = _coordinator_with_dynamic_price_provider(opt_module, "amber", forecast, current=[row])
+    assert asyncio.run(c._get_price_forecast())[0][0] == pytest.approx(0.314)
+    assert c._pending_idle_import == (end, 31.4)
+    row.update(estimate=True)
+    asyncio.run(c._get_price_forecast())
+    assert c._pending_idle_import is None

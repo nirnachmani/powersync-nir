@@ -31,6 +31,19 @@ current repository only; it is not a deployment or upstream-update procedure.
   relevant no-interaction port preserves its upstream regression without adding
   a private test.
 
+## Amber first confirmation and household Idle
+
+- Optional HA Amber sensors are bound by native registry identity, channel and
+  site. Combine their first confirmed five-minute current rates with the
+  normal Amber coordinator data only. Never feed those events to the direct
+  WebSocket/REST curtailment callback or reset the forecast refresh clock.
+  Preserve confirmation across slow requests and estimates, accept later
+  first-party corrections, and deduplicate equivalent times and prices.
+- New household future-use holds require a committed decision using the live
+  import interval and rate. With no confirmation, recheck the latest eligible
+  action at block start + 120 s. Preserve continued holds, immediate exits,
+  fixed and solved EV load, manual commands and trade price witnesses.
+
 ## Amber hourly Smart Schedule forecast
 
 - For configured Amber, Smart Schedule converts actual forecast interval bounds

@@ -43242,6 +43242,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         ws_client._sync_callback = websocket_sync_callback
         _LOGGER.info("🔗 WebSocket data-feed callback configured (live sensor + curtailment)")
 
+    # Attach only after the direct tariff handler has read its original snapshot.
+    if (electricity_provider == "amber" and amber_coordinator is not None
+            and entry.options.get("amber_ha_enabled")):
+        from homeassistant.helpers import entity_registry as amber_registry
+        from homeassistant.helpers.event import async_track_state_change_event as track_amber
+        from .amber_supplement import subscribe
+
+        subscribe(hass, entry, amber_coordinator, amber_registry.async_get(hass),
+                  lambda ha, ids, fn: track_amber(ha, ids, callback(fn)))
+
     # TOU sync is now event-driven for NEM providers (Amber, Flow Power, AEMO
     # sensor, Localvolts) — one POST per 5-min period, fired off the AEMO
     # new-dispatch signal so it always lands on settled prices instead of

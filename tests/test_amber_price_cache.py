@@ -828,3 +828,119 @@ def test_stored_battery_health_capacity_uses_bms_current_capacity():
     )
 
     assert coordinator._stored_battery_health_capacity_kwh(hass, "entry-1") == 43.25
+
+
+def test_early_amber_prices_survive_inflight_refresh_and_yield_to_newer_correction(monkeypatch):
+    prices = coordinator.AmberPriceCoordinator(_FakeHass(), "test", "site")
+    start = datetime(2026, 9, 4, 9, 45, tzinfo=timezone.utc)
+    now = start + timedelta(seconds=31)
+    end = (start + timedelta(minutes=5)).isoformat()
+    monkeypatch.setattr(coordinator.dt_util, "utcnow", lambda: now)
+    forecasts = [dict(type="ForecastInterval")]
+    prices.data = dict(current=[], forecast=forecasts)
+    updates = []
+    prices.async_update_listeners = lambda: updates.append(prices.data)
+    attrs = dict(channel_type="general", duration=5, end_time=end, estimate=False,
+                 start_time=(start + timedelta(seconds=1)).isoformat(), unit_of_measurement="$/kWh")
+    state = SimpleNamespace(state="0.3256143", attributes=attrs, last_updated=now)
+    feed = SimpleNamespace(state="0.0712345", attributes=dict(attrs, channel_type="feedIn"), last_updated=now)
+    prices.publish_supplement({"general": state, "feedIn": feed})
+    assert len(updates) == 1 and updates[0]["forecast"] is forecasts
+    rows = prices.data["current"]
+    assert [r["perKwh"] for r in rows] == [32.56143, -7.12345]
+    prices.publish_supplement({"general": state, "feedIn": feed})
+    assert len(updates) == 1
+    for estimate, delta, expected in [(False, -1, 32.56143), (True, 2, 32.56143), (False, 3, 34)]:
+        fresh = dict(current=[dict(rows[0], perKwh=34, estimate=estimate)],
+                     current_observed_at=now + timedelta(seconds=delta), forecast=[])
+        prices.data = prices.merge_current_prices(fresh)
+        assert [r["perKwh"] for r in prices.data["current"]] == [expected, -7.12345]
+        assert prices.data["forecast"] == []
+    prices.publish_supplement({"general": state})
+    assert len(updates) == 1 and prices.data["current"][0]["perKwh"] == 34
+    now += timedelta(minutes=5)
+    attrs.update(start_time=end, end_time=(start + timedelta(minutes=10)).isoformat())
+    state.last_updated = now
+    prices.publish_supplement({"general": state, "feedIn": feed})
+    assert [r["channelType"] for r in prices.data["current"]] == ["general"]
+
+
+@pytest.mark.parametrize("changes", [dict(estimate=True), dict(estimate=None), dict(duration=30),
+    dict(end_time="2026-09-04T09:45:00Z"), dict(start_time=None), dict(nem_date="2026-09-04T10:00:00Z"),
+    dict(channel_type="feedIn"), dict(unit_of_measurement="c/kWh"), dict(restored=True)])
+def test_native_rejects_invalid_or_stale_prices(changes):
+    from power_sync.amber_supplement import sensor_row
+    now = datetime(2026, 9, 4, 9, 46, tzinfo=timezone.utc)
+    attrs = dict(channel_type="general", duration=5, end_time="2026-09-04T09:50:00Z", estimate=False,
+                 start_time="2026-09-04T09:45:01Z", unit_of_measurement="$/kWh")
+    state = SimpleNamespace(state="0.3", attributes={**attrs, **changes}, last_updated=now)
+    assert sensor_row("general", state, now) is None
+    state.attributes = attrs
+    for state.state in ("unavailable", "unknown", "NaN", "Infinity"):
+        assert sensor_row("general", state, now) is None
+
+
+def test_native_binding_and_split_sensor_updates(monkeypatch):
+    from power_sync import amber_supplement as native
+    records = {"sensor.renamed": SimpleNamespace(unique_id="site-current-general", platform="amberelectric",
+               config_entry_id="a", disabled_by=None), "sensor.feed": SimpleNamespace(unique_id="site-current-feed_in",
+               platform="amberelectric", config_entry_id="a", disabled_by=None)}
+    entries = SimpleNamespace(async_get_entry=lambda uid: SimpleNamespace(domain="amberelectric", data={"site_id":"site"}))
+    registry = SimpleNamespace(entities=records, async_get=records.get)
+    calls, pending, cleanup = [], [], []
+    def track(hass, ids, fn):
+        calls.append(fn)
+        return lambda: calls.clear()
+    hass = SimpleNamespace(config_entries=entries, states=SimpleNamespace(get=lambda x: x),
+                           loop=SimpleNamespace(call_later=lambda delay, cb: pending.append(cb) or SimpleNamespace(cancel=pending.clear)))
+    entry = SimpleNamespace(options={}, async_on_unload=cleanup.append)
+    events = []
+    prices = SimpleNamespace(site_id="site", publish_supplement=events.append)
+    native.subscribe(hass, entry, prices, registry, track)
+    assert not calls
+    entry.options["amber_ha_enabled"] = True
+    native.subscribe(hass, entry, prices, registry, track)
+    assert len(calls) == 1
+    calls[0](None)
+    calls[0](None)
+    assert len(pending) == 1
+    pending.pop()()
+    assert events == [{"general": "sensor.renamed", "feedIn": "sensor.feed"}]
+    records["sensor.renamed"].unique_id = "other-current-general"
+    calls[0](None)
+    pending.pop()()
+    assert events[-1] == {"feedIn": "sensor.feed"}
+    calls[0](None)
+    cleanup.pop()()
+    assert not calls and not pending
+
+
+def test_supplement_during_forecast_io_does_not_publish_to_direct_tariff(monkeypatch):
+    stamp = datetime(2026, 9, 4, 9, 46, tzinfo=timezone.utc)
+    now = stamp
+    monkeypatch.setattr(coordinator.dt_util, "utcnow", lambda: now)
+    prices = coordinator.AmberPriceCoordinator(_FakeHass(), "test", "site")
+    prices.data = dict(current=[], forecast=[])
+    attrs = dict(duration=5, channel_type="general", start_time="2026-09-04T09:45:01Z",
+                 end_time="2026-09-04T09:50:00Z", unit_of_measurement="$/kWh", estimate=False)
+    state = SimpleNamespace(state="-0.003", attributes=attrs, last_updated=stamp + timedelta(seconds=1))
+    raw = [dict(type="CurrentInterval", channelType="general", duration=5, estimate=True,
+                nemTime=attrs["end_time"], perKwh=10)]
+    direct, normal = [], []
+    prices.on_current_prices = lambda rows, seen: direct.append((rows, seen))
+    prices.async_update_listeners = lambda: normal.append(prices.data)
+
+    async def fetch(session, url, headers, **kwargs):
+        nonlocal now
+        if kwargs.get("params") is None:
+            return raw
+        now = state.last_updated
+        prices.publish_supplement({"general": state})
+        return _forecast_30min()
+
+    monkeypatch.setattr(coordinator, "_fetch_with_retry", fetch)
+    result = asyncio.run(prices._async_update_data())
+    assert direct == [(raw, stamp)] and raw[0]["perKwh"] == 10
+    assert len(normal) == 1 and result["current"][0]["perKwh"] == -0.3
+    assert result["confirmed_observed_at"]["general"] == state.last_updated
+    assert result["forecast"]

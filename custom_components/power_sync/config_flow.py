@@ -15197,6 +15197,9 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
 
         if user_input is not None:
 
+            # Blank optional selectors restore automatic same-site discovery.
+            for key in ("amber_ha_general", "amber_ha_feed_in"):
+                user_input.setdefault(key, None)
             # Store amber options temporarily
             self._amber_options = user_input
             self._amber_options[CONF_ELECTRICITY_PROVIDER] = "amber"
@@ -15237,6 +15240,12 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                 default="",
             ): TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD)),
         }
+
+        schema_dict[vol.Optional("amber_ha_enabled", default=self._get_option("amber_ha_enabled", False))] = BooleanSelector()
+        for key in ("amber_ha_general", "amber_ha_feed_in"):
+            current = self._get_option(key, None)
+            option = vol.Optional(key, description={"suggested_value": current}) if current else vol.Optional(key)
+            schema_dict[option] = EntitySelector(EntitySelectorConfig(domain="sensor", integration="amberelectric"))
 
         # Show site selector whenever we have at least one site (confirms selection for all users)
         opt_sites = getattr(self, "_opt_amber_sites", [])

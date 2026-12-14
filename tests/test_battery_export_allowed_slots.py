@@ -15387,3 +15387,71 @@ def test_solar_export_hold_ignores_grid_charging_before_the_hold(opt_module):
     )
 
     assert revised == held
+
+
+@pytest.mark.parametrize("outcome", ["confirmed", "timeout", "price_pending", "superseded", "disabled", "exit", "fixed_ev", "solved_ev", "manual", "ongoing"])
+def test_amber_household_idle_entry(opt_module, monkeypatch, outcome):
+    from unittest.mock import AsyncMock
+
+    async def scenario():
+        start = datetime(2026, 9, 4, 9, 45, tzinfo=timezone.utc)
+        end = start + timedelta(minutes=5)
+        now = start + timedelta(seconds=28)
+        monkeypatch.setattr(opt_module.dt_util, "now", lambda: now)
+        monkeypatch.setattr(opt_module.dt_util, "utcnow", lambda: now)
+        c = _execution_coordinator(opt_module, _FakeBattery(), soc=0.24)
+        c._enabled = c._is_dynamic_pricing = True
+        c._entry.options["electricity_provider"] = "amber"
+        c.battery_system = "sigenergy"
+        c._optimization_lock = asyncio.Lock()
+        c._execute_lock = asyncio.Lock()
+        standby = AsyncMock(return_value=True)
+        c.energy_coordinator = SimpleNamespace(set_backup_mode=standby)
+        c.hass.async_create_background_task = lambda coro, name: asyncio.create_task(coro, name=name)
+        c.get_api_data = lambda: {}
+        c.async_set_updated_data = lambda data: None
+        row = dict(type="CurrentInterval", channelType="general", duration=5, nemTime=end.isoformat(),
+                   perKwh=32, estimate=True)
+        c.price_coordinator = SimpleNamespace(data={"current": [row]})
+        action = SimpleNamespace(action="idle", reason="future_home_use_hold", power_w=0, timestamp=start)
+        c._current_schedule = SimpleNamespace(actions=[action])
+        if outcome == "fixed_ev":
+            c._last_planned_ev_load_forecast_w = [2200]
+        if outcome == "solved_ev":
+            action.ev_charge_w = 2200
+        if outcome == "manual":
+            action.control_source = "manual"
+        if outcome == "ongoing":
+            c._last_executed_action = "idle"
+        await c._execute_cached_current_action_if_changed()
+        if outcome in ("fixed_ev", "solved_ev", "manual", "ongoing"):
+            assert c._last_executed_action == "idle"
+            assert not getattr(c, "_idle_price_task", None)
+            return
+        standby.assert_not_awaited()
+        await c._execute_current_action_and_publish(action, execution_trigger="poll")
+        standby.assert_not_awaited()
+        assert c._last_executed_action == "self_consumption"
+        if outcome in ("confirmed", "price_pending"):
+            row["estimate"] = False
+            await c._execute_cached_current_action_if_changed()
+            standby.assert_not_awaited()  # Receipt alone is not a decision.
+        if outcome == "confirmed":
+            c._committed_idle_import = (c._current_schedule, (end, 32.0))
+            row["perKwh"] = 33
+            await c._execute_current_action_and_publish(action, execution_trigger="price_update")
+            standby.assert_not_awaited()
+            c._committed_idle_import = (c._current_schedule, (end, 33.0))
+            await c._execute_current_action_and_publish(action, execution_trigger="price_update")
+            standby.assert_awaited_once()
+        if outcome == "superseded":
+            c._economic_mode_revision = 1
+        if outcome == "disabled":
+            c._enabled = False
+        if outcome == "exit":
+            action.action = "self_consumption"
+        now = start + timedelta(seconds=120)
+        await asyncio.wait_for(c._idle_price_task, 1)
+        assert standby.await_count == int(outcome in ("timeout", "confirmed"))
+
+    asyncio.run(scenario())
