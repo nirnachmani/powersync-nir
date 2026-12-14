@@ -31,6 +31,17 @@ current repository only; it is not a deployment or upstream-update procedure.
   relevant no-interaction port preserves its upstream regression without adding
   a private test.
 
+## Interval reserve and EVAC discharge protection
+
+- Derive the export floor profile from the frozen manual reference. Bind the
+  accepted profile to its schedule for cached execution and preserve it through
+  the reserve rerun, export spread, gap filling and reconciliation. Do not use
+  gross PV as a refill or store forecast values in entry settings.
+- Keep the EVAC hardware cutoff separate from the optimizer export reserve.
+  Preserve independent holds and suppress EV-only holds only with the matching
+  Smart direct-grid evidence. Recheck actual SoC at cached and fresh dispatch.
+  Private candidate metadata does not authorize EV charging or change ownership.
+
 ## Amber first confirmation and household Idle
 
 - Optional HA Amber sensors are bound by native registry identity, channel and

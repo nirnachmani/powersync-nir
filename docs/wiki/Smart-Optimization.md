@@ -148,10 +148,19 @@ Auto-Apply never lowers the Calculated Reserve below the selected minimum. It
 does not change the hardware backup reserve or force the battery to recharge;
 actual unforecast load can still consume the software buffer.
 
-Because Calculated Reserve is one live software floor, only export episodes
-that begin on the current local calendar day can raise it. A future-day export
-episode is recalculated when that local day begins, so tomorrow's forecast load
-cannot block an eligible export today.
+The live Calculated Reserve is the opening value of a time-dependent plan.
+Only export episodes starting today raise it. PowerSync works back from each
+sale, allowing for intervening battery charging, conversion losses and home
+consumption. Forecast solar already needed for the house or EV is not counted
+as stored energy. If the battery cannot recover enough before a later sale,
+the outstanding requirement still limits earlier exports. Replanning updates
+these limits, and cached actions use the accepted schedule's slot limits.
+
+For a Sigenergy EVAC with a matching Battery Boost cutoff configured in
+PowerSync, Smart charging can leave the home in self-consumption at or below
+the cutoff instead of blocking all battery discharge just to isolate the car.
+The charger enforces the cutoff. Independent household and explicit battery
+protection still apply; missing or stale SoC does not release the EV guard.
 
 ### Hardware backup reserve
 

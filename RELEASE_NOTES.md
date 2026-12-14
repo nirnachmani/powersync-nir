@@ -1,3 +1,12 @@
+<!-- release: v2.12.2096-nir.10 -->
+
+## Time-based export reserves and EVAC battery holds
+
+- Auto-Apply now plans an export reserve for each interval. A later sale no longer blocks an earlier one when the battery can refill in between. The calculation credits planned battery charging rather than gross solar, accounts for household demand and EV use, and carries unmet requirements back into earlier slots. The selected minimum and hardware reserve remain protected. No spike override is required.
+- Smart charging with a configured Sigenergy EVAC Battery Boost cutoff can keep the house in self-consumption at or below the cutoff. PowerSync checks live battery SoC before releasing an EV-only hold. Independent economic holds, manual commands and explicit battery protection remain in place.
+
+No new settings are required. The configured EVAC cutoff must match the charger setting in mySigen.
+
 <!-- release: v2.12.2096-nir.9 -->
 
 ## Earlier Amber prices and fewer brief household battery holds

@@ -694,7 +694,12 @@ _OPEN_COOLING_REVIEWED = '8e11eeefed8c28ddd05625df83a8449fa6a76983'
 _AMBER_READY_REVIEWED = 'ba12df2d5f676c364da32d26502a3af18ec27482'
 
 
+_INTERVAL_EVAC_REVIEWED = '0e0f60105afaaf69a6f5af17c0da373be88cef95'
+
+
 def _before_net_meter(actual: str, path: Path) -> str:
+    if path in (COORDINATOR, BATTERY_OPTIMIZER) and actual == _git_show(_INTERVAL_EVAC_REVIEWED, path):
+        actual = _git_show(_INTERVAL_EVAC_REVIEWED + '^^', path)
     if path == COORDINATOR and actual == _git_show(_AMBER_READY_REVIEWED, path):
         actual = _git_show(_AMBER_READY_REVIEWED + '^', path)
     if path == LOAD_ESTIMATOR and actual == _git_show(_OPEN_COOLING_REVIEWED, path):
@@ -715,6 +720,12 @@ def _before_net_meter(actual: str, path: Path) -> str:
     (COORDINATOR, 'owner is not schedule or used != live'),
     (COORDINATOR, 'if now >= start + timedelta(seconds=120)'),
     (COORDINATOR, 'self._committed_idle_import = (result.schedule, idle_import)'),
+    (COORDINATOR, 'planned = min(planned, surplus)'),
+    (COORDINATOR, 'min(interval_floors), export_reserve_floor=interval_floors'),
+    (COORDINATOR, 'floor = max(floor, planned_floors[i])'),
+    (COORDINATOR, 'level / 100 <= cutoff'),
+    (BATTERY_OPTIMIZER, 'if soc <= cutoff:'),
+    (BATTERY_OPTIMIZER, 'if (vehicle, period_index) in boost_source_slots else None'),
 ])
 def test_net_meter_lineage_rejects_mutations(path, guard):
     actual = (ROOT / path).read_text(encoding='utf-8')
