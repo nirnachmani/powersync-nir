@@ -2379,7 +2379,18 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _force_discharge_reserve_floor(self, action: Any | None = None) -> float:
         """Return the software floor used before force discharge/export commands."""
         floor = self._reserve_ratio(self._config.backup_reserve, 0.0) or 0.0
-        return max(floor, (self._committed_export_bridge_floor(action) or 0.0) if action is not None else 0.0)
+        if action is None:
+            return floor
+        bridge = self._committed_export_bridge_floor(action)
+        result = getattr(self, "_last_optimizer_result", None)
+        profile = getattr(result, "modeled_export_reserve_floor_slots", None)
+        # Only a matching committed profile can supersede its opening floor
+        # on a cached boundary. Never lower a subsequently edited reserve.
+        if (bridge is not None and profile and result is not None and result.schedule is self._current_schedule
+                and math.isclose(profile[0], floor, abs_tol=1e-9)):
+            floor = max(self._hardware_reserve_ratio(),
+                        self._reserve_ratio(getattr(self, "_manual_backup_reserve", None), floor) or 0.)
+        return max(floor, bridge or 0.)
 
     def _committed_export_bridge_floor(self, action: Any | None) -> float | None:
         bridge = getattr(self, "_committed_export_bridge", None)
@@ -2412,11 +2423,14 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         tail_kwh = 0.0
         floors = {}
         below_floor = 0
+        planned_floors = getattr(result, "modeled_export_reserve_floor_slots", None) or ()
         for i in range(count - 1, -1, -1):
             action = actions[i]
             # Use the energy needed AFTER this slot. Count all subsequent home
             # demand including gaps and later export slots that may be vetoed.
             floor = min(1.0, hardware + tail_kwh / deliverable_kwh)
+            if i < len(planned_floors):
+                floor = max(floor, planned_floors[i])
             floors[action.timestamp.timestamp()] = floor
             if action.action in EXPORT_ACTIONS and action.soc is not None:
                 below_floor += action.soc < floor - 0.0001
@@ -2702,8 +2716,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         reference_export_windows: list[tuple[int, int, str]],
         solar_forecast: list[float] | None,
         load_forecast: list[float] | None,
-    ) -> None:
-        """Set a seed-independent reserve that preserves the manual buffer.
+    ) -> list[float] | None:
+        """Set today's live reserve and return the solve's per-slot export floors.
 
         The optimizer reserve only constrains intentional export; natural home
         consumption can continue to the hardware reserve. Auto-Apply therefore
@@ -2753,8 +2767,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         recommendation = dict(
             getattr(result, "reserve_recommendation", {}) or {}
         )
-        best_target = baseline
-        best_meta: dict[str, Any] = {}
+        # Each deadline owns its own requirement. Do not apply an evening
+        # buffer to a morning sale when intervening charging can rebuild it.
+        deadlines: dict[int, tuple[float, int, dict[str, Any]]] = {}
+        floors = [baseline] * slot_count
 
         def _forecast_kw(values: list[float] | None, index: int) -> float:
             if not values or index >= len(values):
@@ -2832,16 +2848,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 else 0.0
             )
             target = max(baseline, min(1.0, baseline + bridge_soc))
-            if target <= best_target + 0.0001:
+            if target <= baseline + 0.0001:
                 continue
 
-            best_target = target
             protects_until_idx = (
                 next_charge_idx
                 if next_charge_idx is not None
                 else slot_count - 1
             )
-            best_meta = {
+            meta = {
                 "forecast_bridge_kwh": round(bridge_kwh, 3),
                 "forecast_bridge_reserve_percent": int(
                     math.ceil(bridge_soc * 100 - 1e-9)
@@ -2859,6 +2874,50 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 ),
             }
 
+            deadlines[window_end - 1] = (target, window_start, meta)
+            # A rerun may move a sale past the original end. Keep protecting
+            # the remaining household demand, without counting it twice.
+            remaining = 0.
+            for j in reversed(range(window_end, bridge_end)):
+                floors[j] = max(floors[j], min(1., baseline + remaining))
+                remaining += max(0., _forecast_kw(load_forecast, j) - _forecast_kw(solar_forecast, j)) * (
+                    interval_hours / max(capacity_kwh * efficiency, .001))
+
+        # Work backwards in stored kWh, not gross PV. Only credit energy
+        # actually assigned to the battery in the manual reference. A weak
+        # sunny interval cannot erase the balance of a later obligation.
+        best_target = baseline
+        best_meta: dict[str, Any] = {}
+        owner_start = slot_count
+        max_charge = float(getattr(self._optimizer, "max_charge_kw", 0) or 0)
+        for idx in reversed(range(slot_count)):
+            due = deadlines.get(idx)
+            if due and due[0] > best_target:
+                best_target, owner_start, best_meta = due
+            floors[idx] = max(baseline, math.ceil(max(floors[idx], best_target) * 100 - 1e-9) / 100)
+            if best_target <= baseline or idx >= owner_start or capacity_kwh <= 0:
+                continue
+            # This slot's energy can help earlier slots, never its own sale.
+            step = actions[idx]
+            planned = float(getattr(step, "battery_charge_w", 0.) or 0.) / 1000
+            if not math.isfinite(planned) or planned < 0:
+                planned = 0.
+            if max_charge > 0:
+                planned = min(planned, max_charge)
+            net = _forecast_kw(solar_forecast, idx) - _forecast_kw(load_forecast, idx)
+            if getattr(step, "action", None) != "charge":
+                ev = max(0., float(getattr(step, "ev_charge_w", 0.) or 0.) / 1000)
+                surplus = max(0., net - ev) if load_forecast and idx < len(load_forecast) else 0.
+                planned = min(planned, surplus)
+            # An intervening household shortfall spends part of that credit.
+            # Do not charge planned optional battery sales against inventory.
+            debit = max(0., -net) if not planned and step.action != "charge" else 0.
+            best_target = min(1., max(baseline, best_target + interval_hours / capacity_kwh * (
+                debit / efficiency - planned * efficiency)))
+            if best_target <= baseline:
+                best_meta = {}
+
+        best_target = floors[0]
         recommendation.update(best_meta)
         recommendation["manual_optimizer_reserve_percent"] = int(
             round(manual_reserve * 100)
@@ -2870,6 +2929,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             best_target > baseline + 0.0001
         )
         result.reserve_recommendation = recommendation
+        return floors if deadlines else None
 
     def _reference_export_bridge_windows(
         self,
@@ -3114,7 +3174,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return True, projected_soc
         bridge_floor = self._committed_export_bridge_floor(action)
         if (self._supports_target_export_power() and bridge_floor is not None
-                and bridge_floor > (self._reserve_ratio(self._config.backup_reserve, 0.0) or 0.0) + 0.0001):
+                and (getattr(getattr(self, "_last_optimizer_result", None), "modeled_export_reserve_floor_slots", None)
+                     or bridge_floor > (self._reserve_ratio(self._config.backup_reserve, 0.0) or 0.0) + 0.0001)):
             # A favorable schedule projection cannot substitute for measured
             # SoC when the battery has already fallen behind the adopted plan.
             if soc_now is None:
@@ -9335,8 +9396,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     battery_export_allowed,
                     priority_export_slots,
                 )
+                modeled_floors = getattr(result, "modeled_export_reserve_floor_slots", None)
+                if modeled_floors:
+                    reserve_floor = min(modeled_floors)
                 post_solve_export_floor = self._merge_export_protection_floors(
-                    reserve_floor,
+                    modeled_floors or reserve_floor,
                     result.future_export_protection_floor_slots,
                     len(schedule.actions or []),
                 )
@@ -9420,7 +9484,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             result, reference_export_windows = _prepare_schedule(
                 result, reference_reserve_floor
             )
-            self._set_forecast_bridge_reserve_recommendation(
+            interval_floors = self._set_forecast_bridge_reserve_recommendation(
                 result,
                 reference_export_windows,
                 solar_forecast,
@@ -9451,18 +9515,26 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             reserve_reference_result = result
             staged_reserve = self._prepare_auto_reserve_recommendation(result)
             if (
-                (staged_reserve is not None or used_reference_override)
+                (staged_reserve is not None or used_reference_override or interval_floors)
                 and not getattr(result, "degraded", False)
             ):
                 applied_reserve_floor = (
                     staged_reserve if staged_reserve is not None
                     else self._reserve_ratio(self._config.backup_reserve, 0.0) or 0.0
                 )
-                rerun_result = await _run_optimizer_once(staged_reserve, reserve_worker=parallel_reserve)
+                if interval_floors:
+                    # Keep the live recommendation for display and dispatch, not
+                    # as a second, horizon-wide constraint on the LP.
+                    rerun_result = await _run_optimizer_once(
+                        min(interval_floors), export_reserve_floor=interval_floors,
+                        reserve_worker=parallel_reserve,
+                    )
+                else:
+                    rerun_result = await _run_optimizer_once(staged_reserve, reserve_worker=parallel_reserve)
                 parallel_reserve = None
                 if (
                     not rerun_result.feasible and result.feasible
-                    and not used_reference_override
+                    and not interval_floors and not used_reference_override
                     and result.modeled_backup_reserve == self._config.backup_reserve
                 ):
                     # Only the prospective reserve change failed; the reference

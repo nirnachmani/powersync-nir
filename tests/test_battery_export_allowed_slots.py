@@ -15455,3 +15455,43 @@ def test_amber_household_idle_entry(opt_module, monkeypatch, outcome):
         assert standby.await_count == int(outcome in ("timeout", "confirmed"))
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("stored_kw, ev_kw, expected", [(4., 0., 25), (1., 0., 45), (4., 4., 55), (0., 0., 55)])
+def test_auto_reserve_credits_only_planned_replenishment(opt_module, stored_kw, ev_kw, expected):
+    c = _coordinator(opt_module, 'amber', optimization_auto_apply_reserve=True)
+    c._auto_apply_reserve_enabled = True
+    c._manual_backup_reserve = .20
+    c._startup_backup_reserve = 5
+    c._config.backup_reserve = .55
+    c._config.battery_capacity_wh = 10000
+    c._config.interval_minutes = 60
+    c._optimizer = SimpleNamespace(efficiency=1.)
+    start = datetime(2026, 5, 3, 7, tzinfo=timezone.utc)
+    opt_module.dt_util.now = lambda: start
+    opt_module.dt_util.as_local = lambda stamp: stamp
+    actions = [opt_module.ScheduleAction(
+        timestamp=start + timedelta(hours=i), action='export' if i in (0, 3) else 'self_consumption',
+        power_w=0, battery_discharge_w=500 if i in (0, 1, 3) else 0,
+        battery_charge_w=stored_kw * 1000 if i == 2 else 0, ev_charge_w=ev_kw * 1000 if i == 2 else 0,
+    ) for i in range(6)]
+    result = SimpleNamespace(schedule=SimpleNamespace(actions=actions), reserve_recommendation={},
+                             feasible=True, degraded=False, lp_stats={})
+    pv, load = [0, 0, 4, 0, 0, 0], [0, .5, 0, 0, 1, 2]
+    floors = c._set_forecast_bridge_reserve_recommendation(
+        result, [(0, 1, 'morning'), (3, 4, 'evening')], pv, load)
+    assert result.reserve_recommendation['suggested_optimizer_reserve_percent'] == expected
+    assert floors[0] == pytest.approx(expected / 100)
+    assert floors[3] == pytest.approx(.50)
+    assert floors[4] == pytest.approx(.40)  # A later sale still owes the remaining load.
+    result.modeled_export_reserve_floor_slots = floors
+    c._config.backup_reserve = .20
+    c._current_schedule = result.schedule
+    c._committed_export_bridge = (result.schedule, c._check_committed_export_bridge(result, pv, load))
+    assert c._force_discharge_reserve_floor(actions[3]) == pytest.approx(.50)
+    c._last_optimizer_result = result
+    c._config.backup_reserve = floors[0]
+    assert c._force_discharge_reserve_floor(actions[4]) == pytest.approx(.40)
+    c._config.backup_reserve = .20
+    c._current_schedule = None
+    assert c._force_discharge_reserve_floor(actions[3]) == pytest.approx(.20)

@@ -195,7 +195,8 @@ def test_auto_apply_bridge_uses_one_frozen_reference_across_both_solves():
     capture = helper.index("self._reference_export_bridge_windows(")
     spread = helper.index("self._spread_export_schedule(")
     assert capture < spread
-    assert re.search(r"self\._merge_export_protection_floors\(\s*reserve_floor,", helper)
+    assert re.search(r"self\._merge_export_protection_floors\(\s*modeled_floors or reserve_floor,", helper)
+    assert 'modeled_floors = getattr(result, "modeled_export_reserve_floor_slots", None)' in helper
     assert "export_reserve_floor=post_solve_export_floor" in helper
     assert "authoritative_reserve_floor=post_solve_export_floor" in helper
     first_solve = method_source.index("result, reference_export_windows = _prepare_schedule(")
@@ -301,6 +302,7 @@ def _publication_pipeline(*, rerun=True, rollover_prepared=None, rollover_result
 
 @pytest.mark.parametrize(("rerun", "failure_stage"), [
     (True, None), (True, "reserve"), (True, "external"), (True, "cancel"),
+    (True, "scoped_reserve"),
     (False, None), (False, "external"), (False, "smart_change"), (True, "smart_selector_changed"),
     (True, "rollover_stale"), (True, "rollover_unproven"), (True, "rollover_price"),
     (True, "continuation_waiting"), (True, "economic_pair_replaced"),
@@ -368,7 +370,8 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
             _should_apply_offgrid_overlay=lambda: False,
             _annotate_manual_control_schedule=lambda schedule, *args: schedule,
             _restore_bridged_export_gap_provenance=lambda *args: None,
-            _set_forecast_bridge_reserve_recommendation=lambda *args: None,
+            _set_forecast_bridge_reserve_recommendation=lambda *args: (
+                [.45, .65] if failure_stage == "scoped_reserve" else None),
             _check_committed_export_bridge=lambda *_: {1.: .35},
             _adopt_solved_ev_series=lambda result, **_: adopted.append(result),
             _record_export_buyback=lambda result, *_: observed_buyback.append(result),
@@ -507,7 +510,8 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
             assert subject._force_discharge_reserve_floor() == 0.2
             assert reserve_writes == []
 
-        async def solve_again(reserve_floor=None, *, reserve_worker=None):
+        async def solve_again(reserve_floor=None, *, export_reserve_floor=None, reserve_worker=None):
+            assert export_reserve_floor == ([.45, .65] if failure_stage == "scoped_reserve" else None)
             assert reserve_worker is None
             assert rerun
             await asyncio.sleep(0)
@@ -669,7 +673,7 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
             assert await publish(subject, reference, solve_again, resolved_parameters) is False
             assert committed_prices.pop() == 'retry'
             assert_previous_plan()
-        elif failure_stage and failure_stage not in ('rollover_price', 'economic_pair_fresh', 'joint_forecast_fresh',
+        elif failure_stage and failure_stage not in ('scoped_reserve', 'rollover_price', 'economic_pair_fresh', 'joint_forecast_fresh',
                                                        'single_price_fresh', 'single_solar_fresh',
                                                        'degraded_reserve_rerun', 'joint_forecast_unrelated_setting',
                                                        'failed_optional_reserve_replan', 'failed_optional_reserve_unproven'):
