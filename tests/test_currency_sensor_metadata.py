@@ -1111,6 +1111,26 @@ def test_neovolt_surplus_balancer_sensor_exposes_status_and_attributes():
     assert entity.extra_state_attributes["lowest_soc_index"] == 0
 
 
+def test_optimizer_status_keeps_large_trace_live_but_recordable_status_small():
+    import json
+
+    sensor = _sensor_module()
+    desc = next(d for d in sensor.OPTIMIZER_ACTION_SENSORS if d.key == "optimization_status")
+    trace = {"cycle": {"passes": [{"id": i, "message": "x" * 800} for i in range(24)]}}
+    entity = sensor.OptimizerActionSensor(
+        SimpleNamespace(data={"status": "active", "current_action": "export", "lp_stats": trace}),
+        desc, _entry("amber"),
+    )
+    live = entity.extra_state_attributes
+    assert live["lp_stats"] == trace
+    assert len(json.dumps(live, default=str).encode()) > 16384
+    exclusions = getattr(entity, "_unrecorded_attributes", ())
+    recorded = {key: value for key, value in live.items() if key not in exclusions}
+    assert recorded["status"] == "active"
+    assert "lp_stats" not in recorded
+    assert len(json.dumps(recorded, default=str).encode()) < 16384
+
+
 def test_optimizer_force_discharge_windows_include_discharge_and_export():
     sensor = _sensor_module()
     desc = next(

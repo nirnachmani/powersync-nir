@@ -4044,6 +4044,10 @@ class PowerwallSolarStringVoltageSensor(SensorEntity):
 class OptimizerActionSensor(CoordinatorEntity, SensorEntity):
     """Sensor for optimizer current/next action (reads from OptimizationCoordinator.data)."""
 
+    # Keep the live solver trace without making the recorder discard all
+    # Current Action history attributes when the trace exceeds its size cap.
+    _unrecorded_attributes = frozenset({"lp_stats"})
+
     entity_description: PowerSyncSensorEntityDescription
 
     def __init__(
