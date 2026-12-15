@@ -2811,10 +2811,12 @@ def test_cost_neutral_drops_stale_measured_counters_after_midnight(opt_module):
     assert status["measured_export_earnings"] == 0.0
 
 
+@pytest.mark.parametrize("target,expected_cap", [(None, 1.4), (0.0, .4), (.64, 1.04)])
 def test_cost_neutral_keeps_today_covered_and_builds_tomorrow_target(
-    opt_module,
+    opt_module, target, expected_cap,
 ):
-    coordinator = _cost_neutral_accounting_coordinator(opt_module, "globird")
+    coordinator = _cost_neutral_accounting_coordinator(opt_module, "amber")
+    coordinator._entry.options["cost_neutral_daily_target"] = target
     coordinator._actual_import_cost_today = 1.0
     coordinator._actual_export_earnings_today = 3.0
     local_tz = timezone(timedelta(hours=10))
@@ -2839,13 +2841,13 @@ def test_cost_neutral_keeps_today_covered_and_builds_tomorrow_target(
 
     assert plan is not None
     assert plan.earnings_caps_by_day["2026-08-01"] == 0.0
-    assert plan.earnings_caps_by_day["2026-08-02"] == pytest.approx(1.4)
+    assert plan.earnings_caps_by_day["2026-08-02"] == pytest.approx(expected_cap)
     assert status["days"]["2026-08-01"]["reason"] == (
         "already_covered_by_measured_or_natural_export"
     )
     assert status["days"]["2026-08-02"][
         "battery_export_earnings_cap"
-    ] == pytest.approx(1.4)
+    ] == pytest.approx(expected_cap)
 
 
 def test_cost_neutral_uses_billable_prices_not_lp_overlays(opt_module):

@@ -187,6 +187,25 @@ class CostNeutralPlan:
         )
 
 
+CONF_COST_NEUTRAL_DAILY_TARGET = "cost_neutral_daily_target"
+COST_NEUTRAL_DAILY_TARGET_MAX = 20.0
+
+
+def parse_cost_neutral_daily_target(value: Any) -> tuple[bool, float | None]:
+    """Validate an optional target in tariff currency per local day."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return True, None
+    if isinstance(value, bool):
+        return False, None
+    try:
+        target = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return False, None
+    if not 0 <= target <= COST_NEUTRAL_DAILY_TARGET_MAX:
+        return False, None
+    return True, round(target, 4)
+
+
 def elapsed_settlement_seconds(start: datetime, end: datetime) -> float:
     """Return elapsed real time across local clock and DST transitions."""
 

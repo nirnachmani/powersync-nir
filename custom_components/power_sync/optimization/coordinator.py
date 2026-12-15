@@ -42,9 +42,11 @@ from .battery_optimizer import (
     OptimizerResult,
 )
 from .cost_neutral import (
+    CONF_COST_NEUTRAL_DAILY_TARGET,
     CostNeutralBudget,
     CostNeutralPlan,
     elapsed_settlement_seconds,
+    parse_cost_neutral_daily_target,
 )
 from .coalescing_store import CoalescingStore
 from .export_buyback import estimate_export_buyback
@@ -24137,13 +24139,18 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _daily_supply_charge_for_cost_neutral(
         self, now: datetime
     ) -> tuple[float, str]:
-        """Return today's configured fixed supply charge and its source."""
+        """Return this local day's Cost Neutral target, without changing billing."""
         if not self._entry:
             return 0.0, "missing"
         from ..const import CONF_DAILY_SUPPLY_CHARGE, CONF_MONTHLY_SUPPLY_CHARGE
 
         options = self._entry.options
         data = self._entry.data
+        valid, target = parse_cost_neutral_daily_target(options.get(
+            CONF_COST_NEUTRAL_DAILY_TARGET, data.get(CONF_COST_NEUTRAL_DAILY_TARGET),
+        ))
+        if valid and target is not None:
+            return target, "cost_neutral_target"
         if CONF_DAILY_SUPPLY_CHARGE in options or CONF_DAILY_SUPPLY_CHARGE in data:
             raw = options.get(
                 CONF_DAILY_SUPPLY_CHARGE,
