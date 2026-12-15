@@ -33758,6 +33758,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # Adapted from upstream 3297a01d/d3a276c8: preflight before state,
         # Sigenergy export ownership, timer cancellation or physical writes.
         source = _control_call_source(call)
+        if source == "automation":
+            from .automations.actions import battery_export_blocked
+
+            if battery_export_blocked(entry):
+                return {"success": True, "skipped": True} if getattr(call, "return_response", False) else None
         if source != "optimizer":
             from .force_discharge_duration import resolve_manual_force_duration
             try:
@@ -37537,6 +37542,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if source == "optimizer" and hold_soc_state.get("active"):
             _LOGGER.info("Optimizer restore skipped while manual Hold SoC owns battery control")
             return _restore_result("manual Hold SoC is active")
+        if source == "block_battery_export":
+            from .automations.actions import battery_export_blocked
+
+            if (call.data.get("entry_id") != entry.entry_id or not battery_export_blocked(entry)
+                    or not force_discharge_state.get("active")
+                    or force_discharge_state.get("source") != "automation"
+                    or force_charge_state.get("active") or hold_soc_state.get("active")
+                    or self_consumption_state.get("active")):
+                return _restore_result("No matching automation force discharge remains")
 
         solaredge_restore_coordinator = (
             hass.data.get(DOMAIN, {}).get(entry.entry_id, {}).get("solaredge_coordinator")
@@ -46264,6 +46278,12 @@ async def _async_options_update_listener(hass: HomeAssistant, entry: ConfigEntry
     """Reload integration when options change (unless API-driven)."""
     domain_data = hass.data.get(DOMAIN, {})
     entry_data = domain_data.get(entry.entry_id, {})
+    # API settings writes also notify this listener, even when skipping reload.
+    state = entry_data.get("force_discharge_state") or {}
+    if state.get("active") and state.get("source") == "automation":
+        from .automations.actions import stand_down_automation_discharge_if_export_blocked
+
+        await stand_down_automation_discharge_if_export_blocked(hass, entry)
     if entry_data.get("_skip_reload"):
         entry_data.pop("_skip_reload", None)
         _LOGGER.info("Config entry options updated via API — skipping reload")

@@ -4368,12 +4368,42 @@ async def _action_set_operation_mode(
     return False
 
 
+def battery_export_blocked(entry: ConfigEntry) -> bool:
+    """Read the persisted export switch, including the legacy data fallback."""
+    from ..const import CONF_OPTIMIZATION_BLOCK_BATTERY_EXPORT as key
+
+    return entry.options.get(key, entry.data.get(key, False)) is True
+
+
+async def stand_down_automation_discharge_if_export_blocked(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Restore only the automation force owned by this entry."""
+    from ..const import DOMAIN, SERVICE_RESTORE_NORMAL
+
+    entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+    state = entry_data.get("force_discharge_state") or {}
+    if not battery_export_blocked(entry) or not state.get("active") or state.get("source") != "automation":
+        return False
+    try:
+        result = await hass.services.async_call(
+            DOMAIN, SERVICE_RESTORE_NORMAL,
+            {"entry_id": entry.entry_id, "source": "block_battery_export", "_allow_monitoring_restore": True},
+            blocking=True, return_response=True,
+        )
+    except Exception as err:
+        _LOGGER.warning("Could not restore automation discharge after blocking export: %s", err)
+        return False
+    return isinstance(result, Mapping) and result.get("success") is True
+
+
 async def _action_force_discharge(
     hass: HomeAssistant,
     config_entry: ConfigEntry,
     params: Dict[str, Any]
-) -> bool:
+) -> bool | None:
     """Force battery discharge for a specified duration."""
+    if battery_export_blocked(config_entry):
+        _LOGGER.info("Automation force discharge skipped: Block battery export is on")
+        return None
     # Web app stores as "minutes", mobile app as "duration_minutes", HA automations as "duration"
     duration = params.get("duration") or params.get("duration_minutes") or params.get("minutes", 30)
 
