@@ -10696,6 +10696,83 @@ def test_smart_running_data_gap_does_not_refresh_dispatch(monkeypatch, backend, 
 
 
 @pytest.mark.parametrize('backend, physical', [('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger')])
+@pytest.mark.parametrize('case', ['eligible', 'adopted-gap', 'expensive', 'long', 'demand', 'solar', 'no-draw'])
+def test_shared_smart_only_bridges_a_verified_standalone_paid_window(monkeypatch, backend, physical, case):
+    actions = importlib.import_module('power_sync.automations.actions')
+    ownership = importlib.import_module('power_sync.automations.ev_ownership')
+    now = datetime(2026, 12, 14, 12, tzinfo=timezone.utc)
+    monkeypatch.setattr(ev_planner.dt_util, 'now', lambda: now)
+    monkeypatch.setattr(importlib.import_module('power_sync.ev_load'), 'utc_now', lambda: now)
+    hass = _FakeHass(states={'sensor.selected': 'a', 'sensor.soc_a': '40', 'sensor.soc_b': '60',
+                             'sensor.charger_power': '2000' if case != 'no-draw' else '0'})
+    entry = _FakeConfigEntry()
+    vehicle = 'shared_ev_profile_a'
+    entry.options = {
+        f'{backend}_charger_enabled': True, 'sigenergy_charger_type': 'evac',
+        'generic_charger_power_entity': 'sensor.charger_power',
+        'shared_loadpoint_connected_vehicle_entity': 'sensor.selected',
+        'shared_loadpoint_profile_a_name': 'A', 'shared_loadpoint_profile_a_state': 'a',
+        'shared_loadpoint_profile_b_name': 'B', 'shared_loadpoint_profile_b_state': 'b',
+        'shared_loadpoint_profile_a_soc_entity': 'sensor.soc_a',
+        'shared_loadpoint_profile_b_soc_entity': 'sensor.soc_b',
+    }
+    site: dict = hass.data['power_sync'][entry.entry_id]
+    hass.states.get('sensor.selected').last_changed = now - timedelta(minutes=5)
+    reading = hass.states.get('sensor.charger_power')
+    reading.last_reported, reading.attributes = now, {'unit_of_measurement': 'W'}
+    site['observed_sigenergy_charger_state_at'] = now
+    site['observed_sigenergy_charger_state'] = SimpleNamespace(
+        charger_type='evac', status='c2', is_connected=True, is_charging=True,
+        power_kw=2 if case != 'no-draw' else 0,
+    )
+    params = {'charger_type': backend, 'vehicle_id': physical, 'sigenergy_charger_type': 'evac',
+              'owner_mode': 'smart_schedule', '_smart_handover_source': 'grid_offpeak',
+              'shared_loadpoint_binding': True, 'active_logical_vehicle_id': vehicle}
+    ownership.claim_ev_ownership(hass, entry, physical, owner_mode='smart_schedule',
+                                session_id='running', extra={'active_profile_id': vehicle})
+    runtime = {'active': True, 'charging_started': True, 'current_amps': 8,
+               'params': params, 'session_id': 'running', 'active_profile_id': vehicle}
+    monkeypatch.setitem(actions._dynamic_ev_state, entry.entry_id, {physical: runtime})
+    monkeypatch.setattr(ev_planner, 'get_ev_location', AsyncMock(return_value='home'))
+    monkeypatch.setattr(ev_planner, 'is_ev_plugged_in', AsyncMock(return_value=True))
+    planner = ev_planner.ChargingPlanner(hass, entry)
+    planner._get_solar_surplus_config = AsyncMock(return_value={})
+    monkeypatch.setattr(planner, '_is_grid_charging_blocked_at', Mock(return_value=case == 'demand'))
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, planner=planner)
+    executor._resolve_effective_charger_capability = AsyncMock(return_value=None)
+    executor._get_vehicle_soc = AsyncMock(return_value=40)
+    executor._start_charging, executor._stop_charging = AsyncMock(return_value=False), AsyncMock(return_value=True)
+    publish = Mock()
+    monkeypatch.setattr(actions, 'record_smart_schedule_effective_authorization', publish)
+    state = executor.get_state(vehicle)
+    state.is_charging = True
+    start = now + timedelta(minutes=16 if case == 'long' else 1)
+    window = SimpleNamespace(start_time=start.isoformat(), end_time=(start + timedelta(hours=1)).isoformat(),
+                             source='solar_surplus' if case == 'solar' else 'grid_offpeak', price_cents_kwh=20.)
+    state.current_plan = SimpleNamespace(windows=[window], target_time=None)
+    state.last_plan_update = now.replace(tzinfo=None)
+    if case == 'adopted-gap':
+        accepted = SimpleNamespace(windows=[window], target_time=None)
+        site['optimization_coordinator'] = SimpleNamespace(
+            _enabled=True, _current_schedule=SimpleNamespace(last_updated=now),
+            _adopted_smart_handover={vehicle: {'schedule_updated': now, 'input_plan': state.current_plan, 'plan': accepted}},
+        )
+        assert executor.get_execution_plan(vehicle, state) is accepted
+    settings = ev_planner.AutoScheduleSettings(enabled=True, vehicle_id=vehicle, target_soc=50, max_grid_price_cents=35)
+    live = {'battery_soc': 80, 'solar_power': 0, 'load_power': 1700, 'grid_power': 3700}
+    asyncio.run(executor._evaluate_vehicle(vehicle, settings, live, 22 if case == 'expensive' else 20))
+    executor._start_charging.assert_not_awaited()
+    if case == 'eligible':
+        executor._stop_charging.assert_not_awaited()
+        publish.assert_not_called()
+        assert state.last_decision_reason == 'Continuing into planned grid window at 12:01'
+        assert runtime['current_amps'] == 8
+    else:
+        executor._stop_charging.assert_awaited_once()
+        assert publish.call_args.kwargs['allowed'] is False
+
+
+@pytest.mark.parametrize('backend, physical', [('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger')])
 @pytest.mark.parametrize('cutoff', ['expired', 'demand', 'replacement'])
 def test_price_level_retail_gap_holds_owned_session_without_eligibility(monkeypatch, backend, physical, cutoff):
     actions = importlib.import_module('power_sync.automations.actions')
