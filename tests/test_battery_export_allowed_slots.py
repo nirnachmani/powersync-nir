@@ -5861,6 +5861,86 @@ def _execution_coordinator(opt_module, battery: _FakeBattery, soc: float):
     return coordinator
 
 
+@pytest.mark.parametrize('case', ['breach', 'expired', 'forecast', 'wholesale', 'above', 'future_action'])
+def test_current_settlement_export_floor_at_write_seam(opt_module, monkeypatch, case):
+    battery = _FakeBattery()
+    coordinator = _execution_coordinator(opt_module, battery, soc=.7)
+    coordinator._config.min_export_price = .10
+    coordinator.battery_system = 'sigenergy'
+    now = datetime(2026, 12, 15, 11, 2, tzinfo=timezone.utc)
+    monkeypatch.setattr(opt_module.dt_util, 'utcnow', lambda: now)
+    start = now.replace(minute=0)
+    provider = type('FlowPowerPriceCoordinator' if case == 'wholesale' else 'LocalvoltsPriceCoordinator',
+                    (SimpleNamespace,), {})
+    coordinator.price_coordinator = provider(data={'current': [{
+        'type': 'ForecastInterval' if case == 'forecast' else 'CurrentInterval', 'channelType': 'feedIn',
+        'perKwh': -25. if case == 'above' else -5.,
+        'startTime': (start - timedelta(minutes=5) if case == 'expired' else start).isoformat(),
+        'nemTime': (start if case == 'expired' else start + timedelta(minutes=5)).isoformat(),
+    }]})
+    action = SimpleNamespace(action='export', timestamp=start + timedelta(minutes=5) if case == 'future_action' else start)
+    result = asyncio.run(coordinator._force_discharge_through_export_guard(battery, 2000., export_action=action))
+    assert result == ((False, 0.) if case == 'breach' else (True, 2000.))
+    assert len(battery.force_discharge_calls) == int(case != 'breach')
+
+
+def test_localvolts_floor_breach_releases_owned_sigenergy_export_and_queues_solve(opt_module, monkeypatch):
+    class Battery(_FakeBattery):
+        async def update_owned_export_boundary(self, *, target_kw, previous_cap_kw, authorized, may_restore_cap):
+            assert (target_kw, previous_cap_kw) == (None, 2.)
+            assert authorized() and not may_restore_cap()
+            return await self.restore_normal()
+
+    async def scenario():
+        battery = Battery(restore_normal_result=True)
+        c = _execution_coordinator(opt_module, battery, soc=.7)
+        c.battery_system = 'sigenergy'
+        c._enabled = c._is_dynamic_pricing = True
+        c._price_replan_pending = False
+        c._config.min_export_price = .10
+        start = datetime(2026, 12, 15, 11, tzinfo=timezone.utc)
+        now = start + timedelta(minutes=1)
+        monkeypatch.setattr(opt_module.dt_util, 'utcnow', lambda: now)
+        monkeypatch.setattr(opt_module.dt_util, 'now', lambda: now)
+        provider = type('LocalvoltsPriceCoordinator', (SimpleNamespace,), {})
+        c.price_coordinator = provider(data={'current': [dict(channelType='feedIn', perKwh=-5.,
+            startTime=start.isoformat(), nemTime=(start + timedelta(minutes=5)).isoformat())]})
+        action = SimpleNamespace(action='export', timestamp=start, power_w=2000.)
+        c._current_schedule = SimpleNamespace(actions=[action])
+        c._get_current_action = lambda: action
+        c._last_settlement_export_prices = [.25]
+        c._optimizer_force_state.update(active=True, type='discharge', power_w=2000, grid_export_limit_w=2000)
+        c._execute_lock, c._optimization_lock = asyncio.Lock(), asyncio.Lock()
+        c._optimizer = SimpleNamespace()
+        c._energy_telemetry_ready = lambda: True
+        c._seconds_until_initial_optimization_allowed = lambda: 0
+        c._wait_for_deferred_enable_restore = lambda: asyncio.sleep(0, result=True)
+        c._wait_for_restart_force_restore = lambda: asyncio.sleep(0)
+        c.energy_coordinator = SimpleNamespace(_controller=battery)
+        c.hass.async_create_background_task = lambda coro, name: asyncio.create_task(coro, name=name)
+        c._record_boundary_execution = lambda *_: None
+        c._cancel_amber_trade_shadow = lambda: None
+        started = []
+        planning = importlib.import_module('power_sync.optimization.planning_run')
+
+        def read_inputs():
+            started.append(c._current_settlement_export_row(action))
+            raise planning.OptimizerPlanSuperseded()
+
+        c._profit_max_terminal_weight = read_inputs
+        async with c._optimization_lock:
+            c._on_price_update()
+            c._on_price_update()
+            await asyncio.sleep(0)
+            assert not started and not battery.restore_normal_calls
+        await asyncio.wait_for(c._price_reoptimize_task, 1)
+        assert started == [(start + timedelta(minutes=5), 5.)]
+        assert battery.restore_normal_calls == 1 and not c._optimizer_force_state['active']
+        assert c._last_executed_action == 'self_consumption'
+
+    asyncio.run(scenario())
+
+
 class _FakeSolarExportHold:
     def __init__(self, apply_result=True, clear_result=True):
         self.apply_result = apply_result

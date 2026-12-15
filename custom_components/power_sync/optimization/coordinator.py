@@ -1046,6 +1046,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._pending_idle_import: tuple[datetime, float] | None = None
         self._committed_idle_import = (None, None)
         self._price_replan_pending = False
+        self._live_export_floor_pending = False
+        self._live_export_floor_seen: tuple[datetime, float] | None = None
 
     def _monitoring_mode_active(self) -> bool:
         """Return True when monitoring mode should block hardware writes."""
@@ -6296,6 +6298,49 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     and slot is not None and slot <= dt_util.utcnow() < slot + timedelta(minutes=self._config.interval_minutes)
                     and witness.rejects(price))
 
+    def _current_settlement_export_row(self, action: Any = None) -> tuple[datetime, float] | None:
+        """Return the current settlement interval and export earnings in cents."""
+        source = getattr(self, "price_coordinator", None)
+        if type(source).__name__ not in {"AmberPriceCoordinator", "LocalvoltsPriceCoordinator"}:
+            return None  # Wholesale feeds such as Flow Power are not settlement prices.
+        now = dt_util.utcnow()
+        data = getattr(source, "data", None)
+        rows = data.get("current") if isinstance(data, dict) else None
+        for row in rows if isinstance(rows, list) else ():
+            if (not isinstance(row, dict) or row.get("channelType") != "feedIn"
+                    or row.get("type", "CurrentInterval") != "CurrentInterval"):
+                continue
+            start = self._as_utc_datetime(row.get("startTime"))
+            end = self._as_utc_datetime(self._get_entry_end_time(row))
+            if start is None or end is None or not start <= now < end:
+                continue
+            if action is not None:
+                slot = self._as_utc_datetime(getattr(action, "timestamp", None))
+                if slot is None or not slot <= now < slot + timedelta(minutes=self._config.interval_minutes):
+                    continue
+            try:
+                value = float(row.get("perKwh"))
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(value):
+                return end, -value
+        return None
+
+    def _current_export_floor_breach(self, action: Any = None) -> tuple[datetime, float] | None:
+        floor = normalize_min_export_price(getattr(getattr(self, "_config", None), "min_export_price", 0.0))
+        if floor <= 0:
+            return None
+        row = self._current_settlement_export_row(action)
+        if row is not None and not export_price_allows_battery_export(row[1] / 100, floor):
+            return row
+        return None
+
+    def _live_owned_export_floor_breach(self, force_state) -> tuple[datetime, float] | None:
+        if (force_state.get("active") and force_state.get("scope") == "optimizer"
+                and force_state.get("type") == "discharge"):
+            return self._current_export_floor_breach()
+        return None
+
     def _on_price_update(self) -> None:
         """Callback when price coordinator updates."""
         if not self._enabled or not self._is_dynamic_pricing:
@@ -6337,6 +6382,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         self._queue_amber_trade_price_check()
                 return
         if force_state.get("active") and force_state.get("source") == "optimizer":
+            breach = self._live_owned_export_floor_breach(force_state)
+            if breach is not None:
+                if breach != getattr(self, "_live_export_floor_seen", None):
+                    self._live_export_floor_seen = breach
+                    self._live_export_floor_pending = True
+                    self._queue_price_updates()
+                return
             _LOGGER.info(
                 "Price update: skipping LP re-optimization while optimizer force %s is active",
                 force_state.get("type", "mode"),
@@ -6370,6 +6422,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Keep one tracked worker. A new settled interval must not be dropped
         # just because a full site solve still owns the optimization lock.
         self._price_replan_pending = True
+        self._queue_price_updates()
+
+    def _queue_price_updates(self) -> None:
         task = getattr(self, "_price_reoptimize_task", None)
         if task is None or task.done():
             self._price_reoptimize_task = self.hass.async_create_background_task(
@@ -6378,7 +6433,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _run_price_updates(self) -> None:
         """Drain price updates through the same guarded site planner."""
-        while self._enabled and self._price_replan_pending:
+        while self._enabled and (self._price_replan_pending or getattr(self, "_live_export_floor_pending", False)):
+            if getattr(self, "_live_export_floor_pending", False):
+                self._live_export_floor_pending = False
+                await self._run_optimization(force=True, execution_trigger="live_export_floor")
+                continue
             self._price_replan_pending = False
             if getattr(self, "_economic_replan_pending", False):
                 # The queued settings solve has not read prices yet.
@@ -6814,6 +6873,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._lifecycle_generation = getattr(self, "_lifecycle_generation", 0) + 1
         self._economic_replan_pending = False
         self._price_replan_pending = False
+        self._live_export_floor_pending = False
+        self._live_export_floor_seen = None
         if run := getattr(self, "_active_optimization_run", None):
             run.superseded.set()
         self._stop_cost_tracking_listeners()
@@ -8201,6 +8262,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             if not self._enabled or lifecycle_generation != getattr(self, "_lifecycle_generation", 0):
                 return False
+            if execution_trigger == "live_export_floor":
+                if self._live_owned_export_floor_breach(self._get_active_force_state()) is None:
+                    return False  # The tariff or ownership changed while waiting for the lock.
+                if getattr(self, "battery_system", None) == "sigenergy":
+                    # Release through the same owned boundary; do not restore the export cap.
+                    await self._apply_owned_export_boundary()
             if execution_trigger == "price_update":
                 # Any intervals received while this worker waited for the lock
                 # are already visible to the new solve. A later interval will
@@ -10672,6 +10739,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             def live_export_price_allows():
                 if not getattr(self, "_is_dynamic_pricing", False):
                     return True
+                if not self._uses_amber_battery_export_repricing() and self._current_export_floor_breach(action):
+                    return False
                 earnings = self._settled_solar_export_earnings_cents(action)
                 if earnings is not None and self._uses_amber_battery_export_repricing():
                     return not self._amber_trade_denied(action, "discharge")
@@ -13574,6 +13643,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return False
             if self._amber_trade_denied(export_action, "discharge"):
                 return False
+            if export_action is not None and self._current_export_floor_breach(export_action):
+                return False
             if self._user_blocks_battery_export():
                 return False
             if self._sigenergy_zero_export_curtailment_active():
@@ -14499,6 +14570,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if runtime_action in EXPORT_ACTIONS:
             actual_amber = (self._settled_solar_export_earnings_cents(action)
                             if self._uses_amber_battery_export_repricing() else None)
+            live_floor_breach = self._current_export_floor_breach(action) if actual_amber is None else None
             settlement_export_prices = getattr(
                 self,
                 "_last_settlement_export_prices",
@@ -14510,10 +14582,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     settlement_export_prices
                     or getattr(self, "_last_export_prices", None)
                 )
-            if actual_amber is not None or real_export_prices:
+            if actual_amber is not None or live_floor_breach is not None or real_export_prices:
                 if actual_amber is not None:
                     real_export_price = actual_amber / 100
                     price_allows = not self._amber_trade_denied(action, "discharge")
+                elif live_floor_breach is not None:
+                    real_export_price = live_floor_breach[1] / 100
+                    price_allows = False
                 else:
                     real_export_price = self._current_effective_export_price_for_action(real_export_prices, action)
                     price_allows = export_price_allows_battery_export(real_export_price, min_export_price)
