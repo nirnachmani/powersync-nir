@@ -11108,6 +11108,31 @@ def test_solar_surplus_skips_away_vehicle_even_when_remote_charge_looks_plugged(
     assert plugged_checks == [home_vin]
 
 
+@pytest.mark.parametrize('backend,physical', [('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger')])
+@pytest.mark.parametrize('provider_row', [
+    {'vehicle_id': 'byd_example'}, {'vehicle_id': 'example_telemetry', 'provider_only': True},
+])
+def test_solar_surplus_fallback_ignores_telemetry_profiles(backend, physical, provider_row):
+    entry = _FakeConfigEntry()
+    entry.options = {f'{backend}_charger_enabled': True, 'sigenergy_charger_type': 'evac'}
+    stored = {'vehicle_charging_configs': [provider_row]}
+    hass = _FakeHass(states={'sensor.selected': 'a'})
+    configs = ev_planner.get_solar_surplus_vehicle_configs(hass, entry, stored)
+    assert [c['vehicle_id'] for c in configs] == [physical]
+    entry.options.update(
+        shared_loadpoint_connected_vehicle_entity='sensor.selected',
+        shared_loadpoint_profile_a_name='A', shared_loadpoint_profile_a_state='a',
+        shared_loadpoint_profile_b_name='B', shared_loadpoint_profile_b_state='b',
+    )
+    assert ev_planner.get_solar_surplus_vehicle_configs(hass, entry, stored) == []
+    stored['vehicle_charging_configs'] += [
+        {'vehicle_id': 'shared_ev_profile_a', 'charger_type': backend},
+        {'vehicle_id': 'shared_ev_profile_b', 'charger_type': backend},
+    ]
+    configs = ev_planner.get_solar_surplus_vehicle_configs(hass, entry, stored)
+    assert [c['vehicle_id'] for c in configs] == ['shared_ev_profile_a']
+
+
 def test_solar_surplus_configs_honor_enabled_toggle_and_coalesce_paired_ble():
     second_vin = "5YJTEST0000000002"
 

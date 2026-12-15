@@ -11571,13 +11571,16 @@ def get_solar_surplus_vehicle_configs(
     stored: Mapping[str, Any],
 ) -> list[dict[str, Any]]:
     """Return app solar-surplus vehicle configs, falling back to the entry charger."""
-    raw_configs = stored.get("vehicle_charging_configs", [])
-    configs = _safe_vehicle_charging_configs(config_entry, raw_configs)
-    opts = {**getattr(config_entry, "data", {}), **getattr(config_entry, "options", {})}
-    if configs:
-        from .shared_loadpoint import binding_for_entry, resolve_active_shared_profile
+    from .shared_loadpoint import binding_for_entry, resolve_active_shared_profile
 
-        shared_binding = binding_for_entry(config_entry)
+    raw_configs = stored.get("vehicle_charging_configs", [])
+    # A telemetry record (including legacy BYD sync rows) is never a charger.
+    configs = [config for config in _safe_vehicle_charging_configs(config_entry, raw_configs)
+               if config.get("provider_only") is not True
+               and not str(config.get("vehicle_id") or "").lower().startswith("byd_")]
+    opts = {**getattr(config_entry, "data", {}), **getattr(config_entry, "options", {})}
+    shared_binding = binding_for_entry(config_entry)
+    if configs:
         selected_profile = (
             resolve_active_shared_profile(hass, config_entry)
             if shared_binding is not None else None
@@ -11601,6 +11604,8 @@ def get_solar_surplus_vehicle_configs(
             )
         ]
 
+    if shared_binding is not None:
+        return []  # A shared physical ID is never a standalone fallback.
     charger_type = _configured_charger_type(opts)
     if charger_type == "tesla":
         from ..const import CONF_EV_PROVIDER, EV_PROVIDER_TESLA_BLE

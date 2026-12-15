@@ -15933,6 +15933,9 @@ class EVVehiclesSyncView(HomeAssistantView):
                                     "provider_battery_capacity_kwh"
                                 ),
                             }
+                            if str(vehicle_id).lower().startswith("byd_"):
+                                new_config.update(charger_type="byd", provider_only=True,
+                                                  solar_charging_enabled=False)
                             vehicle_configs.append(new_config)
                             configs_added += 1
                             _LOGGER.info(f"Auto-created vehicle config for {vehicle_id}")

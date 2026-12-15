@@ -296,6 +296,8 @@ def test_vehicle_sync_creates_powersync_authoritative_profiles():
     view_source = source[start:end]
 
     assert '"external_control_policy": "override"' in view_source
+    assert 'if str(vehicle_id).lower().startswith("byd_"):' in view_source
+    assert 'new_config.update(charger_type="byd", provider_only=True,' in view_source
 
 
 def test_loadpoint_status_exposes_resolved_external_policy():
