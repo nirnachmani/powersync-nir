@@ -607,6 +607,74 @@ def test_profit_max_solar_export_reports_current_slot_funding_for_reported_varia
     }
 
 
+def test_profit_max_uses_live_surplus_without_removing_planned_ev_load(opt_module, battery_optimizer_module):
+    coordinator = _sigenergy_profit_max_coordinator(opt_module)
+    coordinator._config.interval_minutes = 5
+    now = datetime(2026, 12, 14, 12, tzinfo=timezone.utc)
+    coordinator._entry.entry_id = coordinator.entry_id
+    coordinator._read_custom_energy_data = lambda: None
+    coordinator.energy_coordinator = SimpleNamespace(data={
+        "last_update": now - timedelta(seconds=10), "solar_power": 2.0,
+        "raw_home_load_power": .6, "load_power": .6, "telemetry_ready": True,
+    })
+    solar, native, load = [1.71, 5.0, 5.0], [1980., 1000., 1000.], [2.48, 1.0, 1.0]
+    kwargs = dict(
+        import_prices=[28.98, .30, .30], export_prices=[26.09, .04, .04],
+        current_soc=.20, hard_charge_blocks=[False] * 3, grid_charge_allowed=[True] * 3,
+    )
+    baseline = coordinator._profit_max_solar_export_slots(solar=solar, load=load, **kwargs)
+    assert not baseline[0]
+    anchored, native_anchored = coordinator._anchor_profit_max_slot_load(
+        solar, solar, load, native, slot_start=now, now=now,
+    )
+    assert anchored == pytest.approx([.81, 1., 1.])
+    assert native_anchored == pytest.approx([310., 1000., 1000.])
+    assert anchored[0] - native_anchored[0] / 1000 == pytest.approx(.5)
+    selected = coordinator._profit_max_solar_export_slots(solar=solar, load=anchored, **kwargs)
+    assert selected[0]
+    assert coordinator._solar_export_capability_status['current_slot']['solar_surplus_kw'] == pytest.approx(.9)
+    assert (load[0], native[0]) == (2.48, 1980.)
+
+    def solve(site_load, holds):
+        optimizer = battery_optimizer_module.BatteryOptimizer(
+            capacity_wh=10000, max_charge_w=5000, max_discharge_w=5000,
+            max_grid_export_w=5000, backup_reserve=.20, interval_minutes=5, horizon_hours=1,
+        )
+        return optimizer.optimize(
+            kwargs['import_prices'], kwargs['export_prices'], solar, site_load, .20,
+            allow_battery_export=False, block_battery_charge=holds,
+            profit_max_solar_export_slots=holds, schedule_timestamps=[now + timedelta(minutes=i * 5) for i in range(3)],
+        )
+
+    original, adjusted = solve(load, baseline), solve(anchored, selected)
+    assert original.solver_used == adjusted.solver_used == 'highs'
+    assert original.grid_export_w[0] == 0
+    assert adjusted.grid_export_w[0] == pytest.approx(900., abs=1.)
+
+
+@pytest.mark.parametrize('case', ['stale', 'invalid', 'unpaired', 'suppressed', 'future', 'standard'])
+def test_profit_max_surplus_anchor_preserves_unqualified_forecast(opt_module, case):
+    coordinator = _sigenergy_profit_max_coordinator(opt_module)
+    now = datetime(2026, 12, 14, 12, tzinfo=timezone.utc)
+    data = {'last_update': now, 'solar_power': 3., 'load_power': .1, 'home_load_normalization_quality': 'complete'}
+    coordinator._get_energy_data = lambda: data
+    if case == 'stale':
+        data['last_update'] -= timedelta(minutes=3)
+    if case == 'invalid':
+        data['home_load_normalization_quality'] = 'incomplete'
+    if case == 'unpaired':
+        data['telemetry_observed_at'] = {'solar_power': now, 'load_power': now - timedelta(seconds=40)}
+    if case == 'standard':
+        coordinator._config.profit_max_enabled = False
+    load, native = [2.48], [1980.]
+    slot = now + timedelta(minutes=5) if case == 'future' else now
+    solar = [0.] if case == 'suppressed' else [1.71]
+    anchored, native_anchored = coordinator._anchor_profit_max_slot_load(
+        solar, [1.71], load, native, slot_start=slot, now=now,
+    )
+    assert anchored is load and native_anchored is native
+
+
 def test_profit_max_solar_export_fails_closed_without_capability(opt_module):
     coordinator = _sigenergy_profit_max_coordinator(
         opt_module, export_limit_kw=None

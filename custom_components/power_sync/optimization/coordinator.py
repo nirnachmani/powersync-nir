@@ -8834,6 +8834,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     battery_export_allowed = [False] * len(import_prices)
                     grid_export_limits_w = [0.0] * len(import_prices)
                     published_grid_export_limits_w = grid_export_limits_w
+            if schedule_timestamps:
+                load_forecast, native_home_load_w = self._anchor_profit_max_slot_load(
+                    solar_forecast, adjusted_solar_forecast, load_forecast, native_home_load_w,
+                    slot_start=schedule_timestamps[0], now=dt_util.now(),
+                )
             profit_max_solar_export_slots = self._profit_max_solar_export_slots(
                 import_prices,
                 export_prices,
@@ -17610,6 +17615,48 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 ir.async_delete_issue(self.hass, DOMAIN, issue_id)
         except Exception as err:  # pragma: no cover - diagnostics only
             _LOGGER.debug("Solar export limit repair sync skipped: %s", err)
+
+    def _anchor_profit_max_slot_load(
+        self, solar: list[float], available_solar: list[float], load: list[float],
+        native_load_w: list[float], *, slot_start: datetime, now: datetime,
+    ) -> tuple[list[float], list[float]]:
+        """Use current PV surplus to lower only the house forecast, not EV load."""
+        original = load, native_load_w
+        if (not self.profit_max_mode or not (solar and available_solar and load and native_load_w)
+                or not 0 <= now.timestamp() - slot_start.timestamp() < self._config.interval_minutes * 60
+                or solar[0] < available_solar[0] - 0.001):
+            return original  # Do not undo the production projection or anchor a future slot.
+        try:
+            data = self._get_energy_data()
+        except (AttributeError, TypeError, ValueError):
+            return original
+        if (not isinstance(data, dict) or data.get("telemetry_ready") is False
+                or data.get("home_load_normalization_quality") != "complete"):
+            return original
+        stamps = data.get("telemetry_observed_at")
+        readings = ((stamps.get("solar_power"), stamps.get("load_power")) if isinstance(stamps, dict)
+                    and ("solar_power" in stamps or "load_power" in stamps) else (data.get("last_update"),))
+        fresh = tuple(at for at in readings if isinstance(at, datetime) and at.utcoffset() is not None
+                      and -5 <= (now - at).total_seconds() <= 120)
+        if len(fresh) != len(readings) or (max(fresh) - min(fresh)).total_seconds() > 30:
+            return original
+        try:
+            pv_kw = float(data["solar_power"])
+            house_kw = float(data["load_power"])
+            forecast_house_kw = native_load_w[0] / 1000
+        except (KeyError, TypeError, ValueError):
+            return original
+        if (not all(math.isfinite(v) and v >= 0 for v in (pv_kw, house_kw, forecast_house_kw, solar[0], load[0]))
+                or forecast_house_kw > load[0] + 1e-9):
+            return original
+        surplus = pv_kw - house_kw
+        if surplus <= max(0.0, solar[0] - forecast_house_kw) + 0.1:
+            return original
+        anchored_house_kw = max(0.0, solar[0] - surplus)
+        reduced_kw = forecast_house_kw - anchored_house_kw
+        if reduced_kw <= 0:
+            return original
+        return [load[0] - reduced_kw, *load[1:]], [anchored_house_kw * 1000, *native_load_w[1:]]
 
     def _profit_max_solar_export_slots(
         self,
