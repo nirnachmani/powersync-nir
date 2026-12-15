@@ -2772,7 +2772,8 @@ def test_smart_input_clock_preserves_tariffs_and_does_not_extend_expired_rows(mo
 @pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
 @pytest.mark.parametrize('outcome', ['settle', 'withdrawn', 'zero_at_start', 'active_step', 'active_expired_no_site',
                                     'active_above_plan', 'active_above_plan_no_pv', 'active_above_plan_zero',
-                                    'active_above_plan_visible', 'active_above_plan_expired'])
+                                    'active_above_plan_visible', 'active_above_plan_expired',
+                                    'battery_bound_pv', 'grid_fed_battery', 'reserved_battery'])
 def test_smart_solar_load_trial_uses_same_session_without_opening_export(monkeypatch, backend, outcome):
     from homeassistant.helpers import entity_registry
     from power_sync import ev_load
@@ -2875,6 +2876,36 @@ def test_smart_solar_load_trial_uses_same_session_without_opening_export(monkeyp
         await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
 
     async def run():
+        if outcome in ('battery_bound_pv', 'grid_fed_battery', 'reserved_battery'):
+            params.update(surplus_calculation='direct', max_battery_charge_kw=4.,
+                          sustained_surplus_minutes=0, min_surplus_kw=1.38)
+            sample(0, 3100, 1200 if outcome == 'grid_fed_battery' else 0)
+            site.data.update(export_limit_kw=10., battery_level=80.,
+                             battery_power=-3.2 if outcome == 'grid_fed_battery' else -2.)
+            row = coordinator._get_current_action()
+            if outcome == 'reserved_battery':
+                row.battery_charge_w = 2000.
+            live = coordinator_data_to_ev_live_status(site.data)
+            assert actions._calculate_solar_surplus(live, 0., params) == 0.
+            assert actions._smart_solar_releases_battery_reserve(hass, entry, physical, params) == (outcome != 'reserved_battery')
+            if outcome == 'battery_bound_pv':
+                # Same controller and accepted solve with the pre-port calculation.
+                with monkeypatch.context() as baseline:
+                    baseline.setattr(actions, '_smart_solar_releases_battery_reserve', lambda *_: False)
+                    await tick()
+                    await tick()
+                    assert runtime['current_amps'] == 0 and not writes
+                    controller.start_charging.assert_not_awaited()
+            await tick()
+            await tick()
+            if outcome == 'battery_bound_pv':
+                assert runtime['current_amps'] == 8, (runtime.get('reason'), runtime.get('high_surplus_start'), notes)
+                assert ownership.get_ev_ownership(hass, entry, physical)[1] is lease
+            else:
+                assert runtime['current_amps'] == 0
+                assert not writes
+                controller.start_charging.assert_not_awaited()
+            return
         if outcome.startswith('active_'):
             runtime.update(current_amps=7, target_amps=7, charging_started=True)
             switch.state, limit.state, limit.last_reported = 'on', '7', clock[0]

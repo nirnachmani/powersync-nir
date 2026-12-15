@@ -9313,6 +9313,7 @@ def _calculate_solar_surplus(
     site_data: dict | None = None,
     learn_battery_acceptance: bool = False,
     planned_battery_charge_kw: Optional[float] = None,
+    redirect_incidental_charge: bool = False,
 ) -> float:
     """
     Calculate available solar surplus for EV charging.
@@ -9405,6 +9406,10 @@ def _calculate_solar_surplus(
             if _valid_solar_battery_reservation(planned_battery_charge_kw)
             else battery_charge_kw
         )
+        # Redirect only PV-fed uptake; a simultaneous grid import cannot
+        # become Solar Surplus just because the plan reserved less battery power.
+        if redirect_incidental_charge:
+            protected_charge_kw = max(protected_charge_kw, min(battery_charge_kw, max(0.0, grid_kw)))
         surplus = solar_kw - real_household_load_kw - protected_charge_kw
         available_kw = max(0, surplus - buffer_kw - battery_reserve_kw)
         _LOGGER.debug(
@@ -12536,6 +12541,43 @@ def _adopted_shared_solar_battery_reservation_kw(
     return reservation, scope
 
 
+def _smart_solar_releases_battery_reserve(hass, entry, vehicle_id, params):
+    """Only a current exact-vehicle Solar allocation can redirect battery uptake."""
+    if params.get("owner_mode") != "smart_schedule_solar_surplus":
+        return False
+    backend = params.get("charger_type")
+    if backend not in {"generic", "sigenergy"}:
+        return False
+    if backend == "sigenergy" and params.get("sigenergy_charger_type", "evac") != "evac":
+        return False
+    slot = _optimizer_ev_slot(hass, entry, vehicle_id, params)
+    if slot is None or slot[3] <= 0:
+        return False
+    coordinator, profile, index, power_kw = slot
+    adopted = (getattr(coordinator, "_adopted_smart_handover", None) or {}).get(profile) or {}
+    if _adopted_smart_slot_source(adopted, index) != "solar_surplus":
+        return False
+    if params.get("shared_loadpoint_binding") and not _shared_smart_handover_adopted(
+        hass, entry, vehicle_id, {**params, "_smart_handover_source": "solar_surplus",
+                                 "_smart_handover_plan_id": id(adopted.get("plan"))},
+    ):
+        return False
+    try:
+        row = coordinator._current_schedule.actions[index]
+        start = row.timestamp.timestamp()
+        if not start <= dt_util.now().timestamp() < start + coordinator._config.interval_minutes * 60:
+            return False
+        sources = coordinator._last_ev_source_by_vehicle_w[profile]
+        solar, grid, battery = (float(sources[key][index]) for key in ("solar", "grid", "battery"))
+        if (not math.isclose(solar, power_kw * 1000, abs_tol=1)
+                or not 0 <= grid <= 1 or not 0 <= battery <= 1):
+            return False
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError):
+        return False
+    charge_kw = _optimizer_planned_battery_charge_kw(hass, entry)
+    return charge_kw is not None and charge_kw <= 0.001  # Solver rounding, not a battery allocation.
+
+
 def _shared_economic_opportunity_mode(entry, request):
     """The winner still belongs to the exact adopted pair, not its forecast."""
     coordinator = entry.get('optimization_coordinator')
@@ -15630,6 +15672,14 @@ async def _dynamic_ev_update_surplus_impl(
         if healthy_pending_plan:
             reservation_for_budget = cached_reservation[1]
 
+    redirect_incidental_charge = (
+        reservation_for_budget is None
+        and all(type(value) in (int, float) and math.isfinite(value) for value in powers)
+        and _smart_solar_releases_battery_reserve(hass, config_entry, vehicle_id, params)
+    )
+    if redirect_incidental_charge:
+        reservation_for_budget = 0.0
+
     # Calculate available surplus after the household buffer and either the
     # exact adopted ESS reservation or the legacy parallel-battery reserve.
     raw_surplus_kw = _calculate_solar_surplus(
@@ -15640,6 +15690,7 @@ async def _dynamic_ev_update_surplus_impl(
         site_data=hass.data.get(DOMAIN, {}).get(entry_id),
         learn_battery_acceptance=params.get("charger_type") in {"generic", "sigenergy"},
         planned_battery_charge_kw=reservation_for_budget,
+        redirect_incidental_charge=redirect_incidental_charge,
     )
 
     # Check if parallel charging is possible below the battery floor. At this
