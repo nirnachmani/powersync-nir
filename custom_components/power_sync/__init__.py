@@ -966,6 +966,7 @@ from .network_envelope import (
     HANetworkEnvelopeManager,
     NetworkExportEnvelope,
 )
+from .optimization.cost_neutral import CONF_COST_NEUTRAL_DAILY_TARGET, parse_cost_neutral_daily_target
 from .optimization.coordinator import (
     OptimizationCoordinator,
     battery_specs_source_by_field,
@@ -46531,6 +46532,12 @@ class OptimizationSettingsView(HomeAssistantView):
                 return 0.0
             return parsed if math.isfinite(parsed) and parsed >= 0 else 0.0
 
+        target_key = CONF_COST_NEUTRAL_DAILY_TARGET
+        target = parse_cost_neutral_daily_target(
+            config_entry.options.get(target_key, config_entry.data.get(target_key))
+            if config_entry else None
+        )[1]
+
         if not opt_coordinator:
             battery_system = (
                 config_entry.data.get(CONF_BATTERY_SYSTEM, "tesla")
@@ -46940,6 +46947,7 @@ class OptimizationSettingsView(HomeAssistantView):
                     "daily_supply_charge": _entry_nonnegative_float_setting(
                         CONF_DAILY_SUPPLY_CHARGE
                     ),
+                    target_key: target,
                     "charge_by_time_target_time": charge_by_time_target_time,
                     "charge_by_time_target_soc": charge_by_time_target_soc,
                     "profit_max_target_time": charge_by_time_target_time,
@@ -47050,6 +47058,7 @@ class OptimizationSettingsView(HomeAssistantView):
                 "daily_supply_charge": _entry_nonnegative_float_setting(
                     CONF_DAILY_SUPPLY_CHARGE
                 ),
+                target_key: target,
                 "auto_apply_reserve_enabled": opt_coordinator.auto_apply_reserve_enabled,
                 "manual_backup_reserve": (
                     round(manual_backup_reserve * 100)
@@ -47090,6 +47099,15 @@ class OptimizationSettingsView(HomeAssistantView):
         """Handle POST request to update optimization settings."""
         try:
             settings = await request.json()
+            target_key = "cost_neutral_daily_target"
+            if target_key in settings:
+                valid, target = parse_cost_neutral_daily_target(settings[target_key])
+                if not valid:
+                    return web.json_response(
+                        {"success": False, "error": "Cost Neutral daily target must be blank or from 0 to 20"},
+                        status=400,
+                    )
+                settings[target_key] = target
             changes = []
 
             # Find the config entry and optimization coordinator
@@ -47441,6 +47459,10 @@ class OptimizationSettingsView(HomeAssistantView):
                 changes.append(
                     f"Set daily supply charge to {daily_supply_charge:.2f}"
                 )
+
+            if target_key in settings:
+                new_data[target_key] = new_options[target_key] = settings[target_key]
+                changes.append(f"{target_key}: {settings[target_key]}")
 
             if "charge_by_time_enabled" in settings:
                 new_options[CONF_CHARGE_BY_TIME_ENABLED] = bool(settings["charge_by_time_enabled"])

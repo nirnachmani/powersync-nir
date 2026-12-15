@@ -111,6 +111,12 @@ def _optimizer_settings_schema_v2() -> dict[str, Any]:
                 "section": "core_goals",
                 "order": 12,
             },
+            "cost_neutral_daily_target": {
+                "category": "core",
+                "owner": "optimizer",
+                "section": "core_goals",
+                "order": 12,
+            },
             "charge_by_time_enabled": {
                 "category": "core",
                 "owner": "optimizer",
@@ -317,6 +323,7 @@ def optimizer_settings_groups() -> dict[str, Any]:
                 "profit_max_enabled",
                 "cost_neutral_enabled",
                 "daily_supply_charge",
+                "cost_neutral_daily_target",
                 "charge_by_time_enabled",
                 "charge_by_time_target_time",
                 "charge_by_time_target_soc",

@@ -26051,6 +26051,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 }
             settings["daily_supply_charge"] = daily_supply_charge
 
+        if CONF_COST_NEUTRAL_DAILY_TARGET in settings:
+            valid, target = parse_cost_neutral_daily_target(settings[CONF_COST_NEUTRAL_DAILY_TARGET])
+            if not valid:
+                return {"success": False, "error": "Cost Neutral daily target must be blank or from 0 to 20", "changes": []}
+            settings[CONF_COST_NEUTRAL_DAILY_TARGET] = target
+
         # A non-positive battery specification means "clear the manual
         # override", matching the mobile Reset to Auto action. Never push a
         # zero capacity/power into the live LP model while waiting for
@@ -26612,6 +26618,18 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             response["changes"].append(
                 f"daily_supply_charge: {daily_supply_charge:.2f}"
             )
+
+        if CONF_COST_NEUTRAL_DAILY_TARGET in settings:
+            target = settings[CONF_COST_NEUTRAL_DAILY_TARGET]
+            if self._entry:
+                key = CONF_COST_NEUTRAL_DAILY_TARGET
+                data, options = dict(self._entry.data), dict(self._entry.options)
+                if data.get(key) != target or options.get(key) != target:
+                    data[key] = options[key] = target
+                    self.hass.data.get(DOMAIN, {}).get(self.entry_id, {})["_skip_reload"] = True
+                    self.hass.config_entries.async_update_entry(self._entry, data=data, options=options)
+            rerun_after_settings = True
+            response["changes"].append(f"{CONF_COST_NEUTRAL_DAILY_TARGET}: {target}")
 
         if "charge_by_time_enabled" in settings:
             new_val = bool(settings["charge_by_time_enabled"])

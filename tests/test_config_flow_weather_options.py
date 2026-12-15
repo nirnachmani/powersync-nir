@@ -2111,6 +2111,27 @@ def test_optimization_settings_api_backgrounds_slow_enabled_transitions():
     assert "Optimizer transition continuing in background" in coordinator_branch
 
 
+def test_optimization_settings_api_rejects_invalid_target_before_any_writes():
+    from test_cost_neutral_budget import MODULE as cost_neutral
+
+    source = INIT_PATH.read_text()
+    post = ast.get_source_segment(source, _init_class_method("OptimizationSettingsView", "post"))
+    assert post is not None
+    namespace: dict = {
+        "parse_cost_neutral_daily_target": cost_neutral.parse_cost_neutral_daily_target,
+        "web": SimpleNamespace(Request=object, Response=object,
+                               json_response=lambda payload, status: (payload, status)),
+    }
+    exec(textwrap.dedent(post), namespace)
+
+    async def payload():
+        return {"cost_neutral_daily_target": 20.01, "enabled": True}
+
+    # No HA sink is provided: invalid input must be rejected before any write.
+    body, status = asyncio.run(namespace["post"](None, SimpleNamespace(json=payload)))
+    assert status == 400 and not body["success"]
+
+
 def test_optimization_settings_api_returns_before_slow_disable_completes():
     """Behavioral: the HTTP response is not coupled to hardware cleanup."""
     post_source = textwrap.dedent(
@@ -2437,8 +2458,11 @@ def test_native_optimizer_saves_daily_supply_charge_for_custom_tou(
     constants = importlib.import_module(package.__name__ + '.const')
     settings = importlib.import_module(package.__name__ + '.settings_metadata')
     daily_cost = importlib.import_module(package.__name__ + '.daily_cost')
+    from test_cost_neutral_budget import MODULE as cost_neutral
     namespace = {
         **{name: value for name, value in vars(constants).items() if name.isupper()},
+        "CONF_COST_NEUTRAL_DAILY_TARGET": cost_neutral.CONF_COST_NEUTRAL_DAILY_TARGET,
+        "parse_cost_neutral_daily_target": cost_neutral.parse_cost_neutral_daily_target,
         "__package__": settings.__package__,
         "_default_optimizer_specs_for": lambda system: (10000, 5000, 5000),
         "merge_optimization_section_input": settings.merge_optimization_section_input,
@@ -2465,7 +2489,7 @@ def test_native_optimizer_saves_daily_supply_charge_for_custom_tou(
             self.config_entry = SimpleNamespace(
                 entry_id="test",
                 data={"electricity_provider": "tou_only", "optimization_provider": "native"},
-                options={"daily_supply_charge": previous},
+                options={"daily_supply_charge": previous, "cost_neutral_daily_target": .64},
             )
             self.hass = SimpleNamespace(
                 data={},
@@ -2500,6 +2524,7 @@ def test_native_optimizer_saves_daily_supply_charge_for_custom_tou(
     assert result["data"]["daily_supply_charge"] == new_charge
     assert flow.config_entry.data["daily_supply_charge"] == new_charge
     assert flow.config_entry.data["optimization_provider"] == "native"
+    assert flow.config_entry.options["cost_neutral_daily_target"] == .64
     assert daily_cost.configured_supply_charge(flow.config_entry, datetime(2026, 11, 20)) == new_charge
 
 

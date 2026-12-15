@@ -1522,6 +1522,7 @@ const PS_SETTING_FIELDS = {
   auto_update_time: { label: 'Scheduled update time', type: 'time', help: 'Home Assistant local time. PowerSync may restart Home Assistant after installing an update.' },
   backup_reserve: { label: 'Manual export floor', unit: '%', min: 0, max: 100, ratio: true, help: 'Used when the recommended reserve is not applied.' },
   daily_supply_charge: { label: 'Daily supply charge', dailyCurrency: true, min: 0, step: 'any', help: 'Daily fixed charge in your tariff currency, not in cents. For example, enter 1.6662 for a charge of 1.6662 currency units per day.' },
+  cost_neutral_daily_target: { label: 'Cost Neutral daily target (optional)', dailyCurrency: true, min: 0, max: 20, step: '0.01', nullable: true, help: 'Leave blank to use the daily supply charge. This changes the planning target, not the bill. A missed credit is not made up the next day.' },
   charge_by_time_target_soc: { label: 'Target charge level', unit: '%', min: 0, max: 100, ratio: true },
   charge_by_time_target_time: { label: 'Target time', type: 'time', help: 'Home Assistant local time.' },
   battery_capacity_wh: { label: 'Usable battery capacity', unit: 'Wh', min: 1 },
@@ -1551,7 +1552,7 @@ const PS_SETTING_EDITORS = {
   auto_update: { path: 'power_sync/auto_update/settings', entityScoped: true, fields: ['auto_update_time'] },
   optimizer: { path: 'power_sync/optimization/settings', fields: ['backup_reserve', 'battery_capacity_wh', 'max_charge_w', 'max_discharge_w', 'max_grid_import_w', 'max_grid_export_w', 'allow_grid_charge', 'max_grid_charge_price', 'grid_charge_soc_cap', 'block_battery_export', 'min_export_price', 'ev_integration', 'use_historical_ev_data', 'battery_efficiency_learning_enabled'] },
   reserve: { path: 'power_sync/optimization/settings', fields: ['backup_reserve'] },
-  cost_neutral: { path: 'power_sync/optimization/settings', fields: ['daily_supply_charge'] },
+  cost_neutral: { path: 'power_sync/optimization/settings', fields: ['daily_supply_charge', 'cost_neutral_daily_target'] },
   charge_by_time: { path: 'power_sync/optimization/settings', fields: ['charge_by_time_target_soc', 'charge_by_time_target_time'] },
   solar: { path: 'power_sync/ev/solar_surplus_config', fields: ['surplus_calculation', 'home_battery_minimum', 'household_buffer_kw', 'max_export_price_cents', 'sustained_surplus_minutes', 'stop_delay_minutes', 'allow_parallel_charging', 'max_battery_charge_rate_kw', 'dual_vehicle_strategy'] },
 };

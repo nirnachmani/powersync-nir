@@ -75,6 +75,11 @@ from .flow_power import (
 )
 from .optimization.ai_summary import AISummaryError, apply_ai_summary_settings, configured_openai_model, configured_local_timeout, configured_auto_refresh_interval
 from .optimization.chatgpt_auth import get_chatgpt_auth
+from .optimization.cost_neutral import (
+    CONF_COST_NEUTRAL_DAILY_TARGET,
+    COST_NEUTRAL_DAILY_TARGET_MAX,
+    parse_cost_neutral_daily_target,
+)
 from .const import (
     DOMAIN,
     CONF_DISPLAY_CURRENCY,
@@ -803,7 +808,7 @@ def _group_owned_sections(schema_fields, fields_by_section, expanded):
 _OPTIMIZATION_SECTION_FIELDS = {
     "core_goals": {
         CONF_OPTIMIZATION_PROVIDER, CONF_OPTIMIZATION_ENABLED, CONF_BATTERY_GOAL,
-        CONF_DAILY_SUPPLY_CHARGE, CONF_CHARGE_BY_TIME_ENABLED,
+        CONF_DAILY_SUPPLY_CHARGE, CONF_COST_NEUTRAL_DAILY_TARGET, CONF_CHARGE_BY_TIME_ENABLED,
         CONF_CHARGE_BY_TIME_TARGET_TIME, CONF_CHARGE_BY_TIME_TARGET_SOC,
     },
     "reserve_controls": {
@@ -4091,6 +4096,9 @@ class PowerSyncConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                             or 0.0
                         ),
                     ),
+                    CONF_COST_NEUTRAL_DAILY_TARGET: parse_cost_neutral_daily_target(
+                        user_input.get(CONF_COST_NEUTRAL_DAILY_TARGET)
+                    )[1],
                     CONF_CHARGE_BY_TIME_ENABLED: bool(
                         user_input.get(CONF_CHARGE_BY_TIME_ENABLED, False)
                     ),
@@ -4389,6 +4397,10 @@ class PowerSyncConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     mode=NumberSelectorMode.BOX,
                 )
             ),
+            vol.Optional(CONF_COST_NEUTRAL_DAILY_TARGET): NumberSelector(NumberSelectorConfig(
+                min=0.0, max=COST_NEUTRAL_DAILY_TARGET_MAX, step=0.01,
+                unit_of_measurement=self._selector_unit("daily"), mode=NumberSelectorMode.BOX,
+            )),
             vol.Required(
                 CONF_CHARGE_BY_TIME_ENABLED,
                 default=False,
@@ -12468,6 +12480,12 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                 # Dashboard billing also uses this setting in native mode.
                 new_data[CONF_DAILY_SUPPLY_CHARGE] = daily_supply_charge
                 new_options[CONF_DAILY_SUPPLY_CHARGE] = daily_supply_charge
+            _, cost_neutral_daily_target = parse_cost_neutral_daily_target(
+                user_input.get(CONF_COST_NEUTRAL_DAILY_TARGET)
+            )
+            if CONF_COST_NEUTRAL_DAILY_TARGET in submitted_fields:
+                new_data[CONF_COST_NEUTRAL_DAILY_TARGET] = cost_neutral_daily_target
+                new_options[CONF_COST_NEUTRAL_DAILY_TARGET] = cost_neutral_daily_target
             if optimization_provider != OPT_PROVIDER_POWERSYNC:
                 new_data[CONF_OPTIMIZATION_DISABLE_IDLE] = False
                 new_options[CONF_OPTIMIZATION_DISABLE_IDLE] = False
@@ -12944,6 +12962,7 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                     "profit_max_enabled": profit_max_enabled,
                     "cost_neutral_enabled": cost_neutral_enabled,
                     "daily_supply_charge": daily_supply_charge,
+                    CONF_COST_NEUTRAL_DAILY_TARGET: cost_neutral_daily_target,
                     "charge_by_time_enabled": charge_by_time_enabled,
                     "charge_by_time_target_time": charge_by_time_target_time,
                     "charge_by_time_target_soc": charge_by_time_target_soc,
@@ -12999,6 +13018,7 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                         "profit_max_enabled": CONF_PROFIT_MAX_ENABLED,
                         "cost_neutral_enabled": CONF_COST_NEUTRAL_ENABLED,
                         "daily_supply_charge": CONF_DAILY_SUPPLY_CHARGE,
+                        CONF_COST_NEUTRAL_DAILY_TARGET: CONF_COST_NEUTRAL_DAILY_TARGET,
                         "charge_by_time_enabled": CONF_CHARGE_BY_TIME_ENABLED,
                         "charge_by_time_target_time": (
                             CONF_CHARGE_BY_TIME_TARGET_TIME
@@ -13284,6 +13304,9 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                 or 0.0
             ),
         )
+        _, current_cost_neutral_daily_target = parse_cost_neutral_daily_target(
+            self._get_option(CONF_COST_NEUTRAL_DAILY_TARGET, None)
+        )
         if current_cost_neutral_enabled:
             current_profit_max_enabled = False
         current_charge_by_time_enabled = self._get_option(
@@ -13397,6 +13420,7 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
             CONF_PROFIT_MAX_ENABLED: bool(current_profit_max_enabled),
             CONF_COST_NEUTRAL_ENABLED: bool(current_cost_neutral_enabled),
             CONF_DAILY_SUPPLY_CHARGE: current_daily_supply_charge,
+            CONF_COST_NEUTRAL_DAILY_TARGET: current_cost_neutral_daily_target,
             CONF_CHARGE_BY_TIME_ENABLED: bool(current_charge_by_time_enabled),
             CONF_CHARGE_BY_TIME_TARGET_TIME: current_charge_by_time_target_time,
             CONF_CHARGE_BY_TIME_TARGET_SOC: current_charge_by_time_target_soc,
@@ -13722,6 +13746,14 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                     CONF_CHARGE_BY_TIME_ENABLED,
                     default=bool(current_charge_by_time_enabled),
                 ): BooleanSelector(),
+                vol.Optional(
+                    CONF_COST_NEUTRAL_DAILY_TARGET,
+                    description=({"suggested_value": current_cost_neutral_daily_target}
+                                 if current_cost_neutral_daily_target is not None else {}),
+                ): NumberSelector(NumberSelectorConfig(
+                    min=0.0, max=COST_NEUTRAL_DAILY_TARGET_MAX, step=0.01,
+                    unit_of_measurement=self._selector_unit("daily"), mode=NumberSelectorMode.BOX,
+                )),
                 vol.Required(
                     CONF_CHARGE_BY_TIME_TARGET_TIME,
                     default=current_charge_by_time_target_time,

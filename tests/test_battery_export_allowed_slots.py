@@ -2554,6 +2554,26 @@ def test_daily_supply_charge_setting_persists_and_reoptimizes(opt_module):
     assert background_tasks == ["powersync_settings_reoptimize"]
 
 
+@pytest.mark.parametrize("target,expected", [("0.64", .64), ("", None), (0, 0.)])
+def test_cost_neutral_daily_target_persists_without_changing_supply_charge(opt_module, target, expected):
+    coordinator = _coordinator(opt_module, "amber", daily_supply_charge=1.42, cost_neutral_daily_target=1.)
+    updates, _, background_tasks = _prepare_enabled_settings_coordinator(coordinator)
+    assert asyncio.run(coordinator.set_settings({"cost_neutral_daily_target": target}))["success"]
+    assert updates[-1]["data"]["cost_neutral_daily_target"] == expected
+    assert updates[-1]["options"]["cost_neutral_daily_target"] == expected
+    assert updates[-1]["options"]["daily_supply_charge"] == 1.42
+    assert background_tasks == ["powersync_settings_reoptimize"]
+
+
+def test_invalid_cost_neutral_daily_target_has_no_settings_side_effects(opt_module):
+    coordinator = _coordinator(opt_module, "amber")
+    updates, _, background_tasks = _prepare_enabled_settings_coordinator(coordinator)
+    result = asyncio.run(coordinator.set_settings({"cost_neutral_daily_target": True, "profit_max_enabled": True}))
+    assert not result["success"]
+    assert not updates and not background_tasks
+    assert coordinator._config.profit_max_enabled is False
+
+
 def test_daily_supply_charge_setting_rejects_invalid_value_before_writes(opt_module):
     coordinator = _coordinator(opt_module, "flow_power")
     updates, _, background_tasks = _prepare_enabled_settings_coordinator(
