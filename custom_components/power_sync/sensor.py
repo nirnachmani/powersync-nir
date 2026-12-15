@@ -5474,15 +5474,12 @@ class SolarCurtailmentSensor(SensorEntity):
             _handle_curtailment_update,
         )
 
-        # Also subscribe to Amber coordinator updates so state updates when prices change
+        # Also refresh when the live price sources publish a new price.
         entry_data = self.hass.data.get(DOMAIN, {}).get(self._entry.entry_id, {})
-        amber_coordinator = entry_data.get("amber_coordinator")
-        if amber_coordinator:
-            self._unsub_amber = amber_coordinator.async_add_listener(
-                _handle_curtailment_update
-            )
-        else:
-            self._unsub_amber = None
+        for key in ("amber_coordinator", "localvolts_coordinator"):
+            price_coordinator = entry_data.get(key)
+            if price_coordinator is not None:
+                self.async_on_remove(price_coordinator.async_add_listener(_handle_curtailment_update))
 
         foxess_coordinator = entry_data.get("foxess_coordinator")
         if self._is_foxess() and foxess_coordinator:
@@ -5515,8 +5512,6 @@ class SolarCurtailmentSensor(SensorEntity):
         """Run when entity is removed from hass."""
         if self._unsub_dispatcher:
             self._unsub_dispatcher()
-        if hasattr(self, '_unsub_amber') and self._unsub_amber:
-            self._unsub_amber()
         if hasattr(self, '_unsub_foxess') and self._unsub_foxess:
             self._unsub_foxess()
         if hasattr(self, '_unsub_sigenergy') and self._unsub_sigenergy:

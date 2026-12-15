@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import re
 from datetime import datetime, timedelta, timezone
 import math
@@ -105,6 +106,42 @@ def test_sensor_feed_in_price_matches_control_sources(monkeypatch):
     for key, price in (("localvolts_coordinator", -2), ("amber_coordinator", 3)):
         data[key] = SimpleNamespace(data={"current": [{"channelType": "feedIn", "perKwh": price}]})
         assert sensor_ns[getter.name](sensor) == price
+
+
+def test_curtailment_sensor_refreshes_on_localvolts_update_and_releases_listener():
+    node = next(node for node in ast.parse(SENSOR_PATH.read_text()).body
+                if isinstance(node, ast.ClassDef) and node.name == "SolarCurtailmentSensor")
+    node.body = [method for method in node.body if isinstance(method, ast.AsyncFunctionDef)
+                 and method.name == "async_added_to_hass"]
+
+    class SensorBase:
+        async def async_added_to_hass(self):
+            pass
+
+    namespace: dict[str, Any] = {
+        "SensorEntity": SensorBase, "DOMAIN": "power_sync", "SIGNAL_CURTAILMENT_UPDATED": "update_{}",
+        "callback": lambda fn: fn, "async_dispatcher_connect": lambda *_: None,
+    }
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(SENSOR_PATH), "exec"), namespace)
+    updates, listeners, cleanup = [], [], []
+
+    def add_listener(listener):
+        listeners.append(listener)
+        return lambda: listeners.remove(listener)
+
+    sensor = namespace[node.name]()
+    sensor._entry = SimpleNamespace(entry_id="entry")
+    sensor.hass = SimpleNamespace(data={"power_sync": {"entry": {
+        "localvolts_coordinator": SimpleNamespace(async_add_listener=add_listener),
+    }}})
+    sensor.async_on_remove = cleanup.append
+    sensor.async_write_ha_state = lambda: updates.append("refresh")
+    sensor._is_foxess = sensor._is_sigenergy = lambda: False
+    asyncio.run(sensor.async_added_to_hass())
+    listeners[0]()
+    assert updates == ["refresh"]
+    cleanup[0]()
+    assert not listeners
 
 
 def test_reported_material_export_is_pending_not_active():
