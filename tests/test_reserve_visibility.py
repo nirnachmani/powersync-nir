@@ -63,6 +63,17 @@ def test_manual_active_and_hardware_reserves_remain_distinct(coordinator):
     }
 
 
+def test_refill_visibility_is_additive_and_hidden_when_auto_apply_is_off(coordinator):
+    recommendation = {"suggested_optimizer_reserve_percent": 45, "pre_refill_export_floor": {
+        "lowest_floor_percent": 25, "eased_until": NOW.isoformat(),
+    }}
+    visibility = _visibility(coordinator, recommendation)
+    assert visibility["pre_refill_export_floor"] == recommendation["pre_refill_export_floor"]
+    assert visibility["active_software_floor_percent"] == 45
+    coordinator._auto_apply_reserve_enabled = False
+    assert "pre_refill_export_floor" not in _visibility(coordinator, recommendation)
+
+
 def test_unapplied_recommendation_does_not_change_active_floor(coordinator):
     coordinator._auto_apply_reserve_enabled = False
     coordinator._config.backup_reserve = 0.20

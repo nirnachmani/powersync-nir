@@ -16,6 +16,8 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from test_battery_optimizer_export_guard import battery_optimizer_module
+
 
 ROOT = Path(__file__).resolve().parent.parent
 COMPONENT_ROOT = ROOT / "custom_components" / "power_sync"
@@ -13031,6 +13033,106 @@ def test_spread_export_schedule_respects_auto_reserve_export_floor(opt_module):
     original_wh = sum(action.power_w for action in actions) * (5 / 60)
     spread_wh = sum(action.power_w for action in spread.actions) * (5 / 60)
     assert spread_wh == pytest.approx(original_wh, abs=0.1)
+
+
+def test_spread_export_preserves_energy_as_interval_floors_fall(opt_module):
+    coordinator = _coordinator(opt_module, "amber")
+    coordinator.battery_system = "sigenergy"
+    coordinator._config.battery_capacity_wh = 10000
+    coordinator._config.interval_minutes = 30
+    coordinator._config.max_discharge_w = 5000
+    coordinator._config.max_grid_export_w = 5000
+    coordinator._optimizer = SimpleNamespace(efficiency=1.0)
+    start = datetime(2026, 7, 14, 12, tzinfo=timezone.utc)
+    actions = [
+        opt_module.ScheduleAction(
+            timestamp=start + idx * timedelta(minutes=30), action=action,
+            power_w=power, battery_discharge_w=power, soc=soc,
+        )
+        for idx, (action, power, soc) in enumerate([
+            ("self_consumption", 0, .9), ("export", 4000, .7), ("export", 4000, .5),
+        ])
+    ]
+    spread = coordinator._spread_export_schedule(
+        opt_module.OptimizationSchedule(actions=actions, predicted_cost=0, predicted_savings=0),
+        [False, True, True], export_reserve_floor=[.7, .7, .5],
+    )
+    assert [action.power_w for action in spread.actions[1:]] == pytest.approx([4000, 4000])
+    assert [action.soc for action in spread.actions[1:]] == pytest.approx([.7, .5])
+
+
+@pytest.mark.parametrize("refill_succeeds", [True, False])
+def test_auto_apply_refill_trial_adopts_only_refilled_site_plan(
+    opt_module, battery_optimizer_module, refill_succeeds,
+):
+    coordinator = _coordinator(opt_module, "amber")
+    coordinator.battery_system = "sigenergy"
+    config = coordinator._config
+    config.interval_minutes = 60
+    config.battery_capacity_wh = 10000
+    config.max_charge_w = 5000
+    config.max_grid_import_w = 6000
+    config.grid_charge_soc_cap = .9
+    config.backup_reserve = .65
+    config.allow_grid_charge = True
+    coordinator._manual_backup_reserve = .2
+    coordinator._startup_backup_reserve = 10
+    coordinator._auto_apply_reserve_enabled = True
+    coordinator._optimizer = battery_optimizer_module.BatteryOptimizer(
+        capacity_wh=10000, max_charge_w=5000, max_discharge_w=5000,
+        max_grid_export_w=5000, max_grid_import_w=6000, backup_reserve=.65,
+        hardware_reserve=.1, grid_charge_soc_cap=.9, interval_minutes=60, horizon_hours=6,
+    )
+    start = datetime(2026, 7, 14, 8, tzinfo=timezone.utc)
+    prices = [.30, .30, .30, 0., 0., .30]
+    timestamps = [start + timedelta(hours=i) for i in range(6)]
+    floors = [.65] * 6
+    load, solar = [1.] * 6, [0.] * 6
+
+    def solve(reserve, export_floors, *, block_refill=False):
+        optimizer = coordinator._optimizer
+        optimizer.update_config(backup_reserve=reserve)
+        try:
+            return optimizer.optimize(
+                import_prices=prices, export_prices=[.34, .33, .32, 0., 0., 0.],
+                solar_forecast=solar, load_forecast=load, current_soc=1.,
+                allow_grid_charge=not block_refill,
+                allow_battery_export=[True] * 3 + [False] * 3,
+                export_reserve_floor=export_floors, schedule_timestamps=timestamps,
+            )
+        finally:
+            optimizer.update_config(backup_reserve=.65)
+
+    normal = solve(.65, floors)
+
+    async def rerun(reserve, *, export_reserve_floor):
+        assert coordinator._current_schedule is normal.schedule
+        return solve(reserve, export_reserve_floor, block_refill=not refill_succeeds)
+
+    coordinator._current_schedule = normal.schedule
+    result = asyncio.run(coordinator._try_pre_refill_reserve(
+        normal, normal, floors, .65, prices, [True] * 6, [False] * 6,
+        solar, load, rerun, lambda trial, floor: (trial, []),
+    ))
+    if not refill_succeeds:
+        assert result is normal
+        return
+    assert result is not normal
+    assert sum(result.grid_export_w[:3]) > sum(normal.grid_export_w[:3]) + 1000
+    assert result.schedule.actions[4].soc >= .88
+    assert coordinator._current_schedule is normal.schedule
+    action = next(a for a in result.schedule.actions[:3] if a.action == "export" and a.soc < .65)
+    coordinator._current_schedule = result.schedule
+    coordinator._last_optimizer_result = result
+    coordinator._committed_export_bridge = (
+        result.schedule, coordinator._check_committed_export_bridge(result, solar, load),
+    )
+    assert .2 <= coordinator._force_discharge_reserve_floor(action) < .65
+    coordinator._config.allow_grid_charge = False
+    assert coordinator._force_discharge_reserve_floor(action) == .65
+    coordinator._config.allow_grid_charge = True
+    coordinator._config.backup_reserve = .8
+    assert coordinator._force_discharge_reserve_floor(action) == .8
 
 
 def test_spread_export_uses_full_window_when_lp_soc_already_reached_floor(opt_module):
