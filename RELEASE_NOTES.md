@@ -1,3 +1,14 @@
+<!-- release: v2.12.2118-nir.1 -->
+
+## Battery export planning and Smart charging
+
+- Preserve evening export when midday PV is curtailed. Auto-Apply can ease an earlier export reserve only when the accepted schedule refills that same day; the hardware and manual reserves remain in force.
+- Cost Neutral accepts an optional fixed target per local day. Blank retains the existing supply-charge target; zero is valid. Metered bills do not change.
+- Keep a verified standalone Smart charge running across a short gap before a no-dearer grid window. For adopted Smart Solar, use PV assigned to the car rather than reserving it for an unplanned battery charge. Shared profile selection and charger ownership remain in force.
+- Respect the live settlement export floor when a current Amber or Localvolts price undercuts the forecast. Profit Max can use fresh site readings in the current slot. The curtailment sensor shows the same price source as control, and detailed optimizer traces remain available live without filling the recorder.
+
+Compatibility: the `power_sync` integration domain and Android `/api/power_sync/...` contracts are unchanged. Generic and Sigenergy EVAC retain one physical charger lease for the selected logical EV. The previously released Smart Schedule Charge from migration is not repeated by this update.
+
 <!-- release: v2.12.2096-nir.10 -->
 
 ## Time-based export reserves and EVAC battery holds

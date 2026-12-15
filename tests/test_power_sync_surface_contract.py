@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 from pathlib import Path
 import difflib
 import hashlib
@@ -697,7 +698,57 @@ _AMBER_READY_REVIEWED = 'ba12df2d5f676c364da32d26502a3af18ec27482'
 _INTERVAL_EVAC_REVIEWED = '0e0f60105afaaf69a6f5af17c0da373be88cef95'
 
 
+# The released nir.10 sources remain the predecessor for the full older
+# lineage. Admit only the exact tested 2097–2118 successor for each changed
+# protected path: net-flow projection, same-day guarded refill, Cost Neutral
+# target, Smart lease/solar dispatch, and live settlement checks.
+_UPSTREAM_2118_PREVIOUS = 'dc51c6a8c4c6e0382be23851b9a6269609b6bd0e'
+_UPSTREAM_2118_REVIEWED = 'c6721420c3e14c4ec93723994d2072f4e24483b8'
+_UPSTREAM_2118_PATHS = {
+    COORDINATOR, BATTERY_OPTIMIZER, OPTIMIZATION / 'cost_neutral.py',
+    OPTIMIZATION.parent / 'automations/actions.py',
+    OPTIMIZATION.parent / 'automations/ev_charging_planner.py',
+}
+_PRE_REFILL_FLOOR_MODULE = OPTIMIZATION / 'pre_refill_floor.py'
+
+
+def _before_2118_ports(actual: str, path: Path) -> str:
+    if path in _UPSTREAM_2118_PATHS and actual == _git_show(_UPSTREAM_2118_REVIEWED, path):
+        return _git_show(_UPSTREAM_2118_PREVIOUS, path)
+    return actual
+
+
+@pytest.mark.parametrize('path, guard', [
+    (COORDINATOR, 'not refill.refills(trial.schedule.actions, used)'),
+    (COORDINATOR, 'self._current_export_floor_breach(export_action)'),
+    (COORDINATOR, 'or forecast_house_kw > load[0] + 1e-9'),
+    (BATTERY_OPTIMIZER, 'manual_control_slots[idx] is None'),
+    (OPTIMIZATION / 'cost_neutral.py', '0 <= target <= COST_NEUTRAL_DAILY_TARGET_MAX'),
+    (OPTIMIZATION.parent / 'automations/actions.py', 'and _smart_solar_releases_battery_reserve(hass, config_entry, vehicle_id, params)'),
+    (OPTIMIZATION.parent / 'automations/ev_charging_planner.py', '0 < gap <= 15 * 60 and math.isfinite(window_price)'),
+])
+def test_2118_ports_reject_other_control_variants(path, guard):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_2118_ports(actual, path) == _git_show(_UPSTREAM_2118_PREVIOUS, path)
+    assert guard in actual
+    changed = actual.replace(guard, 'unreviewed', 1)
+    assert _before_2118_ports(changed, path) == changed
+
+
+def _pre_refill_floor_is_reviewed(actual: str) -> bool:
+    return actual == _git_show(_UPSTREAM_2118_REVIEWED, _PRE_REFILL_FLOOR_MODULE)
+
+
+def test_pre_refill_floor_requires_the_reviewed_source():
+    source = (ROOT / _PRE_REFILL_FLOOR_MODULE).read_text(encoding='utf-8')
+    assert _pre_refill_floor_is_reviewed(source)
+    for guard in ('days[start - 1] == days[i]', '>= self.target - 0.02'):
+        assert guard in source
+        assert not _pre_refill_floor_is_reviewed(source.replace(guard, 'unreviewed', 1))
+
+
 def _before_net_meter(actual: str, path: Path) -> str:
+    actual = _before_2118_ports(actual, path)
     if path in (COORDINATOR, BATTERY_OPTIMIZER) and actual == _git_show(_INTERVAL_EVAC_REVIEWED, path):
         actual = _git_show(_INTERVAL_EVAC_REVIEWED + '^^', path)
     if path == COORDINATOR and actual == _git_show(_AMBER_READY_REVIEWED, path):
@@ -2325,6 +2376,7 @@ def _solcast_executor_diff_is_allowlisted(actual: str) -> bool:
 
 
 def _final_solar_credit_diff_is_allowlisted(actual: str) -> bool:
+    actual = _before_2118_ports(actual, COST_NEUTRAL)
     expected = _git_show(_FINAL_SOLAR_CREDIT_SOURCE, COST_NEUTRAL)
     diff = "\n".join(
         difflib.unified_diff(
@@ -2690,6 +2742,7 @@ def _git(*args: str) -> str:
     return completed.stdout.replace("\r\n", "\n")
 
 
+@lru_cache(maxsize=128)
 def _git_show(revision: str, relative_path: Path) -> str:
     """Read a tracked baseline source file with normalized newlines."""
     return _git("show", f"{revision}:{relative_path.as_posix()}")
@@ -2879,6 +2932,7 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
         and path.relative_to(ROOT) != _AMBER_TRADE_WITNESS_MODULE
         and path.relative_to(ROOT) != _EV_MODE_DEMAND
         and path.relative_to(ROOT) != _COOLING_MODULE
+        and path.relative_to(ROOT) != _PRE_REFILL_FLOOR_MODULE
     )
     assert (ROOT / _COOLING_MODULE).read_text(encoding='utf-8') == _git_show(
         _COOLING_REVIEWED, _COOLING_MODULE,
@@ -2886,6 +2940,7 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
 
     assert _is_reviewed_2096_source((ROOT / _EV_MODE_DEMAND).read_text(encoding='utf-8'), _EV_MODE_DEMAND)
     assert restored_files == baseline_files
+    assert _pre_refill_floor_is_reviewed((ROOT / _PRE_REFILL_FLOOR_MODULE).read_text(encoding='utf-8'))
     previous_run_module = _git("show", f"{_ECONOMIC_MODE_REVISION_BASE}:{_PLANNING_RUN_MODULE.as_posix()}")
     assert hashlib.sha256(previous_run_module.encode("utf-8")).hexdigest() == _PLANNING_RUN_SHA256
     assert _economic_mode_revision_diff_is_allowlisted(
