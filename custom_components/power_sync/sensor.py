@@ -5544,18 +5544,22 @@ class SolarCurtailmentSensor(SensorEntity):
         return entry_data.get("sigenergy_coordinator") is not None
 
     def _get_feedin_price(self) -> float | None:
-        """Get current feed-in price from Amber coordinator."""
-        entry_data = self.hass.data.get(DOMAIN, {}).get(self._entry.entry_id, {})
-        amber_coordinator = entry_data.get("amber_coordinator")
-        if not amber_coordinator or not amber_coordinator.data:
-            return None
+        """Get the feed-in price from the same sources used for control."""
+        from . import get_current_prices_for_curtailment
 
-        # Look for feed-in price in current prices
-        current_prices = amber_coordinator.data.get("current", [])
-        for price in current_prices:
-            if price.get("channelType") == "feedIn":
-                return price.get("perKwh")
-        return None
+        entry_data = self.hass.data.get(DOMAIN, {}).get(self._entry.entry_id, {})
+        price_coordinators = tuple(
+            entry_data.get(key)
+            for key in (
+                "amber_coordinator",
+                "localvolts_coordinator",
+                "aemo_sensor_coordinator",
+                "flow_power_kwatch_coordinator",
+                "octopus_coordinator",
+            )
+        )
+        feedin_price, _, _ = get_current_prices_for_curtailment(entry_data, price_coordinators)
+        return feedin_price
 
     def _curtailment_enabled(self) -> bool:
         """Return whether the entry has an effective curtailment route."""

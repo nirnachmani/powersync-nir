@@ -7,6 +7,8 @@ import re
 from datetime import datetime, timedelta, timezone
 import math
 from pathlib import Path
+import sys
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 
@@ -80,6 +82,29 @@ def _load_effective_configuration_helper():
     module = ast.fix_missing_locations(ast.Module(body=[helper], type_ignores=[]))
     exec(compile(module, str(CURTAILMENT_CONFIG_PATH), "exec"), namespace)
     return namespace[helper.name]
+
+
+def test_sensor_feed_in_price_matches_control_sources(monkeypatch):
+    sensor_class = next(node for node in ast.parse(SENSOR_PATH.read_text()).body
+                        if isinstance(node, ast.ClassDef) and node.name == "SolarCurtailmentSensor")
+    getter = next(node for node in sensor_class.body
+                  if isinstance(node, ast.FunctionDef) and node.name == "_get_feedin_price")
+    resolver = next(node for node in ast.parse(INIT_PATH.read_text()).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "get_current_prices_for_curtailment")
+    package = ModuleType("curtailment_sensor_test_package")
+    package.__path__ = []
+    vars(package).update(Any=Any, get_current_price_from_tariff_schedule=lambda _tariff: (31.0, 5.0, "PEAK"))
+    exec(compile(ast.Module(body=[resolver], type_ignores=[]), str(INIT_PATH), "exec"), vars(package))
+    monkeypatch.setitem(sys.modules, package.__name__, package)
+    sensor_ns: dict[str, Any] = {"__package__": package.__name__, "DOMAIN": "power_sync"}
+    exec(compile(ast.Module(body=[getter], type_ignores=[]), str(SENSOR_PATH), "exec"), sensor_ns)
+    data = {"tariff_schedule": {"tou_periods": {"PEAK": []}}}
+    sensor = SimpleNamespace(hass=SimpleNamespace(data={"power_sync": {"entry": data}}),
+                             _entry=SimpleNamespace(entry_id="entry"))
+    assert sensor_ns[getter.name](sensor) == -5.0
+    for key, price in (("localvolts_coordinator", -2), ("amber_coordinator", 3)):
+        data[key] = SimpleNamespace(data={"current": [{"channelType": "feedIn", "perKwh": price}]})
+        assert sensor_ns[getter.name](sensor) == price
 
 
 def test_reported_material_export_is_pending_not_active():
