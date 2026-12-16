@@ -710,8 +710,39 @@ _UPSTREAM_2118_PATHS = {
     OPTIMIZATION.parent / 'automations/ev_charging_planner.py',
 }
 
+_SMART_START_REVIEWED = 'e8abc9faaab91763bbf141a4945dcd3077b31b19'
+_SMART_START_PATHS = {COORDINATOR} | {
+    OPTIMIZATION.parent / f'automations/{name}.py'
+    for name in ('actions', 'ev_charging_planner', 'ev_pricing', 'ev_start_refusals')
+}
+
+
+def _before_smart_start(actual: str, path: Path) -> str:
+    if path in _SMART_START_PATHS and actual == _git_show(_SMART_START_REVIEWED, path):
+        return _git_show(_SMART_START_REVIEWED + '^', path)
+    return actual
+
+
+@pytest.mark.parametrize('path, guard', [
+    (COORDINATOR, 'settlement_import_prices=cost_neutral_import_prices'),
+    (COORDINATOR, '_historical_ev_advisory_presence_entities'),
+    (COORDINATOR, 'forecast, self._price_timestamps(1)[0]'),
+    (OPTIMIZATION.parent / 'automations/actions.py', 'if paid_smart_start:'),
+    (OPTIMIZATION.parent / 'automations/actions.py', 'requested is not None and requested > ceiling'),
+    (OPTIMIZATION.parent / 'automations/ev_charging_planner.py', 'if waiting_for_paid_allocation:'),
+    (OPTIMIZATION.parent / 'automations/ev_pricing.py', 'if start <= now < end:'),
+    (OPTIMIZATION.parent / 'automations/ev_start_refusals.py', '"smart_start_tariff_pending"'),
+])
+def test_smart_start_period_authority_accepts_only_reviewed_sources(path, guard):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_smart_start(actual, path) == _git_show(_SMART_START_REVIEWED + '^', path)
+    assert guard in actual
+    mutation = actual.replace(guard, 'unreviewed', 1)
+    assert _before_smart_start(mutation, path) == mutation
+
 
 def _before_2118_ports(actual: str, path: Path) -> str:
+    actual = _before_smart_start(actual, path)
     if path in _UPSTREAM_2118_PATHS and actual == _git_show(_UPSTREAM_2118_REVIEWED, path):
         return _git_show(_UPSTREAM_2118_PREVIOUS, path)
     return actual
@@ -877,6 +908,7 @@ def test_cooling_lineage_rejects_unreviewed_changes(path, guard):
 
 
 def _is_reviewed_2096_source(actual: str, path: Path) -> bool:
+    actual = _before_smart_start(actual, path)
     actual = _before_cooling(actual, path)
     reviewed = _MANUAL_FORECAST_REVIEWED if path in _MANUAL_FORECAST_PATHS else _UPSTREAM_2096_REVIEWED
     return path in _UPSTREAM_2096_PATHS and actual == _git_show(reviewed, path)
@@ -1309,6 +1341,7 @@ def test_sigenergy_force_boundary_lineage_rejects_guard_mutations(guard):
 
 
 def _before_native_smart_departure(actual: str, path: Path) -> str:
+    actual = _before_smart_start(actual, path)
     actual = _before_sigenergy_force_boundary(actual, path)
     actual = _before_native_evac_smart_floor(actual, path)
     if (path == COORDINATOR.parent.parent / 'automations/actions.py'

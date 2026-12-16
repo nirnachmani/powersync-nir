@@ -1,3 +1,14 @@
+<!-- release: v2.12.2118-nir.3 -->
+
+## Smart Schedule charging at tariff and departure boundaries
+
+- The site-specific solar forecast correction uses the time of the forecast period, not the time the optimizer runs.
+- Smart Schedule considers the charging time left before a tariff change or departure, even when it is under six minutes. The tariff, site limits and charger minimum still apply.
+- Vehicle location history can update future trip forecasts without erasing the selected, connected car's current optimizer allocation.
+- Smart Schedule no longer treats an expired Amber quote as the current price. With the optimizer enabled, a new paid shared-charger start needs a current allocation for the selected EV. If Amber has already replaced the price used to approve the start, Smart waits for the updated plan. Existing running-session protections and charger limits are unchanged.
+
+No settings migration is required.
+
 <!-- release: v2.12.2118-nir.2 -->
 
 ## Precise battery reserves and Smart Solar charging
