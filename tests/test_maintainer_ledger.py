@@ -7,9 +7,18 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 
 ROOT = Path(__file__).resolve().parents[1]
 LEDGER = ROOT / "scripts/private-fork/maintainer_ledger.py"
+
+
+FIX = {"kind": "fix", "action": "adopt", "behavior": "Recheck at dispatch", "cause": "Stale plan",
+       "fork": "Existing guard only runs at entry", "impact": "Block an invalidated start",
+       "evidence": "Delayed-write test: one stale start before, none after"}
+EXCLUDED = {"kind": "excluded", "action": "skip", "scope": "service", "behavior": "Unused provider",
+            "evidence": "Provider-specific adapter has no common caller"}
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -84,6 +93,23 @@ def test_next_reports_exact_oldest_unresolved_commit(tmp_path):
     assert payload["remaining"] == 2
 
 
+@pytest.mark.parametrize('invalid', [None, '', 'not-a-cycle', 1])
+def test_invalid_supervision_id_is_not_offline(tmp_path, invalid):
+    repo, baseline, first, _ = _repo(tmp_path)
+    state = tmp_path / 'ledger.json'
+    _initialize(repo, state, baseline)
+    pin = state.with_suffix('.active-cycle.json')
+    pin.write_text(json.dumps({'start': baseline, 'target': first, 'supervision_id': invalid}))
+    result = _run(repo, 'record', '--state', str(state), '--target', first, '--sha', first,
+                  '--outcome', 'rejected', '--reason', 'excluded', '--assessment', json.dumps(EXCLUDED),
+                  '--upstream-version', 'fixture')
+    assert result.returncode != 0 and 'supervision_id' in result.stderr
+    assert json.loads(state.read_text())['checkpoint'] == baseline
+    pin.write_text(json.dumps({'start': baseline, 'target': baseline, 'supervision_id': invalid}))
+    result = _run(repo, 'next', '--state', str(state), '--target', baseline)
+    assert result.returncode != 0 and 'supervision_id' in result.stderr
+
+
 def test_record_only_accepts_next_terminal_outcome_and_advances_atomically(tmp_path):
     repo, baseline, first, second = _repo(tmp_path)
     state = tmp_path / "state.json"
@@ -95,7 +121,7 @@ def test_record_only_accepts_next_terminal_outcome_and_advances_atomically(tmp_p
     assert json.loads(state.read_text(encoding="utf-8"))["checkpoint"] == baseline
 
     accepted = _run(repo, "record", "--state", str(state), "--target", second,
-                    "--sha", first, "--outcome", "ported", "--reason", "compatible fix",
+                    "--sha", first, "--outcome", "ported", "--reason", "compatible fix", "--assessment", json.dumps(FIX),
                     "--private-commit", baseline, "--upstream-version", "v2.12.1419")
     assert accepted.returncode == 0, accepted.stderr
     ledger = json.loads(state.read_text(encoding="utf-8"))
@@ -130,7 +156,7 @@ def test_record_rejects_a_private_commit_sha_missing_from_the_private_repo(tmp_p
 
     completed = _run(
         repo, "record", "--state", str(state), "--target", second,
-        "--sha", first, "--outcome", "ported", "--reason", "compatible fix",
+        "--sha", first, "--outcome", "ported", "--reason", "compatible fix", "--assessment", json.dumps(FIX),
         "--private-commit", "a" * 40, "--upstream-version", "v2.12.1419",
     )
 
@@ -152,7 +178,7 @@ def test_record_requires_private_commits_from_the_intended_private_ref(tmp_path)
     for invalid_commit in (first, unrelated_commit):
         completed = _run(
             repo, "record", "--state", str(state), "--target", second,
-            "--sha", first, "--outcome", "ported", "--reason", "compatible fix",
+            "--sha", first, "--outcome", "ported", "--reason", "compatible fix", "--assessment", json.dumps(FIX),
             "--private-commit", invalid_commit, "--upstream-version", "v2.12.1419",
         )
         assert completed.returncode != 0
@@ -161,7 +187,7 @@ def test_record_requires_private_commits_from_the_intended_private_ref(tmp_path)
 
     accepted = _run(
         repo, "record", "--state", str(state), "--target", second,
-        "--sha", first, "--outcome", "ported", "--reason", "compatible fix",
+        "--sha", first, "--outcome", "ported", "--reason", "compatible fix", "--assessment", json.dumps(FIX),
         "--private-commit", private_commit, "--private-ref", "feature/shared-logical-evs",
         "--upstream-version", "v2.12.1419",
     )
@@ -181,7 +207,7 @@ def test_record_rejects_private_ref_object_expressions_even_when_they_reach_the_
     for private_ref in (private_commit, "HEAD"):
         completed = _run(
             repo, "record", "--state", str(state), "--target", second,
-            "--sha", first, "--outcome", "ported", "--reason", "compatible fix",
+            "--sha", first, "--outcome", "ported", "--reason", "compatible fix", "--assessment", json.dumps(FIX),
             "--private-commit", private_commit, "--private-ref", private_ref,
             "--upstream-version", "v2.12.1419",
         )
@@ -198,7 +224,7 @@ def test_record_without_private_commits_does_not_require_a_private_ref(tmp_path)
 
     completed = _run(
         repo, "record", "--state", str(state), "--target", second,
-        "--sha", first, "--outcome", "rejected", "--reason", "excluded backend",
+        "--sha", first, "--outcome", "rejected", "--reason", "excluded backend", "--assessment", json.dumps(EXCLUDED),
         "--upstream-version", "v2.12.1419",
     )
 
@@ -317,7 +343,7 @@ def test_merge_siblings_are_recorded_once_without_replaying_a_checkpoint(tmp_pat
         assert sha not in recorded
         result = _run(repo, "record", "--state", str(state), "--target", target,
                       "--sha", sha, "--outcome", "rejected", "--reason", "fixture",
-                      "--upstream-version", "v-test")
+                      "--assessment", json.dumps(EXCLUDED), "--upstream-version", "v-test")
         assert result.returncode == 0, result.stderr
         recorded.append(sha)
     assert set(recorded) == {first, second, side, main, target}
@@ -328,3 +354,35 @@ def test_merge_siblings_are_recorded_once_without_replaying_a_checkpoint(tmp_pat
     complete = _run(repo, "summary", "--state", str(state), "--target", target)
     assert complete.returncode == 0, complete.stderr
     assert json.loads(complete.stdout)["pending_count"] == 0
+
+
+@pytest.mark.parametrize("kind", ["feature", "enhancement", "refactor", "security", "compatibility"])
+def test_mixed_improvement_needs_benefit_not_a_bug(tmp_path, kind):
+    repo, baseline, first, second = _repo(tmp_path)
+    state = tmp_path / "ledger.json"
+    _initialize(repo, state, baseline)
+    item = {**FIX, "kind": kind, "benefit": "Separate reusable dispatch validation"}
+    del item["cause"]
+    cmd = _run(repo, "record", "--state", str(state), "--target", second, "--sha", first,
+               "--outcome", "amended", "--private-commit", baseline, "--reason", "Only common logic",
+               "--upstream-version", "fixture", "--assessment", json.dumps(item),
+               "--assessment", json.dumps(EXCLUDED))
+    assert cmd.returncode == 0, cmd.stderr
+    assert json.loads(state.read_text())["entries"][0]["assessments"] == [item, EXCLUDED]
+
+
+@pytest.mark.parametrize("row", [None, "bad JSON", "[]", {**FIX, "cause": ""}, {**FIX, "evidence": "TBD"},
+                                 {**FIX, "fork": None}, {**FIX, "kind": "enhancement"},
+                                 {**EXCLUDED, "action": "adopt"}, {**EXCLUDED, "scope": "inactive"},
+                                 EXCLUDED, {**FIX, "action": "adapt"}])
+def test_unjustified_or_inconsistent_port_cannot_advance(tmp_path, row):
+    repo, baseline, first, second = _repo(tmp_path)
+    state = tmp_path / "ledger.json"
+    _initialize(repo, state, baseline)
+    before = state.read_bytes()
+    extra = [] if row is None else ["--assessment", row if isinstance(row, str) else json.dumps(row)]
+    cmd = _run(repo, "record", "--state", str(state), "--target", second, "--sha", first,
+               "--outcome", "ported", "--private-commit", baseline, "--reason", "Reason alone",
+               "--upstream-version", "fixture", *extra)
+    assert cmd.returncode != 0 and "Traceback" not in cmd.stderr
+    assert state.read_bytes() == before
