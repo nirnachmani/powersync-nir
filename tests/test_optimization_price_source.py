@@ -1060,6 +1060,7 @@ def test_solar_forecast_does_not_wait_for_site_model_file(opt_module, monkeypatc
     coordinator._config = SimpleNamespace(interval_minutes=5)
     coordinator._solar_forecaster = SimpleNamespace(last_forecast_source="open_meteo")
     raw = [0.0, 5.0]
+    coordinator._pending_price_timestamps = [datetime(2026, 12, 15, 17, 30, tzinfo=timezone.utc)]
     io_threads = []
     main_thread = threading.get_ident()
     original_open = Path.open
@@ -1104,6 +1105,27 @@ def test_solar_forecast_does_not_wait_for_site_model_file(opt_module, monkeypatc
     asyncio.run(run())
 
 
+def test_solar_site_model_corrects_the_forecast_period_not_the_solve_clock(opt_module, monkeypatch):
+    from zoneinfo import ZoneInfo
+
+    start = datetime(2026, 12, 15, 17, 30, tzinfo=ZoneInfo("Australia/Adelaide"))
+    stamps = [start, start + timedelta(minutes=5)]
+    raw = [5.736, 5.736]
+    coordinator = object.__new__(opt_module.OptimizationCoordinator)
+    coordinator._entry = _Entry(data={}, options={"solar_site_model_enabled": True})
+    coordinator._config = SimpleNamespace(interval_minutes=5)
+    coordinator._solar_forecaster = SimpleNamespace(last_forecast_source="open_meteo")
+    coordinator._solar_site_model = opt_module.load_site_model()
+    coordinator._pending_price_timestamps = stamps
+    expected = opt_module.adjust_site_forecast(
+        raw, start, 5, True, "open_meteo", model=coordinator._solar_site_model,
+    )
+    assert expected != raw
+    for minute in (1, 4):
+        monkeypatch.setattr(opt_module.dt_util, "now", lambda: start + timedelta(minutes=minute))
+        assert coordinator._apply_solar_site_model(raw) == expected
+
+
 def test_solar_model_preload_failure_keeps_raw_forecast_and_retries(opt_module, monkeypatch):
     clock = [1000.0]
     calls = []
@@ -1125,6 +1147,7 @@ def test_solar_model_preload_failure_keeps_raw_forecast_and_retries(opt_module, 
         async_create_background_task=asyncio.create_task, async_add_executor_job=asyncio.to_thread,
     )
     raw = [5.0]
+    coordinator._pending_price_timestamps = [datetime(2026, 12, 15, 17, 30, tzinfo=timezone.utc)]
 
     async def run():
         coordinator._request_solar_site_model_preload()

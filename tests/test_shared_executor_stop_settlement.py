@@ -985,6 +985,134 @@ def test_real_price_policy_optimizer_and_fenced_solar_handover(monkeypatch):
         actions._dynamic_ev_state.clear()
 
 
+def _idle_shared_smart_site(monkeypatch, backend):
+    from test_shared_pause_evac_behavior import FakeEvac, setup
+    from power_sync.automations.ev_ownership import release_ev_ownership
+
+    hass, entry, _, physical, params, _, _ = setup(backend)
+    actions._dynamic_ev_state.clear()
+    release_ev_ownership(hass, entry, physical)
+    entry.options = {**entry.options, 'shared_loadpoint_profile_a_soc_entity': 'sensor.tank_soc'}
+    original_get = hass.states.get
+    soc = _Hass(profile_a_soc='45').states.get('sensor.tank_soc')
+    hass.states.get = lambda entity: soc if entity == 'sensor.tank_soc' else original_get(entity)
+    hass.states.get('switch.shared_ev').state = 'off'
+    controller = FakeEvac()
+    monkeypatch.setattr(actions, '_new_sigenergy_charger', lambda _: controller)
+    monkeypatch.setattr(actions, '_observe_shared_loadpoint_for_direct_lease', AsyncMock(
+        return_value=SimpleNamespace(binding_id=physical, fresh=True, charging=False)))
+    monkeypatch.setattr(actions, '_get_initial_smart_schedule_live_status', AsyncMock(return_value={
+        'battery_soc': 90, 'grid_power': -1000, 'battery_power': 0, 'solar_power': 3600, 'load_power': 2000,
+    }))
+    monkeypatch.setattr(actions, '_wait_for_generic_physical_start', AsyncMock(return_value=(True, 'meter')))
+    incoming = {**params, 'vehicle_id': 'shared_ev_profile_a', 'owner_mode': 'smart_schedule',
+                'dynamic_mode': 'battery_target', '_smart_handover_source': 'grid_offpeak',
+                '_smart_handover_plan_id': id(params), '_optimizer_smart_start': False,
+                '_smart_max_grid_price_cents': 35., 'max_grid_import_kw': 12.5, 'voltage': 230, 'notify_on_start': False}
+    return hass, entry, controller, incoming
+
+
+@pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
+def test_paid_smart_draft_cannot_start_an_idle_shared_charger(monkeypatch, backend):
+    hass, entry, controller, incoming = _idle_shared_smart_site(monkeypatch, backend)
+    site = hass.data['power_sync'][entry.entry_id]
+    site['optimization_coordinator'] = SimpleNamespace(_enabled=True, _adopted_smart_handover={})
+    site['amber_prices'] = {'import_cents': 31.0}
+    try:
+        assert not asyncio.run(actions._action_start_ev_charging_dynamic(hass, entry, incoming))
+        hass.services.async_call.assert_not_awaited()
+        controller.set_charging_amps.assert_not_awaited()
+        controller.start_charging.assert_not_awaited()
+    finally:
+        actions._dynamic_ev_state.clear()
+
+
+@pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
+@pytest.mark.parametrize('live_cents,estimate,late,starts', [
+    (16., False, False, True), (34.41, False, False, False),
+    (16., False, True, False), (16.5, True, False, True),
+    (35.01, True, False, False), (None, False, False, False),
+])
+def test_paid_smart_start_only_uses_the_adopted_buy_price(monkeypatch, backend, live_cents, estimate, late, starts):
+    from power_sync.automations import ev_pricing
+
+    hass, entry, controller, incoming = _idle_shared_smart_site(monkeypatch, backend)
+    entry.options['electricity_provider'] = 'amber'
+    _, adopted, now = _adopt_solved_smart_overlap(monkeypatch, hass, entry, slot_kw=7.36)
+    monkeypatch.setattr(ev_pricing.dt_util, 'now', lambda: now + timedelta(seconds=1), raising=False)
+    site = hass.data['power_sync'][entry.entry_id]
+    row = dict(
+        channelType='general', type='CurrentInterval', estimate=estimate, duration=5,
+        endTime=(now + timedelta(minutes=5)).isoformat(), perKwh=live_cents,
+    )
+    site['amber_coordinator'] = SimpleNamespace(data={'current': [row]})
+    if late:
+        async def set_rate(amps):
+            assert await controller.set_amps(amps)
+            row['perKwh'] = 34.41
+            return True
+
+        async def service(domain, method, *args, **kwargs):
+            if (domain, method) == ('number', 'set_value'):
+                row['perKwh'] = 34.41
+        controller.set_charging_amps.side_effect = set_rate
+        hass.services.async_call.side_effect = service
+    incoming.update(_smart_handover_plan_id=id(adopted['plan']), _optimizer_smart_start=True,
+                    _smart_handover_source=adopted['sources_by_slot'][1])
+    try:
+        assert asyncio.run(actions._action_start_ev_charging_dynamic(hass, entry, incoming)) is starts
+        if late:
+            controller.start_charging.assert_not_awaited()
+            assert not any(call.args[:2] == ('switch', 'turn_on') for call in hass.services.async_call.await_args_list)
+            assert row['perKwh'] == 34.41  # The first rate write was reached.
+        elif not starts:
+            hass.services.async_call.assert_not_awaited()
+            controller.start_charging.assert_not_awaited()
+            controller.set_charging_amps.assert_not_awaited()
+        elif backend == 'sigenergy':
+            controller.set_charging_amps.assert_awaited_once_with(32)
+            controller.start_charging.assert_awaited_once()
+        else:
+            assert any(call.args[:2] == ('switch', 'turn_on') for call in hass.services.async_call.await_args_list)
+    finally:
+        actions._dynamic_ev_state.clear()
+
+
+def test_shared_trip_refresh_does_not_hide_a_committed_ev_rate(monkeypatch):
+    hass, entry = _Hass(profile_a_soc='45'), _Entry()
+    coordinator, adopted, _ = _adopt_solved_smart_overlap(monkeypatch, hass, entry)
+    profile = 'shared_ev_profile_a'
+    params = dict(owner_mode='smart_schedule', active_logical_vehicle_id=profile,
+                  _smart_handover_plan_id=id(adopted['plan']))
+    rate = actions._optimizer_planned_ev_charge_kw(hass, entry, 'generic_ev', params)
+    assert rate == pytest.approx(2.)
+    coordinator._historical_ev_plans = {profile: object()}
+    assert actions._optimizer_planned_ev_charge_kw(hass, entry, 'generic_ev', params) == rate
+
+
+@pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
+def test_paused_paid_smart_resume_requires_the_current_grant_but_rate_control_does_not(monkeypatch, backend):
+    from test_shared_pause_evac_behavior import setup
+
+    hass, entry, _, physical, params, runtime, lease = setup(backend)
+    entry.options = {**entry.options, 'shared_loadpoint_profile_a_soc_entity': 'sensor.tank_soc'}
+    orig = hass.states.get
+    soc = _Hass(profile_a_soc='14').states.get('sensor.tank_soc')
+    hass.states.get = lambda entity: soc if entity == 'sensor.tank_soc' else orig(entity)
+    params.update(owner_mode='smart_schedule', _smart_paid_runtime=True)
+    lease['owner_mode'] = 'smart_schedule'
+    coordinator, _, _ = _adopt_solved_smart_overlap(monkeypatch, hass, entry)
+    try:
+        resume = actions._shared_positive_write_guard(hass, entry, params, amps=6, starting=True)
+        assert resume()
+        coordinator._adopted_smart_handover = {}
+        assert not resume()
+        rate_update = actions._shared_positive_write_guard(hass, entry, params, amps=6)
+        assert rate_update()  # The new Start policy is not a running-session tariff check.
+    finally:
+        actions._dynamic_ev_state.clear()
+
+
 def test_evac_positive_write_guard_rechecks_opportunity(monkeypatch):
     from test_shared_pause_evac_behavior import setup
     hass, entry, store, physical, params, runtime, _lease = setup('sigenergy')
@@ -2713,7 +2841,9 @@ def _adopt_solved_smart_overlap(monkeypatch, hass, entry, *, battery_only=False,
         _pending_smart_plan_refs={profile: draft}, _last_display_import_prices=imports,
         _pending_smart_selector=(profile, 'sensor.connected_vehicle', changed),
         _last_planned_ev_load_forecast_w=None, _last_effective_ev_load_forecast_w=None)
-    _extract_coordinator_method('_adopt_solved_ev_series')(coordinator, result, inputs_at=inputs_at)
+    _extract_coordinator_method('_adopt_solved_ev_series')(
+        coordinator, result, inputs_at=inputs_at, settlement_import_prices=imports,
+    )
     hass.data['power_sync'][entry.entry_id]['optimization_coordinator'] = coordinator
     executor = ev_planner.AutoScheduleExecutor(hass, entry, planner=SimpleNamespace())
     executor.get_state(profile).current_plan = draft
@@ -3799,7 +3929,13 @@ def test_generic_evac_boost_only_starts_and_keeps_a_verified_minimum_rate(monkey
             optimizer_coordinator._pending_ev_charge_plan = [retry]
             optimizer_coordinator._current_schedule = solved.schedule
             optimizer_coordinator._get_current_action = lambda: solved.schedule.actions[0]
-            _extract_coordinator_method('_adopt_solved_ev_series')(optimizer_coordinator, solved)
+            data['amber_coordinator'].data['current'][0].update(
+                duration=5, type='CurrentInterval', estimate=False,
+                endTime=stamps[1].isoformat(),
+            )
+            _extract_coordinator_method('_adopt_solved_ev_series')(
+                optimizer_coordinator, solved, settlement_import_prices=prices,
+            )
             retry_adopted = optimizer_coordinator._adopted_smart_handover[profile]
             retry_source = actions._adopted_smart_slot_source(retry_adopted, 0)
             assert retry_source and retry_source.startswith('grid')
@@ -4034,7 +4170,9 @@ def test_smart_taking_evac_fences_stop(monkeypatch, outgoing_mode, blocked):
             cutoff_key = 'sigenergy_evac_battery_boost_cutoff_soc'
             entry.options[cutoff_key] = -1 if blocked == 'disabled' else 40
             hass.data['power_sync'][entry.entry_id]['amber_coordinator'] = SimpleNamespace(
-                data={'current': [{'channelType': 'general', 'perKwh': 25}]},
+                data={'current': [{'channelType': 'general', 'perKwh': 25, 'duration': 5,
+                                   'type': 'CurrentInterval', 'estimate': False,
+                                   'endTime': (now + timedelta(minutes=5)).isoformat()}]},
             )
             hass.data['power_sync'][entry.entry_id]['sigenergy_coordinator'] = SimpleNamespace(
                 _async_read_boost_evac_state=AsyncMock(),

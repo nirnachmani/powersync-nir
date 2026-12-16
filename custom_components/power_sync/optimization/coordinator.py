@@ -9838,7 +9838,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._last_smart_schedule_ev_load_w = smart_schedule_ev_load_w
             self._last_price_level_expected_ev_load_w = price_level_expected_ev_load_w
             self._last_price_level_projection = price_level_projection_payload
-            self._adopt_solved_ev_series(result, fixed_ev_load_w=fixed_ev_load_w, inputs_at=solve_timestamp)
+            self._adopt_solved_ev_series(
+                result, fixed_ev_load_w=fixed_ev_load_w, inputs_at=solve_timestamp,
+                settlement_import_prices=cost_neutral_import_prices,
+            )
             timing_request = getattr(self, '_pending_shared_opportunity', None)
             if diagnostic_observer is not None and isinstance(timing_request, dict) and len(schedule_timestamps) >= 2:
                 try:
@@ -11170,6 +11173,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def _adopt_solved_ev_series(
         self, result: Any, *, fixed_ev_load_w=None, inputs_at: datetime | None = None,
+        settlement_import_prices=(),
     ) -> None:
         """Publish the accepted site EV total separately from executable directives."""
         speculative = {
@@ -11280,6 +11284,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             dict(getattr(result, "ev_source_by_vehicle_w", None) or {}) or None
         )
         actions = getattr(schedule, "actions", None) or []
+        # Bind these buy rates to this accepted EV allocation, not the next
+        # tariff refresh which may arrive before the replacement is solved.
+        buy_prices = tuple(settlement_import_prices)
         if self._last_ev_charge_schedule_updated is not None:
             solved_by_vehicle = self._last_ev_charge_by_vehicle_w or {}
             intents = {plan.vehicle_id: plan for plan in (getattr(self, "_pending_ev_charge_plan", None) or ())}
@@ -11328,6 +11335,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 continue
                         self._adopted_smart_handover[vehicle_id] = {
                             "plan": executable, "input_plan": plan, "sources_by_slot": sources_by_slot,
+                            "settlement_import_prices": buy_prices,
                             "schedule_updated": self._last_ev_charge_schedule_updated,
                             # This is the solve's input clock, not the first tariff row
                             # and not the time the solve finally finished.
@@ -19601,7 +19609,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return list(forecast)
         try:
             result = adjust_site_forecast(
-                forecast, dt_util.now(), self._config.interval_minutes, True, source, model=model,
+                forecast, self._price_timestamps(1)[0], self._config.interval_minutes,
+                True, source, model=model,
             )
             self._site_model_applied = True
             return result
@@ -21471,12 +21480,19 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         key = str(config["vehicle_id"])
                         identifiers.setdefault(key, key)
             sources = discover_sources(self.hass, self._entry, identifiers)
-            from ..automations.shared_loadpoint import binding_for_entry
+            from ..automations.shared_loadpoint import PROFILE_A_ID, PROFILE_B_ID, binding_for_entry
             binding = binding_for_entry(self._entry)
             soc_entities = {source.soc for source in sources.values()}
             identity_entities = {source.home for source in sources.values()}
+            advisory = set()
             if binding is not None:
                 identity_entities.add(binding.connected_vehicle_entity)
+                shared_ids = {PROFILE_A_ID, PROFILE_B_ID}
+                advisory = {source.home for key, source in sources.items() if key in shared_ids}
+                advisory.difference_update(source.home for key, source in sources.items() if key not in shared_ids)
+                advisory.discard(binding.connected_vehicle_entity)
+                advisory.difference_update(soc_entities)
+            self._historical_ev_advisory_presence_entities = frozenset(advisory)
             self._historical_ev_soc_only_entities = frozenset(soc_entities - identity_entities)
             entities = tuple(sorted(soc_entities | identity_entities))
             if entities != getattr(self, "_historical_ev_listener_entities", ()):
@@ -21493,11 +21509,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     new = _event.data.get("new_state")
                     if old is not None and new is not None and old.state == new.state:
                         return  # Attribute-only telemetry refreshes do not change the trip.
-                    # A numeric update changes the next plan's demand, not the
-                    # authority of the already-published interval. Dropping its
-                    # allocation here would remove the running EV's rate cap.
-                    keep_live = (
-                        _event.data.get('entity_id') in self._historical_ev_soc_only_entities
+                    # Shared trip trackers predict future availability only.
+                    # Live authority still depends on the exact selected profile
+                    # and the physical charger, not the tracker.
+                    entity_id = _event.data.get('entity_id')
+                    keep_live = entity_id in getattr(self, '_historical_ev_advisory_presence_entities', ()) or (
+                        entity_id in self._historical_ev_soc_only_entities
                         and self._historical_ev_numeric_soc(old) is not None
                         and self._historical_ev_numeric_soc(new) is not None
                     )

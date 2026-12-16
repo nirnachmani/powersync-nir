@@ -235,9 +235,11 @@ def test_return_or_setting_change_during_solve_cannot_publish_old_visit(changed)
     ('sensor.ev_soc', '101', False),
     ('sensor.vehicle_selector', '41', False),
     ('device_tracker.ev', 'away', False),
+    ('device_tracker.shared_ev', 'away', True),
+    ('device_tracker.shared_ev', 'unavailable', True),
     ('sensor.ev_soc', 'nan', False),
 ])
-def test_trip_listener_preserves_live_allocation_only_for_valid_soc_updates(entity, value, retain):
+def test_trip_listener_preserves_live_allocation_for_soc_and_advisory_presence(entity, value, retain):
     tree = ast.parse((ROOT / 'coordinator.py').read_text())
     callback = next(node for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef)
                     and node.name == '_history_input_changed')
@@ -248,6 +250,7 @@ def test_trip_listener_preserves_live_allocation_only_for_valid_soc_updates(enti
         _historical_ev_generation=0, _historical_ev_forecasts={'car': 1}, _historical_ev_plans={'car': 1},
         _last_ev_charge_by_vehicle_w=allocation, _last_ev_charge_schedule_updated=published,
         _historical_ev_soc_only_entities=frozenset({'sensor.ev_soc'}),
+        _historical_ev_advisory_presence_entities=frozenset({'device_tracker.shared_ev'}),
         _schedule_settings_reoptimization=lambda: queued.append(True))
     observed = []
     coordinator._record_historical_ev_invalidation = lambda event, old, new, **kw: observed.append(
@@ -262,7 +265,7 @@ def test_trip_listener_preserves_live_allocation_only_for_valid_soc_updates(enti
     exec(compile(ast.Module(body=[numeric_soc], type_ignores=[]), '<trip telemetry>', 'exec'), namespace)
     coordinator._historical_ev_numeric_soc = namespace[numeric_soc.name]
     exec(compile(ast.Module(body=[callback], type_ignores=[]), '<trip listener>', 'exec'), namespace)
-    old = 'home' if entity == 'device_tracker.ev' else '40'
+    old = 'home' if entity.startswith('device_tracker.') else '40'
     age = timedelta(seconds=5 if value == '41' else 600)
     event = types.SimpleNamespace(data={'entity_id': entity, 'old_state': state(old, NOW-age), 'new_state': state(value)})
     if value == '39':

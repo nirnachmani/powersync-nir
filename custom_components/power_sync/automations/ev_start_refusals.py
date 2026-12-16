@@ -39,6 +39,7 @@ _REASONS = {
     "home_battery_supply": "The measured non-grid supply cannot support this Smart Schedule battery start.",
     "evac_handover_rate": "Smart Schedule could not verify an executable EVAC handover rate; no Start was sent.",
     "optimizer_start_rate": "The adopted Smart Schedule allocation is below the shared charger's minimum current.",
+    "smart_start_tariff_pending": "Waiting for an eligible Smart Schedule plan at the current Amber buy price.",
     "smart_paid_source_shortfall": "The adopted Smart Schedule sources cannot supply a usable start rate; no Start was sent.",
     "site_power_unavailable": "Live site power is unavailable or invalid; no Start was sent.",
 }

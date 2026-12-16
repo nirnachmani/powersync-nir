@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 try:
@@ -20,6 +20,47 @@ except ModuleNotFoundError:  # pragma: no cover - lightweight unit-test fallback
 from ..const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def uses_amber_smart_price(config_entry, entry_data):
+    from ..const import CONF_ELECTRICITY_PROVIDER
+
+    provider = config_entry.options.get(CONF_ELECTRICITY_PROVIDER, config_entry.data.get(CONF_ELECTRICITY_PROVIDER))
+    return provider == "amber" or (provider is None and "amber_coordinator" in entry_data)
+
+
+def get_covering_amber_import_quote(entry_data, *, now=None, confirmed_only=False):
+    """Return (start, end, cents) for a current Amber buy quote, never a scalar cache."""
+    from ..amber_supplement import instant
+
+    now = now or dt_util.now()
+    data = getattr(entry_data.get("amber_coordinator"), "data", None) or {}
+    provisional = None
+    for row in data.get("current", ()) or ():
+        if (not isinstance(row, dict) or row.get("channelType") != "general"
+                or row.get("type") != "CurrentInterval"
+                or (confirmed_only and row.get("estimate") is not False)):
+            continue
+        end = instant(row.get("endTime") or row.get("nemTime"))
+        if end is None:
+            continue
+        try:
+            minutes = float(row.get("duration"))
+            cents = float(row.get("perKwh"))
+            if not (math.isfinite(cents) and 0 < minutes <= 60):
+                continue
+            start = end - timedelta(minutes=minutes)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if (row.get("nemTime") and instant(row["nemTime"]) != end
+                or "startTime" in row and instant(row["startTime"]) not in (start, start + timedelta(seconds=1))):
+            continue
+        if start <= now < end:
+            if row.get("estimate") is False:
+                return start, end, cents
+            if provisional is None:
+                provisional = start, end, cents
+    return provisional
 
 
 def get_automation_import_price(entry_data: dict, tariff_resolver=None):

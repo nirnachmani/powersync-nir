@@ -2008,6 +2008,28 @@ def test_available_ev_power_uses_vehicle_minimum_and_other_ev_reservations():
     ) == 0
 
 
+@pytest.mark.parametrize("departure_minute,bound_minute", [(15, 0), (58, 58)])
+def test_cheapest_smart_uses_short_remaining_tariff_or_departure_window(
+    monkeypatch, departure_minute, bound_minute,
+):
+    now = datetime(2026, 1, 15, 7, 55, tzinfo=timezone.utc)
+    departure = now.replace(hour=8 if departure_minute == 15 else 7, minute=departure_minute)
+    bound = now.replace(hour=8 if bound_minute == 0 else 7, minute=bound_minute)
+    monkeypatch.setattr(ev_planner.dt_util, "now", lambda: now)
+    monkeypatch.setattr(ev_planner.dt_util, "as_local", lambda dt: dt, raising=False)
+    planner = ev_planner.ChargingPlanner(_FakeHass(), _FakeConfigEntry())
+    plan = asyncio.run(planner._plan_cost_optimized(
+        vehicle_id=VIN, current_soc=45, target_soc=50, target_time=departure,
+        energy_needed_kwh=1.0, charger_power_kw=2.3, surplus_forecast=[],
+        price_forecast=[ev_planner.PriceForecast("2026-01-15T07:00:00+00:00", 31.0, 0.0, "offpeak")],
+        max_grid_price_cents=35.0,
+    ))
+    [window] = plan.windows
+    assert datetime.fromisoformat(window.start_time).replace(tzinfo=timezone.utc) == now
+    assert datetime.fromisoformat(window.end_time).replace(tzinfo=timezone.utc) == bound
+    assert window.estimated_energy_kwh == pytest.approx(2.3 * (bound - now).total_seconds() / 3600)
+
+
 def test_cost_optimized_trims_partial_window_to_declared_energy(monkeypatch):
     brisbane_tz = timezone(timedelta(hours=10))
     monkeypatch.setattr(
@@ -11364,11 +11386,10 @@ def test_epex_without_real_optimizer_coverage_does_not_use_generic_tou():
     assert forecast == []
 
 
-@pytest.mark.parametrize("provider", ["amber", "flow_power"])
-def test_smart_schedule_current_price_matches_periodic_evaluation(provider):
+def test_smart_schedule_flow_power_uses_the_shared_price_reader():
     hass = _FakeHass()
     entry = _FakeConfigEntry()
-    entry.options = {"electricity_provider": provider}
+    entry.options = {"electricity_provider": "flow_power"}
     executor = object.__new__(ev_planner.AutoScheduleExecutor)
     executor.hass = hass
     executor.config_entry = entry
@@ -11376,6 +11397,27 @@ def test_smart_schedule_current_price_matches_periodic_evaluation(provider):
     assert asyncio.run(executor._get_current_price()) is None
     data["amber_prices"] = {"import_cents": 42.5}
     assert asyncio.run(executor._get_current_price()) == ev_pricing.get_automation_import_price(data) == 42.5
+
+
+def test_paid_smart_amber_quote_must_cover_the_current_interval(monkeypatch):
+    now = datetime(2026, 1, 15, 7, 50, 31, tzinfo=timezone.utc)
+    monkeypatch.setattr(ev_pricing.dt_util, "now", lambda: now)
+    hass = _FakeHass()
+    entry = _FakeConfigEntry()
+    entry.options = {"electricity_provider": "amber"}
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, ev_planner.ChargingPlanner(hass, entry))
+    site = hass.data["power_sync"]["entry-1"]
+    expired = dict(type="CurrentInterval", channelType="general", duration=5,
+                   estimate=False, endTime="2026-01-15T07:50:00Z", perKwh=31.46)
+    future = dict(expired, endTime="2026-01-15T08:00:00Z", perKwh=25.0)
+    site["amber_prices"] = {"import_cents": 31.46}
+    site["amber_coordinator"] = SimpleNamespace(data={"current": [expired, future]})
+    assert asyncio.run(executor._get_current_price()) is None
+    site["amber_coordinator"].data["current"].append(dict(
+        expired, endTime="2026-01-15T07:55:00Z", perKwh=30.82,
+        startTime="2026-01-15T07:50:01Z",
+    ))
+    assert asyncio.run(executor._get_current_price()) == 30.82
 
 
 def test_epex_current_price_uses_the_active_optimizer_slot(monkeypatch):

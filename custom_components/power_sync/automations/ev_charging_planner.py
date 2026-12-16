@@ -499,7 +499,7 @@ def _usable_forecast_window(
         end_dt - max(hour_dt, now)
     ).total_seconds() / 3600
     usable_fraction = max(0.0, min(1.0, usable_fraction))
-    if usable_fraction < 0.1:
+    if usable_fraction <= 0.0:
         return None
     return end_dt, usable_fraction
 
@@ -3264,7 +3264,7 @@ class ChargingPlanner:
                 for left, right in zip(points, points[1:])]
 
     def _planning_price_intervals(self, prices, reservations, *, now=None, departure=None,
-                                  minimum_hours=0.0, extra_boundaries=(), battery_power_schedule=None):
+                                  extra_boundaries=(), battery_power_schedule=None):
         """Split tariff intervals at local hours, demand and EV reservations."""
         zone = getattr(dt_util.now(), "tzinfo", None) or timezone.utc
         local_minutes = set(range(0, 1440, 60))
@@ -3297,8 +3297,6 @@ class ChargingPlanner:
                 if bounds is None:
                     continue
                 start, end = bounds
-                if price.period != "epex" and (end - start).total_seconds() < minimum_hours * 3600:
-                    continue
             if end <= start:
                 continue
             source_intervals.append((price, start, end))
@@ -3354,7 +3352,7 @@ class ChargingPlanner:
         row = PriceForecast(start.isoformat(), 0.0, 0.0, "solar", end.isoformat())
         covering = [(left, right, rate) for left, right, rate in export_prices if left < end and start < right]
         for interval in self._planning_price_intervals(
-            [row], reservations, now=now, departure=departure, minimum_hours=0.1,
+            [row], reservations, now=now, departure=departure,
             extra_boundaries=(edge for left, right, _ in covering for edge in (left, right)),
             battery_power_schedule=battery_power_schedule,
         ):
@@ -3686,8 +3684,8 @@ class ChargingPlanner:
             # Exact hours available until departure — ceil to include the partial final hour
             import math
             hours_available = max(1, math.ceil((target_time_local - now).total_seconds() / 3600))
-            # Amber counts the partially elapsed first bucket. Retain the
-            # post-transition bucket when the departure crosses a DST change.
+            # Amber counts the partially elapsed first bucket. Count from its
+            # beginning so the final partial bucket is included, also across DST.
             from ..const import CONF_ELECTRICITY_PROVIDER
             provider = self.config_entry.options.get(
                 CONF_ELECTRICITY_PROVIDER,
@@ -3697,12 +3695,10 @@ class ChargingPlanner:
                 zone = getattr(dt_util.now(), "tzinfo", None) or timezone.utc
                 departure = (target_time.astimezone(zone) if target_time.tzinfo
                              else target_time.replace(tzinfo=zone))
-                local_now = now.replace(tzinfo=zone)
-                if departure.utcoffset() != local_now.utcoffset():
-                    first_hour = local_now.replace(minute=0, second=0, microsecond=0)
-                    hours_available = max(1, math.ceil((
-                        departure.astimezone(timezone.utc) - first_hour.astimezone(timezone.utc)
-                    ).total_seconds() / 3600))
+                first_hour = dt_util.now().replace(minute=0, second=0, microsecond=0)
+                hours_available = max(1, math.ceil((
+                    departure.astimezone(timezone.utc) - first_hour.astimezone(timezone.utc)
+                ).total_seconds() / 3600))
         else:
             hours_available = 24
 
@@ -4116,7 +4112,7 @@ class ChargingPlanner:
             # same demand and reservation boundaries for the remainder.
             intervals = self._planning_price_intervals(
                 price_forecast, reserved_ev_power_schedule, now=planning_now,
-                departure=target_time, minimum_hours=0.1,
+                departure=target_time,
                 battery_power_schedule=battery_power_schedule,
                 extra_boundaries=(
                     _forecast_instant(edge) for window in windows
@@ -4311,7 +4307,7 @@ class ChargingPlanner:
 
         intervals = self._planning_price_intervals(
             price_forecast, reserved_ev_power_schedule, now=planning_now,
-            departure=target_time, minimum_hours=0.1,
+            departure=target_time,
             battery_power_schedule=battery_power_schedule,
         )
         for price in intervals:
@@ -8188,8 +8184,12 @@ class AutoScheduleExecutor:
         # Calculate current surplus
         current_surplus_kw = max(0, solar_power_kw - load_power_kw)
 
-        # Use price from parameter or estimate
-        if current_price_cents is None:
+        # The shared loop may have sampled Amber in the previous period.
+        # Read coverage again here instead of trusting a bare cents value.
+        from .ev_pricing import uses_amber_smart_price
+
+        price_entry = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id, {})
+        if current_price_cents is None or uses_amber_smart_price(self.config_entry, price_entry):
             current_price_cents = await self._get_current_price()
         try:
             current_price_cents = finite_price_cents(current_price_cents, "price_cents", legacy=True)
@@ -8635,6 +8635,15 @@ class AutoScheduleExecutor:
                 state.last_decision_reason = "Holding verified Smart Solar rate while the next plan is pending"
                 return  # No new Start, rate permission, or transfer from this hold.
 
+        waiting_for_paid_allocation = (
+            should_charge and not state.is_charging and shared_owner_id is not None
+            and source.startswith("grid") and source != "grid_free"
+            and getattr(coordinator, "_enabled", False) and execution_plan is state.current_plan
+        )
+        if waiting_for_paid_allocation:
+            should_charge = False
+            reason = "Waiting for the optimizer to allocate paid Smart charging"
+
         # Publish the effective, post-policy decision separately from the
         # stored optimizer envelope. A bounded exact-VIN free-grid signal is
         # the only authority dynamic control may use to disregard an LP zero.
@@ -8678,9 +8687,10 @@ class AutoScheduleExecutor:
                 hass=self.hass,
                 # A fresh adopted schedule can leave this slot empty. That
                 # yields live ownership but is not a ban on reconsidering it.
-                optimizer_wait=(not should_charge and source == "waiting"
-                                and execution_plan is not state.current_plan
-                                and (is_time_critical or current_price_cents is not None)),
+                optimizer_wait=(waiting_for_paid_allocation or (
+                    not should_charge and source == "waiting" and execution_plan is not state.current_plan
+                    and (is_time_critical or current_price_cents is not None)
+                )),
             )
 
         # Find current window (if in one)
@@ -9338,9 +9348,11 @@ class AutoScheduleExecutor:
                 self.config_entry.data.get(CONF_ELECTRICITY_PROVIDER, "amber")
             )
 
-            if electricity_provider in ("amber", "flow_power"):
-                # Match periodic evaluation and shared-handover rechecks;
-                # never manufacture a cheap price when the live source is absent.
+            if electricity_provider == "amber":
+                from .ev_pricing import get_covering_amber_import_quote
+                quote = get_covering_amber_import_quote(entry_data)
+                return quote[2] if quote is not None else None
+            if electricity_provider == "flow_power":
                 from .ev_pricing import get_automation_import_price
                 return get_automation_import_price(entry_data)
 
