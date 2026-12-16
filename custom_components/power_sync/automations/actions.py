@@ -12541,41 +12541,43 @@ def _adopted_shared_solar_battery_reservation_kw(
     return reservation, scope
 
 
-def _smart_solar_releases_battery_reserve(hass, entry, vehicle_id, params):
+def _smart_solar_redirect_scope(hass, entry, vehicle_id, params):
     """Only a current exact-vehicle Solar allocation can redirect battery uptake."""
     if params.get("owner_mode") != "smart_schedule_solar_surplus":
-        return False
+        return None
     backend = params.get("charger_type")
     if backend not in {"generic", "sigenergy"}:
-        return False
+        return None
     if backend == "sigenergy" and params.get("sigenergy_charger_type", "evac") != "evac":
-        return False
+        return None
     slot = _optimizer_ev_slot(hass, entry, vehicle_id, params)
-    if slot is None or slot[3] <= 0:
-        return False
+    if slot is None or not math.isfinite(slot[3]) or slot[3] <= 0:
+        return None
     coordinator, profile, index, power_kw = slot
     adopted = (getattr(coordinator, "_adopted_smart_handover", None) or {}).get(profile) or {}
     if _adopted_smart_slot_source(adopted, index) != "solar_surplus":
-        return False
+        return None
     if params.get("shared_loadpoint_binding") and not _shared_smart_handover_adopted(
         hass, entry, vehicle_id, {**params, "_smart_handover_source": "solar_surplus",
                                  "_smart_handover_plan_id": id(adopted.get("plan"))},
     ):
-        return False
+        return None
     try:
         row = coordinator._current_schedule.actions[index]
         start = row.timestamp.timestamp()
         if not start <= dt_util.now().timestamp() < start + coordinator._config.interval_minutes * 60:
-            return False
+            return None
         sources = coordinator._last_ev_source_by_vehicle_w[profile]
         solar, grid, battery = (float(sources[key][index]) for key in ("solar", "grid", "battery"))
         if (not math.isclose(solar, power_kw * 1000, abs_tol=1)
                 or not 0 <= grid <= 1 or not 0 <= battery <= 1):
-            return False
+            return None
     except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError):
-        return False
+        return None
     charge_kw = _optimizer_planned_battery_charge_kw(hass, entry)
-    return charge_kw is not None and charge_kw <= 0.001  # Solver rounding, not a battery allocation.
+    if charge_kw is None or not 0 <= charge_kw <= 0.001:  # Allow solver rounding only.
+        return None
+    return id(coordinator._current_schedule), id(adopted.get("plan")), profile, index, start, power_kw
 
 
 def _shared_economic_opportunity_mode(entry, request):
@@ -15672,13 +15674,26 @@ async def _dynamic_ev_update_surplus_impl(
         if healthy_pending_plan:
             reservation_for_budget = cached_reservation[1]
 
-    redirect_incidental_charge = (
-        reservation_for_budget is None
-        and all(type(value) in (int, float) and math.isfinite(value) for value in powers)
-        and _smart_solar_releases_battery_reserve(hass, config_entry, vehicle_id, params)
-    )
-    if redirect_incidental_charge:
+    redirect_scope = None
+    if (reservation_for_budget is None
+            and all(type(value) in (int, float) and math.isfinite(value) for value in powers)):
+        redirect_scope = _smart_solar_redirect_scope(hass, config_entry, vehicle_id, params)
+    if redirect_scope is not None:
         reservation_for_budget = 0.0
+
+    def guard_redirect(command):
+        # Keep the proof local to this command. Ownership alone can survive
+        # a slot boundary or replan between setting the limit and Start.
+        prior = command.get("_unmodeled_solar_write_ready")
+
+        def ready():
+            return (not _session_was_replaced("Smart Solar redirect")
+                    and state.get("params") is params
+                    and (prior is None or prior())
+                    and redirect_scope is not None
+                    and _smart_solar_redirect_scope(hass, config_entry, vehicle_id, params) == redirect_scope)
+
+        return {**command, "_exact_runtime_rate_params": params, "_unmodeled_solar_write_ready": ready}
 
     # Calculate available surplus after the household buffer and either the
     # exact adopted ESS reservation or the legacy parallel-battery reserve.
@@ -15690,7 +15705,7 @@ async def _dynamic_ev_update_surplus_impl(
         site_data=hass.data.get(DOMAIN, {}).get(entry_id),
         learn_battery_acceptance=params.get("charger_type") in {"generic", "sigenergy"},
         planned_battery_charge_kw=reservation_for_budget,
-        redirect_incidental_charge=redirect_incidental_charge,
+        redirect_incidental_charge=redirect_scope is not None,
     )
 
     # Check if parallel charging is possible below the battery floor. At this
@@ -16668,6 +16683,13 @@ async def _dynamic_ev_update_surplus_impl(
                     if (not await _shared_opportunity_revalidate(hass, config_entry, vehicle_id, params)
                             or _session_was_replaced('paired Solar policy refresh')):
                         return
+                if redirect_scope is not None:
+                    guarded = guard_redirect(adopted_solar_start or command_params)
+                    if not guarded["_unmodeled_solar_write_ready"]():
+                        return
+                    start_success = await _set_vehicle_amps(hass, config_entry, vehicle_id, new_amps, guarded)
+                    started_at_target = bool(start_success)
+                elif paired_solar:
                     start_success = await _set_vehicle_amps(hass, config_entry, vehicle_id, new_amps, params)
                     started_at_target = bool(start_success)
                 elif unmodeled_schedule is not None:
@@ -16927,6 +16949,8 @@ async def _dynamic_ev_update_surplus_impl(
                               "_unmodeled_solar_write_ready": probe_ready}
             if above_plan:
                 command_params['_solar_rate_only'] = True  # Rate write only; never wake or restart.
+        if redirect_scope is not None and not started_at_target and new_amps > effective_current_amps:
+            command_params = guard_redirect(command_params)
         success = started_at_target or await _set_vehicle_amps(hass, config_entry, vehicle_id, new_amps, command_params)
         if retest_offer is not None and retest is not None:
             retest["dispatched"] = True

@@ -2773,7 +2773,8 @@ def test_smart_input_clock_preserves_tariffs_and_does_not_extend_expired_rows(mo
 @pytest.mark.parametrize('outcome', ['settle', 'withdrawn', 'zero_at_start', 'active_step', 'active_expired_no_site',
                                     'active_above_plan', 'active_above_plan_no_pv', 'active_above_plan_zero',
                                     'active_above_plan_visible', 'active_above_plan_expired',
-                                    'battery_bound_pv', 'grid_fed_battery', 'reserved_battery'])
+                                    'battery_bound_pv', 'grid_fed_battery', 'reserved_battery', 'parallel_grid_method',
+                                    'redirect_rollover', 'redirect_reserved', 'redirect_smaller', 'redirect_before_limit'])
 def test_smart_solar_load_trial_uses_same_session_without_opening_export(monkeypatch, backend, outcome):
     from homeassistant.helpers import entity_registry
     from power_sync import ev_load
@@ -2876,7 +2877,32 @@ def test_smart_solar_load_trial_uses_same_session_without_opening_export(monkeyp
         await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
 
     async def run():
-        if outcome in ('battery_bound_pv', 'grid_fed_battery', 'reserved_battery'):
+        if outcome == 'parallel_grid_method':
+            data['automation_store'] = SimpleNamespace(_data={'solar_surplus_config': {
+                'surplus_calculation': 'grid_based', 'household_buffer_kw': .3,
+                'allow_parallel_charging': True, 'max_battery_charge_rate_kw': 10.,
+                'sustained_surplus_minutes': 2,
+            }})
+            params.update(min_battery_soc=0, home_battery_minimum=0, min_surplus_kw=1.38)
+            monkeypatch.setattr(actions.dt_util, 'now', lambda: clock[0])
+            for step in range(5):
+                if step:
+                    clock[0] += timedelta(seconds=30)
+                sample(0, 3100, 0)
+                site.data.update(export_limit_kw=10., battery_level=85., battery_power=-2.)
+                await tick()
+                if step < 4:
+                    assert not writes
+                    controller.start_charging.assert_not_awaited()
+            # 2 kW of assigned PV less the 0.3 kW household buffer, not a
+            # second 10 kW battery reserve. The two-minute delay still applies.
+            if backend == 'sigenergy':
+                controller.set_charging_amps.assert_awaited_once_with(7)
+                controller.start_charging.assert_awaited_once()
+            else:
+                assert writes == [7] and switch.state == 'on'
+            return
+        if outcome.startswith('redirect_') or outcome in ('battery_bound_pv', 'grid_fed_battery', 'reserved_battery'):
             params.update(surplus_calculation='direct', max_battery_charge_kw=4.,
                           sustained_surplus_minutes=0, min_surplus_kw=1.38)
             sample(0, 3100, 1200 if outcome == 'grid_fed_battery' else 0)
@@ -2887,11 +2913,58 @@ def test_smart_solar_load_trial_uses_same_session_without_opening_export(monkeyp
                 row.battery_charge_w = 2000.
             live = coordinator_data_to_ev_live_status(site.data)
             assert actions._calculate_solar_surplus(live, 0., params) == 0.
-            assert actions._smart_solar_releases_battery_reserve(hass, entry, physical, params) == (outcome != 'reserved_battery')
+            assert (actions._smart_solar_redirect_scope(hass, entry, physical, params) is not None) == (outcome != 'reserved_battery')
+            if outcome.startswith('redirect_'):
+                # Dynamic sessions do not retain the original Start-only fields.
+                params.pop('_smart_handover_source')
+                params.pop('_smart_handover_plan_id')
+                await tick()  # Arm the sustained-surplus timer.
+                changed = []
+
+                def change_grant():
+                    changed.append(True)
+                    if outcome == 'redirect_rollover':
+                        next_row = coordinator._current_schedule.actions[2]
+                        monkeypatch.setattr(actions.dt_util, 'now', lambda: next_row.timestamp)
+                        coordinator._get_current_action = lambda: next_row
+                        assert actions._optimizer_planned_ev_charge_kw(hass, entry, physical, params) == 0.
+                    elif outcome == 'redirect_smaller':
+                        coordinator._last_ev_charge_by_vehicle_w[profile][1] = 1500.
+                        coordinator._last_ev_source_by_vehicle_w[profile]['solar'][1] = 1500.
+                    else:
+                        row.battery_charge_w = 2000.
+
+                async def check_complete(*_):
+                    change_grant()
+                    return False
+
+                async def native_limit(amps):
+                    assert await controller.set_amps(amps)
+                    change_grant()
+                    return True
+
+                async def generic_limit(domain, service, payload, **kw):
+                    await generic_write(domain, service, payload, **kw)
+                    if (domain, service) == ('number', 'set_value'):
+                        change_grant()
+
+                if outcome == 'redirect_before_limit':
+                    monkeypatch.setattr(actions, '_is_vehicle_charge_complete', check_complete)
+                else:
+                    controller.set_charging_amps.side_effect = native_limit
+                    hass.services.async_call.side_effect = generic_limit
+                await tick()
+                assert changed == [True]
+                controller.start_charging.assert_not_awaited()
+                assert switch.state == 'off'
+                if outcome == 'redirect_before_limit':
+                    controller.set_charging_amps.assert_not_awaited()
+                    assert not writes
+                return
             if outcome == 'battery_bound_pv':
                 # Same controller and accepted solve with the pre-port calculation.
                 with monkeypatch.context() as baseline:
-                    baseline.setattr(actions, '_smart_solar_releases_battery_reserve', lambda *_: False)
+                    baseline.setattr(actions, '_smart_solar_redirect_scope', lambda *_: None)
                     await tick()
                     await tick()
                     assert runtime['current_amps'] == 0 and not writes
