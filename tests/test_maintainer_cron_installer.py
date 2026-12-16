@@ -226,14 +226,18 @@ def test_refuses_unapproved_origin_and_missing_installed_skill(tmp_path):
     assert "powersync-private-updates" in completed.stderr
 
 
-def test_cron_prompt_requires_approved_ai_hunk_review_and_email_table(tmp_path):
+def test_cron_prompt_requires_approved_ai_review_and_functional_email(tmp_path):
     repo, profile, state, env = _fixture(tmp_path)
     completed = _run(tmp_path, "--apply", *_valid_args(repo, profile, state), env=env)
     assert completed.returncode == 0, completed.stderr
     invocation = Path(env["HERMES_LOG"]).read_text(encoding="utf-8")
     assert "approved AI explanation providers remain in scope even if not selected" in invocation
     assert "Use the installed powersync-private-updates skill" in invocation
-    assert "email body must include the complete per-update Markdown table" in invocation
+    assert "Keep the detailed commit table local" in invocation
+    assert "maintainer itself sends one plain-text email" in invocation
+    assert "What changed" in invocation and "What we did not implement" in invocation
+    assert "No commit list, attachments" in invocation and "separate polling job" in invocation
+    assert "email body must include the complete per-update Markdown table" not in invocation
     assert "next --state" in invocation and "--target refs/remotes/upstream/main" in invocation
     assert "approved GitHub release" in invocation
     assert "Publication is not Home Assistant deployment" in invocation
