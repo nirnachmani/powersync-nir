@@ -13231,78 +13231,88 @@ def test_spread_export_preserves_energy_as_interval_floors_fall(opt_module):
     assert [action.soc for action in spread.actions[1:]] == pytest.approx([.7, .5])
 
 
-@pytest.mark.parametrize("refill_succeeds", [True, False])
-def test_auto_apply_refill_trial_adopts_only_refilled_site_plan(
-    opt_module, battery_optimizer_module, refill_succeeds,
+@pytest.mark.parametrize("two_windows", [False, True])
+def test_auto_reserve_uses_exact_stored_energy_before_refill(
+    opt_module, battery_optimizer_module, monkeypatch, two_windows,
 ):
-    coordinator = _coordinator(opt_module, "amber")
-    coordinator.battery_system = "sigenergy"
-    config = coordinator._config
-    config.interval_minutes = 60
-    config.battery_capacity_wh = 10000
-    config.max_charge_w = 5000
-    config.max_grid_import_w = 6000
-    config.grid_charge_soc_cap = .9
-    config.backup_reserve = .65
-    config.allow_grid_charge = True
-    coordinator._manual_backup_reserve = .2
-    coordinator._startup_backup_reserve = 10
-    coordinator._auto_apply_reserve_enabled = True
-    coordinator._optimizer = battery_optimizer_module.BatteryOptimizer(
-        capacity_wh=10000, max_charge_w=5000, max_discharge_w=5000,
-        max_grid_export_w=5000, max_grid_import_w=6000, backup_reserve=.65,
-        hardware_reserve=.1, grid_charge_soc_cap=.9, interval_minutes=60, horizon_hours=6,
+    """Do not lose a safe sale to display rounding or borrow from a later refill."""
+    c = _coordinator(opt_module, "amber")
+    c.battery_system = "sigenergy"
+    cfg = c._config
+    cfg.interval_minutes = 5
+    cfg.battery_capacity_wh = 10000 if two_windows else 27000
+    cfg.max_charge_w = cfg.max_discharge_w = cfg.max_grid_export_w = 5000 if two_windows else 10000
+    cfg.max_grid_import_w = 7000 if two_windows else 12000
+    cfg.grid_charge_soc_cap = 1.
+    cfg.backup_reserve = c._manual_backup_reserve = .20
+    cfg.allow_grid_charge = c._auto_apply_reserve_enabled = True
+    c._startup_backup_reserve = 5
+    start = datetime(2026, 12, 15, 8, tzinfo=ZoneInfo("Australia/Adelaide"))
+    monkeypatch.setattr(opt_module.dt_util, "now", lambda: start)
+    monkeypatch.setattr(opt_module.dt_util, "as_local", lambda t: t.astimezone(start.tzinfo))
+    if two_windows:
+        soc = .70
+        prices = [.34] + [.10] * 22 + [.35] * 27 + [-.05] * 25
+        sell = [.32] + [0.] * 22 + [.31] * 7 + [0.] * 45
+        load = [.1] * 38 + [6.50] * 12 + [.1] * 25
+    else:
+        soc = .27
+        prices = [.64] + [.35] * 12 + [-.04] * 36 + [.4] * 36
+        sell = [.48] + [0.] * 84
+        load = [.7] + [1.6] * 48 + [1.7] * 36
+    n = len(prices)
+    solar, allowed = [.1] * n, [p > 0 for p in sell]
+    c._optimizer = battery_optimizer_module.BatteryOptimizer(
+        capacity_wh=cfg.battery_capacity_wh, max_charge_w=cfg.max_charge_w, max_discharge_w=cfg.max_discharge_w,
+        max_grid_export_w=cfg.max_grid_export_w, max_grid_import_w=cfg.max_grid_import_w, backup_reserve=.20,
+        hardware_reserve=.05, grid_charge_soc_cap=1., interval_minutes=5, horizon_hours=12,
     )
-    start = datetime(2026, 7, 14, 8, tzinfo=timezone.utc)
-    prices = [.30, .30, .30, 0., 0., .30]
-    timestamps = [start + timedelta(hours=i) for i in range(6)]
-    floors = [.65] * 6
-    load, solar = [1.] * 6, [0.] * 6
 
-    def solve(reserve, export_floors, *, block_refill=False):
-        optimizer = coordinator._optimizer
-        optimizer.update_config(backup_reserve=reserve)
-        try:
-            return optimizer.optimize(
-                import_prices=prices, export_prices=[.34, .33, .32, 0., 0., 0.],
-                solar_forecast=solar, load_forecast=load, current_soc=1.,
-                allow_grid_charge=not block_refill,
-                allow_battery_export=[True] * 3 + [False] * 3,
-                export_reserve_floor=export_floors, schedule_timestamps=timestamps,
-            )
-        finally:
-            optimizer.update_config(backup_reserve=.65)
+    def solve(floors=None):
+        reserve = min(floors) if floors else .20
+        c._optimizer.update_config(backup_reserve=reserve)
+        result = c._optimizer.optimize(
+            import_prices=prices, export_prices=sell, solar_forecast=solar, load_forecast=load,
+            current_soc=soc, allow_grid_charge=True, allow_battery_export=allowed,
+            export_reserve_floor=floors, schedule_timestamps=[start + timedelta(minutes=5*i) for i in range(n)],
+        )
+        result = c._optimizer.reconcile_result_with_schedule(
+            result, result.schedule, import_prices=prices, export_prices=sell, solar=solar,
+            load=load, initial_soc=soc, optimizer_reserve=reserve, block_battery_charge=[False] * n,
+        )
+        assert result.feasible and not result.degraded and result.solver_used == "highs"
+        return result
 
-    normal = solve(.65, floors)
-
-    async def rerun(reserve, *, export_reserve_floor):
-        assert coordinator._current_schedule is normal.schedule
-        return solve(reserve, export_reserve_floor, block_refill=not refill_succeeds)
-
-    coordinator._current_schedule = normal.schedule
-    result = asyncio.run(coordinator._try_pre_refill_reserve(
-        normal, normal, floors, .65, prices, [True] * 6, [False] * 6,
-        solar, load, rerun, lambda trial, floor: (trial, []),
-    ))
-    if not refill_succeeds:
-        assert result is normal
-        return
-    assert result is not normal
-    assert sum(result.grid_export_w[:3]) > sum(normal.grid_export_w[:3]) + 1000
-    assert result.schedule.actions[4].soc >= .88
-    assert coordinator._current_schedule is normal.schedule
-    action = next(a for a in result.schedule.actions[:3] if a.action == "export" and a.soc < .65)
-    coordinator._current_schedule = result.schedule
-    coordinator._last_optimizer_result = result
-    coordinator._committed_export_bridge = (
-        result.schedule, coordinator._check_committed_export_bridge(result, solar, load),
-    )
-    assert .2 <= coordinator._force_discharge_reserve_floor(action) < .65
-    coordinator._config.allow_grid_charge = False
-    assert coordinator._force_discharge_reserve_floor(action) == .65
-    coordinator._config.allow_grid_charge = True
-    coordinator._config.backup_reserve = .8
-    assert coordinator._force_discharge_reserve_floor(action) == .8
+    reference = solve()
+    windows = c._reference_export_bridge_windows(reference.schedule, allowed, [False] * n)
+    floors = c._set_forecast_bridge_reserve_recommendation(reference, windows, solar, load)
+    assert len(windows) == (2 if two_windows else 1)
+    result = solve(floors)
+    result.reserve_recommendation = reference.reserve_recommendation.copy()
+    cfg.backup_reserve = c._prepare_auto_reserve_recommendation(reference)
+    c._current_schedule = result.schedule
+    c._last_optimizer_result = result
+    c._committed_export_bridge = (result.schedule, c._check_committed_export_bridge(result, solar, load))
+    action = result.schedule.actions[0]
+    assert action.action == "export"
+    floor = c._force_discharge_reserve_floor(action)
+    assert floor == pytest.approx(floors[0])
+    if two_windows:
+        assert result.schedule.actions[22].soc < .98 and result.schedule.actions[74].soc == 1.
+        assert c._force_discharge_reaches_reserve(action, .68, floor)[0]
+    else:
+        assert cfg.backup_reserve == .27  # Public whole-percent recommendation.
+        assert floor == pytest.approx(.20 + 1.5 / (27 * c._optimizer.efficiency))
+        assert result.grid_export_w[0] / 12000 == pytest.approx(.1888, abs=.0001)
+        assert not c._force_discharge_reaches_reserve(action, soc, floor)[0]
+        assert c._force_discharge_reaches_reserve(action, soc - .001, floor)[0]
+        assert min(a.soc for a in result.schedule.actions[:49]) >= .20
+        assert result.schedule.actions[48].soc == 1.
+        assert not any(result.grid_import_w[:13])
+        c._manual_backup_reserve = .27
+        assert c._force_discharge_reserve_floor(action) == .27
+        c._config.backup_reserve = .35
+        assert c._force_discharge_reserve_floor(action) == .35
 
 
 def test_spread_export_uses_full_window_when_lp_soc_already_reached_floor(opt_module):
