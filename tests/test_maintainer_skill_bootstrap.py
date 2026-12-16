@@ -107,3 +107,16 @@ def test_private_fork_runner_includes_maintainer_bootstrap_and_cycle_tests():
     assert "tests/test_maintainer_skill_bootstrap.py" in runner
     assert "tests/test_maintainer_cycle.py" in runner
     assert "tests/test_maintainer_cron_installer.py" in runner
+
+
+def test_fork_review_skill_and_supervisor_keep_scope_and_both_directions():
+    skill = SOURCE_SKILL.read_text(encoding="utf-8").lower()
+    reference = (SOURCE_SKILL.parent / "references/cycle-evidence.md").read_text(encoding="utf-8")
+    rules = (INSTALLER.parent / "maintainer_supervisor.py").read_text(encoding="utf-8").lower()
+    for term in ("unnecessary adoption", "unjustified rejection", "paywall", "remote support",
+                 "approved", "inactive", "sigenergy", "evac", "security", "refactor"):
+        assert term in skill and term in rules
+    assert "failure to reproduce is not proof of absence" in skill
+    assert "--assessment" in skill and "review_required" in skill
+    assert "## Decision evidence and review" in reference
+    assert "already covered by fork" in skill and "local history" in skill

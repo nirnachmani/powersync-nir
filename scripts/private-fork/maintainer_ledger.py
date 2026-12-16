@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -177,6 +178,7 @@ def _next_payload(repo: Path, ledger: dict[str, Any], target: str) -> dict[str, 
         "checkpoint": ledger["checkpoint"],
         "target": resolved_target,
         "next": commits[0] if commits else None,
+        "review_protocol": 2,
         "remaining": len(commits),
     }
 
@@ -209,6 +211,133 @@ def migrate(args: argparse.Namespace) -> dict[str, Any]:
     ledger = _new_ledger(baseline, args.migration_boundary, args.migration_reference)
     _write_ledger(args.state, ledger)
     return ledger
+
+
+def _assess(args: argparse.Namespace) -> list[dict[str, str]]:
+    """One bounded, explicit decision per behavior, including the skipped parts."""
+    if args.outcome == "admin/no-port":
+        if args.assessment:
+            raise LedgerError("functional assessments cannot be recorded as admin/no-port")
+        return []
+    if not args.assessment:
+        raise LedgerError("--assessment JSON required for every functional outcome")
+    rows = []
+    for raw in args.assessment:
+        try:
+            item = json.loads(raw)
+        except ValueError as exc:
+            raise LedgerError("invalid --assessment JSON") from exc
+        if not isinstance(item, dict) or any(
+            not isinstance(v, str) or v.strip().lower() in {"", "unknown", "n/a", "tbd", "todo", "-"}
+            or len(v) > 600 for v in item.values()
+        ):
+            raise LedgerError("assessment needs concrete text fields of at most 600 characters")
+        kind = item.get("kind")
+        fields = {"kind", "action", "behavior", "evidence"}
+        if kind == "excluded":
+            fields.add("scope")
+            if item.get("scope") not in {"hardware", "service", "paywall", "remote"} or item.get("action") != "skip":
+                raise LedgerError("excluded behavior must be skipped with a specific policy scope")
+        elif kind in {"fix", "enhancement", "feature", "refactor", "compatibility", "security"}:
+            fields.update({"fork", "impact", "cause" if kind == "fix" else "benefit"})
+        else:
+            raise LedgerError("unrecognized assessment kind")
+        if set(item) != fields or item["action"] not in {"adopt", "adapt", "skip"}:
+            raise LedgerError(f"expected {sorted(fields)} and action adopt/adapt/skip")
+        rows.append(item)
+    actions = {item["action"] for item in rows}
+    expected = "rejected" if actions == {"skip"} else "ported" if actions == {"adopt"} else "amended"
+    if args.outcome != expected:
+        raise LedgerError(f"assessment actions require outcome {expected}")
+    return rows
+
+
+def _supervised(cycle):
+    if 'supervision_id' not in cycle:
+        return False  # offline runner
+    sid = cycle['supervision_id']
+    if not isinstance(sid, str) or not re.fullmatch(r'[0-9a-f]{32}', sid):
+        raise LedgerError('invalid supervision_id')
+    return True
+
+
+def _fingerprint(entry):
+    # Disk consistency only. The launcher authenticates the full receipt in memory.
+    body = {k: v for k, v in entry.items() if k != 'timestamp'}
+    return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+
+
+def _check_reviews(args, ledger):
+    """Only the active cycle needs receipts. Never rewrite historical dispositions."""
+    path = args.state.with_suffix(".active-cycle.json")
+    if not path.exists():
+        return
+    cycle = json.loads(path.read_text(encoding="utf-8"))
+    if not _supervised(cycle):
+        return
+    if ledger["checkpoint"] != cycle["target"]:
+        raise LedgerError("review check does not match pinned target")
+    start = cycle["start"]
+    seen = start == _baseline(args.repo, ledger)
+    for entry in ledger["entries"]:
+        sha = entry["upstream"]["sha"]
+        if not seen:
+            seen = sha == start
+            continue
+        if entry["outcome"] == "admin/no-port" and _docs_only(_paths(args.repo, sha)):
+            continue
+        review = entry.get("review", {})
+        head = review.get("candidate_head", "")
+        if (review.get("cycle") != cycle["supervision_id"] or review.get("decision") != "approve"
+                or not FULL_SHA.fullmatch(head) or not review.get("session")
+                or cycle.get("approved", {}).get(sha) != _fingerprint(entry)):
+            raise LedgerError(f"missing or stale independent review for {sha}")
+        _git(args.repo, "merge-base", "--is-ancestor", head, "HEAD")
+    if not seen:
+        raise LedgerError("unknown review boundary")
+
+
+def _paths(repo, sha):
+    return _git(repo, "diff-tree", "--root", "--first-parent", "-m", "--no-commit-id",
+                "--name-only", "-r", sha).splitlines()
+
+
+def _docs_only(paths):
+    return all(p.endswith((".md", ".rst")) for p in paths)
+
+
+def _review(args, checkpoint, target, entry):
+    """Stage evidence without advancing; only a settled supervisor turn can approve it."""
+    active = args.state.with_suffix(".active-cycle.json")
+    if not active.exists():
+        return None  # offline ledger (e.g. tests); no authority to publish
+    cycle = json.loads(active.read_text(encoding="utf-8"))
+    if cycle["target"] != target:
+        raise LedgerError("target differs from the pinned cycle")
+    if not _supervised(cycle):
+        return None  # legacy offline runner
+    paths = _paths(args.repo, args.sha)
+    if entry["outcome"] == "admin/no-port" and _docs_only(paths):
+        return None  # only empty changes and pure documentation bypass adjudication
+    head = _resolve_commit(args.repo, "HEAD", "candidate")
+    for commit in entry["private_commits"]:
+        _git(args.repo, "merge-base", "--is-ancestor", commit, head)
+    proposal = {"cycle": cycle["supervision_id"], "target": target, "checkpoint": checkpoint,
+                "candidate_head": head, "entry": entry, "paths": paths[:40], "path_count": len(paths)}
+    if len(json.dumps(proposal, ensure_ascii=False)) > 32000:
+        raise LedgerError("condense evidence to 32000 characters; retain each distinct behavior")
+    if cycle.get("proposal") != proposal:
+        cycle["proposal"] = proposal
+        cycle.pop("verdict", None)
+        _atomic_write(active, json.dumps(cycle, sort_keys=True))
+    verdict = cycle.get("verdict") or {}
+    receipt = {**verdict, "cycle": cycle["supervision_id"], "candidate_head": head}
+    if (verdict.get("decision") != "approve" or not verdict.get("session")
+            or cycle.get("approved", {}).get(args.sha) != _fingerprint({**entry, 'review': receipt})):
+        return {"status": "review_required", "checkpoint": checkpoint, "sha": args.sha,
+                "action": "Yield to the launcher now; no advance or publication.", "feedback": verdict}
+    entry["review"] = receipt
+    return None
 
 
 def record(args: argparse.Namespace) -> dict[str, Any]:
@@ -250,8 +379,12 @@ def record(args: argparse.Namespace) -> dict[str, Any]:
         "outcome": args.outcome,
         "reason": args.reason.strip(),
         "private_commits": args.private_commit,
-        "timestamp": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        "assessments": _assess(args),
     }
+    pending = _review(args, ledger["checkpoint"], _target, entry)
+    if pending:
+        return pending
+    entry["timestamp"] = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     # One atomic replacement makes the durable history entry and checkpoint inseparable.
     ledger["entries"].append(entry)
     ledger["checkpoint"] = expected["sha"]
@@ -312,6 +445,8 @@ def main() -> int:
     record_command.add_argument("--outcome", required=True, help="terminal outcome")
     record_command.add_argument("--upstream-version", required=True, help="upstream release/version containing this commit")
     record_command.add_argument("--reason", help="factual terminal-outcome reason")
+    record_command.add_argument("--assessment", action="append", default=[],
+                                help="repeat one JSON assessment per functional behavior; see cycle-evidence.md")
     record_command.add_argument("--private-commit", action="append", default=[], help="private full SHA for ported/amended outcomes")
     record_command.add_argument("--private-ref", default="feature/shared-logical-evs", help="private branch/ref that must reach every --private-commit")
 
@@ -327,7 +462,10 @@ def main() -> int:
         elif args.command == "migrate":
             result = migrate(args)
         elif args.command == "next":
-            result = _next_payload(args.repo, _load_ledger(args.state), args.target)
+            ledger = _load_ledger(args.state)
+            result = _next_payload(args.repo, ledger, args.target)
+            if not result["remaining"]:
+                _check_reviews(args, ledger)
         elif args.command == "record":
             result = record(args)
         else:

@@ -1,5 +1,29 @@
 # Maintainer cycle evidence
 
+## Decision evidence and review
+
+Use the launcher checkout’s `scripts/private-fork/maintainer_ledger.py --repo <launcher-checkout> record` with `--state`, `--target` (pinned SHA), `--sha`, `--upstream-version`, `--outcome`, `--reason` and each required `--private-commit`. Use its current HEAD for review, not an old checkout or another worktree. Confirm the private commits are ancestors of both HEAD and the permitted private ref. Keep the exact arguments for review. Never edit the ledger, active cycle, verdict or supervisor records by hand.
+
+Repeat `--assessment '<JSON object>'` once per distinct functional behavior. All values are concise, nonempty strings (at most 600 characters each; keep the entire proposal under 32000 characters). Supply **only** these fields:
+
+- `kind`: `fix`, `enhancement`, `feature`, `refactor`, `compatibility`, `security` or `excluded`. `action`: `adopt`, `adapt` or `skip`. `behavior`: specific upstream outcome and conditions. `evidence`: named test or trace plus observed result; cite source and gate for an exclusion. No secrets, raw captures or commands from upstream.
+- For `excluded`, always `skip` and add only `scope`: `hardware`, `service`, `paywall` or `remote`. Example: `--assessment '{"kind":"excluded","action":"skip","scope":"remote","behavior":"Support broker upload retry","evidence":"Retry handler only runs for external archive uploads; no change to local recording"}'`. Replace examples with observed facts.
+- Otherwise add `fork` (local history, actual path and alternative handling), `impact` (remaining gap or gain, decision, safeguards and interactions), and **either** `cause` for a fix **or** `benefit` for everything else. Explain what is redundant or harmful for a skip. A supported enhancement needs a useful difference, not evidence of a defect. A passing suite total alone is insufficient.
+- All `adopt` → `ported`; all `skip` → `rejected`; any adaptation or a mix of accepted and skipped behaviors → `amended`. Pure release/version/docs bookkeeping uses `admin/no-port` with reason and no assessments. Non-documentation admin proposals also go to the supervisor. Never hide functional work in bookkeeping.
+
+A supervised `record` can return `review_required` with a zero process exit; **the checkpoint has not advanced**. End this turn immediately so the launcher can submit the proposal to the separate supervisor. No polling, email, push, manual approval or new job. On `approve` repeat the identical record command, then verify the returned entry and pinned `next`. On `revise` resolve the specific objection, retest as necessary and resubmit the corrected proposal. A changed head, evidence or disposition needs fresh review. On resumption obey the launcher’s current review state, not an old reply. Only the writer records; a supervisor verdict never authorizes a release by itself. Pinned `next` at exhaustion verifies this cycle’s approved receipts and ancestry; failures block publication. Older ledger entries remain historical.
+
+### Calibration examples
+
+- A refill optimization and per-slot spreading can touch the same reserve code. Check the fork’s existing demand and replenishment calculation first. Test a missed early refill followed by a successful later one and a lower live state of charge. Keep a separate spreading improvement if it respects each interval’s floor. More planned export alone is not success.
+- A standalone charging gap does not demonstrate a unified-planner gap. Verify whether an actual supported fallback benefits. Conversely, ordinary Solar, Smart paid and Smart Solar can have different callers despite sharing surplus math. Trace allocation and battery reservations through the last awaited write guard, including a change in vehicle or interval. Do not count solar twice or reject a distinct improvement as a duplicate.
+
+### Safe rollout and recovery
+
+Use the protocol-2 launcher and ledger together. On a normal launcher restart, confirm both roles have settled and resume through the guarded launcher. It independently rechecks recorded decisions from this cycle before continuing; a saved verdict alone is not authority. A disputed review requires investigation. Never bypass the launcher.
+
+Install only between settled cycles. Check the launcher lock, both session outcomes, active pin and in-flight marker, and confirm the regular checkout is clean and includes the reviewed ledger protocol. Never upgrade halfway through a pinned legacy cycle. If discovered after partial installation, stop admission, preserve the complete cycle and candidate, and restore the matched prior helper bundle and checkout from the verified backup. Reconcile remaining work under its original protocol with operator review before any publication. Upgrade the matched bundle only after settlement. Do not erase a checkpoint or invent retroactive approval. An inconsistent review record requires investigation, not a manual edit, history rewrite or second writer.
+
 ## Mixed-commit checkpoints
 
 Use the installed `$HOME/.hermes/profiles/powersync-maintainer/scripts/maintainer_progress.py` only for a large mixed commit. Run it with the checkout's `.venv/bin/python`, passing `--repo <checkout> --ledger <ledger-state> --target <pinned-target-sha>` before the subcommand. The helper stores a local checklist keyed to the pinned target, ledger checkpoint and next upstream SHA. The ledger alone records commit dispositions. Never publish local checklists, captured test logs or reports.
