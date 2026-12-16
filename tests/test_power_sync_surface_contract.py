@@ -717,7 +717,33 @@ _SMART_START_PATHS = {COORDINATOR} | {
 }
 
 
+_PAID_SMART_ROLLING_BASE = '28be2e2d060c23a92ce0f97799cebd667d9493fa'
+_PAID_SMART_ROLLING_REVIEWED = 'fb2111bf7f5481f99e9a6727bfbc74d997afb682'
+_PAID_SMART_ROLLING_PATHS = {BATTERY_OPTIMIZER, COORDINATOR, OPTIMIZATION.parent / 'automations/actions.py'}
+
+
+def _before_paid_smart_rolling(actual: str, path: Path) -> str:
+    if path in _PAID_SMART_ROLLING_PATHS and actual == _git_show(_PAID_SMART_ROLLING_REVIEWED, path):
+        return _git_show(_PAID_SMART_ROLLING_BASE, path)
+    return actual
+
+
+@pytest.mark.parametrize('path, guard', [
+    (BATTERY_OPTIMIZER, 'p_ev_allow_grid[vehicle][0] and not is_opportunistic_period(vehicle, 0)'),
+    (COORDINATOR, 'and selector_changed is not None and adopted.get("selector_changed") == selector_changed'),
+    (COORDINATOR, 'and not is_shared_stop_fenced(hass, self.config_entry, shared_physical_loadpoint)'),
+    (OPTIMIZATION.parent / 'automations/actions.py', 'and observation.binding_id == vehicle_id and observation.charging is False'),
+])
+def test_paid_smart_rolling_only_admits_the_reviewed_guards(path, guard):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_paid_smart_rolling(actual, path) == _git_show(_PAID_SMART_ROLLING_BASE, path)
+    assert guard in actual
+    edited = actual.replace(guard, 'unreviewed', 1)
+    assert _before_paid_smart_rolling(edited, path) == edited
+
+
 def _before_smart_start(actual: str, path: Path) -> str:
+    actual = _before_paid_smart_rolling(actual, path)
     if path in _SMART_START_PATHS and actual == _git_show(_SMART_START_REVIEWED, path):
         return _git_show(_SMART_START_REVIEWED + '^', path)
     return actual

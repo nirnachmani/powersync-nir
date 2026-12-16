@@ -1,3 +1,13 @@
+<!-- release: v2.12.2118-nir.4 -->
+
+## Paid Smart Schedule charging across five-minute price changes
+
+- The optimizer prices grid energy for the EV using only the time remaining in the current interval, matching the EV energy it can deliver. Site, battery and charger power limits are unchanged.
+- For a shared charger already delivering a paid Smart charge, an accepted upcoming grid slot is reconsidered at its own price even if the advisory Smart draft drops it on an hourly average. This neither starts a charge nor overrides a fresh optimizer decision, the price cap, or a site or charger restriction.
+- An approved paid Smart start can take over an idle shared charger without sending a redundant Stop when a fresh physical reading proves it is idle. An active charger or an uncertain reading still requires normal stop confirmation.
+
+No settings migration is required.
+
 <!-- release: v2.12.2118-nir.3 -->
 
 ## Smart Schedule charging at tariff and departure boundaries
