@@ -366,29 +366,6 @@ def _schedule_window_for_comparison(
     return window_start, window_end, comparison_now
 
 
-def _planned_grid_bridge_window(plan, now: datetime, price_cents: float):
-    """Find a nearby paid window, without substituting for an active one."""
-    nearest = None
-    for window in plan.windows:
-        try:
-            start, end, current = _schedule_window_for_comparison(window.start_time, window.end_time, now)
-        except (TypeError, ValueError):
-            continue
-        if start <= current < end:
-            return None
-        if not window.source.startswith("grid_") or window.source == "grid_free" or end <= start:
-            continue
-        gap = (start - current).total_seconds()
-        try:
-            window_price = float(window.price_cents_kwh)
-        except (TypeError, ValueError):
-            continue
-        if (0 < gap <= 15 * 60 and math.isfinite(window_price)
-                and price_cents <= window_price + 0.5 and (nearest is None or gap < nearest[0])):
-            nearest = (gap, start, window)
-    return nearest
-
-
 def _parse_forecast_hour_local_naive(value: str) -> Optional[datetime]:
     """Parse a forecast timestamp as Home Assistant local time without tzinfo."""
     try:
@@ -8344,32 +8321,6 @@ class AutoScheduleExecutor:
         effective_charger_type = _effective_auto_schedule_charger_type(settings, opts)
         entry_data = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id, {})
         coordinator = entry_data.get("optimization_coordinator")
-        if (not should_charge and source == "waiting" and not getattr(coordinator, "_enabled", False)
-                and state.is_charging and availability.reason is None and battery_soc is not None and soc_hold is None
-                and not effective_limit_grid and effective_priority != ChargingPriority.SOLAR_ONLY
-                and current_price_cents is not None and math.isfinite(current_price_cents)
-                and current_price_cents > FREE_GRID_PRICE_EPSILON_CENTS
-                and not self.planner._is_grid_charging_blocked_at(dt_util.now())
-                and availability.still_running()
-                and self.get_execution_plan(vehicle_id, state) is execution_plan):
-            runtime = availability.runtime or {}
-            params = runtime.get("params") or {}
-            bridge = _planned_grid_bridge_window(execution_plan, _ha_local_now_naive(), current_price_cents)
-            if (bridge is not None and params.get("owner_mode") == "smart_schedule"
-                    and str(params.get("_smart_handover_source") or "").startswith("grid_")
-                    and not params.get("no_grid_import") and not params.get("_smart_home_battery_window")
-                    and is_smart_schedule_grid_price_allowed(
-                        source=bridge[2].source, price_cents=current_price_cents,
-                        max_grid_price_cents=effective_max_price, priority=effective_priority,
-                    )):
-                from .actions import _running_charger_confirms_availability
-
-                if _running_charger_confirms_availability(
-                    self.hass, self.config_entry, params.get("vehicle_id"), params, runtime,
-                ):
-                    state.last_decision = "charging"
-                    state.last_decision_reason = f"Continuing into planned grid window at {bridge[1]:%H:%M}"
-                    return  # Keep the exact session; do not publish authority or command a rate.
         if should_charge and source == "home_battery":
             # This is a standalone forecast, never a substitute for an adopted
             # dispatch or permission to use grid when the battery runs out.
