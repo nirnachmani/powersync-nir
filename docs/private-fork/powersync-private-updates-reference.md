@@ -152,19 +152,14 @@ ledger records a terminal disposition; release verification is separate.
 
 ## End-of-cycle report
 
-At the end of every update cycle, include in **both the detailed report and
-the actual Resend email body** a concise Markdown table with one row per
-processed upstream commit: version/tag and SHA, `ported`/`amended`/`rejected`/
-`admin/no-port`, and a one-sentence reason (how amended, or why rejected).
-Do not replace the detailed maintenance narrative with the table. An
-`irrelevant to configured setup` entry must name the unavailable vendor or
-unused feature; an `admin/no-port` entry must name release/version/docs
-bookkeeping. An uncertain choice requires the user's preference.
-
-Send the completed report through the configured Resend MCP, using the same
-sender/recipient defaults as the server's `ha-update` workflow. Keep the local
-Markdown/JSON report as the durable record. If the email call fails, record the
-failure in the cron output without exposing credentials.
+Keep the detailed per-commit table, reasons and checks in the local audit only.
+The server maintainer sends one plain-text completion email via the configured
+Resend route at the end of a completed regular cycle. Follow the installed
+[skill’s reporting rules](hermes-skill/powersync-private-updates/SKILL.md#report).
+Explain “What changed” by feature, then “What we did not implement” for relevant
+omissions and alternatives. Omit unrelated hardware, unused services, internal
+labels and attachments. Never schedule a separate sender. Record provider
+acceptance or failure locally and do not resend an accepted report.
 
 ## Fork publication
 

@@ -1,5 +1,28 @@
 # Maintainer cycle evidence
 
+## Example completion email
+
+Illustrative wording only. Use the actual cycle's verified facts, not this example. The email is plain text; the code fence is not part of it.
+
+```text
+Subject: PowerSync [version]: Smart Solar charging and battery reserves
+
+Published: [release link]. The maintainer has not installed it in Home Assistant. No settings need changing.
+
+What changed
+
+Smart Solar charging
+Previously, the car could stay idle when the home battery absorbed solar power that the plan had set aside for the car. The charger can now use that solar power, but only while the car still has an allocation and the plan reserves none of it for the battery. If the plan changes before charging starts, PowerSync checks again.
+
+Battery exports
+PowerSync used to round the required battery reserve up to a whole percentage point before deciding whether to sell power. It now uses the exact amount needed. The dashboard still rounds up, but a small export can go ahead when there is enough energy to cover household use and your minimum reserve.
+
+What we did not implement
+
+Lowering the reserve ahead of cheap charging
+The proposed rule could let a successful afternoon refill justify an earlier sale even if the morning refill fell short. We kept the existing calculation, which checks how much energy the house needs before the next refill.
+```
+
 ## Decision evidence and review
 
 Use the launcher checkout’s `scripts/private-fork/maintainer_ledger.py --repo <launcher-checkout> record` with `--state`, `--target` (pinned SHA), `--sha`, `--upstream-version`, `--outcome`, `--reason` and each required `--private-commit`. Use its current HEAD for review, not an old checkout or another worktree. Confirm the private commits are ancestors of both HEAD and the permitted private ref. Keep the exact arguments for review. Never edit the ledger, active cycle, verdict or supervisor records by hand.

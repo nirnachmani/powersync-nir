@@ -76,6 +76,23 @@ def test_installer_copies_the_linked_cycle_evidence_reference(tmp_path):
     assert installed.read_bytes() == (SOURCE_SKILL.parent / reference).read_bytes()
 
 
+def test_completion_email_is_separate_from_the_local_audit():
+    skill = SOURCE_SKILL.read_text(encoding="utf-8")
+    report = skill.split("## Report\n")[1].split("## Skill synchronisation")[0]
+    assert "server maintainer itself sends one plain-text email" in report
+    assert "Never paste or attach the audit" in report
+    assert "Never schedule a separate sender" in report
+    assert "unrelated hardware or unused services" in report
+    assert "what happened before, what happens now" in report
+    assert "attach the verified per-commit table" not in report
+    reference = (SOURCE_SKILL.parent / "references/cycle-evidence.md").read_text(encoding="utf-8")
+    example = reference.split("```text\n")[1].split("```")[0]
+    headings = ("What changed", "What we did not implement")
+    assert all(h in report and example.count(h) == 1 for h in headings)
+    assert example.index(headings[0]) < example.index(headings[1])
+    assert not any(label in example for label in ("admin/no-port", "rejected", "amended", "|"))
+
+
 def test_skill_requires_separate_authorisation_before_deployment():
     skill = SOURCE_SKILL.read_text(encoding="utf-8").lower()
 

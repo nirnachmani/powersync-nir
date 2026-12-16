@@ -1,7 +1,7 @@
 ---
 name: powersync-private-updates
 description: "Use when porting upstream changes into PowerSync Nir."
-version: 1.8.0
+version: 1.8.1
 ---
 
 # PowerSync Nir upstream maintainer
@@ -77,7 +77,16 @@ For a retrospective audit, stay read-only and follow [Cycle evidence: overlappin
 
 ## Report
 
-Generate the per-update Markdown table from the ledger: upstream version/commit, outcome, and brief reason or amendment, covering earlier unreleased batches without repeating a separately published checkpoint. When the user requests a specific outcome subset, filter rows programmatically and reconcile unique commit IDs and counts by outcome before delivery. For a large table, email a short feature-level summary and attach the verified per-commit table rather than burying the summary in hundreds of rows. Give actual gate, commit, publication and deployment status. When asked whether a migration only changes a particular setting, lead with yes or no, then name all verified effective changes for the profile in scope and what the user keeps. Label a draft or upstream projection as such, and do not present dropped compatibility data as a lost control. Describe local diagnostics by their actual activation, persistence and coverage, not as automatic retrospective logging or remote support. Explain a blocker in plain language: the issue, practical impact, what was attempted and whether a user decision is actually needed. Use the approved Resend sender and recipient explicitly with subject and complete report text. Respect tool consent and never expose credentials when checking configuration. Verify provider acceptance separately from inbox delivery; if sending fails, retain the report and say it was not sent.
+**Local audit.** Keep the full Markdown table in `reports/latest.md` only. Derive it from the ledger with version, commit, outcome and reason. Include earlier unreleased work, excluding already published checkpoints. Reconcile unique IDs and counts programmatically. Keep gate evidence, the release commit and delivery status in the local reports. Never paste or attach the audit to the completion email. Explain a blocker in plain language locally: issue, practical impact, attempted solutions and whether a user decision is actually needed.
+
+**Completion email.** The server maintainer itself sends one plain-text email at the end of each completed regular cycle, after checking the final result and verifying any publication. Use the existing Resend route, explicit approved sender and recipient, subject and text. Never schedule a separate sender, poll for releases, or send on a review handoff, retry, skipped date or unfinished run. Leave the separate supervisor-confirmed decision alert unchanged. Reconcile any existing acceptance before sending. Record provider acceptance and ID separately from inbox delivery; on failure or uncertainty retain the report and record the status without a blind resend. Never expose credentials.
+
+Write for the person using the integration. Read the per-behavior assessments and verify the final combined effect against the prior fork release. Group related work by feature, not commit. Use short paragraphs, familiar names, blank lines and the two headings below. See the [example](references/cycle-evidence.md#example-completion-email).
+
+- Subject: PowerSync plus the version and main practical change, or “PowerSync: no new release”. Open with publication status, link if published, whether installed, and any action needed. Never imply that publishing updates Home Assistant.
+- **What changed** — For each meaningful change, describe what happened before, what happens now, when it matters and what the owner will notice. Give a short example where useful. Name affected modes, changed defaults, practical limits and any required steps to restore prior settings. Distinguish optional features, offline checks and verified live behavior. Explain local-only diagnostics by how they activate and what they retain. Only mention earlier migrations if this cycle changes them again.
+- **What we did not implement** — Only relevant functions considered but omitted, including the omitted part of a partial change. Explain what each would have done, why it was left out, and how the fork handles it instead or what limitation remains. Distinguish already covered from not available. Do not list routine exclusions, unrelated hardware or unused services, paywall or remote-support work, paperwork or internal test changes.
+- If a section is empty say so in one line. On a no-change run keep it brief. Do not include commit identifiers, counts, tables, attachments, internal disposition labels, test totals or raw logs. Before sending, check that every meaningful supported outcome appears once, practical changes are explained and old or superseded claims are gone.
 
 ## Skill synchronisation
 
