@@ -2543,6 +2543,62 @@ def test_free_grid_can_take_confirmed_idle_owner_without_forecast_authority(
         actions._smart_schedule_effective_authorizations.clear()
 
 
+@pytest.mark.parametrize('observed', ['idle', 'charging', 'unknown', 'missing_power', 'tariff_changed'])
+def test_paid_smart_only_skips_stop_for_verified_idle_outgoing_owner(monkeypatch, observed):
+    from test_shared_pause_evac_behavior import FakeEvac, setup
+
+    hass, entry, _, physical, params, outgoing, lease = setup('sigenergy')
+    profile = 'shared_ev_profile_a'
+    entry.options = {**entry.options, 'electricity_provider': 'amber',
+                     'shared_loadpoint_profile_a_soc_entity': 'sensor.tank_soc'}
+    original_get = hass.states.get
+    hass.states.get = lambda key: SimpleNamespace(state='23') if key == 'sensor.tank_soc' else original_get(key)
+    site = hass.data['power_sync'][entry.entry_id]
+    _, adopted, now = _adopt_solved_smart_overlap(monkeypatch, hass, entry, slot_kw=7.36)
+    outgoing.update(current_amps=0, charging_started=False)
+    lease.update(last_commanded_amps=0)
+    quote = dict(channelType='general', type='CurrentInterval', duration=5,
+                 endTime=(now + timedelta(minutes=5)).isoformat(), estimate=False, perKwh=16.)
+    site['amber_coordinator'] = SimpleNamespace(data={'current': [quote]})
+
+    class Evac(FakeEvac):
+        async def read_state(self):
+            if observed == 'tariff_changed':
+                quote['perKwh'] = 36.
+            if observed == 'unknown':
+                return None
+            return SimpleNamespace(charger_type='evac', is_connected=True,
+                                   raw_state=5 if observed == 'charging' else 2,
+                                   is_charging=observed == 'charging',
+                                   power_kw={'charging': 3., 'missing_power': None}.get(observed, 0.))
+
+    device = Evac()
+    monkeypatch.setattr(actions, '_new_sigenergy_charger', lambda _: device)
+    monkeypatch.setattr(actions, '_get_initial_smart_schedule_live_status', AsyncMock(return_value={
+        'battery_soc': 18, 'grid_power': 0, 'battery_power': 1500, 'solar_power': 0, 'load_power': 1500,
+    }))
+    source = adopted['sources_by_slot'][1]
+    incoming = {**params, 'vehicle_id': profile, 'owner_mode': 'smart_schedule', 'dynamic_mode': 'battery_target',
+                '_optimizer_smart_start': True, '_smart_handover_plan_id': id(adopted['plan']),
+                '_smart_handover_source': source, '_smart_max_grid_price_cents': 35.,
+                'allow_ownership_takeover': True, 'sigenergy_charger_type': 'evac', 'notify_on_start': False}
+    actions.record_smart_schedule_effective_authorization(entry, profile, allowed=True, source=source, hass=hass)
+    try:
+        assert asyncio.run(actions._action_start_ev_charging_dynamic(hass, entry, incoming)) is (observed == 'idle')
+        assert device.start_charging.await_count == int(observed == 'idle')
+        assert device.stop_charging.await_count == int(observed in {'charging', 'unknown', 'missing_power'})
+        if observed == 'idle':
+            successor = actions._dynamic_ev_state[entry.entry_id][physical]
+            assert successor is not outgoing and successor['params']['owner_mode'] == 'smart_schedule'
+        elif observed == 'tariff_changed':
+            assert actions._dynamic_ev_state[entry.entry_id][physical] is outgoing
+        else:
+            assert actions.is_shared_stop_fenced(hass, entry, physical)
+    finally:
+        actions._dynamic_ev_state.clear()
+        actions._smart_schedule_effective_authorizations.clear()
+
+
 def test_new_smart_intent_blocks_price_after_outgoing_settlement(monkeypatch):
     from test_shared_loadpoint_action_guard import _generic_params
     async def scenario():

@@ -3081,12 +3081,15 @@ def test_smart_grid_window_ignores_start_minimum_but_keeps_consume_floor(
     assert result.schedule.actions[0].battery_discharge_w == pytest.approx(sources['battery'][0], abs=.2)
 
 
-@pytest.mark.parametrize('opportunity_value,weekday_cap', [(None, None), (.05, None), (.35, None), (None, 10.0)])
-def test_real_smart_solve_drives_the_display_and_live_window(monkeypatch, opportunity_value, weekday_cap):
+@pytest.mark.parametrize('opportunity_value,weekday_cap,legacy_future', [
+    (None, None, False), (.05, None, False), (.35, None, False), (None, 10.0, False),
+    (None, None, True),
+])
+def test_real_smart_solve_drives_the_display_and_live_window(monkeypatch, opportunity_value, weekday_cap, legacy_future):
     from copy import copy
     from dataclasses import replace
     from unittest.mock import AsyncMock
-    from test_shared_loadpoint_action_guard import _Entry, _Hass
+    from test_shared_loadpoint_action_guard import _Entry, _Hass, actions
 
     from power_sync.optimization.battery_optimizer import BatteryOptimizer
 
@@ -3125,6 +3128,14 @@ def test_real_smart_solve_drives_the_display_and_live_window(monkeypatch, opport
     if weekday_cap is None:
         assert intent is not None
         assert intent.smart_optimizer_only_slots == (False, True, True, False)
+    if legacy_future:
+        draft.windows.append(ev_planner.PlannedChargingWindow(
+            stamps[1].isoformat(), stamps[2].isoformat(), 'grid_cheap', 2., 2., 12., 'legacy',
+        ))
+        [intent] = _extract_coordinator_method('_build_ev_charge_plan')(
+            coordinator, stamps, retail_import_prices=coordinator._last_display_import_prices,
+        )
+        assert not intent.smart_optimizer_only_slots[1]
     if opportunity_value is not None:
         assert intent is not None
         ev_load = importlib.import_module('power_sync.optimization.ev_load_plan')
@@ -3181,6 +3192,33 @@ def test_real_smart_solve_drives_the_display_and_live_window(monkeypatch, opport
     assert not asyncio.run(planner.should_charge_now(profile, adopted, 0.0, 25.0, 100))[0]
     monkeypatch.setattr(_ha_dt, "now", lambda: stamps[1])
     assert asyncio.run(planner.should_charge_now(profile, adopted, 0.0, 12.0, 100))[2] == "grid_cheap"
+    if legacy_future:
+        assert stamps[1] not in coordinator._adopted_smart_handover[profile]['optimizer_only_starts']
+        assert executor.get_execution_plan(profile, state) is adopted
+        site = hass.data['power_sync'][entry.entry_id]
+        site['ev_ownership'] = {'generic_ev': {
+            'owner': 'powersync', 'owner_mode': 'smart_schedule',
+            'active_profile_id': profile, 'session_id': 'paid-smart',
+        }}
+        site['dynamic_ev_state'] = {'generic_ev': {
+            'active': True, 'active_profile_id': profile, 'session_id': 'paid-smart',
+            'charging_started': True, 'current_amps': 8,
+            'params': {'owner_mode': 'smart_schedule', 'charger_type': 'generic',
+                       'active_logical_vehicle_id': profile},
+        }}
+        monkeypatch.setitem(actions._dynamic_ev_state, entry.entry_id, site['dynamic_ev_state'])
+        get_entity = hass.states.get
+        power = SimpleNamespace(state='2000', attributes={'unit_of_measurement': 'W'},
+                                last_reported=stamps[1] - timedelta(seconds=2))
+        ev_load = importlib.import_module('power_sync.ev_load')
+        monkeypatch.setattr(ev_load, 'utc_now', lambda: stamps[1])
+        monkeypatch.setattr(hass.states, 'get', lambda key: (
+            power if key == 'sensor.shared_ev_power' else get_entity(key)))
+        [idle] = _extract_coordinator_method('_build_ev_charge_plan')(
+            coordinator, stamps[1:], retail_import_prices=coordinator._last_display_import_prices[1:],
+        )
+        assert idle.max_power_kw[0] == 0.0  # This is not a fresh-start exception.
+        state.is_charging = True
     [rolled] = _extract_coordinator_method("_build_ev_charge_plan")(
         coordinator, stamps[1:], retail_import_prices=coordinator._last_display_import_prices[1:],
     )
@@ -3190,6 +3228,12 @@ def test_real_smart_solve_drives_the_display_and_live_window(monkeypatch, opport
         coordinator, stamps[1:], retail_import_prices=[.26, .25, .25],
     )
     assert repriced.max_power_kw[0] == 0.0
+    if legacy_future:
+        power.state = '0'
+        [no_draw] = _extract_coordinator_method('_build_ev_charge_plan')(
+            coordinator, stamps[1:], retail_import_prices=coordinator._last_display_import_prices[1:],
+        )
+        assert no_draw.max_power_kw[0] == 0.0
     # Live free grid keeps its own authorization even inside an optimizer window.
     assert asyncio.run(planner.should_charge_now(profile, adopted, 0.0, 0.0, 100))[2] == "grid_free"
     selector = hass.states.get('sensor.connected_vehicle')

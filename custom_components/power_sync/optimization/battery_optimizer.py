@@ -6047,6 +6047,18 @@ class BatteryOptimizer:
                 # energy, not arbitrary solver slack.
                 c[grid_charge_var(t)] = 1e-9 * p_dt[t]
 
+        # Site power and headroom still use the executable kW. Grid-funded
+        # Smart EV energy, however, cannot be bought in the elapsed part of
+        # slot zero. Remove just that EV share from the full-period tariff
+        # charge on site imports, matching the clock used for delivery credit.
+        first_slot_hours = p_dt[0] / periods[0].slot_count
+        for vehicle in (*smart_targets, *overlap_branches):
+            if p_ev_allow_grid[vehicle][0] and not is_opportunistic_period(vehicle, 0):
+                usable = ev_slot_usable_hours(
+                    ev_plans_lp[vehicle], 0, first_slot_hours, include_departure=False,
+                )
+                c[ev_grid_source_var(vehicle, 0)] -= p_import[0] * (first_slot_hours - usable)
+
         smart_solar_preference = {}
         for vehicle in (*smart_targets, *overlap_branches):
             plan = ev_plans_lp[vehicle]

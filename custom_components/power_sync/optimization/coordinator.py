@@ -11333,6 +11333,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                         vehicle_id, binding.connected_vehicle_entity, selector_changed,
                                     )):
                                 continue
+                        grid_watts = (self._last_ev_source_by_vehicle_w or {}).get(vehicle_id, {}).get("grid", ())
+                        paid_grid_starts = frozenset(
+                            action.timestamp.astimezone(dt_util.UTC)
+                            for action, source, grid_w in zip(actions, sources_by_slot, grid_watts)
+                            if source and source.startswith("grid_") and grid_w > 1e-6
+                        ) if selector_changed is not None else frozenset()
                         self._adopted_smart_handover[vehicle_id] = {
                             "plan": executable, "input_plan": plan, "sources_by_slot": sources_by_slot,
                             "settlement_import_prices": buy_prices,
@@ -11342,6 +11348,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             "inputs_at": inputs_at if inputs_at is not None else self._last_ev_charge_schedule_updated,
                             "selector_changed": selector_changed,
                             "optimizer_only_starts": extra_starts,
+                            "paid_grid_starts": paid_grid_starts,
                         }
                 if intent is not None:
                     # An ineligible solve or incomplete projection cannot
@@ -11876,6 +11883,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
                 initially_charging = bool(getattr(state, "is_charging", False))
                 smart_solar_continuity = False
+                running = None
                 if not forecast_only and vehicle_id == selected_shared_profile and shared_physical_loadpoint:
                     from ..automations.actions import _shared_smart_pause_without_draw
 
@@ -11989,9 +11997,34 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 rolled_starts = ()
                 if not forecast_only and vehicle_id == selected_shared_profile:
                     adopted = (getattr(self, "_adopted_smart_handover", None) or {}).get(vehicle_id) or {}
-                    if (adopted.get("optimizer_only_starts")
+                    if (adopted.get("plan") is not None
                             and executor.get_execution_plan(vehicle_id, state) is adopted.get("plan")):
-                        rolled_starts = adopted["optimizer_only_starts"]
+                        rolled_starts = adopted.get("optimizer_only_starts", ())
+                        if (initially_charging and running and running.get("active")
+                                and running.get("charging_started") and not running.get("pending_stop")
+                                and running.get("current_amps", 0) > 0
+                                and running.get("active_profile_id") == vehicle_id
+                                and selector_changed is not None and adopted.get("selector_changed") == selector_changed
+                                and adopted.get("paid_grid_starts")):
+                            from ..automations.actions import (
+                                _running_charger_confirms_availability, is_shared_stop_fenced,
+                            )
+                            from ..automations.ev_ownership import get_ev_ownership
+
+                            _, lease = get_ev_ownership(hass, self.config_entry, shared_physical_loadpoint)
+                            if (lease and lease.get("owner") == "powersync"
+                                    and lease.get("owner_mode") == "smart_schedule"
+                                    and lease.get("active_profile_id") == vehicle_id
+                                    and not lease.get("stop_settling") and running.get("session_id")
+                                    and running["session_id"] == lease.get("session_id")
+                                    and not is_shared_stop_fenced(hass, self.config_entry, shared_physical_loadpoint)
+                                    and _running_charger_confirms_availability(
+                                        hass, self.config_entry, shared_physical_loadpoint, running_params, running,
+                                    )):
+                                # The draft may drop this slot on its hourly
+                                # average. Reconsider only the exact accepted
+                                # row for the running owner, at this slot's quote.
+                                rolled_starts = frozenset(rolled_starts) | adopted["paid_grid_starts"]
                 power_by_slot = None
                 allow_grid = ()
                 allow_solar = ()

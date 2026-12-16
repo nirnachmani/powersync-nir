@@ -9857,6 +9857,8 @@ async def _observe_shared_loadpoint_for_direct_lease(
     config_entry: ConfigEntry,
     physical_vehicle_id: str,
     params: Mapping[str, Any],
+    *,
+    require_idle_proof: bool = False,
 ):
     """Return a fresh physical observation for a direct idle-lease handoff."""
     from .external_session_reconciler import (
@@ -9881,6 +9883,13 @@ async def _observe_shared_loadpoint_for_direct_lease(
         state = None
     finally:
         await controller.disconnect()
+    if require_idle_proof:
+        power_kw = getattr(state, "power_kw", None)
+        # Initializing, fault, and unknown status/power are not idle evidence.
+        if (getattr(state, "raw_state", None) not in (1, 2, 3, 4)
+                or not isinstance(power_kw, (int, float))
+                or not 0 <= power_kw <= _GENERIC_ACTIVE_POWER_EPSILON_KW):
+            return None
     return evac_observation_from_state(binding_id=physical_vehicle_id, state=state)
 
 
@@ -21151,31 +21160,65 @@ async def _action_start_ev_charging_dynamic_locked(
     teardown_stop_charging = True
     free_grid_idle = params.get('_shared_idle_free_grid') is _SHARED_IDLE_FREE_GRID
     outgoing = entry_vehicles.get(vehicle_id)
+    paid_smart_idle = False
+    if (shared_binding is not None and outgoing and dynamic_mode == 'battery_target'
+            and _coordinated_paid_smart_start(hass.data.get(DOMAIN, {}).get(entry_id, {}), params)):
+        slot = _optimizer_ev_slot(hass, config_entry, vehicle_id, params)
+        if slot is not None:
+            optimizer, profile, index, _ = slot
+            grid_watts = ((getattr(optimizer, '_last_ev_source_by_vehicle_w', None) or {}).get(profile) or {}).get('grid', ())
+            paid_smart_idle = index < len(grid_watts) and grid_watts[index] > 1e-6
     if (shared_binding is not None and isinstance(outgoing, dict) and outgoing.get('active')
             and owner_family((outgoing.get('params') or {}).get('owner_mode')) == 'smart_schedule'
             and owner_family(owner_mode) in {'price_level', 'solar_surplus'}
             and not _shared_smart_has_inactive_intent(hass, config_entry, vehicle_id, params)):
         return False
-    if (shared_binding is not None and ('_opportunity_generation' in params or free_grid_idle)
+    if (shared_binding is not None and ('_opportunity_generation' in params or free_grid_idle or paid_smart_idle)
             and isinstance(outgoing, dict) and outgoing.get('active')
             and outgoing.get('active_profile_id') == params.get('active_logical_vehicle_id')
             and not outgoing.get('pending_stop') and not outgoing.get('charging_started')
             and not outgoing.get('current_amps')):
         from .ev_ownership import get_ev_ownership
         lease_before = get_ev_ownership(hass, config_entry, vehicle_id)[1]
+        outgoing_session = outgoing.get('session_id')
+        idle_read_options = {'require_idle_proof': True} if paid_smart_idle else {}
         observation = await _observe_shared_loadpoint_for_direct_lease(
-            hass, config_entry, vehicle_id, outgoing.get('params') or {})
+            hass, config_entry, vehicle_id, outgoing.get('params') or {}, **idle_read_options)
         if free_grid_idle:
             if not _shared_free_grid_authorized(hass, config_entry, vehicle_id, params):
+                return False
+        elif paid_smart_idle:
+            site = hass.data.get(DOMAIN, {}).get(entry_id, {})
+            if not (_coordinated_paid_smart_start(site, params)
+                    and _shared_smart_handover_adopted(hass, config_entry, vehicle_id, params)):
+                _explain_start_refusal('plan_superseded')
+                return False
+            if not _paid_smart_start_tariff_current(hass, config_entry, vehicle_id, site, params):
+                _explain_start_refusal('smart_start_tariff_pending')
                 return False
         elif not await _shared_opportunity_revalidate(hass, config_entry, vehicle_id, params):
             return False
         if (entry_vehicles.get(vehicle_id) is not outgoing or outgoing.get('pending_stop')
                 or lease_before is None or get_ev_ownership(hass, config_entry, vehicle_id)[1] is not lease_before):
             return False
-        if observation is None or not observation.fresh or observation.charging is None:
+        if paid_smart_idle:
+            # An idle monitor is not a physical session to stop. Only skip
+            # Stop for a fresh reading tied to this unchanged owner and EVSE.
+            # Active or unknown readback retains normal stop settlement.
+            if (not outgoing.get('active') or outgoing.get('session_id') != outgoing_session
+                    or outgoing.get('active_profile_id') != params.get('active_logical_vehicle_id')
+                    or lease_before.get('active_profile_id') != outgoing.get('active_profile_id')
+                    or is_shared_stop_fenced(hass, config_entry, vehicle_id)):
+                return False
+            if (observation is not None and observation.fresh
+                    and observation.binding_id == vehicle_id and observation.charging is False
+                    and observation.power_kw is not None
+                    and 0 <= observation.power_kw <= _GENERIC_ACTIVE_POWER_EPSILON_KW
+                    and not outgoing.get('charging_started') and not outgoing.get('current_amps')):
+                teardown_stop_charging = False
+        elif observation is None or not observation.fresh or observation.charging is None:
             return False
-        if observation.charging is False:
+        elif observation.charging is False:
             teardown_stop_charging = False
     if free_grid_idle and teardown_stop_charging:
         return False
