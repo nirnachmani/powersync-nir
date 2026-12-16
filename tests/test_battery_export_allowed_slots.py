@@ -13309,6 +13309,14 @@ def test_auto_reserve_uses_exact_stored_energy_before_refill(
         assert min(a.soc for a in result.schedule.actions[:49]) >= .20
         assert result.schedule.actions[48].soc == 1.
         assert not any(result.grid_import_w[:13])
+        cfg.allow_grid_charge = False
+        assert c._force_discharge_reserve_floor(action) == pytest.approx(floor)
+        result.reserve_recommendation["suggested_optimizer_reserve_percent"] = 26
+        assert c._force_discharge_reserve_floor(action) == .27
+        result.reserve_recommendation["suggested_optimizer_reserve_percent"] = 27
+        c._current_schedule = reference.schedule
+        assert c._force_discharge_reserve_floor(action) == .27
+        c._current_schedule = result.schedule
         c._manual_backup_reserve = .27
         assert c._force_discharge_reserve_floor(action) == .27
         c._config.backup_reserve = .35

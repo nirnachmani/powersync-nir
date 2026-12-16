@@ -700,16 +700,15 @@ _INTERVAL_EVAC_REVIEWED = '0e0f60105afaaf69a6f5af17c0da373be88cef95'
 
 # The released nir.10 sources remain the predecessor for the full older
 # lineage. Admit only the exact tested 2097–2118 successor for each changed
-# protected path: net-flow projection, same-day guarded refill, Cost Neutral
-# target, Smart lease/solar dispatch, and live settlement checks.
+# protected path: net-flow projection, precise interval reserves, Cost Neutral
+# target, Smart Solar dispatch and profile selection, and live settlement checks.
 _UPSTREAM_2118_PREVIOUS = 'dc51c6a8c4c6e0382be23851b9a6269609b6bd0e'
-_UPSTREAM_2118_REVIEWED = 'c6721420c3e14c4ec93723994d2072f4e24483b8'
+_UPSTREAM_2118_REVIEWED = 'd425668f3536ba4c075046dd33768518d78b7100'
 _UPSTREAM_2118_PATHS = {
     COORDINATOR, BATTERY_OPTIMIZER, OPTIMIZATION / 'cost_neutral.py',
     OPTIMIZATION.parent / 'automations/actions.py',
     OPTIMIZATION.parent / 'automations/ev_charging_planner.py',
 }
-_PRE_REFILL_FLOOR_MODULE = OPTIMIZATION / 'pre_refill_floor.py'
 
 
 def _before_2118_ports(actual: str, path: Path) -> str:
@@ -719,13 +718,14 @@ def _before_2118_ports(actual: str, path: Path) -> str:
 
 
 @pytest.mark.parametrize('path, guard', [
-    (COORDINATOR, 'not refill.refills(trial.schedule.actions, used)'),
+    (COORDINATOR, 'floors[idx] = max(baseline, floors[idx], best_target)'),
+    (COORDINATOR, 'matches_display or math.isclose(profile[0], floor, abs_tol=1e-9)'),
     (COORDINATOR, 'self._current_export_floor_breach(export_action)'),
     (COORDINATOR, 'or forecast_house_kw > load[0] + 1e-9'),
     (BATTERY_OPTIMIZER, 'manual_control_slots[idx] is None'),
     (OPTIMIZATION / 'cost_neutral.py', '0 <= target <= COST_NEUTRAL_DAILY_TARGET_MAX'),
-    (OPTIMIZATION.parent / 'automations/actions.py', 'and _smart_solar_releases_battery_reserve(hass, config_entry, vehicle_id, params)'),
-    (OPTIMIZATION.parent / 'automations/ev_charging_planner.py', '0 < gap <= 15 * 60 and math.isfinite(window_price)'),
+    (OPTIMIZATION.parent / 'automations/actions.py', 'and _smart_solar_redirect_scope(hass, config_entry, vehicle_id, params) == redirect_scope'),
+    (OPTIMIZATION.parent / 'automations/ev_charging_planner.py', 'config.get("provider_only") is not True'),
 ])
 def test_2118_ports_reject_other_control_variants(path, guard):
     actual = (ROOT / path).read_text(encoding='utf-8')
@@ -735,16 +735,11 @@ def test_2118_ports_reject_other_control_variants(path, guard):
     assert _before_2118_ports(changed, path) == changed
 
 
-def _pre_refill_floor_is_reviewed(actual: str) -> bool:
-    return actual == _git_show(_UPSTREAM_2118_REVIEWED, _PRE_REFILL_FLOOR_MODULE)
-
-
-def test_pre_refill_floor_requires_the_reviewed_source():
-    source = (ROOT / _PRE_REFILL_FLOOR_MODULE).read_text(encoding='utf-8')
-    assert _pre_refill_floor_is_reviewed(source)
-    for guard in ('days[start - 1] == days[i]', '>= self.target - 0.02'):
-        assert guard in source
-        assert not _pre_refill_floor_is_reviewed(source.replace(guard, 'unreviewed', 1))
+def test_2118_no_speculative_refill_or_standalone_bridge():
+    assert not (ROOT / OPTIMIZATION / 'pre_refill_floor.py').exists()
+    assert '_try_pre_refill_reserve' not in (ROOT / COORDINATOR).read_text(encoding='utf-8')
+    planner = ROOT / OPTIMIZATION.parent / 'automations/ev_charging_planner.py'
+    assert '_planned_grid_bridge_window' not in planner.read_text(encoding='utf-8')
 
 
 def _before_net_meter(actual: str, path: Path) -> str:
@@ -2932,7 +2927,6 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
         and path.relative_to(ROOT) != _AMBER_TRADE_WITNESS_MODULE
         and path.relative_to(ROOT) != _EV_MODE_DEMAND
         and path.relative_to(ROOT) != _COOLING_MODULE
-        and path.relative_to(ROOT) != _PRE_REFILL_FLOOR_MODULE
     )
     assert (ROOT / _COOLING_MODULE).read_text(encoding='utf-8') == _git_show(
         _COOLING_REVIEWED, _COOLING_MODULE,
@@ -2940,7 +2934,6 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
 
     assert _is_reviewed_2096_source((ROOT / _EV_MODE_DEMAND).read_text(encoding='utf-8'), _EV_MODE_DEMAND)
     assert restored_files == baseline_files
-    assert _pre_refill_floor_is_reviewed((ROOT / _PRE_REFILL_FLOOR_MODULE).read_text(encoding='utf-8'))
     previous_run_module = _git("show", f"{_ECONOMIC_MODE_REVISION_BASE}:{_PLANNING_RUN_MODULE.as_posix()}")
     assert hashlib.sha256(previous_run_module.encode("utf-8")).hexdigest() == _PLANNING_RUN_SHA256
     assert _economic_mode_revision_diff_is_allowlisted(
