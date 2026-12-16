@@ -1,3 +1,14 @@
+<!-- release: v2.12.2118-nir.2 -->
+
+## Precise battery reserves and Smart Solar charging
+
+- Auto-Apply keeps the energy needed for household demand and the saved minimum without rounding each interval up to a whole percentage point. The displayed recommendation still rounds up. A later grid refill no longer relaxes protection for an earlier, unrelated export.
+- Spread Export continues to respect each interval’s reserve rather than applying the highest reserve to the whole window.
+- Smart Solar can use solar assigned to the vehicle that the home battery is absorbing without a planned charge. Generic and Sigenergy EVAC recheck the allocation and battery reservation before starting or increasing the rate.
+- Standalone Smart charging returns to its previous behavior between paid windows. Optimizer-controlled handovers are unchanged.
+
+No settings migration is required. The `power_sync` integration domain and Android `/api/power_sync/...` contracts are unchanged.
+
 <!-- release: v2.12.2118-nir.1 -->
 
 ## Battery export planning and Smart charging
