@@ -16309,6 +16309,7 @@ async def _dynamic_ev_update_surplus_impl(
     retest_offer = None
     visible_solar_scope = None
     retest_rollback = False
+    baseline_rollback_at = None
     restore_measured_baseline = False
     above_plan_available = False
     retest = state.get("_zero_export_active_retest")
@@ -16474,6 +16475,37 @@ async def _dynamic_ev_update_surplus_impl(
                     # A probe's authority is finite. Use the normal authorized
                     # reduction, or fence a Stop of this lease if it cannot be verified.
                     executable_available_amps = min(executable_available_amps, baseline)
+                    if (owner == 'solar_surplus' and params.get('charger_type') == 'sigenergy'
+                            and live_plan_bridge and cap is None and allowed and sample is None
+                            and retest.get('dispatched') and current_amps == baseline + 1
+                            and effective_current_amps == current_amps and not _has_pending_sigen_limit(state)
+                            and isinstance(paired_w, (float, int)) and not isinstance(paired_w, bool)
+                            and math.isfinite(paired_w)
+                            and _sigen_solar_sample_still_current(entry_data, site_at, zero_export=True)):
+                        # The native plant poll already pairs EVAC and site watts.
+                        # Disagreement with a later EVAC read cannot validate an
+                        # increase, but needn't invalidate a reduction.
+                        rollback_sample = active_load_retest_sample(
+                            live_status, site_at, now, paired_w, paired_w / 1000,
+                        )
+                        if (rollback_sample is not None and site_at > retest['sample'][0]
+                                and not _site_sample_predates_ev_rate_change(live_status, state)
+                                and abs(rollback_sample[2] + 1000 * (grid_power_kw + battery_power_kw)
+                                        - rollback_sample[1] - rollback_sample[3]) <= 150):
+                            watts_per_amp = voltage * phases
+                            deficit = max(0., zero_export_deficit_kw or 0., max(0., grid_power_kw)
+                                          + battery_discharge_kw + max(0., protected_battery_kw - battery_charge_kw)
+                                          - grid_import_tolerance_kw)
+                            # Don't assume removing an amp delivers nominal
+                            # watts if actual throughput per amp is lower.
+                            measured_watts_per_amp = min(watts_per_amp, paired_w / current_amps)
+                            safe_amps = math.floor(current_amps - deficit * 1000 / measured_watts_per_amp)
+                            ac_cap = _solar_ac_ceiling(config_entry, live_status, state, paired_w / 1000,
+                                                       current_amps, watts_per_amp, {})
+                            if ac_cap is not None:
+                                safe_amps = min(safe_amps, ac_cap)
+                            executable_available_amps = min(executable_available_amps, safe_amps)
+                            baseline_rollback_at = rollback_sample[0]
                     if (not smart_retest and above_plan_available and paired_balance and settled
                             and retest.get('above_plan_id') == trial_key
                             and ordinary_cap < baseline <= cap
@@ -16486,7 +16518,8 @@ async def _dynamic_ev_update_surplus_impl(
                         restore_measured_baseline = True
                         executable_available_amps = baseline
                     if ((cap is None or cap < min_amps)
-                            and (not waiting or executable_available_amps + 1e-9 < min_amps)):
+                            and (not (waiting or baseline_rollback_at is not None)
+                                 or executable_available_amps + 1e-9 < min_amps)):
                         state["reason"] = "Active Solar test ended without authority to restore its rate"
                         await _set_vehicle_amps(hass, config_entry, vehicle_id, 0, params, expected_pause_lease=lease)
                         return
@@ -16976,8 +17009,19 @@ async def _dynamic_ev_update_surplus_impl(
         if retest_rollback and new_amps > 0:
             # A rollback is only a verified active limit change, never a Start.
             ordinary_ready = command_params.get("_unmodeled_solar_write_ready", lambda: True)
+
+            def rollback_ready():
+                return (callable(ordinary_ready) and ordinary_ready() and trial_rate_can_be_verified()
+                        and (baseline_rollback_at is None or (
+                            retest is not None and state.get('_zero_export_active_retest') is retest
+                            and get_ev_ownership(hass, config_entry, vehicle_id)[1] is retest['lease']
+                            and state.get('current_amps') == effective_current_amps > new_amps
+                            and _optimizer_planned_battery_charge_kw(hass, config_entry) == battery_plan_kw
+                            and is_current_ev_power_observation(baseline_rollback_at, max_age=timedelta(seconds=30))
+                            and _sigen_solar_sample_still_current(entry_data, baseline_rollback_at, zero_export=True))))
+
             command_params = {**command_params, "_exact_runtime_rate_params": params,
-                "_unmodeled_solar_write_ready": lambda: ordinary_ready() and trial_rate_can_be_verified()}
+                              "_unmodeled_solar_write_ready": rollback_ready}
             if restore_measured_baseline and new_amps > ordinary_cap:
                 def baseline_restore_ready():
                     return (not _session_was_replaced('Solar test baseline restore')

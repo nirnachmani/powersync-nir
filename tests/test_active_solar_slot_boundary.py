@@ -25,14 +25,20 @@ def _isolated_planner_import(monkeypatch):
         monkeypatch.setitem(sys.modules, package.__name__, package)
 
 
-@pytest.mark.parametrize('backend', ['sigenergy', 'generic'])
-@pytest.mark.parametrize('remaining, scenario', [
-    (26, 'rollover'), (26, 'deadline'), (26, 'deficit'), (26, 'no_trial'), (70, 'early'),
-    (26, 'adopt_positive'), (26, 'adopt_zero'), (26, 'severe_deficit'), (26, 'no_pair'),
-    (26, 'ess_pending'), (26, 'ess_fresh_stop'),
-    (70, 'ac_curtail'), (70, 'ac_recover'), (70, 'ac_grace'), (70, 'ac_lower'), (70, 'ac_lag'), (70, 'ac_reduce'), (70, 'ac_ramp'), (70, 'ac_stale'), (70, 'ac_low_load'),
-])
+@pytest.mark.parametrize('backend, remaining, scenario', [
+    (backend, remaining, scenario)
+    for backend in ('sigenergy', 'generic')
+    for remaining, scenario in [
+        (26, 'rollover'), (26, 'deadline'), (26, 'deficit'), (26, 'no_trial'), (70, 'early'),
+        (26, 'adopt_positive'), (26, 'adopt_zero'), (26, 'severe_deficit'), (26, 'no_pair'),
+        (26, 'ess_pending'), (26, 'ess_fresh_stop'),
+        (70, 'ac_curtail'), (70, 'ac_recover'), (70, 'ac_grace'), (70, 'ac_lower'), (70, 'ac_lag'),
+        (70, 'ac_reduce'), (70, 'ac_ramp'), (70, 'ac_stale'), (70, 'ac_low_load'),
+    ]
+] + [('sigenergy', 22, f'meters_disagree{suffix}')
+     for suffix in ('', '_lower', '_shortfall', '_adopted_zero', '_stale', '_changed_during_write')])
 def test_active_solar_respects_remaining_grant_window(rig, monkeypatch, backend, remaining, scenario):
+    disagreement = scenario.startswith('meters_disagree')
     session = 'test-session'
     profile = 'shared_ev_profile_a'
     params = rig.runtime['params']
@@ -216,6 +222,10 @@ def test_active_solar_respects_remaining_grant_window(rig, monkeypatch, backend,
                 await tick()
                 assert rig.runtime.get('pending_stop') or not rig.runtime['current_amps'], events[-3:]
             return
+        if disagreement:
+            sample(6045, 6966, 50, 7016)
+            rig.runtime.update(current_amps=26, target_amps=26)
+            coordinator._last_ev_charge_by_vehicle_w = {profile: [7680, 0]}
         await tick()  # Valid current-slot grant before rollover.
         assert data['_shared_opportunity_request'] is request
         if scenario == 'early':
@@ -224,9 +234,43 @@ def test_active_solar_respects_remaining_grant_window(rig, monkeypatch, backend,
             assert rig.runtime['current_amps'] == 8
             return
         before_roll = [x.args[3] for x in rate.await_args_list]
-        at = end + timedelta(seconds=4)
+        at = end + timedelta(seconds=18.66 if disagreement else 4)
         grid_w = {'deficit': 180, 'severe_deficit': 1300}.get(scenario, -36)
         sample(1756 if before_roll else 1509, 6880, grid_w, 6843)
+        if disagreement:
+            # The plant poll includes a fresh, balanced EV sample. The later
+            # direct EVAC read sees different watts, so it cannot prove a gain.
+            grid_w = {'meters_disagree_lower': 680, 'meters_disagree_shortfall': 5600}.get(scenario, 10)
+            sample(6272, 6272 + 1357 - grid_w, grid_w, 6272 + 1357)
+            rig.power.state = '6072'
+            data['sigenergy_coordinator'].data['export_limit_kw'] = 0
+            # A post-write poll at the observed 40-second rollover review.
+            rig.runtime['_ev_rate_changed_at'] = datetime.now(timezone.utc) - timedelta(seconds=40)
+            if scenario == 'meters_disagree_stale':
+                stale = datetime.now(timezone.utc) - timedelta(seconds=31)
+                rig.live.update(evac_site_observed_at=stale, evac_plant_observed_at=stale)
+                data['sigenergy_coordinator'].data['evac_plant_observed_at'] = stale
+            if scenario == 'meters_disagree_changed_during_write':
+                async def changed(amps):
+                    assert amps == 26
+                    data['sigenergy_coordinator'].data['evac_plant_observed_at'] = datetime.now(timezone.utc)
+                    assert not getattr(controller, '_shared_write_authorized')()
+                    return None  # The hardware adapter rejects the write at its seam.
+
+                controller.set_verified_evac_charging_amps.side_effect = changed
+            if scenario == 'meters_disagree_adopted_zero':
+                # Model the optimizer adopting an explicit zero before the tick.
+                from power_sync.automations.shared_opportunity import update_opportunity_request
+                facts = {k: v for k, v in request.items() if k not in ('generation', 'decided_at')}
+                new_request, _ = update_opportunity_request(data, facts, at)
+                coordinator._current_schedule = SimpleNamespace(
+                    actions=[rows[1], SimpleNamespace(timestamp=end + timedelta(minutes=5))], last_updated=at)
+                coordinator._get_current_action = lambda: rows[1]
+                coordinator._last_ev_charge_schedule_updated = at
+                coordinator._last_ev_charge_by_vehicle_w = {profile: [0, 0]}
+                coordinator._adopted_shared_opportunity = {
+                    'request': new_request, 'schedule_updated': at, 'economic_zero': True,
+                }
         if scenario == 'no_pair':
             rig.live['evac_site_observed_at'] -= timedelta(minutes=2)
             data['sigenergy_coordinator'].data['evac_plant_observed_at'] -= timedelta(minutes=2)
@@ -235,6 +279,19 @@ def test_active_solar_respects_remaining_grant_window(rig, monkeypatch, backend,
         assert actions._optimizer_planned_ev_charge_kw(rig.hass, rig.entry, physical, params) == 0.0
         assert not actions._shared_opportunity_handover_adopted(rig.hass, rig.entry, physical, bound)
         await tick()
+        if disagreement:
+            assert before_roll == [27]
+            writes = [x.args[3] for x in rate.await_args_list]
+            if scenario in ('meters_disagree_shortfall', 'meters_disagree_adopted_zero',
+                            'meters_disagree_stale', 'meters_disagree_changed_during_write'):
+                assert writes == ([27, 26, 0, 0] if scenario.endswith('during_write') else [27, 0, 0])
+                assert rig.runtime['pending_stop']['lease'] is lease
+            else:
+                assert writes == [27, 24 if scenario == 'meters_disagree_lower' else 26]
+                assert not rig.runtime.get('pending_stop')
+                assert not rig.runtime.get('_zero_export_active_retest')
+            controller.start_charging.assert_not_awaited()
+            return
         assert data['_shared_opportunity_request'] is not request
         assert replan.call_count == 2
         if scenario in ('rollover', 'adopt_positive', 'adopt_zero'):
