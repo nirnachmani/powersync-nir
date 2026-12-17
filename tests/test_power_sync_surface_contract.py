@@ -721,8 +721,32 @@ _PAID_SMART_ROLLING_BASE = '28be2e2d060c23a92ce0f97799cebd667d9493fa'
 _PAID_SMART_ROLLING_REVIEWED = 'fb2111bf7f5481f99e9a6727bfbc74d997afb682'
 _PAID_SMART_ROLLING_PATHS = {BATTERY_OPTIMIZER, COORDINATOR, OPTIMIZATION.parent / 'automations/actions.py'}
 
+_SOLAR_RETEST_ROLLBACK_REVIEWED = '39706f665e41d05e96a97dca21c25572fe94a37a'
+_SOLAR_RETEST_ROLLBACK_ACTIONS = OPTIMIZATION.parent / 'automations/actions.py'
+
+
+def _before_solar_retest_rollback(actual: str, path: Path) -> str:
+    if path == _SOLAR_RETEST_ROLLBACK_ACTIONS and actual == _git_show(_SOLAR_RETEST_ROLLBACK_REVIEWED, path):
+        return _git_show(_SOLAR_RETEST_ROLLBACK_REVIEWED + '^', path)
+    return actual
+
+
+@pytest.mark.parametrize('guard', [
+    'and live_plan_bridge and cap is None and allowed and sample is None',
+    'state.get(\'current_amps\') == effective_current_amps > new_amps',
+    '_sigen_solar_sample_still_current(entry_data, baseline_rollback_at, zero_export=True)',
+])
+def test_solar_retest_rollback_admits_only_reviewed_rate_reduction(guard):
+    path = _SOLAR_RETEST_ROLLBACK_ACTIONS
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_solar_retest_rollback(actual, path) == _git_show(_SOLAR_RETEST_ROLLBACK_REVIEWED + '^', path)
+    assert guard in actual
+    changed = actual.replace(guard, 'unreviewed', 1)
+    assert _before_solar_retest_rollback(changed, path) == changed
+
 
 def _before_paid_smart_rolling(actual: str, path: Path) -> str:
+    actual = _before_solar_retest_rollback(actual, path)
     if path in _PAID_SMART_ROLLING_PATHS and actual == _git_show(_PAID_SMART_ROLLING_REVIEWED, path):
         return _git_show(_PAID_SMART_ROLLING_BASE, path)
     return actual

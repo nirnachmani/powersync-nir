@@ -1,3 +1,12 @@
+<!-- release: v2.12.2118-nir.5 -->
+
+## Keep Solar Surplus charging through an inconclusive rate test
+
+- If a running Sigenergy AC charger cannot verify a one-amp solar test while waiting for the next optimizer decision, PowerSync can return to the previously supported rate, or lower it further when fresh site measurements require it, instead of stopping the whole charge.
+- This is a reduction only. It cannot start charging, approve the experimental increase, override a current optimizer refusal, or bypass battery, site or charger limits. Missing or unsafe measurements still use the existing guarded Stop.
+
+No settings migration is required.
+
 <!-- release: v2.12.2118-nir.4 -->
 
 ## Paid Smart Schedule charging across five-minute price changes
