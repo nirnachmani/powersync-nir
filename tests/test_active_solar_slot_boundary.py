@@ -36,7 +36,10 @@ def _isolated_planner_import(monkeypatch):
         (70, 'ac_reduce'), (70, 'ac_ramp'), (70, 'ac_stale'), (70, 'ac_low_load'),
     ]
 ] + [('sigenergy', 22, f'meters_disagree{suffix}')
-     for suffix in ('', '_lower', '_shortfall', '_adopted_zero', '_stale', '_changed_during_write')])
+     for suffix in ('', '_lower', '_shortfall', '_adopted_zero', '_stale', '_changed_during_write')]
+  + [(backend, 120, f'external_adoption_{case}') for backend in ('sigenergy', 'generic')
+     for case in ('hold', 'hold_then_adopt', 'reduce', 'taper_reduce', 'unknown_limit', 'matching_zero', 'expired', 'bad_balance')]
+  + [('sigenergy', 120, 'external_adoption_reselected')])
 def test_active_solar_respects_remaining_grant_window(rig, monkeypatch, backend, remaining, scenario):
     disagreement = scenario.startswith('meters_disagree')
     session = 'test-session'
@@ -115,6 +118,80 @@ def test_active_solar_respects_remaining_grant_window(rig, monkeypatch, backend,
 
     async def cycle():
         nonlocal at
+        if scenario.startswith('external_adoption_'):
+            ownership.release_ev_ownership(rig.hass, rig.entry, physical, command='stop', success=True)
+            actions._dynamic_ev_state[rig.entry.entry_id] = {}
+            manager = SimpleNamespace(start_session=AsyncMock(return_value=SimpleNamespace(id=session)))
+            from power_sync.automations import ev_charging_session
+            monkeypatch.setattr(ev_charging_session, 'get_session_manager', lambda: manager)
+            monotonic = actions.time.monotonic()
+            # The resolver passes a stored logical profile, not pre-bound commands.
+            selected_params = {'vehicle_id': profile, 'charger_type': backend, 'voltage': 240}
+            assert await actions._adopt_observed_solar_surplus_shared_session(
+                rig.hass, rig.entry, binding_id=physical, active_profile_id=profile,
+                selected_params=selected_params, observed_at=at,
+            )
+            rate.assert_not_awaited()
+            adopted = actions._dynamic_ev_state[rig.entry.entry_id][physical]
+            pilot = None if scenario.endswith('unknown_limit') else 29
+            async def read_pilot():
+                if scenario.endswith('reselected'):
+                    rig.hass.states.get('sensor.connected_vehicle').last_changed = at
+                return pilot
+
+            monkeypatch.setattr(controller, 'read_evac_charging_amps', read_pilot, raising=False)
+            limit_state = rig.hass.states.get('number.shared_ev_amps')
+            limit_state.state = str(pilot) if pilot else 'unavailable'
+            limit_state.last_reported = datetime.now(timezone.utc)
+            native_draw = 3000 if scenario.endswith('taper_reduce') else 6980
+            grid_w = 450 if scenario.endswith('reduce') else 10
+            sample(native_draw, native_draw + 880 - grid_w, grid_w, native_draw + 880)
+            rig.live.update(site_load_power=native_draw + (1200 if scenario.endswith('bad_balance') else 880))
+            data['sigenergy_coordinator'].data['export_limit_kw'] = 0
+            coordinator._current_schedule = SimpleNamespace(actions=rows, last_updated=at)
+            coordinator._get_current_action = lambda: rows[0]
+            coordinator._last_ev_charge_schedule_updated = at
+            coordinator._last_ev_charge_by_vehicle_w = {profile: [0, 0]}
+            if scenario.endswith('matching_zero'):
+                from power_sync.automations.shared_opportunity import update_opportunity_request
+                facts = {'profile': profile, 'mode': 'solar_surplus',
+                         'selection_changed': rig.hass.states.get('sensor.connected_vehicle').last_changed,
+                         'solar_config': {'enabled': True}, 'solar_opportunistic_policy': 'surplus',
+                         'power_kw': 7.68, 'min_power_kw': 1.44, 'allow_grid': False, 'allow_battery': False,
+                         'battery_floor_soc': 0.8, 'min_start_soc': 0.8, 'allow_min_start_solar_exception': False,
+                         'solar_battery_reserve_kw': 0.0, 'solar_session': session}
+                request, _ = update_opportunity_request(data, facts, at)
+                coordinator._adopted_shared_opportunity = {'request': request, 'schedule_updated': at, 'economic_zero': True}
+            if scenario.endswith('expired'):
+                monkeypatch.setattr(actions.time, 'monotonic', lambda: monotonic + 301)
+            await tick()
+            writes = [r.args[3] for r in rate.await_args_list]
+            if scenario.endswith('reselected'):
+                assert writes == [] and not replan.called
+                assert adopted['current_amps'] == 0
+                return
+            if scenario.endswith(('hold', 'hold_then_adopt')):
+                assert writes == []
+                assert adopted['current_amps'] == 29
+                assert replan.call_count == 1
+                if scenario.endswith('hold_then_adopt'):
+                    request = data['_shared_opportunity_request']
+                    coordinator._last_ev_charge_by_vehicle_w = {profile: [6960, 0]}
+                    coordinator._adopted_shared_opportunity = {'request': request, 'schedule_updated': at}
+                    # Ordinary post-adoption Solar may issue its independently
+                    # authorized one-amp retest; keep this case about takeover.
+                    monkeypatch.setattr(actions, '_active_solar_retest_rate_verifiable', lambda *_: False)
+                    await tick()
+                    assert '_external_solar_plan_deadline' not in adopted
+                    assert all(0 < x.args[3] <= 29 for x in rate.await_args_list), events[-8:]
+            elif scenario.endswith('reduce'):
+                assert len(writes) == 1 and 6 <= writes[0] <= (11 if scenario.endswith('taper_reduce') else 28)
+                assert replan.call_count == 1
+            else:
+                assert writes and not any(writes)
+            assert data['_shared_opportunity_request']['solar_session'] == session
+            controller.start_charging.assert_not_awaited()
+            return
         sample(1509, 6572, 0, 6593)
         await tick()  # Publish real request, with no adopted grant yet.
         rate.assert_not_awaited()

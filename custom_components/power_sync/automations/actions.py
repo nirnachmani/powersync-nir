@@ -7785,6 +7785,12 @@ async def _adopt_observed_solar_surplus_shared_session(
         "adoption_provenance": "observed_external_session",
         "adopted_at": (observed_at or dt_util.now()).isoformat(),
     }
+    from .shared_loadpoint import resolve_shared_loadpoint_command
+
+    bound = resolve_shared_loadpoint_command(hass, config_entry, active_profile_id, params)
+    if not bound or not bound.get('shared_loadpoint_binding') or bound.get('vehicle_id') != binding_id:
+        return False
+    params = bound
     _dynamic_ev_state.setdefault(entry_id, {})[binding_id] = {
         "active": True,
         "active_profile_id": active_profile_id,
@@ -7842,6 +7848,10 @@ async def _adopt_observed_solar_surplus_shared_session(
         },
     )
     entry_data["dynamic_ev_state"] = _dynamic_ev_state[entry_id]
+    optimizer = entry_data.get('optimization_coordinator')
+    if getattr(optimizer, '_enabled', False) and state.get('session_id'):
+        interval = getattr(getattr(optimizer, '_config', None), 'interval_minutes', 5)
+        state['_external_solar_plan_deadline'] = time.monotonic() + min(300, 60 * interval)
     return True
 
 
@@ -14161,7 +14171,7 @@ async def _dynamic_ev_update_surplus(
 
 
 def _running_ev_gap_scope(hass, config_entry, physical, params, state, *, allow_zero_rate=False,
-                          require_started=True) -> tuple | None:
+                          require_started=True, allow_adopted_generic=False) -> tuple | None:
     """Identify a running Generic/EVAC lease, not authority to command it."""
     from .ev_ownership import get_ev_ownership
     from .shared_loadpoint import binding_for_entry, resolve_active_shared_profile
@@ -14173,7 +14183,8 @@ def _running_ev_gap_scope(hass, config_entry, physical, params, state, *, allow_
         return None
     if (not state.get("active") or (require_started and not state.get("charging_started"))
             or (not allow_zero_rate and state.get("current_amps", 0) <= 0)
-            or state.get("paused") or state.get("external_manual_override") or state.get("external_generic_session")
+            or state.get("paused") or state.get("external_manual_override")
+            or (state.get("external_generic_session") and not allow_adopted_generic)
             or state.get("pending_stop") or state.get("handoff_settling") or state.get("stop_outcome")):
         return None
     owner_mode = params.get("owner_mode") or params.get("dynamic_mode")
@@ -15525,6 +15536,7 @@ async def _dynamic_ev_update_surplus_impl(
         and current_amps <= 0
         and current_vehicle_power_available
         and observed_current_power_kw > _ACTIVE_EV_POWER_EPSILON_KW
+        and '_external_solar_plan_deadline' not in state
     )
     if external_generic_charge_active:
         if ev_boost_dispatch_in_flight(hass, config_entry, vehicle_id):
@@ -15710,8 +15722,50 @@ async def _dynamic_ev_update_surplus_impl(
     coordinator = entry_data.get('optimization_coordinator')
     solar_session = state.get('session_id')
     live_scope = None
+    external_deadline = state.get('_external_solar_plan_deadline')
+    external_scope = None
     if params.get("owner_mode") == "solar_surplus" and params.get("shared_loadpoint_binding"):
+        if (external_deadline is not None and time.monotonic() < external_deadline
+                and getattr(coordinator, '_enabled', False)
+                and solar_session and current_vehicle_power_available
+                and observed_current_power_kw > _ACTIVE_EV_POWER_EPSILON_KW):
+            external_scope = _running_ev_gap_scope(
+                hass, config_entry, vehicle_id, params, state, allow_zero_rate=True, allow_adopted_generic=True,
+            )
+        if external_scope and current_amps <= 0:
+            # Learn the existing pilot limit, not draw divided by nominal
+            # volts. Low/tapered draw still needs the separate live PV proof.
+            limit = None
+            if params.get('charger_type') == 'sigenergy':
+                config = _sigenergy_charger_config(config_entry, params)
+                if config.get('host'):
+                    controller = _new_sigenergy_charger(config)
+                    try:
+                        limit = await controller.read_evac_charging_amps()
+                    except Exception as err:
+                        _LOGGER.debug('External Solar EVAC current read failed: %s', err)
+                    finally:
+                        await controller.disconnect()
+            else:
+                entity_id = params.get('charger_amps_entity')
+                reading = hass.states.get(entity_id) if entity_id else None
+                if reading is not None and is_current_ev_power_observation(getattr(reading, 'last_reported', None)):
+                    try:
+                        limit = float(reading.state)
+                    except (AttributeError, ValueError, TypeError):
+                        pass
+            if (_session_was_replaced('external Solar current read')
+                    or _running_ev_gap_scope(hass, config_entry, vehicle_id, params, state,
+                                             allow_zero_rate=True, allow_adopted_generic=True) != external_scope):
+                return
+            if (isinstance(limit, (int, float)) and not isinstance(limit, bool) and math.isfinite(limit)
+                    and _effective_min_charge_amps(params, hass) <= limit <= 80 and float(limit).is_integer()):
+                current_amps = int(limit)
+                state.update(current_amps=current_amps, target_amps=current_amps)
         live_scope = _running_ev_gap_scope(hass, config_entry, vehicle_id, params, state)
+        if external_scope:
+            live_scope = _running_ev_gap_scope(hass, config_entry, vehicle_id, params, state,
+                                               allow_adopted_generic=True)
 
     def solar_request_considered():
         request = entry_data.get('_shared_opportunity_request') or {}
@@ -16099,6 +16153,27 @@ async def _dynamic_ev_update_surplus_impl(
             deficit_kw = 0.0  # Do not spend the same transient error twice.
         available_amps = max(0.0, current_amps - max(0.0, deficit_kw) * 1000 / (voltage * phases))
 
+    def external_sample_is_usable():
+        # Do not use the read-back pilot with a mixed-vintage power balance.
+        if external_deadline is None:
+            return True
+        if params.get('charger_type') == 'sigenergy':
+            paired_w = live_status.get('evac_power_at_site_sample')
+            if (live_status.get('evac_site_observed_at') != live_sample_at
+                    or live_status.get('evac_plant_observed_at') != live_sample_at
+                    or not isinstance(paired_w, (int, float)) or isinstance(paired_w, bool)
+                    or not math.isfinite(paired_w) or abs(paired_w / 1000 - observed_current_power_kw) > .25):
+                return False
+        elif not (is_current_ev_power_observation(generic_readback_at, at=live_sample_at, max_age=timedelta(seconds=5))
+                  or is_current_ev_power_observation(live_sample_at, at=generic_readback_at, max_age=timedelta(seconds=5))):
+            return False
+        load = live_status.get('site_load_power')
+        if load is None and live_status.get('home_load_basis', 'includes_ev') == 'includes_ev':
+            load = live_status.get('load_power')
+        return (isinstance(load, (int, float)) and not isinstance(load, bool) and math.isfinite(load)
+                and load >= observed_current_power_kw * 1000 - 150
+                and abs(1000 * (grid_power_kw + battery_power_kw) + live_status['solar_power'] - load) <= 150)
+
     # Apply constraints
     min_amps = _effective_min_charge_amps(params, hass)
     hardware_min_amps = _hardware_min_charge_amps(params, hass)
@@ -16195,7 +16270,14 @@ async def _dynamic_ev_update_surplus_impl(
         and all(type(v) in (int, float) and math.isfinite(v) for v in powers)
         and not getattr(headroom, 'lease', None) and not entry_data.get('solar_ev_load_probe')
         and awaiting_solar_plan()
+        and (external_deadline is None or (time.monotonic() < external_deadline and external_sample_is_usable()))
     )
+    if external_deadline is not None:
+        if getattr(coordinator, '_enabled', False) and not solar_request_considered():
+            if not live_plan_bridge:
+                planned_ev_charge_kw = 0.0
+        else:
+            state.pop('_external_solar_plan_deadline', None)
     if state.get("_evac_solar_recovery_waiting_for_plan"):
         if getattr(coordinator, '_enabled', False) and not solar_request_considered():
             # A generic schedule or an old positive row cannot permit a ramp.
@@ -16206,6 +16288,11 @@ async def _dynamic_ev_update_surplus_impl(
             state.pop("_evac_solar_recovery_waiting_for_plan", None)
     if live_plan_bridge:
         planned_ev_charge_kw = None  # An unmodeled slot is neither a Stop nor an increase grant.
+        if external_deadline is not None and zero_export_deficit_kw is not None and zero_export_deficit_kw > 0:
+            # The existing pilot may be much higher than actual draw. A real
+            # shortage must shed from measured consumption, not the pilot.
+            supported_kw = max(0., observed_current_power_kw - zero_export_deficit_kw)
+            available_amps = min(available_amps, supported_kw * 1000 / (voltage * phases))
         if (zero_export_deficit_kw is None and grid_power_kw <= grid_import_tolerance_kw
                 and battery_discharge_kw <= _ACTIVE_EV_POWER_EPSILON_KW
                 and my_surplus_kw + 1e-9 >= observed_current_power_kw):
@@ -16905,7 +16992,13 @@ async def _dynamic_ev_update_surplus_impl(
 
         def live_reduction_ready():
             return (not _session_was_replaced('Solar live-plan reduction') and state.get('params') is params
-                    and _running_ev_gap_scope(hass, config_entry, vehicle_id, params, state) == live_scope
+                    and _running_ev_gap_scope(hass, config_entry, vehicle_id, params, state,
+                                              allow_adopted_generic=external_scope is not None) == live_scope
+                    and (external_deadline is None or (time.monotonic() < external_deadline
+                         and not _site_sample_predates_ev_rate_change(live_status, state)
+                         and (params.get('charger_type') != 'sigenergy'
+                              or _sigen_solar_sample_still_current(entry_data, live_sample_at,
+                                                                  zero_export=live_status.get('native_zero_export') is True))))
                     and is_current_ev_power_observation(live_sample_at) and awaiting_solar_plan()
                     and not manual_stop_hold_reason(hass, config_entry, vehicle_id)
                     and not getattr(headroom, 'lease', None) and not entry_data.get('solar_ev_load_probe'))
