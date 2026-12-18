@@ -1,3 +1,13 @@
+<!-- release: v2.12.2118-nir.6 -->
+
+## Inverter AC input and Solar Surplus continuity
+
+- Battery charging now accounts for the hybrid inverter’s AC input limit separately from the site's total import cap. The attested SigenStor EC 10.0 SP AU is recognized at 10 kW when matched to the same plant; other attested installations can enter a verified AC input rating under Grid and Site Constraints. The house and AC EV charger still draw under the site cap, and PV can lift battery charging above the AC input limit. Negative-price PV curtailment and charge dispatch use the same limits.
+- When Solar Surplus takes over an already-running Sigenergy EVAC charge, it keeps the verified current while a matching optimizer allocation is pending, subject to live surplus and the existing stop protections. A matching optimizer decision still governs the slot once applied.
+- After a Home Assistant restart, a verified running Solar Surplus session is reattached without another Start or a rate increase. Brief grid or battery support does not make it an external charge. The usual Solar Surplus policy still decides whether to hold, reduce or stop.
+
+No settings migration is required.
+
 <!-- release: v2.12.2118-nir.5 -->
 
 ## Keep Solar Surplus charging through an inconclusive rate test

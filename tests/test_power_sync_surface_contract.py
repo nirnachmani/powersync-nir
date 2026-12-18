@@ -724,9 +724,42 @@ _PAID_SMART_ROLLING_PATHS = {BATTERY_OPTIMIZER, COORDINATOR, OPTIMIZATION.parent
 _SOLAR_RETEST_ROLLBACK_REVIEWED = '39706f665e41d05e96a97dca21c25572fe94a37a'
 _SOLAR_RETEST_ROLLBACK_ACTIONS = OPTIMIZATION.parent / 'automations/actions.py'
 _EXTERNAL_SOLAR_ADOPTION_REVIEWED = 'cde8c716e487c48b85007fbbe53dc728ee9f50a0'
+_EVAC_SOLAR_REATTACH_REVIEWED = '798ff29ff990ab461dd98235fb0c6bee25b37b99'
+_NATIVE_AC_INPUT_REVIEWED = 'ea0605b72381758e5579d837d3932b4b2e7c8734'
+
+
+def _before_native_ac_input(actual: str, path: Path) -> str:
+    if path in {BATTERY_OPTIMIZER, COORDINATOR, OPTIMIZATION.parent / 'native_ac_output.py'} and actual == _git_show(_NATIVE_AC_INPUT_REVIEWED, path):
+        return _git_show(_NATIVE_AC_INPUT_REVIEWED + '^', path)
+    return actual
+
+
+def _before_evac_solar_reattach(actual: str, path: Path) -> str:
+    if path == _SOLAR_RETEST_ROLLBACK_ACTIONS and actual == _git_show(_EVAC_SOLAR_REATTACH_REVIEWED, path):
+        return _git_show(_EVAC_SOLAR_REATTACH_REVIEWED + '^', path)
+    return actual
+
+
+@pytest.mark.parametrize('path, reverse, reviewed, guard', [
+    (BATTERY_OPTIMIZER, _before_native_ac_input, _NATIVE_AC_INPUT_REVIEWED,
+     'b_ub.append(native_ac_input_limit_kw + p_solar[t])'),
+    (COORDINATOR, _before_native_ac_input, _NATIVE_AC_INPUT_REVIEWED,
+     'native_ac_input_limit(self.hass, self._entry, plan, fixed_ev_load_w)'),
+    (OPTIMIZATION.parent / 'native_ac_output.py', _before_native_ac_input, _NATIVE_AC_INPUT_REVIEWED,
+     'values.get("optimization_native_ac_output_single_hybrid_attested") is not True'),
+    (_SOLAR_RETEST_ROLLBACK_ACTIONS, _before_evac_solar_reattach, _EVAC_SOLAR_REATTACH_REVIEWED,
+     'or not raw.is_connected or not raw.is_charging or limit != expected_amps'),
+])
+def test_ac_input_and_reload_recovery_admit_only_the_reviewed_source(path, reverse, reviewed, guard):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert reverse(actual, path) == _git_show(reviewed + '^', path)
+    assert guard in actual
+    edited = actual.replace(guard, 'unreviewed', 1)
+    assert reverse(edited, path) == edited
 
 
 def _before_external_solar_adoption(actual: str, path: Path) -> str:
+    actual = _before_evac_solar_reattach(actual, path)
     if path == _SOLAR_RETEST_ROLLBACK_ACTIONS and actual == _git_show(_EXTERNAL_SOLAR_ADOPTION_REVIEWED, path):
         return _git_show(_EXTERNAL_SOLAR_ADOPTION_REVIEWED + '^', path)
     return actual
@@ -760,7 +793,7 @@ def test_solar_retest_rollback_admits_only_reviewed_rate_reduction(guard):
 ])
 def test_external_solar_adoption_admits_only_reviewed_continuation(guard):
     path = _SOLAR_RETEST_ROLLBACK_ACTIONS
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _before_evac_solar_reattach((ROOT / path).read_text(encoding='utf-8'), path)
     assert _before_external_solar_adoption(actual, path) == _git_show(_EXTERNAL_SOLAR_ADOPTION_REVIEWED + '^', path)
     assert guard in actual
     changed = actual.replace(guard, 'unreviewed', 1)
@@ -768,6 +801,7 @@ def test_external_solar_adoption_admits_only_reviewed_continuation(guard):
 
 
 def _before_paid_smart_rolling(actual: str, path: Path) -> str:
+    actual = _before_native_ac_input(actual, path)
     actual = _before_solar_retest_rollback(actual, path)
     if path in _PAID_SMART_ROLLING_PATHS and actual == _git_show(_PAID_SMART_ROLLING_REVIEWED, path):
         return _git_show(_PAID_SMART_ROLLING_BASE, path)
@@ -782,6 +816,7 @@ def _before_paid_smart_rolling(actual: str, path: Path) -> str:
 ])
 def test_paid_smart_rolling_only_admits_the_reviewed_guards(path, guard):
     actual = _before_external_solar_adoption((ROOT / path).read_text(encoding='utf-8'), path)
+    actual = _before_native_ac_input(actual, path)
     assert _before_paid_smart_rolling(actual, path) == _git_show(_PAID_SMART_ROLLING_BASE, path)
     assert guard in actual
     edited = actual.replace(guard, 'unreviewed', 1)

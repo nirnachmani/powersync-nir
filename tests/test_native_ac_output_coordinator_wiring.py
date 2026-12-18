@@ -90,7 +90,7 @@ def test_native_ac_input_requires_attested_matched_plant_or_explicit_rating(monk
                    optimization_native_ac_output_limit_w=8000,
                    sigenergy_modbus_host="plant.test", sigenergy_modbus_port=502,
                    sigenergy_modbus_slave_id=247)
-    connection = dict(host="plant.test", port=502, slave_id=247, inverter_slave_ids=[1])
+    connection = dict(host="plant.test", port=502, slave_id=247, inverter_slave_ids=1)
     plant = SimpleNamespace(entry_id="native", data={"plant_connection": connection,
                                                     "inverter_connections": ["one"]})
     device = SimpleNamespace(model="SigenStor EC 10.0 SP AU", manufacturer="Sigenergy",
@@ -105,9 +105,10 @@ def test_native_ac_input_requires_attested_matched_plant_or_explicit_rating(monk
     connection["host"] = "other.test"
     assert ac.native_ac_input_limit(hass, entry, (), None) is None
     connection["host"] = "plant.test"
-    connection["inverter_slave_ids"].append(2)
+    connection["inverter_slave_ids"] = [1, 2]
     assert ac.native_ac_input_limit(hass, entry, (), None) is None
-    connection["inverter_slave_ids"].pop()
+    connection["inverter_slave_ids"] = [1]
+    assert ac.native_ac_input_limit(hass, entry, (), None) == 10000
     devices.append(device)
     assert ac.native_ac_input_limit(hass, entry, (), None) is None
     devices.pop()

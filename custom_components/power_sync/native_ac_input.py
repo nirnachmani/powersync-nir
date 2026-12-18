@@ -52,8 +52,12 @@ def native_ac_input_limit(hass, entry, ev_charge_plan=None, fixed_ev_load_w=None
         return None
     plant, connection = matches[0]
     inverter_ids = connection.get("inverter_slave_ids")
+    # Sigen stores a single Modbus inverter as an integer on some entries.
+    if type(inverter_ids) is int:
+        inverter_ids = (inverter_ids,)
     configured = plant.data.get("inverter_connections")
     if (not isinstance(inverter_ids, (tuple, list)) or len(inverter_ids) != 1
+            or type(inverter_ids[0]) is not int or not 1 <= inverter_ids[0] <= 247
             or not isinstance(configured, (tuple, list, Mapping)) or len(configured) != 1):
         return None
     devices = [d for d in _sigen_devices(hass, plant.entry_id)
