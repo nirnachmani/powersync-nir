@@ -857,7 +857,7 @@ def test_observed_solar_adoption_creates_one_seeded_runtime_without_hardware_or_
 
 
 @pytest.mark.parametrize("case", ["same_session", "zero_export", "idle", "wrong_limit", "stale_site", "grid_support",
-                                  "battery_support", "other_profile", "selector_changed", "another_owner"])
+                                  "battery_support", "restart_at_minimum", "other_profile", "selector_changed", "another_owner"])
 def test_reload_recovers_only_a_verified_running_evac_solar_session(monkeypatch, case):
     hass, entry = _shared_solar_preflight_setup(charger_type="sigenergy", physical_id="sigenergy_charger")
     binding, profile = "sigenergy_charger", "shared_ev_profile_a"
@@ -869,6 +869,8 @@ def test_reload_recovers_only_a_verified_running_evac_solar_session(monkeypatch,
         "owner": "powersync", "owner_mode": "solar_surplus", "charger_type": "sigenergy",
         "active_profile_id": profile, "session_id": "before-reload", "last_commanded_amps": 25,
     }}}
+    expected_amps = 6 if case == "restart_at_minimum" else 25
+    stored["ev_runtime_state"]["active_ownership"][binding]["last_commanded_amps"] = expected_amps
     ownership.restore_ev_runtime_state(hass, entry)
     restart_marker = ownership.get_ev_last_commands(hass, entry).get(binding)
     actions._dynamic_ev_state.clear()
@@ -898,6 +900,11 @@ def test_reload_recovers_only_a_verified_running_evac_solar_session(monkeypatch,
         site.update(grid_power=500, site_load_power=10500)
     elif case == "battery_support":
         site.update(battery_power=500, site_load_power=9850)
+    elif case == "restart_at_minimum":
+        controller.read_evac_charging_amps.return_value = 6
+        controller.read_state.return_value.power_kw = 1.31
+        site.update(evac_power_at_site_sample=1310, grid_power=10, battery_power=400,
+                    solar_power=2200, site_load_power=2610)
     elif case == "other_profile":
         data["_shared_loadpoint_cycle_context"]["active_profile_id"] = "shared_ev_profile_b"
     elif case == "selector_changed":
@@ -930,7 +937,7 @@ def test_reload_recovers_only_a_verified_running_evac_solar_session(monkeypatch,
     assert recover is not None, "running shared EVAC Solar has no reload recovery path"
     async def recover_and_resolve_cycle():
         result = await recover(hass, entry, params=stored["vehicle_charging_configs"][0])
-        if case == "same_session":
+        if case in {"same_session", "restart_at_minimum"}:
             assert ownership.get_ev_last_commands(hass, entry).get(binding) is restart_marker
             # The exact incident path saw fresh external-looking power after
             # the restart marker aged out. Do not let override send Stop.
@@ -964,7 +971,7 @@ def test_reload_recovers_only_a_verified_running_evac_solar_session(monkeypatch,
             assert context["origin"] == "external" and context["physical_active"] is True
         return result
 
-    expected = case in {"same_session", "zero_export"}
+    expected = case in {"same_session", "zero_export", "grid_support", "battery_support", "restart_at_minimum"}
     assert asyncio.run(recover_and_resolve_cycle()) is expected
     hass.services.async_call.assert_not_awaited()
     if not expected:
@@ -973,7 +980,7 @@ def test_reload_recovers_only_a_verified_running_evac_solar_session(monkeypatch,
         timer.assert_not_called()
         return
     runtime = actions._dynamic_ev_state[entry.entry_id][binding]
-    assert runtime["charging_started"] and runtime["current_amps"] == 25
+    assert runtime["charging_started"] and runtime["current_amps"] == expected_amps
     assert runtime["active_profile_id"] == profile and runtime["session_id"] == "after-reload"
     assert ownership.get_ev_ownership(hass, entry, binding)[1]["owner"] == "powersync"
     assert not data.get("ev_recovered_ownership")

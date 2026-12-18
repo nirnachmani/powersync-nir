@@ -7667,24 +7667,15 @@ async def _recover_shared_evac_solar_locked(hass, config_entry, *, params) -> bo
                for v in (grid, battery, solar, soc, load)):
         return False
     grid, battery, solar, soc, load = (float(v) for v in (grid, battery, solar, soc, load))
-    if (grid > 100 or battery > 50 or not runtime_params["min_battery_soc"] <= soc <= 100
+    # Power balance proves the samples describe the same running episode.
+    # Grid or battery support is not ownership evidence; the Solar controller
+    # below applies its normal power, reserve and pause policy after reattaching.
+    if (not runtime_params["min_battery_soc"] <= soc <= 100
             or load < draw * 1000 - 150 or abs(solar + grid + battery - load) > 150):
         return False
     if (not _shared_solar_uses_joint_plan(hass, config_entry, physical, runtime_params)
             and not solar_surplus_price_allows_charging(_get_current_ev_export_price(hass, entry_id), runtime_params)):
         return False
-    charge_kw = max(0., -battery / 1000)
-    method = runtime_params["surplus_calculation"]
-    parallel = _parallel_battery_reserve_kw(live, runtime_params, method, charge_kw, site_data=data)
-    reserve_kw = max(charge_kw + parallel if method == "direct" else max(charge_kw, parallel),
-                     _optimizer_planned_battery_charge_kw(hass, config_entry) or 0.)
-    pv_kw, _ = _smart_grid_share_live_sources_kw(live, reserve_kw, ev_kw_at_sample=draw)
-    # A zero-export limit can hide unused PV: require proof of the existing
-    # measured load there, not spare generation for an unrequested increase.
-    buffer_kw = 0. if live.get("native_zero_export") is True else get_household_buffer_kw(runtime_params)
-    if pv_kw + .1 < draw + buffer_kw:
-        return False
-
     manager = data.get("session_manager") or get_session_manager()
     if manager is None:
         return False
