@@ -723,9 +723,17 @@ _PAID_SMART_ROLLING_PATHS = {BATTERY_OPTIMIZER, COORDINATOR, OPTIMIZATION.parent
 
 _SOLAR_RETEST_ROLLBACK_REVIEWED = '39706f665e41d05e96a97dca21c25572fe94a37a'
 _SOLAR_RETEST_ROLLBACK_ACTIONS = OPTIMIZATION.parent / 'automations/actions.py'
+_EXTERNAL_SOLAR_ADOPTION_REVIEWED = 'cde8c716e487c48b85007fbbe53dc728ee9f50a0'
+
+
+def _before_external_solar_adoption(actual: str, path: Path) -> str:
+    if path == _SOLAR_RETEST_ROLLBACK_ACTIONS and actual == _git_show(_EXTERNAL_SOLAR_ADOPTION_REVIEWED, path):
+        return _git_show(_EXTERNAL_SOLAR_ADOPTION_REVIEWED + '^', path)
+    return actual
 
 
 def _before_solar_retest_rollback(actual: str, path: Path) -> str:
+    actual = _before_external_solar_adoption(actual, path)
     if path == _SOLAR_RETEST_ROLLBACK_ACTIONS and actual == _git_show(_SOLAR_RETEST_ROLLBACK_REVIEWED, path):
         return _git_show(_SOLAR_RETEST_ROLLBACK_REVIEWED + '^', path)
     return actual
@@ -738,11 +746,25 @@ def _before_solar_retest_rollback(actual: str, path: Path) -> str:
 ])
 def test_solar_retest_rollback_admits_only_reviewed_rate_reduction(guard):
     path = _SOLAR_RETEST_ROLLBACK_ACTIONS
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _before_external_solar_adoption((ROOT / path).read_text(encoding='utf-8'), path)
     assert _before_solar_retest_rollback(actual, path) == _git_show(_SOLAR_RETEST_ROLLBACK_REVIEWED + '^', path)
     assert guard in actual
     changed = actual.replace(guard, 'unreviewed', 1)
     assert _before_solar_retest_rollback(changed, path) == changed
+
+
+@pytest.mark.parametrize('guard', [
+    'or _running_ev_gap_scope(hass, config_entry, vehicle_id, params, state,',
+    'and external_sample_is_usable()',
+    'supported_kw = max(0., observed_current_power_kw - zero_export_deficit_kw)',
+])
+def test_external_solar_adoption_admits_only_reviewed_continuation(guard):
+    path = _SOLAR_RETEST_ROLLBACK_ACTIONS
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_external_solar_adoption(actual, path) == _git_show(_EXTERNAL_SOLAR_ADOPTION_REVIEWED + '^', path)
+    assert guard in actual
+    changed = actual.replace(guard, 'unreviewed', 1)
+    assert _before_external_solar_adoption(changed, path) == changed
 
 
 def _before_paid_smart_rolling(actual: str, path: Path) -> str:
@@ -759,7 +781,7 @@ def _before_paid_smart_rolling(actual: str, path: Path) -> str:
     (OPTIMIZATION.parent / 'automations/actions.py', 'and observation.binding_id == vehicle_id and observation.charging is False'),
 ])
 def test_paid_smart_rolling_only_admits_the_reviewed_guards(path, guard):
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _before_external_solar_adoption((ROOT / path).read_text(encoding='utf-8'), path)
     assert _before_paid_smart_rolling(actual, path) == _git_show(_PAID_SMART_ROLLING_BASE, path)
     assert guard in actual
     edited = actual.replace(guard, 'unreviewed', 1)
