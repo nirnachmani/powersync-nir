@@ -75,18 +75,22 @@ def current_import_price(coordinators: tuple, now: datetime) -> float | None:
     return None
 
 
-def potential_pv_limits(load_kw, *, max_charge_w, max_grid_import_w, ev_max_kw=None):
+def potential_pv_limits(load_kw, *, max_charge_w, max_grid_import_w, ev_max_kw=None,
+                        native_ac_input_limit_w=None):
     """Forecast useful PV including separately co-optimized EV capability."""
+    from .native_ac_input import grid_charge_headroom_w
     charge = finite_number(max_charge_w)
     grid = finite_number(max_grid_import_w)
-    if charge is None or grid is None or charge <= 0 or grid <= 0:
+    grid = grid if grid is not None and grid > 0 else None
+    if charge is None or charge <= 0 or (grid is None and native_ac_input_limit_w is None):
         return [0.0] * len(load_kw)
     ev_max_kw = ev_max_kw or []
     limits = []
     for i, load in enumerate(load_kw):
         base = max(0.0, finite_number(load) or 0)
         ev = max(0.0, finite_number(ev_max_kw[i]) or 0) if i < len(ev_max_kw) else 0
-        limits.append(max(0.0, charge + 1000 * (base + ev) - grid))
+        grid_room = grid_charge_headroom_w(grid, native_ac_input_limit_w, 1000 * (base + ev))
+        limits.append(max(0.0, charge - grid_room))
     return limits
 
 

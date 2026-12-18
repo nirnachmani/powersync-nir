@@ -602,6 +602,7 @@ from .const import (
     CONF_OPTIMIZATION_MAX_GRID_EXPORT_W,
     CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_SINGLE_HYBRID_ATTESTED,
     CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_LIMIT_W,
+    CONF_OPTIMIZATION_NATIVE_AC_INPUT_LIMIT_W,
     CONF_OPTIMIZATION_MAX_GRID_CHARGE_PRICE,
     CONF_OPTIMIZATION_MIN_EXPORT_PRICE,
     CONF_OPTIMIZATION_GRID_CHARGE_SOC_CAP,
@@ -832,7 +833,7 @@ _OPTIMIZATION_SECTION_FIELDS = {
         CONF_OPTIMIZATION_GRID_CHARGE_SOC_CAP, CONF_OPTIMIZATION_GRID_CHARGE_BLACKOUT_WINDOWS,
         CONF_OPTIMIZATION_MAX_GRID_EXPORT_W, CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
         CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_SINGLE_HYBRID_ATTESTED,
-        CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_LIMIT_W,
+        CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_LIMIT_W, CONF_OPTIMIZATION_NATIVE_AC_INPUT_LIMIT_W,
         CONF_OPTIMIZATION_MIN_EXPORT_PRICE,
     },
     "dispatch_behaviour": {
@@ -4127,9 +4128,12 @@ class PowerSyncConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 native_ac_output_limit_w = _form_optional_kw_to_w(user_input.get(
                     CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_LIMIT_W
                 ))
-                # A missing/invalid rating must never silently enable the
-                # topology-specific constraint.
-                if native_ac_output_limit_w is None:
+                native_ac_input_limit_w = _form_optional_kw_to_w(user_input.get(
+                    CONF_OPTIMIZATION_NATIVE_AC_INPUT_LIMIT_W
+                ))
+                # Require at least one valid rating during initial setup.
+                # Supported plants can auto-detect the independent AC input.
+                if native_ac_output_limit_w is None and native_ac_input_limit_w is None:
                     native_ac_output_single_hybrid_attested = False
                 if max_grid_export_w is not None:
                     self._ml_options[CONF_OPTIMIZATION_MAX_GRID_EXPORT_W] = (
@@ -4139,9 +4143,10 @@ class PowerSyncConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     native_ac_output_single_hybrid_attested
                 )
                 if native_ac_output_single_hybrid_attested:
-                    self._ml_options[CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_LIMIT_W] = (
-                        native_ac_output_limit_w
-                    )
+                    if native_ac_output_limit_w is not None:
+                        self._ml_options[CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_LIMIT_W] = native_ac_output_limit_w
+                    if native_ac_input_limit_w is not None:
+                        self._ml_options[CONF_OPTIMIZATION_NATIVE_AC_INPUT_LIMIT_W] = native_ac_input_limit_w
             # Proceed to battery connection setup
             return await self.async_step_battery_connection_profile_setup()
 
@@ -4268,6 +4273,9 @@ class PowerSyncConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     mode=NumberSelectorMode.BOX,
                 )
             ),
+            vol.Optional(CONF_OPTIMIZATION_NATIVE_AC_INPUT_LIMIT_W): NumberSelector(NumberSelectorConfig(
+                min=0.1, max=100, step=0.1, unit_of_measurement="kW", mode=NumberSelectorMode.BOX,
+            )),
             vol.Required(
                 CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
                 default=0,
@@ -12567,7 +12575,10 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                 native_ac_output_limit_w = _form_optional_kw_to_w(user_input.get(
                     CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_LIMIT_W
                 ))
-                if native_ac_output_limit_w is None:
+                native_ac_input_limit_w = _form_optional_kw_to_w(user_input.get(
+                    CONF_OPTIMIZATION_NATIVE_AC_INPUT_LIMIT_W
+                ))
+                if native_ac_output_limit_w is None and native_ac_input_limit_w is None:
                     native_ac_output_single_hybrid_attested = False
                 max_grid_import_w = _form_kw_to_w(
                     user_input.get(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W),
@@ -12677,12 +12688,15 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                 new_options[CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_SINGLE_HYBRID_ATTESTED] = (
                     native_ac_output_single_hybrid_attested
                 )
-                if native_ac_output_single_hybrid_attested:
-                    new_data[CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_LIMIT_W] = native_ac_output_limit_w
-                    new_options[CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_LIMIT_W] = native_ac_output_limit_w
-                else:
-                    new_data.pop(CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_LIMIT_W, None)
-                    new_options.pop(CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_LIMIT_W, None)
+                for key, limit_w in (
+                    (CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_LIMIT_W, native_ac_output_limit_w),
+                    (CONF_OPTIMIZATION_NATIVE_AC_INPUT_LIMIT_W, native_ac_input_limit_w),
+                ):
+                    if native_ac_output_single_hybrid_attested and limit_w is not None:
+                        new_data[key] = new_options[key] = limit_w
+                    else:
+                        new_data.pop(key, None)
+                        new_options.pop(key, None)
                 new_data[CONF_OPTIMIZATION_MAX_GRID_IMPORT_W] = max_grid_import_w
                 new_options[CONF_OPTIMIZATION_MAX_GRID_IMPORT_W] = max_grid_import_w
                 if max_grid_charge_price is None:
@@ -12878,6 +12892,7 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                 updated = new_options.get(key, new_data.get(key, default))
                 return current != updated
 
+            native_ac_input_changed = _opt_changed(CONF_OPTIMIZATION_NATIVE_AC_INPUT_LIMIT_W)
             structural_change = (
                 coordinator is None
                 or not hasattr(coordinator, "set_settings")
@@ -13044,6 +13059,8 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                 )
                 try:
                     await coordinator.set_settings(live_settings)
+                    if native_ac_input_changed:
+                        coordinator._schedule_settings_reoptimization()
                 except Exception as err:  # never leave settings half-applied
                     _LOGGER.warning(
                         "Live optimiser settings apply failed (%s) — reloading entry",
@@ -13161,6 +13178,9 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                 CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_LIMIT_W,
                 self.config_entry.data.get(CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_LIMIT_W),
             )
+        )
+        current_native_ac_input_limit_kw = _stored_optional_w_to_kw(
+            self._get_option(CONF_OPTIMIZATION_NATIVE_AC_INPUT_LIMIT_W, self.config_entry.data.get(CONF_OPTIMIZATION_NATIVE_AC_INPUT_LIMIT_W))
         )
         current_max_grid_import_kw = _stored_w_to_kw(
             self._get_option(
@@ -13448,6 +13468,8 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
             current_form_values[CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_LIMIT_W] = (
                 current_native_ac_output_limit_kw
             )
+        if current_native_ac_input_limit_kw is not None:
+            current_form_values[CONF_OPTIMIZATION_NATIVE_AC_INPUT_LIMIT_W] = current_native_ac_input_limit_kw
         if not is_tesla:
             current_form_values[CONF_OPTIMIZATION_SPREAD_EXPORT_ENABLED] = bool(
                 current_spread_export_enabled
@@ -13642,6 +13664,13 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                 ): NumberSelector(NumberSelectorConfig(
                     min=0.1, max=100, step=0.1, unit_of_measurement="kW",
                     mode=NumberSelectorMode.BOX,
+                )),
+                vol.Optional(
+                    CONF_OPTIMIZATION_NATIVE_AC_INPUT_LIMIT_W,
+                    description=({"suggested_value": current_native_ac_input_limit_kw}
+                                 if current_native_ac_input_limit_kw is not None else None),
+                ): NumberSelector(NumberSelectorConfig(
+                    min=0.1, max=100, step=0.1, unit_of_measurement="kW", mode=NumberSelectorMode.BOX,
                 )),
                 vol.Required(
                     CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,

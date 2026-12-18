@@ -130,6 +130,9 @@ class SolarProductionRuntime:
 
     def useful_pv_limit_w(self):
         """Size native PV for an optimizer charging action plus site load."""
+        from .solar_production import potential_pv_limits
+        from .native_ac_input import native_ac_input_limit
+
         if self.option("battery_system") != "sigenergy" or self.option(ENTITIES, []):
             return None
         optimizer = self.data.get("optimization_coordinator")
@@ -143,11 +146,12 @@ class SolarProductionRuntime:
         grid_limit = finite_number(config.max_grid_import_w)
         data = optimizer._get_energy_data()
         load_kw = finite_number(data.get("site_load_power")) if isinstance(data, dict) else None
-        if max_charge is None or grid_limit is None or load_kw is None:
+        if max_charge is None or load_kw is None:
             return 0
         if optimizer._should_spread_import_schedule():
             max_charge = min(max_charge, finite_number(action.power_w) or 0)
-        return max(0, max_charge + max(0, load_kw) * 1000 - grid_limit)
+        return potential_pv_limits([load_kw], max_charge_w=max_charge, max_grid_import_w=grid_limit,
+                                   native_ac_input_limit_w=native_ac_input_limit(self.hass, self.entry))[0]
 
     def identities(self):
         entities = self.option(ENTITIES, [])

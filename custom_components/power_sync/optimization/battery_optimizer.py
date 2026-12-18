@@ -1693,6 +1693,7 @@ class BatteryOptimizer:
         initial_solar_energy_kwh: float = 0.0,
         negative_import_pv_slots: list[bool] | None = None,
         native_ac_output_limit_w: float | None = None,
+        native_ac_input_limit_w: float | None = None,
     ) -> OptimizerResult:
         """
         Run the LP optimization.
@@ -1754,6 +1755,8 @@ class BatteryOptimizer:
             initial_solar_energy_kwh: Measured remaining solar-origin inventory
                 for the active priority export run with grid charging disabled.
                 Forecast charging and unknown carry-over must not be included.
+            native_ac_input_limit_w: Verified grid-to-battery limit at the
+                native AC port, separate from the site import cap and from PV.
             native_ac_output_limit_w: Explicit, verified AC-output rating for
                 one native hybrid inverter, in W. ``load_forecast`` must be
                 house-only and ``ev_plan`` must represent AC-connected EV
@@ -1779,6 +1782,8 @@ class BatteryOptimizer:
             min(max(0.0, initial_solar), max(0.0, current_soc) * self.capacity_kwh)
             if math.isfinite(initial_solar) else 0.0
         )
+        native_ac_input_limit_w = self._normalize_optional_power_w(native_ac_input_limit_w)
+        native_ac_input_limit_kw = native_ac_input_limit_w / 1000 if native_ac_input_limit_w else None
         native_ac_output_limit_w = self._normalize_optional_power_w(
             native_ac_output_limit_w
         )
@@ -2008,16 +2013,19 @@ class BatteryOptimizer:
 
         def _native_fallback(stats: dict[str, Any]) -> OptimizerResult:
             # Greedy/native self-consumption does not model the shared AC
-            # output envelope. Do not present it as a safe alternate when the
+            # input or output envelope. Do not present it as a safe alternate when the
             # caller explicitly requested this topology-specific constraint.
-            if native_ac_output_limit_kw is not None:
+            if native_ac_output_limit_kw is not None or native_ac_input_limit_kw is not None:
                 result = self._empty_result()
                 result.degraded = True
                 result.lp_stats = {
                     **stats,
-                    "fallback_reason": "native_ac_output_limit_requires_highs",
+                    "fallback_reason": ("native_ac_input_limit_requires_highs" if native_ac_input_limit_kw is not None
+                                        else "native_ac_output_limit_requires_highs"),
                     "native_ac_output_limit_w": native_ac_output_limit_w,
                 }
+                if native_ac_input_limit_w is not None:
+                    result.lp_stats["native_ac_input_limit_w"] = native_ac_input_limit_w
                 return result
             hold = self._solve_self_consumption_hold(
                 n_steps, import_prices, export_prices, solar_forecast,
@@ -2146,6 +2154,7 @@ class BatteryOptimizer:
                                 price_valid_slots=price_valid_slots,
                                 negative_import_pv_slots=negative_import_pv_slots,
                                 native_ac_output_limit_kw=native_ac_output_limit_kw,
+                                native_ac_input_limit_kw=native_ac_input_limit_kw,
                             )
                             reference = None
                             proven = False
@@ -2402,7 +2411,8 @@ class BatteryOptimizer:
                         "message": str(e),
                     }
 
-            if not self.allow_greedy_fallback or native_ac_output_limit_kw is not None:
+            if (not self.allow_greedy_fallback or native_ac_output_limit_kw is not None
+                or native_ac_input_limit_kw is not None):
                 return _finish(_native_fallback(fallback_details))
 
             result = self._solve_greedy(
@@ -3806,6 +3816,7 @@ class BatteryOptimizer:
         price_valid_slots: list[bool] | None = None,
         negative_import_pv_slots: list[bool] | None = None,
         native_ac_output_limit_kw: float | None = None,
+        native_ac_input_limit_kw: float | None = None,
     ) -> OptimizerResult:
         """
         Solve the LP formulation using the HiGHS solver (highspy).
@@ -4014,6 +4025,7 @@ class BatteryOptimizer:
                     price_valid_slots=price_valid_slots,
                     negative_import_pv_slots=negative_import_pv_slots,
                     native_ac_output_limit_kw=native_ac_output_limit_kw,
+                    native_ac_input_limit_kw=native_ac_input_limit_kw,
                     projected_deadline_soc_limit=projected_deadline_soc_limit,
                 )
                 result = solve()
@@ -4196,13 +4208,16 @@ class BatteryOptimizer:
                 MODE_PROJECTION_MAX_ITERATIONS,
             )
             if last_result is None:
-                if native_ac_output_limit_kw is not None:
+                if native_ac_output_limit_kw is not None or native_ac_input_limit_kw is not None:
                     result = self._empty_result()
                     result.degraded = True
                     result.lp_stats = {
-                        "fallback_reason": "native_ac_output_limit_requires_highs",
-                        "native_ac_output_limit_w": native_ac_output_limit_kw * 1000.0,
+                        "fallback_reason": ("native_ac_input_limit_requires_highs" if native_ac_input_limit_kw is not None
+                                            else "native_ac_output_limit_requires_highs"),
+                        "native_ac_output_limit_w": (native_ac_output_limit_kw or 0) * 1000.0,
                     }
+                    if native_ac_input_limit_kw is not None:
+                        result.lp_stats["native_ac_input_limit_w"] = native_ac_input_limit_kw * 1000.0
                     return result
                 return self._solve_greedy(
                     n, import_prices, export_prices, solar, load, soc_0,
@@ -4520,6 +4535,7 @@ class BatteryOptimizer:
         price_valid_slots: list[bool] | None = None,
         negative_import_pv_slots: list[bool] | None = None,
         native_ac_output_limit_kw: float | None = None,
+        native_ac_input_limit_kw: float | None = None,
         refine_smart_slots: bool = False,
         solve_time_limit: float | None = None,
         projected_deadline_soc_limit: float | None = None,
@@ -6264,6 +6280,8 @@ class BatteryOptimizer:
         pre_window_boundary: int | None = None
         pre_window_effective_target: float | None = None
         A_ub_rows = 2 * p_n
+        if native_ac_input_limit_kw is not None:
+            A_ub_rows += (3 if ev_charge_active or grid_charge_cap_active else 2) * p_n
         if native_ac_output_limit_active:
             # Shared native-hybrid AC output: home plus AC EV demand and PCC
             # export, less PCC import. Battery DC charging is deliberately not
@@ -6595,6 +6613,25 @@ class BatteryOptimizer:
                 A_ub[len(b_ub), grid_export_var(t)] = 1.0
                 A_ub[len(b_ub), direction_columns[t]] = slot_export_limit_kw
                 b_ub.append(slot_export_limit_kw)
+
+        if native_ac_input_limit_kw is not None:
+            for t in range(p_n):
+                # Only import crossing the hybrid's AC port is limited here.
+                # The house and AC EV can each draw directly from the grid.
+                A_ub[len(b_ub), grid_import_var(t)] = 1.0
+                A_ub[len(b_ub), grid_export_var(t)] = -1.0
+                for vehicle in range(n_ev_vehicles):
+                    A_ub[len(b_ub), ev_charge_var(vehicle, t)] = -1.0
+                b_ub.append(native_ac_input_limit_kw + p_load[t])
+
+                # DC solar can add to AC input, never beyond uncurtailed PV.
+                # Also cap the allocated grid source when that ledger exists.
+                A_ub[len(b_ub), charge_var(t)] = 1.0
+                A_ub[len(b_ub), curtail_var(t)] = 1.0
+                b_ub.append(native_ac_input_limit_kw + p_solar[t])
+                if ev_charge_active or grid_charge_cap_active:
+                    A_ub[len(b_ub), grid_charge_var(t)] = 1.0
+                    b_ub.append(native_ac_input_limit_kw)
 
         if native_ac_output_limit_active:
             for t in range(p_n):
@@ -9361,6 +9398,7 @@ class BatteryOptimizer:
             ev_battery_kw=[sum(s["battery"][t] for s in ev_source_kw_by_vehicle.values())
                            for t in range(n)] if ev_source_kw_by_vehicle else None,
             native_ac_output_limit_kw=native_ac_output_limit_kw,
+            native_ac_input_limit_kw=native_ac_input_limit_kw,
             battery_export_permission=(
                 allow_battery_export if ev_charge_active and not cost_neutral_active else None
             ),
@@ -11941,6 +11979,7 @@ class BatteryOptimizer:
         battery_export_permission: list[bool] | None = None,
         ev_battery_kw: list[float] | None = None,
         native_ac_output_limit_kw: float | None = None,
+        native_ac_input_limit_kw: float | None = None,
     ) -> OptimizationSchedule:
         """
         Map LP solution to battery actions.
@@ -12885,6 +12924,16 @@ class BatteryOptimizer:
                         power_w = reported_discharge_w
                 if action in ("export", "discharge", "solar_export"):
                     power_w = min(power_w, max(0., native_ac_output_limit_kw - load[t]) * 1000)
+
+            if native_ac_input_limit_kw is not None and action == "charge":
+                # The renderer already includes co-optimized EV demand in load.
+                ac_load = load[t]
+                grid_for_battery = native_ac_input_limit_kw
+                if self.max_grid_import_kw is not None:
+                    grid_for_battery = min(grid_for_battery, self.max_grid_import_kw - ac_load)
+                total_charge_limit_w = max(0., solar[t] + grid_for_battery) * 1000
+                power_w = min(power_w, total_charge_limit_w)
+                reported_charge_w = min(reported_charge_w, total_charge_limit_w)
 
             source_charge_room_kw = max(0.0, (1.0 - soc) * cap / (eff * dt))
             effective_charge_kw = reported_charge_w / 1000

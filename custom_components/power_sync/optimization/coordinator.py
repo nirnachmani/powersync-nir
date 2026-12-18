@@ -8599,6 +8599,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # Project controlled PV during confirmed negative-import control.
             # For native Sigenergy the limit is the potential useful PV above
             # grid capacity; the optimizer decides how much to curtail.
+            from ..native_ac_input import native_ac_input_limit
             from ..solar_production import ENTITIES, planned_solar, potential_pv_limits
 
             production = (
@@ -8629,6 +8630,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     max_charge_w=self._config.max_charge_w,
                     max_grid_import_w=self._config.max_grid_import_w,
                     ev_max_kw=ev_max_kw,
+                    native_ac_input_limit_w=native_ac_input_limit(self.hass, self._entry, plans, fixed_ev_load_w),
                 )
             solar_forecast = planned_solar(
                 solar_forecast, import_prices, enabled=projected, limits_w=limits_w,
@@ -9015,8 +9017,16 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
             def solve_arguments(plan, export_reserve_floor=None, charge_blocked_slots=None,
                                 solar_export_slots=None, grid_charge_slots=None):
+                from ..native_ac_input import native_ac_input_limit
+
                 native_ac_output_limit_w = _native_ac_output_limit_for_solve(
                     self._entry, plan, fixed_ev_load_w,
+                )
+                native_ac_input_limit_w = native_ac_input_limit(self.hass, self._entry, plan, fixed_ev_load_w)
+                native_ac_limits = (
+                    (native_ac_output_limit_w, native_ac_input_limit_w)
+                    if native_ac_input_limit_w is not None else
+                    (native_ac_output_limit_w,) if native_ac_output_limit_w is not None else ()
                 )
                 return (
                     solver_import_prices, export_prices, solar_forecast, load_forecast, soc,
@@ -9037,7 +9047,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     self._battery_provenance_solar_kwh if self._battery_provenance_is_usable() else 0.0,
                     [price < 0 and (demand_slots is None or not demand_slots[i])
                      for i, price in enumerate(import_prices)] if limits_w is not None else None,
-                    *((native_ac_output_limit_w,) if native_ac_output_limit_w is not None else ()),
+                    *native_ac_limits,
                 )
 
             def detach_amber_inputs(arguments):
@@ -13999,11 +14009,14 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return parsed * 1000.0
 
     def _live_site_import_charge_limit_w(self) -> float | None:
-        """Return live battery charge headroom under the site import cap."""
+        """Return live battery charge headroom under the site and native AC limits."""
+        from ..native_ac_input import grid_charge_headroom_w, native_ac_input_limit
+
+        ac_input_w = native_ac_input_limit(getattr(self, "hass", None), getattr(self, "_entry", None))
         max_grid_import_w = self._normalize_optional_power_w(
             self._config.max_grid_import_w
         )
-        if max_grid_import_w is None or self.energy_coordinator is None:
+        if (max_grid_import_w is None and ac_input_w is None) or self.energy_coordinator is None:
             return None
 
         data = self._get_energy_data()
@@ -14018,8 +14031,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         load_w = self._kw_to_w(
             data.get("site_load_power", data.get("load_power"))
         )
-        if solar_w is not None and load_w is not None:
-            return max(0.0, min(max_charge_w, max_grid_import_w + solar_w - load_w))
+        if solar_w is not None and (load_w is not None or max_grid_import_w is None):
+            grid_room = grid_charge_headroom_w(max_grid_import_w, ac_input_w, load_w or 0.)
+            return max(0.0, min(max_charge_w, grid_room + solar_w))
+        if max_grid_import_w is None:
+            return min(max_charge_w, ac_input_w)
 
         grid_w = self._kw_to_w(data.get("grid_power"))
         battery_w = self._kw_to_w(data.get("battery_power"))
@@ -14027,7 +14043,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return None
 
         current_charge_w = max(0.0, -battery_w)
-        return max(0.0, min(max_charge_w, max_grid_import_w - grid_w + current_charge_w))
+        room_w = max_grid_import_w - grid_w + current_charge_w
+        if ac_input_w is not None:
+            room_w = min(room_w, ac_input_w + max(0., solar_w or 0.))
+        return max(0.0, min(max_charge_w, room_w))
 
     def _home_power_mains_charge_limit_w(self, *, require_load_fits: bool = False) -> float | None:
         """Return live charge headroom at the configured Home Power connection."""
@@ -16939,6 +16958,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         manual_control_projection: ManualControlProjection | None = None,
     ) -> OptimizationSchedule:
         """Spread planned grid-charge energy across same-price import windows."""
+        from ..native_ac_input import grid_charge_headroom_w, native_ac_input_limit
+
+        ac_input_w = native_ac_input_limit(getattr(self, "hass", None), getattr(self, "_entry", None))
         actions = list(schedule.actions or [])
         if not actions or not import_prices:
             return schedule
@@ -16978,17 +17000,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return 0.0
 
         def _slot_charge_cap_w(pos: int) -> float:
-            if max_grid_import_w is None:
+            if max_grid_import_w is None and ac_input_w is None:
                 return max_charge_w
             load_w = _forecast_kw(load_forecast, pos) * 1000.0
             solar_w = _forecast_kw(solar_forecast, pos) * 1000.0
             # LP-managed EV demand is separate from site load_forecast; reserve
             # its physical import once, regardless of the selected logical EV.
             ev_w = max(0.0, float(getattr(actions[pos], "ev_charge_w", 0.0) or 0.0))
-            return max(
-                0.0,
-                min(max_charge_w, max_grid_import_w - load_w - ev_w + solar_w),
-            )
+            room_w = grid_charge_headroom_w(max_grid_import_w, ac_input_w, load_w + ev_w)
+            return max(0.0, min(max_charge_w, room_w + solar_w))
 
         def _advance_soc(soc: float, action: Any) -> float:
             if capacity_wh <= 0:

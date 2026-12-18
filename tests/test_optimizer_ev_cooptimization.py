@@ -472,6 +472,29 @@ def test_opportunity_does_not_schedule_below_its_own_minimum(optimizer_module):
     assert result.schedule.actions[0].ev_charge_w == pytest.approx(0, abs=1)
 
 
+@pytest.mark.parametrize(('solar', 'ev_kw', 'battery_w', 'import_w'), [
+    (0, 0, 10000, 12000), (10, 0, 20000, 12000),
+    (0, 2.2, 10000, 14200), (14, 6, 20000, 14200), (12, 6, 18200, 14200),
+])
+def test_hybrid_grid_charge_input_is_separate_from_site_import(optimizer_module, solar, ev_kw, battery_w, import_w):
+    module = optimizer_module
+    optimizer = module.BatteryOptimizer(capacity_wh=100000, max_charge_w=20000,
+        max_discharge_w=10000, max_grid_import_w=14200, max_grid_export_w=0,
+        interval_minutes=5, horizon_hours=1, backup_reserve=.05)
+    ev = module.EVChargePlan(vehicle_id='car', max_power_kw=(ev_kw,) * 4,
+                             energy_needed_kwh=ev_kw / 3, charge_efficiency=1,
+                             min_power_kw=1.38) if ev_kw else None
+    result = optimizer.optimize(import_prices=[-.05] * 4, export_prices=[-.02] * 4,
+        load_forecast=[2] * 4, solar_forecast=[solar] * 4, current_soc=.2,
+        negative_import_pv_slots=[True] * 4, prevent_simultaneous_grid_flow=True,
+        native_ac_input_limit_w=10000, ev_plan=ev)
+    assert result.feasible
+    row = result.schedule.actions[0]
+    assert row.battery_charge_w == pytest.approx(battery_w, abs=2)
+    assert result.grid_import_w[0] == pytest.approx(import_w, abs=2)
+    assert row.ev_charge_w == pytest.approx(ev_kw * 1000, abs=2)
+
+
 def test_negative_import_plan_uses_useful_pv_above_grid_capacity(optimizer_module):
     module = optimizer_module
     start = datetime(2026, 11, 17, 12, tzinfo=timezone.utc)

@@ -291,6 +291,11 @@ def test_projection_potential_uses_site_load_and_battery_capacity():
     assert pv.potential_pv_limits([2, 3], max_charge_w=20000, max_grid_import_w=14200, ev_max_kw=[7, 0]) == [14800, 8800]
 
 
+def test_negative_import_pv_allowance_accounts_for_both_ac_limits():
+    assert pv.potential_pv_limits([2, 3], max_charge_w=20000, max_grid_import_w=14200,
+                                  native_ac_input_limit_w=10000, ev_max_kw=[0, 6]) == [10000, 14800]
+
+
 def test_negative_import_projection_caps_forecast_to_planned_pv_ceiling():
     solar = [8, 8, 8]
     assert pv.planned_solar(solar, [-0.1, -0.1, 0.1], enabled=True, limits_w=[7800, 0, 0]) == [7.8, 0, 8]
@@ -671,10 +676,14 @@ def test_native_runtime_projects_pv_control_when_negative_import_active(runtime_
     assert runtime.can_project()
 
 
-def test_runtime_sizes_native_pv_using_charging_capacity_and_site_load(runtime_rig):
+@pytest.mark.parametrize("inverter_limit", [None, 10000])
+def test_runtime_sizes_native_pv_using_charging_capacity_and_site_load(runtime_rig, inverter_limit):
     runtime, store, states, _, _, data = runtime_rig
     runtime.entry.options["battery_system"] = "sigenergy"
     runtime.entry.options[pv.ENTITIES] = []
+    if inverter_limit:
+        runtime.entry.options.update(optimization_native_ac_output_single_hybrid_attested=True,
+                                     optimization_native_ac_input_limit_w=inverter_limit)
     target = Target(store, value=20000)
     target.limit = lambda original, watts: {"value": min(original["value"], watts)}
     runtime.identities = lambda: [{"brand": "sigenergy"}]
@@ -690,14 +699,14 @@ def test_runtime_sizes_native_pv_using_charging_capacity_and_site_load(runtime_r
 
     async def scenario():
         await runtime.tick()
-        assert target.value == 7800
+        assert target.value == (10000 if inverter_limit else 7800)
         energy["site_load_power"] = 9  # Includes EV demand.
         await runtime.tick()
         assert target.value == 14800
         energy["site_load_power"] = 2
         optimizer._should_spread_import_schedule = lambda: True
         await runtime.tick()
-        assert target.value == 0
+        assert target.value == (2200 if inverter_limit else 0)
         optimizer._should_spread_import_schedule = lambda: False
         action.action = "idle"
         await runtime.tick()

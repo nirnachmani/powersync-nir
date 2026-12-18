@@ -414,6 +414,21 @@ def test_contract_inventory_catches_new_input_or_attribute(api):
         assert tuple(f.name for f in dataclass_fields(getattr(module, name))) == fields
 
 
+def test_native_ac_input_round_trips_with_legacy_bundle_compatibility(api):
+    from regression_runner.runtime import replay
+
+    cap = 2500
+    _, bundle, _ = capture_one(api, values={**inputs(), "native_ac_input_limit_w": cap})
+    assert bundle["inputs"]["native_ac_input_limit_w"] == cap
+    repeated = replay(bundle, COMPONENT)
+    assert repeated["outcome"] == bundle["outcome"]
+    assert repeated["schedule"] == bundle["result"]["schedule"]
+    _, legacy, _ = capture_one(api)
+    assert legacy["inputs"].pop("native_ac_input_limit_w") is None
+    assert "native_ac_input_limit_w" not in legacy["provided_inputs"]
+    assert trusted.loads_bundle(trusted.canonical(resign(legacy))) == legacy
+
+
 def test_real_capture_roundtrip_and_independent_score(api):
     result, bundle, recorder = capture_one(api)
     assert trusted.loads_bundle(trusted.canonical(bundle)) == bundle
@@ -1228,6 +1243,7 @@ def test_real_coordinator_closure_records_override_and_restores_on_error(api):
         _entry=SimpleNamespace(data={'battery_system': 'sigenergy'}, options={
             'optimization_native_ac_output_single_hybrid_attested': True,
             'optimization_native_ac_output_limit_w': 9999,
+            'optimization_native_ac_input_limit_w': 10000,
         }),
         _config=SimpleNamespace(backup_reserve=0.2, allow_grid_charge=True),
         _cost_function=SimpleNamespace(value="cost"), _last_zerohero_bonus_prices=None,
@@ -1276,6 +1292,7 @@ def test_real_coordinator_closure_records_override_and_restores_on_error(api):
     attempts = rec.export()["cycles"][0]["attempts"]
     assert [item["state"]["backup_reserve"] for item in attempts] == [0.35, 0.4]
     assert [item["inputs"]["native_ac_output_limit_w"] for item in attempts] == [9999, 9999]
+    assert [item["inputs"]["native_ac_input_limit_w"] for item in attempts] == [10000, 10000]
     assert attempts[1]["outcome"] == "exception"
 
 

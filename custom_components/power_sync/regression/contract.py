@@ -32,7 +32,7 @@ INPUT_FIELDS = (
     "cost_neutral_plan", "profit_max_solar_export_slots", "manual_control",
     "ev_plan", "price_valid_slots", "acquisition_cost_known_zero",
     "initial_solar_energy_kwh", "negative_import_pv_slots",
-    "native_ac_output_limit_w",
+    "native_ac_output_limit_w", "native_ac_input_limit_w",
 )
 STATE_FIELDS = (
     "_acquisition_cost_known_zero", "_active_grid_export_limits_w",
@@ -303,13 +303,17 @@ def validate_bundle(bundle):
         and type(bundle["state"]["allow_greedy_fallback"]) is not bool
     ):
         raise ContractError("invalid_fallback_policy")
-    if set(bundle["inputs"]) != set(INPUT_FIELDS) or not set(STATE_FIELDS) - OPTIONAL_STATE <= set(bundle["state"]) or set(bundle["state"]) - set(STATE_FIELDS):
+    keys = set(bundle["inputs"])
+    fields = set(INPUT_FIELDS)
+    if (keys != fields and keys != fields - {"native_ac_input_limit_w"}
+            or not set(STATE_FIELDS) - OPTIONAL_STATE <= set(bundle["state"])
+            or set(bundle["state"]) - set(STATE_FIELDS)):
         raise ContractError("incomplete_contract")
     if bundle["outcome"] not in ("feasible", "infeasible", "exception") or type(bundle["currency"]) is not str or not re.fullmatch(r"[A-Z]{3}", bundle["currency"]):
         raise ContractError("invalid_outcome")
     decision_clock(bundle)
     provided = bundle["provided_inputs"]
-    if type(provided) is not list or any(type(name) is not str or name not in INPUT_FIELDS for name in provided) or len(set(provided)) != len(provided):
+    if type(provided) is not list or any(type(name) is not str or name not in keys for name in provided) or len(set(provided)) != len(provided):
         raise ContractError("invalid_provided_inputs")
     source = bundle["source"]
     if type(source) is not dict or set(source) != SOURCE_FIELDS:
