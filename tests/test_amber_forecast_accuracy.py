@@ -15,6 +15,7 @@ from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 PATH = ROOT / "custom_components/power_sync/amber_forecast_accuracy.py"
@@ -209,7 +210,7 @@ def test_accuracy_sensor_publishes_one_hour_rate_and_read_only_chart_attributes(
             self.coordinator = coordinator
             self.hass = None
 
-    namespace = {
+    namespace: dict[str, Any] = {
         "__package__": coordinator.__package__,
         "CoordinatorEntity": CoordinatorEntity, "SensorEntity": type("SensorEntity", (), {}),
         "PERCENTAGE": "%", "SensorStateClass": SimpleNamespace(MEASUREMENT="measurement"),
@@ -219,12 +220,14 @@ def test_accuracy_sensor_publishes_one_hour_rate_and_read_only_chart_attributes(
     exec(compile(ast.Module(body=[tree.body[1], sensor_class], type_ignores=[]), "sensor.py", "exec"), namespace)
     tracker, now = run_history({10: (60, 55), 30: (80, 9), 50: (50, 10)}, hours=48)
     price_coordinator = SimpleNamespace(forecast_accuracy=tracker)
-    sensor = namespace["AmberForecastAccuracySensor"](
-        price_coordinator, SimpleNamespace(entry_id="fixture", data={}, options={}),
-    )
+    entry = SimpleNamespace(entry_id="fixture", data={}, options={})
+    sensor = namespace["AmberForecastAccuracySensor"](price_coordinator, entry)
     assert sensor.available and sensor.native_value == 33
     attrs = sensor.extra_state_attributes
-    assert attrs["advice"] == "consider_confidence"
+    assert attrs["confidence_enabled"] is True
+    assert attrs["advice"] == "confidence_suits"
+    entry.options["amber_forecast_confidence_enabled"] = False
+    assert sensor.extra_state_attributes["advice"] == "consider_confidence"
     assert attrs["leads"]["240"]["hit_rate"] == 33
     assert attrs["points"] and attrs["events"]
     assert {"points", "events", "leads"} <= sensor._unrecorded_attributes

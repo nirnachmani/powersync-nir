@@ -2178,6 +2178,7 @@ DEFAULT_OPTIMIZATION_AI_SUMMARY_PROVIDER = "gemini"
 CONF_AWAY_ENABLED_AT = "away_enabled_at"    # ISO timestamp when away mode was turned on
 CONF_AWAY_DISABLED_AT = "away_disabled_at"  # ISO timestamp when away mode was turned off
 CONF_AMBER_FORECAST_CONFIDENCE_ENABLED = "amber_forecast_confidence_enabled"
+DEFAULT_AMBER_FORECAST_CONFIDENCE_ENABLED = True  # Preserve an explicit saved off choice.
 CONF_PROFIT_MAX_ENABLED = "profit_max_enabled"  # Whether profit maximisation mode is on
 CONF_COST_NEUTRAL_ENABLED = "cost_neutral_enabled"  # Cap daily battery-export earnings at projected costs
 # Home Assistant form choice; keep the existing persisted and API flags.

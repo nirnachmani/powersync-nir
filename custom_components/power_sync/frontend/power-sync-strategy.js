@@ -9549,7 +9549,7 @@ function _boardCards(ctx) {
         { group: 'tuning', kind: 'switch', entity: reg('switch', 'optimization_disable_idle'), label: 'Disable idle', help: 'Uses the battery instead of holding it' },
         { group: 'tuning', kind: 'switch', entity: reg('switch', 'optimization_spread_export'), label: 'Spread export', help: 'Exports across more intervals at lower power' },
         { group: 'tuning', kind: 'switch', entity: reg('switch', 'optimization_spread_import'), label: 'Spread import', help: 'Charges across more intervals at lower power' },
-        { group: 'tuning', kind: 'switch', entity: reg('switch', 'amber_forecast_confidence'), label: 'Amber forecast confidence', help: 'Plans around Amber price uncertainty' },
+        { group: 'tuning', kind: 'switch', entity: reg('switch', 'amber_forecast_confidence'), label: 'Amber forecast confidence', help: 'On by default unless you saved it off. Relies less on uncertain Amber export spikes, so the plan may export earlier and miss a real later spike.' },
         { group: 'tuning', kind: 'switch', entity: reg('switch', 'away_mode'), label: 'Away mode', help: 'Plans for a lower home load while you are away' },
       ].filter(r => r.entity) },
     });

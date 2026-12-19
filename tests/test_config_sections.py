@@ -31,6 +31,10 @@ def flow_namespace(monkeypatch):
     monkeypatch.setitem(sys.modules, automations.__name__, automations)
     constants = importlib.import_module(f"{package.__name__}.const")
     mapping = importlib.import_module(f"{package.__name__}.tesla_ble_mapping")
+    spec = importlib.util.spec_from_file_location(f"{package.__name__}.cost_neutral", COMPONENT / "optimization" / "cost_neutral.py")
+    cost_neutral = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, cost_neutral)
+    spec.loader.exec_module(cost_neutral)
     tree = ast.parse(FLOW.read_text())
     steps = {
         "async_step_ev_charging": "PowerSyncOptionsFlow",
@@ -46,6 +50,9 @@ def flow_namespace(monkeypatch):
     }
     namespace = {
         **{key: value for key, value in vars(constants).items() if key.isupper()},
+        **{key: getattr(cost_neutral, key) for key in (
+            "CONF_COST_NEUTRAL_DAILY_TARGET", "COST_NEUTRAL_DAILY_TARGET_MAX", "parse_cost_neutral_daily_target",
+        )},
         **{key: getattr(mapping, key) for key in ("TeslaBleMappingError", "configured_ble_prefixes", "parse_tesla_ble_vehicle_mapping")},
         "__package__": package.__name__, "vol": vol,
         "section": lambda schema, flags: SchemaNode(schema=schema, collapsed=flags["collapsed"]),
@@ -148,6 +155,10 @@ def test_grouped_optimizer_setup_renders_and_saves_the_same_settings(flow_namesp
     assert all(isinstance(marker, vol.Optional) for marker in groups["backup_v2x"].schema.schema)
     assert ("optimization_spread_export_enabled" in fields["dispatch_behaviour"]) == (battery == "sigenergy")
     assert ("amber_forecast_confidence_enabled" in fields["battery_forecast_inputs"]) == (retailer == "amber")
+    if retailer == "amber":
+        confidence = next(marker for marker in groups["battery_forecast_inputs"].schema.schema
+                          if marker.schema == "amber_forecast_confidence_enabled")
+        assert confidence.default() is True
     for path in (COMPONENT / "strings.json", COMPONENT / "translations" / "en.json"):
         text = json.loads(path.read_text())
         setup = text["config"]["step"]["ml_options"]["sections"]
@@ -170,6 +181,30 @@ def test_grouped_optimizer_setup_renders_and_saves_the_same_settings(flow_namesp
     assert stored["optimization_max_grid_export_w"] == 0
     assert stored["cost_neutral_enabled"] is True
     assert stored["optimization_spread_export_enabled"] is (battery == "sigenergy")
+    if retailer == "amber":
+        assert stored["amber_forecast_confidence_enabled"] is True
+        flat["amber_forecast_confidence_enabled"] = False
+        assert asyncio.run(flow.async_step_ml_options(flat))["amber_forecast_confidence_enabled"] is False
+
+
+def test_amber_forecast_help_matches_the_default_on_each_surface():
+    key = "amber_forecast_confidence_enabled"
+
+    def descriptions(node):
+        if not isinstance(node, dict):
+            return
+        if key in node.get("data_description", {}):
+            yield node["data_description"][key]
+        for child in node.values():
+            yield from descriptions(child)
+
+    for path in (COMPONENT / "strings.json", COMPONENT / "translations" / "en.json"):
+        tips = list(descriptions(json.loads(path.read_text())))
+        assert len(tips) == 4
+        assert all("saved it off" in tip and "miss a real later spike" in tip for tip in tips)
+    strategy = (COMPONENT / "frontend" / "power-sync-strategy.js").read_text()
+    row = next(line for line in strategy.splitlines() if "reg('switch', 'amber_forecast_confidence')" in line)
+    assert "saved it off" in row and "miss a real later spike" in row
 
 
 @pytest.mark.parametrize("enabled", ["export_boost", "chip_mode"])

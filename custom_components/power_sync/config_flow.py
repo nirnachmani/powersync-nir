@@ -608,6 +608,7 @@ from .const import (
     CONF_OPTIMIZATION_GRID_CHARGE_SOC_CAP,
     CONF_OPTIMIZATION_GRID_CHARGE_BLACKOUT_WINDOWS,
     CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,
+    DEFAULT_AMBER_FORECAST_CONFIDENCE_ENABLED,
     CONF_PROFIT_MAX_ENABLED,
     CONF_COST_NEUTRAL_ENABLED,
     CONF_BATTERY_GOAL,
@@ -4082,7 +4083,10 @@ class PowerSyncConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     CONF_OPTIMIZATION_BATTERY_EFFICIENCY_LEARNING: (
                         battery_efficiency_learning_enabled
                     ),
-                    CONF_AMBER_FORECAST_CONFIDENCE_ENABLED: user_input.get(CONF_AMBER_FORECAST_CONFIDENCE_ENABLED, False) is True,
+                    CONF_AMBER_FORECAST_CONFIDENCE_ENABLED: user_input.get(
+                        CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,
+                        DEFAULT_AMBER_FORECAST_CONFIDENCE_ENABLED,
+                    ) is True,
                     CONF_PROFIT_MAX_ENABLED: battery_goal_flags(user_input)[0],
                     CONF_COST_NEUTRAL_ENABLED: battery_goal_flags(user_input)[1],
                     CONF_DAILY_SUPPLY_CHARGE: max(
@@ -4424,7 +4428,10 @@ class PowerSyncConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         })
 
         if self._selected_electricity_provider == "amber":
-            schema_fields[vol.Optional(CONF_AMBER_FORECAST_CONFIDENCE_ENABLED, default=False)] = BooleanSelector()
+            schema_fields[vol.Optional(
+                CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,
+                default=DEFAULT_AMBER_FORECAST_CONFIDENCE_ENABLED,
+            )] = BooleanSelector()
 
         return self.async_show_form(
             step_id="ml_options",
@@ -12628,7 +12635,10 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                     )
                 amber_forecast_confidence_enabled = user_input.get(
                     CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,
-                    self._get_option(CONF_AMBER_FORECAST_CONFIDENCE_ENABLED, False),
+                    self._get_option(
+                        CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,
+                        DEFAULT_AMBER_FORECAST_CONFIDENCE_ENABLED,
+                    ),
                 ) is True
                 profit_max_enabled, cost_neutral_enabled = battery_goal_flags(user_input)
                 charge_by_time_enabled = bool(
@@ -13294,7 +13304,10 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                 self.config_entry.data.get(CONF_OPTIMIZATION_PLANNED_EV_LOAD_ENTITY),
             )
         )
-        current_amber_forecast_confidence = self._get_option(CONF_AMBER_FORECAST_CONFIDENCE_ENABLED, False) is True
+        current_amber_forecast_confidence = self._get_option(
+            CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,
+            DEFAULT_AMBER_FORECAST_CONFIDENCE_ENABLED,
+        ) is True
         current_profit_max_enabled = self._get_option(
             CONF_PROFIT_MAX_ENABLED,
             self.config_entry.data.get(CONF_PROFIT_MAX_ENABLED, False),

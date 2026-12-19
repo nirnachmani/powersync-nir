@@ -406,7 +406,7 @@ def test_amber_confidence_switch_saves_and_replans_only_when_optimizer_enabled()
             return changed
         async def force_reoptimize(self):
             self.replans += 1
-    ns = dict(SwitchEntity=Entity, HomeAssistant=Any, ConfigEntry=Any, Any=Any,
+    ns: dict[str, Any] = dict(SwitchEntity=Entity, HomeAssistant=Any, ConfigEntry=Any, Any=Any,
         EntityCategory=SimpleNamespace(CONFIG='config'), DOMAIN='power_sync',
         callback=lambda f: f, SWITCH_TYPE_AMBER_FORECAST_CONFIDENCE='amber_forecast_confidence',
         __name__='power_sync.switch', __package__='power_sync')
@@ -418,11 +418,19 @@ def test_amber_confidence_switch_saves_and_replans_only_when_optimizer_enabled()
     package.__path__ = [str(CONST_PATH.parent)]
     const = types.ModuleType('power_sync.const')
     const.CONF_AMBER_FORECAST_CONFIDENCE_ENABLED = 'amber_forecast_confidence_enabled'
+    default = next(node for node in ast.parse(CONST_PATH.read_text()).body
+                   if isinstance(node, ast.Assign)
+                   and any(ast.unparse(target) == 'DEFAULT_AMBER_FORECAST_CONFIDENCE_ENABLED' for target in node.targets))
+    exec(compile(ast.Module(body=[default], type_ignores=[]), str(CONST_PATH), 'exec'), vars(const))
     from unittest.mock import patch
     with patch.dict(sys.modules, {'power_sync': package, 'power_sync.const': const}):
         coordinator = Coordinator()
         entry = SimpleNamespace(entry_id='one', options={}, data={})
         switch = ns['AmberForecastConfidenceSwitch'](SimpleNamespace(), entry, coordinator)
+        assert switch._attr_is_on is True
+        saved_off = SimpleNamespace(entry_id='off', options={'amber_forecast_confidence_enabled': False},
+                                    data={'amber_forecast_confidence_enabled': True})
+        assert ns['AmberForecastConfidenceSwitch'](SimpleNamespace(), saved_off, coordinator)._attr_is_on is False
         asyncio.run(switch.async_turn_on())
         assert switch.is_on is True
         assert coordinator.replans == 0

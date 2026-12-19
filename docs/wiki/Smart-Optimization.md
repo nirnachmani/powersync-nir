@@ -32,8 +32,12 @@ and four hours ahead.
 A spike is a forecast above the usual export price plus a margin. It counts as
 having happened when at least half of the forecast increase settled. After two
 days and at least three forecast spikes, the card offers advice on whether to
-enable Amber Forecast Confidence. It never changes the setting or optimizer
-plan. The Amber Forecast Accuracy sensor reports the one-hour hit rate.
+leave Amber Forecast Confidence on. The card is advisory and never changes the
+setting or optimizer plan. Amber Forecast Confidence defaults to on when no
+choice was saved; a saved off choice stays off. It may favor earlier exports
+over uncertain later spikes, without changing tariffs or safety limits. Turn
+it off in Optimiser settings to keep the previous planning behavior. The Amber
+Forecast Accuracy sensor reports the one-hour hit rate.
 
 ## AI Plan Explanation
 

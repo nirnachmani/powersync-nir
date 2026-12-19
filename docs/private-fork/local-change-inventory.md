@@ -55,6 +55,16 @@ current repository only; it is not a deployment or upstream-update procedure.
   action at block start + 120 s. Preserve continued holds, immediate exits,
   fixed and solved EV load, manual commands and trade price witnesses.
 
+## Amber Forecast Confidence
+
+- Upstream `85fa3fc6`: Amber Forecast Confidence is on for new entries and
+  entries with no saved choice. Options still override entry data and a saved
+  off value stays off. It can favor earlier exports by discounting uncertain
+  future spikes, without changing settlement, tariff eligibility, site limits,
+  reserve or charger authority. It does not affect other retailers' plans.
+  Setup, options, the dashboard switch, accuracy advice and the Android settings
+  response use the same default; users can turn it off in Optimiser settings.
+
 ## Amber hourly Smart Schedule forecast
 
 - For configured Amber, Smart Schedule converts actual forecast interval bounds

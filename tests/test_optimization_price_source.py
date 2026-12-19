@@ -115,6 +115,10 @@ def _install_power_sync_stubs() -> None:
     const_module.TESLA_LOCAL_CONTROL_MAX_AGE_SECONDS = 30
     const_module.CONF_AMBER_FORECAST_TYPE = "amber_forecast_type"
     const_module.CONF_AMBER_FORECAST_CONFIDENCE_ENABLED = "amber_forecast_confidence_enabled"
+    const_module.__dict__.update(
+        CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_LIMIT_W="optimization_native_ac_output_limit_w",
+        CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_SINGLE_HYBRID_ATTESTED="optimization_native_ac_output_single_hybrid_attested",
+    )
     const_module.CONF_ELECTRICITY_PROVIDER = "electricity_provider"
     const_module.CONF_FLOW_POWER_BASE_RATE = "flow_power_base_rate"
     const_module.CONF_FLOW_POWER_EXPORT_RATE = "flow_power_export_rate"
@@ -3922,7 +3926,23 @@ def test_confidence_weighted_boost_keeps_signed_settlement_eligibility(opt_modul
     assert weighted == [0.0, 0.12]
 
 
-def test_amber_confidence_off_is_identical_to_absent_option_and_other_providers(opt_module, monkeypatch):
+def _restore_amber_confidence_from_entry(coordinator):
+    """Use the shipped setup assignment and constants, without starting HA."""
+    path = COMPONENT_ROOT / "optimization" / "coordinator.py"
+    tree = ast.parse(path.read_text())
+    setup = next(node for node in ast.walk(tree)
+                 if isinstance(node, ast.AsyncFunctionDef) and node.name == "async_setup")
+    restore = next(node for node in ast.walk(setup) if isinstance(node, ast.Assign)
+                   and any(ast.unparse(t) == "self._config.amber_forecast_confidence_enabled"
+                           for t in node.targets))
+    spec = importlib.util.spec_from_file_location("power_sync._live_constants", COMPONENT_ROOT / "const.py")
+    constants = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(constants)
+    exec(compile(ast.Module(body=[restore], type_ignores=[]), str(path), "exec"),
+         {**vars(constants), "self": coordinator})
+
+
+def test_amber_confidence_defaults_on_preserves_saved_off_and_other_providers(opt_module, monkeypatch):
     now = datetime(2026, 5, 3, 8, 30, tzinfo=timezone.utc)
     monkeypatch.setattr(opt_module.dt_util, "now", lambda: now)
     forecast = []
@@ -3931,12 +3951,29 @@ def test_amber_confidence_off_is_identical_to_absent_option_and_other_providers(
                      _dynamic_price_entry(now + timedelta(hours=hours), cents, "feedIn", advanced_price={"predicted": -cents})]
     coordinator = _coordinator_with_dynamic_price_provider(opt_module, "amber", forecast, horizon_hours=2)
     coordinator._apply_confidence_decay = lambda imports, exports, **kw: (imports, [p * 0.7 for p in exports])
-    absent = asyncio.run(coordinator._get_price_forecast())
-    coordinator._config.amber_forecast_confidence_enabled = False
-    assert asyncio.run(coordinator._get_price_forecast()) == absent
+    _restore_amber_confidence_from_entry(coordinator)
+    _, default_exports = asyncio.run(coordinator._get_price_forecast())
+    assert coordinator.amber_forecast_confidence_enabled
+    assert coordinator._pending_amber_forecast_confidence["used"] is True
+    default_settlement = list(coordinator._last_settlement_export_prices)
+    key = "amber_forecast_confidence_enabled"
+    coordinator._entry.data[key] = False
+    _restore_amber_confidence_from_entry(coordinator)
+    _, saved_off = asyncio.run(coordinator._get_price_forecast())
+    assert not coordinator.amber_forecast_confidence_enabled
+    assert default_exports[12] < saved_off[12]
+    assert coordinator._last_settlement_export_prices == default_settlement
+    assert coordinator._last_display_export_prices[12] == 24.0
+    coordinator._entry.options[key] = True
+    _restore_amber_confidence_from_entry(coordinator)
+    assert asyncio.run(coordinator._get_price_forecast())[1] == default_exports
     coordinator._entry.options["electricity_provider"] = "localvolts"
+    coordinator._entry.options[key] = False
+    _restore_amber_confidence_from_entry(coordinator)
     other_off = asyncio.run(coordinator._get_price_forecast())
-    coordinator._config.amber_forecast_confidence_enabled = True
+    del coordinator._entry.options[key]
+    del coordinator._entry.data[key]
+    _restore_amber_confidence_from_entry(coordinator)
     assert asyncio.run(coordinator._get_price_forecast()) == other_off
     assert coordinator._pending_amber_forecast_confidence["reason"] == "provider_not_amber"
 

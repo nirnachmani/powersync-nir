@@ -1442,7 +1442,7 @@ class AwayModeSwitch(SwitchEntity):
 
 
 class AmberForecastConfidenceSwitch(SwitchEntity):
-    """Opt-in valuation of uncertain future Amber export spikes."""
+    """Configure how the optimizer values uncertain future Amber export spikes."""
 
     _attr_has_entity_name = True
     _attr_entity_category = EntityCategory.CONFIG
@@ -1456,12 +1456,15 @@ class AmberForecastConfidenceSwitch(SwitchEntity):
         self._attr_suggested_object_id = f"power_sync_{SWITCH_TYPE_AMBER_FORECAST_CONFIDENCE}"
         self._attr_name = "Amber Forecast Confidence"
         self._attr_icon = "mdi:cash-plus"
-        from .const import CONF_AMBER_FORECAST_CONFIDENCE_ENABLED
+        from .const import (
+            CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,
+            DEFAULT_AMBER_FORECAST_CONFIDENCE_ENABLED,
+        )
         enabled = entry.options.get(
             CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,
-            entry.data.get(CONF_AMBER_FORECAST_CONFIDENCE_ENABLED, False),
+            entry.data.get(CONF_AMBER_FORECAST_CONFIDENCE_ENABLED, DEFAULT_AMBER_FORECAST_CONFIDENCE_ENABLED),
         )
-        self._attr_is_on = bool(enabled)
+        self._attr_is_on = enabled is True
 
     async def async_added_to_hass(self) -> None:
         """Register for optimizer setting changes made outside this switch."""

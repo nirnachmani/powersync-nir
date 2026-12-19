@@ -185,6 +185,11 @@ def _current_action_attributes(data):
     return eval(compile(ast.Expression(projection), "<Current Action attributes>", "eval"))(data)
 
 
+@pytest.mark.parametrize("data,enabled", [({}, True), ({"amber_forecast_confidence_enabled": False}, False)])
+def test_current_action_amber_default_does_not_override_reported_off(data, enabled):
+    assert _current_action_attributes({"current_action": "idle", **data})["amber_forecast_confidence_enabled"] is enabled
+
+
 def test_api_and_current_action_share_block_without_changing_legacy_fields(
     opt_module, monkeypatch
 ):

@@ -1477,7 +1477,8 @@ OPTIMIZER_ACTION_SENSORS: tuple[PowerSyncSensorEntityDescription, ...] = (
             "calibration_source": data.get("calibration_source"),
             "calibration_sources": data.get("calibration_sources", []),
             "profit_max_enabled": data.get("profit_max_enabled", False),
-            "amber_forecast_confidence_enabled": data.get("amber_forecast_confidence_enabled", False),
+            # The coordinator supplies the resolved setting on current payloads.
+            "amber_forecast_confidence_enabled": data.get("amber_forecast_confidence_enabled", True),
             "amber_forecast_confidence": data.get("amber_forecast_confidence", {}),
             "profit_max_solar_export": data.get("profit_max_solar_export", {}),
             "battery_export_price_policy": data.get("battery_export_price_policy", {}),
@@ -7772,16 +7773,22 @@ class AmberForecastAccuracySensor(CoordinatorEntity, SensorEntity):
         return family_device_info(self._entry.entry_id, SENSOR_FAMILY_PRICING)
 
     def _confidence_enabled(self) -> bool:
-        from .const import CONF_AMBER_FORECAST_CONFIDENCE_ENABLED
+        from .const import (
+            CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,
+            DEFAULT_AMBER_FORECAST_CONFIDENCE_ENABLED,
+        )
 
         entry_data = (self.hass.data.get(DOMAIN, {}) if self.hass else {}).get(self._entry.entry_id, {})
         opt = entry_data.get("optimization_coordinator")
         if opt is not None and hasattr(opt, "amber_forecast_confidence_enabled"):
             return bool(opt.amber_forecast_confidence_enabled)
-        return bool(self._entry.options.get(
+        return self._entry.options.get(
             CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,
-            self._entry.data.get(CONF_AMBER_FORECAST_CONFIDENCE_ENABLED, False),
-        ))
+            self._entry.data.get(
+                CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,
+                DEFAULT_AMBER_FORECAST_CONFIDENCE_ENABLED,
+            ),
+        ) is True
 
     def _summary(self) -> dict[str, Any]:
         tracker = self.coordinator.forecast_accuracy
