@@ -451,6 +451,15 @@ canonical identity and ownership checks; they are not API payload bypasses.
   only: the solver's manual series grants no charger command authority and
   does not replace a Smart departure plan or an external load forecast.
 
+- Upstream `bc6653e4`: the dashboard's two grid-based manual Starts can opt
+  into no discharge through the existing inverter guards. Require fresh draw
+  for the exact active manual runtime and physical lease; a paused, replaced
+  or fenced session cannot grant a new hold. A confirmed fixed-rate forecast
+  keeps the same timed demand but cannot source it from the battery. A finite
+  Full Grid + Solar timer saves the preference; shared recovery requires the
+  original selection episode, present draw and no Stop fence. Do not restore
+  Limited Grid + Solar as fixed-rate charging or change Android/Boost inputs.
+
 - Upstream `87a8e006`: supported Generic and Sigenergy EVAC Smart Schedules
   migrate to one vehicle-wide Charge from policy. Weekday departure times,
   independent vehicle settings/SoC, and the selected physical loadpoint guard

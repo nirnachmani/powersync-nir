@@ -14414,7 +14414,6 @@ def _running_charger_confirms_availability(
     hass, config_entry, physical, params, state, *, plug_unreadable=False, after_pause=None,
 ) -> bool:
     """Read exact supported charger draw to retain an existing session only."""
-    from ..const import CONF_GENERIC_CHARGER_POWER_ENTITY, CONF_GENERIC_CHARGER_STATUS_ENTITY
     from .shared_loadpoint import canonical_shared_loadpoint_id
 
     if _dynamic_ev_state.get(config_entry.entry_id, {}).get(physical) is not state:
@@ -14426,6 +14425,18 @@ def _running_charger_confirms_availability(
     selection = scope[-1]
     if selection is not None and canonical_shared_loadpoint_id(config_entry, selection[0]) != physical:
         return False
+    return _supported_charger_has_fresh_draw(
+        hass, config_entry, physical, plug_unreadable=plug_unreadable, after_pause=after_pause,
+        selection_changed=selection[1] if selection is not None else None,
+    )
+
+
+def _supported_charger_has_fresh_draw(
+    hass, config_entry, physical, *, plug_unreadable=False, after_pause=None, selection_changed=None,
+) -> bool:
+    """Read recent physical power; this observation grants no charger authority."""
+    from ..const import CONF_GENERIC_CHARGER_POWER_ENTITY, CONF_GENERIC_CHARGER_STATUS_ENTITY
+
     if physical == "generic_ev":
         opts = {**config_entry.data, **config_entry.options}
         status_id = opts.get(CONF_GENERIC_CHARGER_STATUS_ENTITY)
@@ -14441,7 +14452,7 @@ def _running_charger_confirms_availability(
             return False
         power_kw, valid_power = _power_state_kw_reading(sample)
         observed_at = getattr(sample, "last_reported", None)
-    else:
+    elif physical == "sigenergy_charger":
         entry_data = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {})
         sample = entry_data.get("observed_sigenergy_charger_state")
         if (getattr(sample, "charger_type", None) != "evac" or getattr(sample, "status", None) not in {"c1", "c2"}
@@ -14453,10 +14464,12 @@ def _running_charger_confirms_availability(
             return False
         valid_power = math.isfinite(power_kw)
         observed_at = entry_data.get("observed_sigenergy_charger_state_at")
+    else:
+        return False
     return (valid_power and power_kw > _GENERIC_ACTIVE_POWER_EPSILON_KW
             and is_current_ev_power_observation(observed_at)
             and (after_pause is None or _datetime_is_after(observed_at, after_pause))
-            and (selection is None or _datetime_is_after(observed_at, selection[1])))
+            and (selection_changed is None or _datetime_is_after(observed_at, selection_changed)))
 
 
 def _shared_smart_pause_without_draw(hass, config_entry, profile):
@@ -20889,6 +20902,7 @@ async def _action_start_ev_charging_dynamic_locked(
         can_claim_ev_ownership,
         can_take_over_ev_ownership,
         claim_ev_ownership,
+        get_ev_ownership,
         manual_stop_hold_reason,
         owner_family,
         record_ev_command,

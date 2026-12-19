@@ -398,6 +398,109 @@ def test_manual_quick_session_restart_resumes_deadline_without_start_resend():
     assert "dt_util.utcnow()" not in method_source
 
 
+@pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
+def test_timed_manual_hold_recovery_and_expiry_are_scoped_to_original_session(monkeypatch, backend):
+    from datetime import datetime, timedelta, timezone
+    import sys
+    from unittest.mock import AsyncMock
+
+    from test_ev_vehicle_status import _power_sync_module
+    from test_shared_loadpoint_action_guard import actions, ownership
+    from test_shared_pause_evac_behavior import setup
+
+    module = _power_sync_module()
+    monkeypatch.setitem(sys.modules, 'power_sync.automations.actions', actions)
+    monkeypatch.setitem(sys.modules, 'power_sync.automations.ev_ownership', ownership)
+    monkeypatch.setattr(module.dt_util, 'UTC', timezone.utc, raising=False)
+
+    async def run():
+        hass, entry, store, physical, params, runtime, lease = setup(backend)
+        profile = 'shared_ev_profile_a'
+        now = datetime.now(timezone.utc)
+        deadline = now + timedelta(hours=1)
+        selector = hass.states.get('sensor.connected_vehicle')
+        selector.last_changed = now - timedelta(minutes=6)
+        lease.update(owner_mode='manual', started_at=(now - timedelta(minutes=5)).isoformat())
+        runtime['ownership'] = lease
+        params.update(owner_mode='manual', manual_preserve_home_battery=True)
+        data = hass.data['power_sync'][entry.entry_id]
+        if backend == 'sigenergy':
+            data.update(observed_sigenergy_charger_state_at=now, observed_sigenergy_charger_state=SimpleNamespace(
+                charger_type='evac', status='c1', is_connected=True, is_charging=True, power_kw=1.38))
+        else:
+            get = hass.states.get
+            meter = SimpleNamespace(state='1380', attributes={'unit_of_measurement': 'W'}, last_reported=now)
+            hass.states.get = lambda entity: meter if entity == 'sensor.shared_ev_power' else get(entity)
+
+        class View(module.EVVehicleCommandView):
+            def _manual_loadpoint_id(self, vehicle):
+                assert vehicle == profile
+                return physical
+
+            def _manual_action_params(self, vehicle):
+                assert vehicle == profile
+                return dict(params)
+
+        timers, cancels = [], []
+
+        def arm(_hass, callback, expires):
+            timers.append((callback, expires))
+            return lambda: cancels.append(expires)
+
+        monkeypatch.setattr(module, 'async_track_point_in_utc_time', arm)
+        view = View(hass)
+        stop = AsyncMock()
+        monkeypatch.setattr(view, '_execute_manual_ev_action_for_entry', stop)
+        assert view._arm_manual_quick_stop(entry, profile, deadline, 60, 'grid_allowed') == deadline.isoformat()
+        assert lease['resume_params']['manual_preserve_home_battery'] is True
+        await ownership.persist_ev_runtime_state(hass, entry, store)
+        restart_store = type(store)(copy.deepcopy(store.saved))
+        params['manual_preserve_home_battery'] = False
+        renewal = deadline + timedelta(minutes=10)
+        view._arm_manual_quick_stop(entry, profile, renewal, 70, 'grid_allowed')
+        assert lease['resume_params']['manual_preserve_home_battery'] is False
+        assert cancels == [deadline]
+        await timers[0][0](deadline)
+        stop.assert_not_awaited()
+        await timers[1][0](renewal)
+        assert [call.args[1:3] for call in stop.await_args_list] == [('stop_ev_charging', profile)]
+        stop_params = stop.await_args_list[0].args[3]
+        assert stop_params['_expected_shared_stop_lease'] is lease
+        assert stop_params['_expected_shared_stop_runtime'] is runtime
+        assert stop_params['_expected_shared_stop_identity']['expires_at'] == renewal.isoformat()
+        stop.reset_mock()
+
+        recorded = AsyncMock()
+        monkeypatch.setattr(actions, 'record_manual_ev_charging_session', recorded)
+        monkeypatch.setattr(view, '_arm_manual_quick_stop', lambda *_: None)
+        del params['manual_preserve_home_battery']  # Restoring must source it from the saved timer.
+        recovery = ownership.restore_ev_runtime_state(hass, entry, restart_store)
+        resumable = recovery['resumable_manual_sessions']
+        assert list(resumable) == [physical]
+        await view.restore_manual_quick_sessions(entry, resumable, recovery['expired_manual_sessions'])
+        recorded.assert_awaited_once()
+        _, _, loadpoint, restored = recorded.await_args_list[0].args
+        assert loadpoint == physical
+        assert restored['manual_preserve_home_battery'] is True
+        assert restored['expires_at'] == deadline.isoformat()
+        stop.assert_not_awaited()
+        recorded.reset_mock()
+        await view.restore_manual_quick_sessions(entry, {}, resumable)
+        assert [call.args[1:3] for call in stop.await_args_list] == [('stop_ev_charging', profile)]
+        recorded.assert_not_awaited()
+        stop.reset_mock()
+        selector.last_changed = now  # Same label, but a different selection episode.
+        await view.restore_manual_quick_sessions(entry, resumable, {})
+        await view.restore_manual_quick_sessions(entry, {}, resumable)
+        recorded.assert_not_awaited()
+        stop.assert_not_awaited()
+
+    try:
+        asyncio.run(run())
+    finally:
+        actions._dynamic_ev_state.clear()
+
+
 def test_unload_does_not_drop_nonmanual_dynamic_ev_sessions():
     source = INIT_PATH.read_text()
     unload_start = source.index("async def async_unload_entry(")

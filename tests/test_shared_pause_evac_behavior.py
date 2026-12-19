@@ -3,7 +3,7 @@ import asyncio
 from copy import deepcopy
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -354,6 +354,38 @@ def test_evac_shared_stop_refuses_missing_dispatch_context(monkeypatch):
         monkeypatch.setattr(actions, '_new_sigenergy_charger', lambda config: controller)
         assert not await actions._stop_sigenergy_charger(hass, entry, params)
         controller.stop_charging.assert_not_awaited()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('charger', ['generic', 'sigenergy'])
+@pytest.mark.parametrize('owner,source', [('manual', 'grid_allowed'), ('manual_limited_grid_solar', 'limited_grid_solar')])
+def test_repeated_dashboard_grid_start_changes_hold_without_restarting(monkeypatch, charger, owner, source):
+    async def scenario():
+        hass, entry, _, physical, params, runtime, lease = setup(charger)
+        profile = 'shared_ev_profile_a'
+        hass.states.get('sensor.connected_vehicle').last_changed = datetime.now(timezone.utc)
+        params.update(owner_mode=owner, dynamic_mode='battery_target', source_mode=source, quick_control=True)
+        runtime.update(charging_started=True, ownership=lease, session_id='exact-running-session')
+        lease.update(owner_mode=owner, session_id=runtime['session_id'])
+        data = hass.data['power_sync'][entry.entry_id]
+        refresh = Mock()
+        data['optimization_coordinator'] = SimpleNamespace(request_ev_preservation_refresh=refresh)
+        controller = FakeEvac()
+        monkeypatch.setattr(actions, '_new_sigenergy_charger', lambda config: controller)
+
+        for preserve in (True, False):
+            assert await actions._action_start_ev_charging_dynamic(hass, entry, {
+                **params, 'vehicle_id': profile, 'manual_preserve_home_battery': preserve,
+            })
+            assert actions._dynamic_ev_state[entry.entry_id][physical] is runtime
+            assert runtime['session_id'] == 'exact-running-session'
+            assert runtime['params']['manual_preserve_home_battery'] is preserve
+        assert refresh.call_count == 2
+        hass.services.async_call.assert_not_awaited()
+        controller.start_charging.assert_not_awaited()
+        controller.stop_charging.assert_not_awaited()
+        controller.set_charging_amps.assert_not_awaited()
+
     asyncio.run(scenario())
 
 

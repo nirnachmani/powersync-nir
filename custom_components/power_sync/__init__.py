@@ -16773,11 +16773,14 @@ class EVVehicleCommandView(HomeAssistantView):
         """Persist and arm a finite manual EV session at an absolute deadline."""
 
         from .automations import actions as ev_actions
-        from .automations.ev_ownership import claim_ev_ownership
+        from .automations.ev_ownership import get_ev_ownership, update_ev_ownership_details
 
         loadpoint_id = self._manual_loadpoint_id(vehicle_vin)
         state = ev_actions._dynamic_ev_state.get(entry.entry_id, {}).get(loadpoint_id)
-        if not state:
+        lease_id, lease = get_ev_ownership(self._hass, entry, loadpoint_id)
+        if (not state or lease_id != loadpoint_id or not lease or state.get("ownership") is not lease
+                or lease.get("owner_mode") != "manual" or lease.get("owner") != "powersync"
+                or lease.get("stop_settling") or state.get("pending_stop")):
             return None
 
         params = state.setdefault("params", {})
@@ -16793,51 +16796,53 @@ class EVVehicleCommandView(HomeAssistantView):
             quick_stop_timer()
             state["quick_stop_timer"] = None
 
-        state["ownership"] = claim_ev_ownership(
+        update_ev_ownership_details(
             self._hass,
             entry,
             loadpoint_id,
-            owner_mode="manual",
-            session_id=state.get("session_id"),
-            reason=state.get("reason") or "Manual EV charging",
-            extra={
-                "charger_type": params.get("charger_type", "tesla"),
-                "source_mode": source_mode,
-                "duration_minutes": duration_minutes,
-                "expires_at": params["expires_at"],
-                "quick_control": True,
-                "resume_params": {
-                    key: params.get(key)
-                    for key in (
-                        "charger_type",
-                        "charger_switch_entity",
-                        "ocpp_charger_id",
-                        "vehicle_id",
-                        "vehicle_vin",
-                        "source_mode",
-                        "fixed_charge_amps",
-                        "phase_requested_amps",
-                    )
-                    if params.get(key) is not None
-                },
+            charger_type=params.get("charger_type", "tesla"),
+            source_mode=source_mode,
+            duration_minutes=duration_minutes,
+            expires_at=params["expires_at"],
+            quick_control=True,
+            resume_params={
+                key: params.get(key)
+                for key in (
+                    "charger_type", "charger_switch_entity", "ocpp_charger_id",
+                    "vehicle_id", "vehicle_vin", "source_mode", "fixed_charge_amps",
+                    "phase_requested_amps", "manual_preserve_home_battery",
+                )
+                if params.get(key) is not None
             },
         )
 
         async def _stop_manual_quick_charge(_now) -> None:
             entry_state = ev_actions._dynamic_ev_state.get(entry.entry_id, {}).get(loadpoint_id)
             entry_params = (entry_state or {}).get("params") or {}
-            if not entry_state or not entry_params.get("quick_control"):
+            _id, current_lease = get_ev_ownership(self._hass, entry, loadpoint_id)
+            if (entry_state is not state or current_lease is not lease
+                    or not entry_params.get("quick_control") or entry_params.get("expires_at") != stops_at.isoformat()):
                 _LOGGER.info(
                     "Quick EV stop skipped for %s because the session is no longer active",
                     loadpoint_id,
                 )
                 return
 
+            stop_params: dict[str, Any] = {"source_mode": entry_params.get("source_mode")}
+            if current_lease is not None and entry_params.get("shared_loadpoint_binding"):
+                stop_params.update(
+                    _expected_shared_stop_runtime=state,
+                    _expected_shared_stop_lease=lease,
+                    _expected_shared_stop_identity={
+                        key: current_lease.get(key)
+                        for key in ("owner_mode", "session_id", "active_profile_id", "expires_at")
+                    },
+                )
             await self._execute_manual_ev_action_for_entry(
                 entry,
                 "stop_ev_charging",
                 vehicle_vin,
-                {"source_mode": entry_params.get("source_mode")},
+                stop_params,
                 "Quick EV charge duration elapsed",
             )
 
@@ -16886,14 +16891,43 @@ class EVVehicleCommandView(HomeAssistantView):
         expired: dict[str, dict],
     ) -> None:
         """Resume finite manual timers without resending their start command."""
-        from .automations.actions import record_manual_ev_charging_session
+        from .automations.actions import (
+            _supported_charger_has_fresh_draw, is_shared_stop_fenced, record_manual_ev_charging_session,
+        )
+        from .automations.ev_ownership import get_ev_ownership
+        from .automations.shared_loadpoint import (
+            binding_for_entry, canonical_shared_loadpoint_id, resolve_active_shared_profile,
+        )
 
         for loadpoint_id, lease in {**resumable, **expired}.items():
             resume_params = dict(lease.get("resume_params") or {})
             vehicle_vin = resume_params.get("vehicle_vin") or loadpoint_id
             if loadpoint_id == "_default":
                 vehicle_vin = None
+            binding = binding_for_entry(entry)
+            if binding is not None and loadpoint_id in {"generic_ev", "sigenergy_charger"}:
+                profile = lease.get("active_profile_id")
+                selector = self._hass.states.get(binding.connected_vehicle_entity)
+                changed_at = getattr(selector, "last_changed", None)
+                if not isinstance(changed_at, datetime) or changed_at.tzinfo is None:
+                    continue
+                try:
+                    started_at = datetime.fromisoformat(lease["started_at"])
+                    same_selection = started_at >= changed_at
+                except (KeyError, ValueError, TypeError):
+                    continue
+                if (not profile or canonical_shared_loadpoint_id(entry, profile) != loadpoint_id
+                        or resolve_active_shared_profile(self._hass, entry) != profile
+                        or get_ev_ownership(self._hass, entry, loadpoint_id)[1] is not None
+                        or not same_selection or is_shared_stop_fenced(self._hass, entry, loadpoint_id)
+                        or not _supported_charger_has_fresh_draw(
+                            self._hass, entry, loadpoint_id, selection_changed=changed_at,
+                        )):
+                    continue
+                vehicle_vin = profile
             current_params = self._manual_action_params(vehicle_vin)
+            if current_params.get("_shared_loadpoint_rejected"):
+                continue
             switch_entity = str(
                 current_params.get("charger_switch_entity")
                 or resume_params.get("charger_switch_entity")
@@ -16935,6 +16969,9 @@ class EVVehicleCommandView(HomeAssistantView):
                 "duration_minutes": duration_minutes,
                 "expires_at": stops_at.isoformat(),
             }
+            if (restored_params["source_mode"] == "grid_allowed"
+                    and resume_params.get("manual_preserve_home_battery") is True):
+                restored_params["manual_preserve_home_battery"] = True
             await record_manual_ev_charging_session(
                 self._hass,
                 entry,
@@ -16967,11 +17004,14 @@ class EVVehicleCommandView(HomeAssistantView):
             return None
 
         from .automations import actions as ev_actions
-        from .automations.ev_ownership import get_ev_ownership
+        from .automations.ev_ownership import get_ev_ownership, owner_family, update_ev_ownership_details
 
         loadpoint_id = self._manual_loadpoint_id(vehicle_vin)
         state = ev_actions._dynamic_ev_state.get(entry.entry_id, {}).get(loadpoint_id)
-        if not state:
+        lease_id, lease = get_ev_ownership(self._hass, entry, loadpoint_id)
+        if (not state or lease_id != loadpoint_id or not lease or state.get("ownership") is not lease
+                or owner_family(lease.get("owner_mode")) != "manual" or lease.get("owner") != "powersync"
+                or lease.get("stop_settling") or state.get("pending_stop")):
             return None
 
         params = state.setdefault("params", {})
@@ -16986,35 +17026,36 @@ class EVVehicleCommandView(HomeAssistantView):
         stops_at = dt_util.utcnow() + timedelta(minutes=duration_minutes)
         params["expires_at"] = stops_at.isoformat()
 
-        _lease_id, lease = get_ev_ownership(self._hass, entry, loadpoint_id)
-        if lease:
-            lease.update({
-                "quick_control": True,
-                "source_mode": source_mode,
-                "duration_minutes": duration_minutes,
-                "expires_at": params["expires_at"],
-            })
-            state["ownership"] = lease
+        update_ev_ownership_details(
+            self._hass, entry, loadpoint_id, quick_control=True, source_mode=source_mode,
+            duration_minutes=duration_minutes, expires_at=params["expires_at"],
+        )
 
         async def _stop_policy_quick_charge(_now) -> None:
             entry_state = ev_actions._dynamic_ev_state.get(entry.entry_id, {}).get(loadpoint_id)
             entry_params = (entry_state or {}).get("params") or {}
-            if not entry_state or not entry_params.get("quick_control"):
+            _id, current_lease = get_ev_ownership(self._hass, entry, loadpoint_id)
+            if (entry_state is not state or current_lease is not lease
+                    or not entry_params.get("quick_control") or entry_params.get("expires_at") != stops_at.isoformat()):
                 _LOGGER.info(
                     "Dashboard EV policy stop skipped for %s because the session is no longer active",
                     loadpoint_id,
                 )
                 return
 
+            stop_params: dict[str, Any] = {
+                "vehicle_id": loadpoint_id,
+                "stop_charging": True,
+                "manual_stop": True,
+                "stop_reason": "Quick EV charge duration elapsed",
+                "_expected_state": state,
+            }
+            if current_lease is not None and entry_params.get("shared_loadpoint_binding"):
+                stop_params.update(_expected_pause_lease=current_lease, owner_mode=current_lease.get("owner_mode"))
             await self._execute_manual_ev_action(
                 "stop_ev_charging_dynamic",
                 vehicle_vin,
-                {
-                    "vehicle_id": loadpoint_id,
-                    "stop_charging": True,
-                    "manual_stop": True,
-                    "stop_reason": "Quick EV charge duration elapsed",
-                },
+                stop_params,
                 "Quick EV charge duration elapsed",
             )
 
