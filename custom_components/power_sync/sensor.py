@@ -1477,8 +1477,7 @@ OPTIMIZER_ACTION_SENSORS: tuple[PowerSyncSensorEntityDescription, ...] = (
             "calibration_source": data.get("calibration_source"),
             "calibration_sources": data.get("calibration_sources", []),
             "profit_max_enabled": data.get("profit_max_enabled", False),
-            # The coordinator supplies the resolved setting on current payloads.
-            "amber_forecast_confidence_enabled": data.get("amber_forecast_confidence_enabled", True),
+            "amber_forecast_confidence_enabled": data.get("amber_forecast_confidence_enabled"),
             "amber_forecast_confidence": data.get("amber_forecast_confidence", {}),
             "profit_max_solar_export": data.get("profit_max_solar_export", {}),
             "battery_export_price_policy": data.get("battery_export_price_policy", {}),
@@ -4079,9 +4078,24 @@ class OptimizerActionSensor(CoordinatorEntity, SensorEntity):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         """Return additional attributes."""
-        if self.entity_description.attr_fn:
-            return self.entity_description.attr_fn(self.coordinator.data)
-        return {}
+        if not self.entity_description.attr_fn:
+            return {}
+        data = self.coordinator.data
+        attrs = self.entity_description.attr_fn(data)
+        if (self.entity_description.key == SENSOR_TYPE_OPTIMIZATION_STATUS and data
+                and "amber_forecast_confidence_enabled" not in data):
+            from .const import (
+                CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,
+                DEFAULT_AMBER_FORECAST_CONFIDENCE_ENABLED,
+            )
+
+            options, entry_data = self._entry.options, self._entry.data
+            provider = options.get(CONF_ELECTRICITY_PROVIDER, entry_data.get(CONF_ELECTRICITY_PROVIDER))
+            attrs["amber_forecast_confidence_enabled"] = provider == "amber" and options.get(
+                CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,
+                entry_data.get(CONF_AMBER_FORECAST_CONFIDENCE_ENABLED, DEFAULT_AMBER_FORECAST_CONFIDENCE_ENABLED),
+            ) is True
+        return attrs
 
 
 class DemandChargeSensor(PowerSyncCurrencyMixin, CoordinatorEntity, SensorEntity):

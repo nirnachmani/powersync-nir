@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -161,7 +163,7 @@ def test_unknown_age_does_not_claim_current_forecast(coordinator, age):
     assert _visibility(coordinator, age=age)["forecast_quality"] == "unavailable"
 
 
-def _current_action_attributes(data):
+def _current_action_attributes(data, *, entry=None):
     """Evaluate the real sensor's attribute projection without importing HA."""
     tree = ast.parse((COMPONENT_ROOT / "sensor.py").read_text())
     descriptions = next(
@@ -182,12 +184,47 @@ def _current_action_attributes(data):
         )
     )
     projection = next(keyword.value for keyword in description.keywords if keyword.arg == "attr_fn")
-    return eval(compile(ast.Expression(projection), "<Current Action attributes>", "eval"))(data)
+    project = eval(compile(ast.Expression(projection), "<Current Action attributes>", "eval"))
+    if entry is None:
+        return project(data)
+    sensor = next(node for node in tree.body if isinstance(node, ast.ClassDef)
+                  and node.name == "OptimizerActionSensor")
+    attrs = next(node for node in sensor.body if isinstance(node, ast.FunctionDef)
+                 and node.name == "extra_state_attributes")
+    attrs.decorator_list = []
+    ns: dict[str, Any] = {"Any": Any, "__package__": "power_sync", "SENSOR_TYPE_OPTIMIZATION_STATUS": "status",
+                          "CONF_ELECTRICITY_PROVIDER": "electricity_provider"}
+    exec(compile(ast.Module(body=[attrs], type_ignores=[]), "sensor.py", "exec"), ns)
+    return ns["extra_state_attributes"](SimpleNamespace(
+        _entry=entry, coordinator=SimpleNamespace(data=data),
+        entity_description=SimpleNamespace(key="status", attr_fn=project),
+    ))
 
 
-@pytest.mark.parametrize("data,enabled", [({}, True), ({"amber_forecast_confidence_enabled": False}, False)])
-def test_current_action_amber_default_does_not_override_reported_off(data, enabled):
-    assert _current_action_attributes({"current_action": "idle", **data})["amber_forecast_confidence_enabled"] is enabled
+@pytest.mark.parametrize("provider,options,saved,reported,enabled", [
+    ("amber", {}, None, None, True),
+    ("amber", {}, False, None, False),
+    ("amber", {"amber_forecast_confidence_enabled": False}, True, None, False),
+    ("amber", {"electricity_provider": "manual"}, True, None, False),
+    ("amber", {}, None, False, False),
+    ("manual", {}, False, True, True),
+])
+def test_current_action_uses_entry_only_when_amber_flag_is_missing(
+    opt_module, monkeypatch, provider, options, saved, reported, enabled,
+):
+    from test_optimization_price_source import _live_constants
+
+    monkeypatch.setitem(sys.modules, "power_sync.const", _live_constants())
+    key = "amber_forecast_confidence_enabled"
+    settings = {"electricity_provider": provider}
+    payload = {"current_action": "idle"}
+    if saved is not None:
+        settings[key] = saved
+    if reported is not None:
+        payload[key] = reported
+    entry = SimpleNamespace(options=options, data=settings)
+    assert _current_action_attributes(payload, entry=entry)[key] is enabled
+    assert _current_action_attributes(None, entry=entry) == {}
 
 
 def test_api_and_current_action_share_block_without_changing_legacy_fields(
