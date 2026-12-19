@@ -4471,9 +4471,10 @@ class ChargingPlanner:
                     f"preferring over solar forecast"
                 )
 
-        # Sort by cost (cheapest first)
-        # Secondary sort by time to prefer earlier slots at same price
-        # Third: when grid is free/negative, prefer it over solar (grid is guaranteed, solar is forecast)
+        # Keep free grid and solar early. With a fixed departure, put an
+        # equal-price paid remainder late so cheaper windows can charge first
+        # and the next plan can use the actual shortfall. Without a departure
+        # the horizon rolls forward, so deferring would starve the car.
         def sort_key(x):
             cost = x["cost_cents"]
             time = x["hour_dt"]
@@ -4493,7 +4494,15 @@ class ChargingPlanner:
                 and cost <= FREE_GRID_PRICE_EPSILON_CENTS
                 else 1
             )
-            return (effective_cost, source_pref, time)
+            late_paid = (
+                target_time is not None
+                and x["source"].startswith("grid")
+                and cost > FREE_GRID_PRICE_EPSILON_CENTS
+            )
+            # Options are already bounded UTC instants, including both folds
+            # of a repeated local hour.
+            elapsed = time - planning_now
+            return (effective_cost, source_pref, late_paid, -elapsed if late_paid else elapsed)
 
         charging_options.sort(key=sort_key)
         if diagnostic_rows is not None:

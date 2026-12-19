@@ -11541,8 +11541,8 @@ def test_epex_cost_optimized_accumulates_distinct_final_slots(monkeypatch):
     )
 
     assert [(window.start_time, window.end_time) for window in plan.windows] == [
-        ("2026-09-17T18:00:00", "2026-09-17T18:05:00"),
-        ("2026-09-17T18:05:00", "2026-09-17T18:08:00"),
+        ("2026-09-17T18:00:00", "2026-09-17T18:03:00"),
+        ("2026-09-17T18:05:00", "2026-09-17T18:10:00"),
     ]
     assert plan.estimated_grid_kwh == pytest.approx(0.8)
     assert plan.can_meet_target is True

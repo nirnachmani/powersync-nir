@@ -474,6 +474,15 @@ canonical identity and ownership checks; they are not API payload bypasses.
   including without a departure. Neither case bypasses the site's dispatch
   or stop-settlement guards. No live installation was changed.
 
+- Upstream `d86dc748`: Cheapest with a fixed departure plans paid grid later
+  only when the price ties. Standalone fixtures move a 2.56 kWh top-up from
+  Saturday morning to Monday's final hour without changing cost or energy.
+  Free windows and schedules without a departure still use earlier slots.
+  Use actual instants through a repeated local hour. The site optimizer still
+  owns its allocation: Generic and EVAC joint fixtures assigned the same
+  3.68 kWh free and 2.00 kWh later paid before and after, within the site cap.
+  This is not an independent charging command or a new site-solver policy.
+
 - Upstream `900f54a1`: an explicit 0 W is a planning and managed charging
   limit, not an islanding mode. Migration clears legacy zero-as-unset values;
   older Android clients still clear with zero. The joint plan can allocate

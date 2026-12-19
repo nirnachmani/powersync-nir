@@ -3124,6 +3124,72 @@ def test_smart_grid_window_ignores_start_minimum_but_keeps_consume_floor(
     assert result.schedule.actions[0].battery_discharge_w == pytest.approx(sources['battery'][0], abs=.2)
 
 
+@pytest.mark.parametrize('backend', ['generic', 'evac'])
+def test_smart_paid_topup_through_adopted_site_plan(monkeypatch, backend):
+    from test_shared_loadpoint_action_guard import _Entry, _Hass
+    from power_sync.optimization.battery_optimizer import BatteryOptimizer
+
+    now = datetime(2026, 12, 19, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr(_ha_dt, 'now', lambda: now)
+    monkeypatch.setattr(_ha_dt, 'parse_datetime', datetime.fromisoformat, raising=False)
+    monkeypatch.setattr(_ha_dt, 'DEFAULT_TIME_ZONE', timezone.utc, raising=False)
+    monkeypatch.setattr(_ha_dt, 'UTC', timezone.utc, raising=False)
+    stamps = [now + timedelta(hours=i) for i in range(4)]
+    prices = [.31, 0., .31, .31]
+    hass, entry = _Hass(profile_a_soc='44'), _Entry()
+    if backend == 'evac':
+        entry.options = {**entry.options, 'generic_charger_enabled': False,
+                         'sigenergy_charger_enabled': True, 'sigenergy_charger_type': 'evac',
+                         'sigenergy_charger_host': 'charger.invalid'}
+    hass.states.get('sensor.connected_vehicle').last_changed = now - timedelta(minutes=1)
+    profile = 'shared_ev_profile_a'
+    planner = ev_planner.ChargingPlanner(hass, entry)
+    monkeypatch.setattr(planner, '_get_grid_capacity_kw', lambda: 5.0)
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, planner)
+    settings = executor.get_settings(profile)
+    settings.enabled, settings.target_soc = True, 80
+    settings.priority = ev_planner.ChargingPriority.COST_OPTIMIZED
+    settings.max_grid_price_cents = 35.
+    settings.min_charge_amps, settings.max_charge_amps = 6, 16
+    settings.voltage, settings.phases = 230, 1
+    draft = asyncio.run(planner._plan_cost_optimized(
+        vehicle_id=profile, current_soc=44, target_soc=80, target_time=stamps[3],
+        energy_needed_kwh=5.68, charger_power_kw=3.68, surplus_forecast=[],
+        price_forecast=[ev_planner.PriceForecast(stamp.isoformat(), price * 100, 0., 'offpeak')
+                        for stamp, price in zip(stamps, prices)],
+        max_grid_price_cents=35.,
+    ))
+    draft.charger_power_kw = 3.68
+    state = executor.get_state(profile)
+    state.current_plan = draft
+    coordinator = SimpleNamespace(hass=hass, config_entry=entry, _ev_integration_enabled=True,
+        _enabled=True, _config=SimpleNamespace(interval_minutes=60),
+        _last_display_import_prices=prices,
+        _last_planned_ev_load_forecast_w=None, _last_effective_ev_load_forecast_w=None)
+    hass.data['power_sync'][entry.entry_id]['optimization_coordinator'] = coordinator
+    monkeypatch.setattr(ev_planner, 'get_auto_schedule_executor', lambda: executor)
+    [intent] = _extract_coordinator_method('_build_ev_charge_plan')(
+        coordinator, stamps, retail_import_prices=prices, priced_slots=[True] * 4,
+    )
+    solver = BatteryOptimizer(interval_minutes=60, horizon_hours=4, max_grid_import_w=5000,
+                              max_discharge_w=0)
+    result = solver.optimize(import_prices=prices, export_prices=[0.] * 4,
+        solar_forecast=[0.] * 4, load_forecast=[.5] * 4, current_soc=.5,
+        allow_grid_charge=False, allow_battery_export=False, ev_plan=intent, schedule_timestamps=stamps)
+    assert result.feasible and not result.degraded and result.solver_used == 'highs'
+    assert result.ev_source_by_vehicle_w[profile]['grid'] == pytest.approx([0., 3680., 2000., 0.], abs=1.)
+    assert result.ev_solver_deadlines[profile][0][2] == pytest.approx(0.)
+    assert max(result.grid_import_w) <= 5000.
+    result.schedule.last_updated = now
+    coordinator._current_schedule = result.schedule
+    coordinator._pending_ev_charge_plan = [intent]
+    _extract_coordinator_method('_adopt_solved_ev_series')(coordinator, result)
+    adopted = executor.get_execution_plan(profile, state)
+    assert adopted is not draft and adopted.estimated_grid_kwh == pytest.approx(5.68)
+    assert not asyncio.run(planner.should_charge_now(profile, adopted, 0., 31., 50.))[0]
+    hass.services.async_call.assert_not_awaited()
+
+
 @pytest.mark.parametrize('opportunity_value,weekday_cap,legacy_future', [
     (None, None, False), (.05, None, False), (.35, None, False), (None, 10.0, False),
     (None, None, True),
