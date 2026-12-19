@@ -732,6 +732,13 @@ _PRICE_LOCAL_REVIEWED = 'e6bd36f0ede18a2b07e706b421aebe66672250c7'
 _PRICE_RUNTIME_LOCAL = 'e82f1f5862804d59642ed753a26c849f413a377e'
 _PRICE_ZERO_RELEASE_REVIEWED = '292bc4c9cbedf3bae42d1f6ee7d89caf5385153f'
 _PRICE_PAID_HOLD_REVIEWED = 'b3fa4bc0930c7982822d63b73dcce4661ca06089'
+_PRICE_SOLAR_DISCOVERY_REVIEWED = '79d303442023c3bb95724cdc6ae1938e093ee345'
+_PRICE_SOLAR_DISCOVERY_GUARDS = {
+    COORDINATOR: 'return _discard_plan(\'price_discovery_no_longer_supported\')',
+    OPTIMIZATION.parent / 'automations/actions.py': "and datetime.now(dt_timezone.utc) < probe['deadline'] and ready()",
+    OPTIMIZATION.parent / 'automations/ev_charging_planner.py': "runtime['_price_solar_comparison_scope'] = scope",
+    OPTIMIZATION.parent / 'solar_ev_headroom.py': 'or ev_at <= max(before[1], dispatched_at)',
+}
 _PRICE_PAID_HOLD_GUARDS = {
     BATTERY_OPTIMIZER: 'row[ev_on_var(v, 0)] = self.max_discharge_kw',
     COORDINATOR: "if getattr(admitted, 'price_site_hold_now', False) and price_budget[0] > .001:",
@@ -759,7 +766,14 @@ _PRICE_LOCAL_GUARDS = {
 }
 
 
+def _before_price_solar_discovery(actual: str, path: Path) -> str:
+    if path in _PRICE_SOLAR_DISCOVERY_GUARDS and actual == _git_show(_PRICE_SOLAR_DISCOVERY_REVIEWED, path):
+        return _git_show(_PRICE_SOLAR_DISCOVERY_REVIEWED + '^', path)
+    return actual
+
+
 def _before_price_paid_hold(actual: str, path: Path) -> str:
+    actual = _before_price_solar_discovery(actual, path)
     if path in _PRICE_PAID_HOLD_GUARDS and actual == _git_show(_PRICE_PAID_HOLD_REVIEWED, path):
         return _git_show(_PRICE_PAID_HOLD_REVIEWED + '^', path)
     return actual
@@ -823,9 +837,19 @@ def test_price_zero_release_lineage_rejects_unreviewed_changes(path, guard):
 
 @pytest.mark.parametrize('path,guard', list(_PRICE_PAID_HOLD_GUARDS.items()))
 def test_price_paid_hold_lineage_rejects_unreviewed_changes(path, guard):
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _before_price_solar_discovery((ROOT / path).read_text(encoding='utf-8'), path)
     assert actual == _git_show(_PRICE_PAID_HOLD_REVIEWED, path)
     assert _before_price_paid_hold(actual, path) == _git_show(_PRICE_PAID_HOLD_REVIEWED + '^', path)
+    assert guard in actual
+    changed = actual.replace(guard, 'unreviewed', 1)
+    assert _before_price_local(changed, path) == changed
+
+
+@pytest.mark.parametrize('path,guard', list(_PRICE_SOLAR_DISCOVERY_GUARDS.items()))
+def test_price_solar_discovery_lineage_rejects_unreviewed_changes(path, guard):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert actual == _git_show(_PRICE_SOLAR_DISCOVERY_REVIEWED, path)
+    assert _before_price_solar_discovery(actual, path) == _git_show(_PRICE_SOLAR_DISCOVERY_REVIEWED + '^', path)
     assert guard in actual
     changed = actual.replace(guard, 'unreviewed', 1)
     assert _before_price_local(changed, path) == changed
