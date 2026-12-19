@@ -3522,16 +3522,20 @@ def test_dynamic_ocpp_update_leaves_energy_to_ocpp_session_poll(monkeypatch):
 
 @pytest.mark.parametrize("charger_type,physical", [("generic", "generic_ev"), ("sigenergy", "sigenergy_charger")])
 @pytest.mark.parametrize(
-    "grid_kw,solar_kw,battery_kw,solar_valid,expected_source",
+    "grid_kw,solar_kw,battery_kw,solar_valid,expected_grid,expected_solar,expected_source",
     [
-        (0, 0.5, 8.21, True, "mixed"),
-        (0, 7.5, 0, True, "solar_surplus"),
-        (7.3, 0, 0, True, "grid_peak"),
-        (0, 7.5, 0, False, "mixed"),
+        (0, 0.5, 8.21, True, 0, 0, "mixed"),
+        (0, 7.5, 0, True, 0, 7.3, "solar_surplus"),
+        (9, 0, 0, True, 7.3, 0, "grid_peak"),
+        (0, 7.5, 0, False, 0, 0, "mixed"),
+        (2.3, 5.3, 0, True, 2.3, 5.0, "mixed"),
+        (1.0, 0.5, 6.0, True, 1.0, 0.3, "mixed"),
+        (2.3, 5.3, 0, False, 2.3, 0, "mixed"),
     ],
 )
 def test_dynamic_ev_history_requires_source_evidence(
-    monkeypatch, tmp_path, charger_type, physical, grid_kw, solar_kw, battery_kw, solar_valid, expected_source,
+    monkeypatch, tmp_path, charger_type, physical, grid_kw, solar_kw, battery_kw, solar_valid,
+    expected_grid, expected_solar, expected_source,
 ):
     tracking = importlib.import_module("power_sync.automations.ev_charging_session")
     now = datetime.now(timezone.utc)
@@ -3546,6 +3550,9 @@ def test_dynamic_ev_history_requires_source_evidence(
         data={"grid_power": grid_kw, "solar_power": solar_kw, "solar_power_valid": solar_valid,
               "battery_power": battery_kw, "battery_level": 70, "ev_power": 7.3, "load_power": 8.5},
     )
+    data["amber_coordinator"] = SimpleNamespace(data={"current": [
+        {"channelType": "general", "perKwh": 7.2}, {"channelType": "feedIn", "perKwh": 1.0},
+    ]})
     manager = tracking.ChargingSessionManager(hass, storage_path=tmp_path / "sessions.json")
     session = tracking.ChargingSession("current", physical, now.isoformat(), mode="scheduled")
     manager.active_sessions[physical] = session
@@ -3553,6 +3560,7 @@ def test_dynamic_ev_history_requires_source_evidence(
     actions._dynamic_ev_state[entry.entry_id] = {physical: {
         "active": True, "current_amps": 32, "target_amps": 32,
         "params": {"owner_mode": "scheduled", "dynamic_mode": "battery_target", "charger_type": charger_type,
+                   "sigenergy_charger_type": "evac",
                    "charger_switch_entity": charger.entity_id, "target_battery_charge_kw": 0,
                    "max_grid_import_kw": 14.4, "max_charge_amps": 32, "voltage": 230, "phases": 1},
     }}
@@ -3562,12 +3570,43 @@ def test_dynamic_ev_history_requires_source_evidence(
     assert hass.services.calls == []
     expected_kwh = 7.3 / 120
     assert session.total_energy_kwh == pytest.approx(expected_kwh)
-    assert session.solar_energy_kwh == pytest.approx(expected_kwh if expected_source == "solar_surplus" else 0)
-    assert session.grid_energy_kwh == pytest.approx(expected_kwh if expected_source == "grid_peak" else 0)
+    assert session.solar_energy_kwh == pytest.approx(expected_solar / 120)
+    assert session.grid_energy_kwh == pytest.approx(expected_grid / 120)
+    assert session.total_cost_cents == pytest.approx((expected_grid * 7.2 - expected_solar) / 120)
+    assert session.grid_cost_avoided_cents == pytest.approx(expected_solar * 7.2 / 120)
+    assert session.export_revenue_lost_cents == pytest.approx(-expected_solar / 120)
     segment = session.end_segment()
     assert segment is not None and segment.source == expected_source
-    if expected_source == "mixed":
-        assert session.total_cost_cents == session.net_savings_cents == 0
+    assert segment.cost_cents == pytest.approx(session.total_cost_cents)
+    assert segment.grid_power_kwh == pytest.approx(session.grid_energy_kwh)
+
+
+@pytest.mark.parametrize("backend,physical", [("generic", "generic_ev"), ("sigenergy", "sigenergy_charger")])
+@pytest.mark.parametrize("concurrent", [False, True])
+def test_solar_controller_history_prices_only_an_unambiguous_site_sample(monkeypatch, backend, physical, concurrent):
+    entry, hass = _Entry(), _Hass([])
+    entry.options = {f"{backend}_charger_enabled": True, "sigenergy_charger_type": "evac"}
+    live = {"battery_soc": 90, "battery_power": 0, "grid_power": 2300, "solar_power": 5300, "load_power": 7600}
+    _install_solar_surplus_runtime_stubs(monkeypatch, live)
+    # This is ordinary Solar Surplus with no pending Smart row rollover.
+    monkeypatch.setattr(actions, "_shared_smart_solar_rollover_hold", lambda *_: False)
+    manager = _SessionManager()
+    monkeypatch.setattr(sys.modules["power_sync.automations.ev_charging_session"], "get_session_manager", lambda: manager)
+    monkeypatch.setattr(actions, "_get_observed_ev_power_reading_kw", AsyncMock(return_value=(7.0, True)))
+    monkeypatch.setattr(actions, "_read_sigenergy_charger_power_kw", AsyncMock(return_value=7.0))
+    runtime = _solar_surplus_state(current_amps=30)
+    runtime["params"].update(charger_type=backend, owner_mode="solar_surplus", vehicle_id=physical,
+                             sigenergy_charger_type="evac", charger_amps_entity="number.ev_amps")
+    vehicles = {physical: runtime}
+    if concurrent:
+        vehicles["another_loadpoint"] = {"active": True, "current_amps": 7}
+    monkeypatch.setattr(actions, "_dynamic_ev_state", {entry.entry_id: vehicles})
+
+    asyncio.run(actions._dynamic_ev_update_surplus(hass, entry, entry.entry_id, physical))
+
+    [reading] = manager.updates
+    assert reading["vehicle_id"] == physical and reading["power_kw"] == pytest.approx(7.0)
+    assert reading["source_split"] == pytest.approx((0., 0.) if concurrent else (2.3 / 7, 4.7 / 7))
 
 
 @pytest.mark.parametrize("amps,site_ev_w,expected", [(32, 14400, []), (40, 9200, [32])])

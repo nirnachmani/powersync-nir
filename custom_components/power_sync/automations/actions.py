@@ -9633,7 +9633,48 @@ def _is_ev_charging_from_solar(live_status: dict, ev_power_kw: float) -> bool | 
     return None
 
 
-def _get_current_ev_prices(hass, entry_id: str) -> tuple:
+def _ev_charging_source_split(live_status: dict, ev_power_kw: float) -> tuple[float, float]:
+    """Estimate grid and solar shares; a site meter is not a source submeter."""
+    def measured_kw(key: str) -> float | None:
+        value = live_status.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            return None
+        return value / 1000
+
+    grid_kw = measured_kw("grid_power")
+    if not math.isfinite(ev_power_kw) or ev_power_kw <= 0 or grid_kw is None:
+        return (0.0, 0.0)
+    grid_share_kw = min(max(grid_kw, 0.0), ev_power_kw)
+    solar_kw = measured_kw("solar_power")
+    battery_kw = measured_kw("battery_power")
+    solar_share_kw = 0.0
+    if solar_kw is not None and battery_kw is not None:
+        # Do not price battery discharge as PV, or credit PV already exported
+        # or charging the home battery. Unexplained energy is still counted.
+        non_grid_kw = ev_power_kw - grid_share_kw - max(battery_kw, 0.0)
+        available_pv_kw = solar_kw - max(-grid_kw, 0.0) - max(-battery_kw, 0.0)
+        solar_share_kw = max(0.0, min(non_grid_kw, available_pv_kw))
+    return grid_share_kw / ev_power_kw, solar_share_kw / ev_power_kw
+
+
+def _ev_history_sample(hass, entry_id, vehicle_id, params, live_status, ev_power_kw) -> dict[str, Any]:
+    """Price one supported loadpoint without charging two EVs for one site import."""
+    fractional = params.get("charger_type") == "generic" or (
+        params.get("charger_type") == "sigenergy" and params.get("sigenergy_charger_type") == "evac"
+    )
+    import_price, export_price = _get_current_ev_prices(hass, entry_id, signed_amber_export=fractional)
+    sample = {"import_price_cents": import_price, "export_price_cents": export_price}
+    if not fractional:
+        return {**sample, "is_solar": _is_ev_charging_from_solar(live_status, ev_power_kw)}
+    concurrent = any(
+        key != vehicle_id and state.get("active") and state.get("current_amps", 0) > 0
+        for key, state in _dynamic_ev_state.get(entry_id, {}).items()
+    )
+    split = (0.0, 0.0) if concurrent else _ev_charging_source_split(live_status, ev_power_kw)
+    return {**sample, "is_solar": None, "source_split": split}
+
+
+def _get_current_ev_prices(hass, entry_id: str, *, signed_amber_export: bool = False) -> tuple:
     """Get current import/export prices with multi-source fallback.
 
     Returns:
@@ -9641,7 +9682,7 @@ def _get_current_ev_prices(hass, entry_id: str) -> tuple:
     """
     from .ev_pricing import get_current_ev_prices
 
-    return get_current_ev_prices(hass, entry_id)
+    return get_current_ev_prices(hass, entry_id, signed_amber_export=signed_amber_export)
 
 
 def _get_current_ev_export_price(hass, entry_id: str) -> float | None:
@@ -17344,18 +17385,12 @@ async def _dynamic_ev_update_surplus_impl(
             from .ev_charging_session import get_session_manager
             session_manager = get_session_manager()
             if session_manager:
-                is_solar = _is_ev_charging_from_solar(live_status, current_ev_kw)
-
-                import_price, export_price = _get_current_ev_prices(hass, config_entry.entry_id)
-
                 await session_manager.update_session(
                     vehicle_id=vehicle_id,
                     power_kw=current_ev_kw,
                     amps=effective_current_amps,
-                    is_solar=is_solar,
-                    import_price_cents=import_price,
-                    export_price_cents=export_price,
                     battery_soc=int(battery_soc) if battery_soc is not None else None,
+                    **_ev_history_sample(hass, entry_id, vehicle_id, params, live_status, current_ev_kw),
                 )
         except Exception as e:
             _LOGGER.debug(f"Could not update session: {e}")
@@ -19993,16 +20028,11 @@ async def _dynamic_ev_update(
         if session_manager and not _session_energy_tracked_by_charger_poll(params):
             if current_amps > 0 and new_amps > 0:
                 # Session update - still charging
-                is_solar = _is_ev_charging_from_solar(live_status, current_ev_power_kw)
-                import_price, export_price = _get_current_ev_prices(hass, entry_id)
-
                 await session_manager.update_session(
                     vehicle_id=vehicle_id,
                     power_kw=current_ev_power_kw,
                     amps=current_amps,
-                    is_solar=is_solar,
-                    import_price_cents=import_price,
-                    export_price_cents=export_price,
+                    **_ev_history_sample(hass, entry_id, vehicle_id, params, live_status, current_ev_power_kw),
                 )
             elif current_amps > 0 and new_amps == 0 and state.get("current_amps") == 0:
                 # Session end - charging stopped

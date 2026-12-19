@@ -47,7 +47,21 @@ class ChargingSource(Enum):
     MIXED = "mixed"
 
 
-def _reading_source(is_solar: bool | None) -> str:
+def _bounded_source_split(source_split: tuple[float, float]) -> tuple[float, float]:
+    grid, solar = source_split
+    grid = min(max(grid, 0.0), 1.0) if math.isfinite(grid) else 0.0
+    solar = min(max(solar, 0.0), 1.0 - grid) if math.isfinite(solar) else 0.0
+    return grid, solar
+
+
+def _reading_source(is_solar: bool | None, source_split: tuple[float, float] | None = None) -> str:
+    if source_split is not None:
+        grid, solar = _bounded_source_split(source_split)
+        if grid >= 1.0 - 1e-9:
+            return ChargingSource.GRID_PEAK.value
+        if solar >= 1.0 - 1e-9:
+            return ChargingSource.SOLAR_SURPLUS.value
+        return ChargingSource.MIXED.value
     if is_solar is None:
         return ChargingSource.MIXED.value
     return ChargingSource.SOLAR_SURPLUS.value if is_solar else ChargingSource.GRID_PEAK.value
@@ -233,6 +247,7 @@ class ChargingSession:
         is_solar: bool | None,
         import_price_cents: float,
         export_price_cents: float,
+        source_split: tuple[float, float] | None = None,
     ) -> None:
         """Add a power reading to the current segment.
 
@@ -242,12 +257,13 @@ class ChargingSession:
             is_solar: True for solar, False for grid, None for mixed or unknown
             import_price_cents: Grid import price in cents/kWh
             export_price_cents: Feed-in tariff in cents/kWh
+            source_split: Meter-based (grid, solar) fractions; the rest is unpriced.
         """
         # Clamp negative power values (sensor glitches)
         power_kw = max(0.0, power_kw)
 
         if not self._current_segment_start:
-            self.start_segment(_reading_source(is_solar))
+            self.start_segment(_reading_source(is_solar, source_split))
 
         # Calculate elapsed time from last reading
         now = dt_util.now()
@@ -268,7 +284,13 @@ class ChargingSession:
         energy_kwh = (power_kw * interval_seconds) / 3600
 
         # Determine cost and savings
-        if is_solar:
+        if source_split is not None:
+            grid_share, solar_share = _bounded_source_split(source_split)
+            grid_kwh = energy_kwh * grid_share
+            solar_kwh = energy_kwh * solar_share
+            cost_cents = grid_kwh * import_price_cents + solar_kwh * export_price_cents
+            savings_cents = solar_kwh * import_price_cents
+        elif is_solar:
             # Using solar surplus - cost is the FiT we're not getting
             cost_cents = energy_kwh * export_price_cents
             # Savings is what we would have paid for grid
@@ -304,9 +326,9 @@ class ChargingSession:
         self.total_cost_cents += cost_cents
 
         # Cost avoided is grid price for solar energy used
-        if is_solar:
-            self.grid_cost_avoided_cents += energy_kwh * import_price_cents
-            self.export_revenue_lost_cents += cost_cents
+        if solar_kwh:
+            self.grid_cost_avoided_cents += savings_cents
+            self.export_revenue_lost_cents += solar_kwh * export_price_cents
 
         # Update solar percentage
         if self.total_energy_kwh > 0:
@@ -716,6 +738,7 @@ class ChargingSessionManager:
         import_price_cents: float = 30.0,
         export_price_cents: float = 8.0,
         battery_soc: Optional[int] = None,
+        source_split: tuple[float, float] | None = None,
     ) -> Optional[ChargingSession]:
         """Update session with new power reading.
 
@@ -729,6 +752,7 @@ class ChargingSessionManager:
             import_price_cents: Grid import price (cents/kWh)
             export_price_cents: Feed-in tariff (cents/kWh)
             battery_soc: Current battery SoC (if available)
+            source_split: Meter-based (grid, solar) fractions for this reading
 
         Returns:
             Updated session or None if no active session
@@ -737,8 +761,7 @@ class ChargingSessionManager:
         if not session or session.pending:
             return None
 
-        # Determine source from is_solar flag
-        source = _reading_source(is_solar)
+        source = _reading_source(is_solar, source_split)
 
         # Check if source changed - if so, end current segment and start new one
         if session._current_segment_source and session._current_segment_source != source:
@@ -754,6 +777,7 @@ class ChargingSessionManager:
             is_solar=is_solar,
             import_price_cents=import_price_cents,
             export_price_cents=export_price_cents,
+            source_split=source_split,
         )
 
         return session

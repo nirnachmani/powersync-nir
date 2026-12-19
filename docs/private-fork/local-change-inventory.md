@@ -439,6 +439,12 @@ canonical identity and ownership checks; they are not API payload bypasses.
   `mixed` segments retain their energy in the total without assigning grid
   cost or solar savings. This does not recalculate past history or change the
   Android response fields, physical loadpoint key, or logical profile filter.
+- Upstream `d18126a3`: Generic and Sigenergy EVAC session history estimates
+  grid and solar shares from the EV draw and site meters. It caps grid at the
+  EV draw, leaves unexplained or battery-supplied energy unpriced, and keeps
+  Amber's signed feed-in price. It reports mixed segments under the same
+  logical profile; simultaneous loadpoints do not each claim the site import.
+  This is a site-meter estimate, not per-source billing or a control input.
 
 ## Unified EV and site energy planning
 

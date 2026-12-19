@@ -298,7 +298,9 @@ def get_current_export_price(hass: Any, entry_id: str) -> float | None:
     return None
 
 
-def _prices_from_current(data: dict[str, Any] | None) -> tuple[float, float] | None:
+def _prices_from_current(
+    data: dict[str, Any] | None, *, signed_export: bool = False,
+) -> tuple[float, float] | None:
     """Extract import/export prices from Amber-shaped current price data."""
     if not data:
         return None
@@ -315,7 +317,7 @@ def _prices_from_current(data: dict[str, Any] | None) -> tuple[float, float] | N
         elif price.get("channelType") == "feedIn":
             feed_in = price.get("perKwh")
             if feed_in is not None:
-                export_price = abs(feed_in)
+                export_price = -feed_in if signed_export else abs(feed_in)
 
     if import_price is None:
         return None
@@ -326,7 +328,7 @@ def _prices_from_current(data: dict[str, Any] | None) -> tuple[float, float] | N
     )
 
 
-def get_current_ev_prices(hass: Any, entry_id: str) -> tuple[float, float]:
+def get_current_ev_prices(hass: Any, entry_id: str, *, signed_amber_export: bool = False) -> tuple[float, float]:
     """Get current import/export prices for EV charging session accounting.
 
     Returns prices in cents/kWh.
@@ -345,7 +347,10 @@ def get_current_ev_prices(hass: Any, entry_id: str) -> tuple[float, float]:
         "aemo_sensor_coordinator",
     ):
         coordinator = entry_data.get(coordinator_key)
-        prices = _prices_from_current(getattr(coordinator, "data", None))
+        prices = _prices_from_current(
+            getattr(coordinator, "data", None),
+            signed_export=signed_amber_export and coordinator_key == "amber_coordinator",
+        )
         if prices is not None:
             return prices
 
