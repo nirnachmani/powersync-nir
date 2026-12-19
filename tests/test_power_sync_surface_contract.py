@@ -847,15 +847,61 @@ def test_grid_ev_house_deficit_lineage_rejects_scope_and_source_changes():
         assert _before_grid_ev_house_deficit(changed, path) == changed
 
 
-def _before_native_ac_input(actual: str, path: Path) -> str:
+# Exact, ledger-reviewed changes between the published nir.6 source and the
+# separately pinned grid-hold and EV-history changes. Reverse only matching
+# source snapshots, then run the existing historical assertions unchanged.
+_EV_PLANNER = OPTIMIZATION.parent / 'automations/ev_charging_planner.py'
+_MANUAL_CONTROL = OPTIMIZATION / 'manual_control.py'
+_PRE_GRID_HOLD_PORTS = (
+    ('acfa7e10b24cfc07ed9b64a2f2f5db7ae66344cb', {_EV_PLANNER}),
+    ('001d983f726fd6b2e505e8cc696dcbfa77485d30', {_SOLAR_RETEST_ROLLBACK_ACTIONS}),
+    ('cb106201b681bfc6a0e0e6586e4ea209604c2359', {COORDINATOR, _SOLAR_RETEST_ROLLBACK_ACTIONS}),
+    ('93b2fa70f8841a9667b4a5dfd5869c02ebe55a82', {_EV_MODE_DEMAND}),
+    ('e7fe9dae7a3eb80f7f9f52d7d426b77761a33289', {_SOLAR_RETEST_ROLLBACK_ACTIONS}),
+    ('626ae6697e2b3fcfc2ab4784a1903f76396435e0', {_SOLAR_RETEST_ROLLBACK_ACTIONS}),
+    ('5f30d13c6467082c99dd5deec83e4978c9c5474e', {COORDINATOR, _EV_PLANNER, _SOLAR_RETEST_ROLLBACK_ACTIONS}),
+    ('531b47c260b91b7dadafab39672fc62433729468', {_SOLAR_RETEST_ROLLBACK_ACTIONS}),
+    ('a6e618e247d68e90ddaf08af3dfa475cc4eaaf1c', {COORDINATOR, _EV_PLANNER, _SOLAR_RETEST_ROLLBACK_ACTIONS}),
+    ('6a61e8bdce3b9fac25e94fc7dec571e8fd2d3ec7', {COORDINATOR}),
+    ('883e44c79d390f18461a3e58239658ef818973a1', {BATTERY_OPTIMIZER}),
+    ('32cb518229d4c9ea01c7bfef83be5cefe3db7046', {BATTERY_OPTIMIZER}),
+    ('3f269eff987b8e983845907abe2f82fda633f3c2', {COORDINATOR}),
+    ('95817ee7614262025b6754ccce5fa1a0382d152e', {BATTERY_OPTIMIZER, _MANUAL_CONTROL}),
+)
+
+
+def _before_pre_grid_hold_ports(actual: str, path: Path) -> str:
     actual = _before_grid_ev_house_deficit(actual, path)
+    for reviewed, paths in _PRE_GRID_HOLD_PORTS:
+        if path in paths and actual == _git_show(reviewed, path):
+            actual = _git_show(reviewed + '^', path)
+    return actual
+
+
+@pytest.mark.parametrize('path', sorted(set().union(*(paths for _, paths in _PRE_GRID_HOLD_PORTS))))
+def test_pre_grid_hold_ports_rejoin_only_exact_source_lineage(path):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    # The solar reservation change has its own older guard and is peeled later.
+    expected = _git_show('ee084ca3abdcb49d63b9876400406f5dbab0bdf0', path)
+    assert _before_pre_grid_hold_ports(actual, path) == expected
+    assert _before_pre_grid_hold_ports(actual + '\n# unreviewed\n', path) == actual + '\n# unreviewed\n'
+    for revision, paths in _PRE_GRID_HOLD_PORTS:
+        if path in paths:
+            reviewed = _git_show(revision, path)
+            assert reviewed != _git_show(revision + '^', path)
+            assert _before_pre_grid_hold_ports(reviewed, path) == expected
+            assert _before_pre_grid_hold_ports(reviewed + '\n# unreviewed\n', path) == reviewed + '\n# unreviewed\n'
+
+
+def _before_native_ac_input(actual: str, path: Path) -> str:
+    actual = _before_pre_grid_hold_ports(actual, path)
     if path in {BATTERY_OPTIMIZER, COORDINATOR, OPTIMIZATION.parent / 'native_ac_output.py'} and actual == _git_show(_NATIVE_AC_INPUT_REVIEWED, path):
         return _git_show(_NATIVE_AC_INPUT_REVIEWED + '^', path)
     return actual
 
 
 def _before_smart_solar_partial_reserve(actual: str, path: Path) -> str:
-    actual = _before_grid_ev_hold(actual, path)
+    actual = _before_pre_grid_hold_ports(actual, path)
     if (path == _SOLAR_RETEST_ROLLBACK_ACTIONS
             and hashlib.sha256(actual.encode('utf-8')).hexdigest() == _SMART_SOLAR_PARTIAL_RESERVE_SHA256):
         return _git_show(_EVAC_SOLAR_REATTACH_REVIEWED, path)
@@ -3440,7 +3486,7 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
         elif relative_path == OPTIMIZATION / "battery_controller.py":
             assert _battery_failure_diff_is_allowlisted(actual, expected)
         else:
-            assert actual == expected
+            assert _before_pre_grid_hold_ports(actual, relative_path) == expected
 
 
 def test_stepped_soc_allowlist_rejects_unreviewed_change():

@@ -2189,8 +2189,23 @@ def native_evse_planning_floor_code():
     return compile(ast.Module(body=nodes, type_ignores=[]), str(path), 'exec')
 
 
+@pytest.fixture(scope='module')
+def smart_backend_code():
+    """Use the same charger-enable and fallback decision as the shipped planner."""
+    import ast
+
+    path = COMPONENT_ROOT / 'automations/ev_charging_planner.py'
+    names = {'_configured_charger_type', '_effective_auto_schedule_charger_type'}
+    functions = {node.name: node for node in ast.parse(path.read_text()).body
+                 if isinstance(node, ast.FunctionDef) and node.name in names}
+    assert functions.keys() == names
+    nodes: list[ast.stmt] = list(functions.values())
+    return compile(ast.Module(body=nodes, type_ignores=[]), str(path), 'exec',
+                   flags=__import__('__future__').annotations.compiler_flag)
+
+
 @pytest.fixture()
-def build_ev_charge_plan(native_evse_planning_floor_code):
+def build_ev_charge_plan(native_evse_planning_floor_code, smart_backend_code):
     """The real _build_ev_charge_plan, plus the log lines it swallows."""
     names = _STUBS + (
         "power_sync.automations",
@@ -2233,6 +2248,8 @@ def build_ev_charge_plan(native_evse_planning_floor_code):
     setattr(actions, "_shared_smart_pause_without_draw", lambda _hass, _entry, _profile: False)
     setattr(actions, "_evac_battery_boost_cutoff", lambda _entry: None)
     planner = types.ModuleType("power_sync.automations.ev_charging_planner")
+    planner.__package__ = "power_sync.automations"
+    exec(smart_backend_code, vars(planner))
     shared_loadpoint = types.ModuleType("power_sync.automations.shared_loadpoint")
     holder: dict = {
         "executor": None,
@@ -2275,8 +2292,6 @@ def build_ev_charge_plan(native_evse_planning_floor_code):
         "resolve_active_shared_profile",
         lambda _hass, _entry: holder.get("selected_profile"),
     )
-    const = types.ModuleType("power_sync.const")
-    const.DOMAIN = "power_sync"
     sys.modules.update(
         {
             "power_sync": package,
@@ -2285,7 +2300,6 @@ def build_ev_charge_plan(native_evse_planning_floor_code):
             "power_sync.automations.actions": actions,
             "power_sync.automations.ev_charging_planner": planner,
             "power_sync.automations.shared_loadpoint": shared_loadpoint,
-            "power_sync.const": const,
         }
     )
     solar_config = importlib.import_module("power_sync.solar_surplus_config")

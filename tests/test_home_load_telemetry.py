@@ -676,7 +676,16 @@ class _SajFakeHass:
         self.entity_registry = _SajFakeRegistry(registry_entries)
 
 
-def test_saj_h2_load_uses_balance_formula_when_total_load_power_missing():
+@pytest.fixture
+def saj_load_registry(monkeypatch):
+    """Bind this offline registry at the controller, not a shared HA stub."""
+    monkeypatch.setitem(SajH2BatteryController._discover_entities.__globals__, 'er', types.SimpleNamespace(
+        async_get=lambda hass: hass.entity_registry,
+        async_entries_for_config_entry=lambda registry, entry_id: registry.entries_for(entry_id),
+    ))
+
+
+def test_saj_h2_load_uses_balance_formula_when_total_load_power_missing(saj_load_registry):
     """OB-25: with no TotalLoadPower, importing grid power during a battery
     charge must not leak into home_load -- the balance formula
     (solar + battery + grid, signed) nets the charge power out."""
@@ -719,7 +728,7 @@ def test_saj_h2_load_uses_balance_formula_when_total_load_power_missing():
     assert status["load_power"] != pytest.approx(3.0)
 
 
-def test_saj_h2_load_uses_total_load_power_when_present():
+def test_saj_h2_load_uses_total_load_power_when_present(saj_load_registry):
     """Guard: when TotalLoadPower IS available, keep using it directly (no change)."""
     hass = _SajFakeHass(
         states=[
