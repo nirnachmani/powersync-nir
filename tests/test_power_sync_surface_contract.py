@@ -27,7 +27,7 @@ EXPLANATION_ONLY_MODULES = {
     OPTIMIZATION / "chatgpt_auth.py",
 }
 
-# Amber forecast confidence is an explicitly reviewed, opt-in optimizer
+# Amber forecast confidence is an explicitly reviewed, Amber-only optimizer
 # extension. Keep its source exact rather than admitting arbitrary new modules.
 _AMBER_FORECAST_CONFIDENCE_MODULE = (
     OPTIMIZATION / "price_forecast_confidence.py"
@@ -743,6 +743,27 @@ _EV_HISTORY_MUTATIONS = {
     OPTIMIZATION.parent / 'automations/ev_pricing.py': 'signed_amber_export and coordinator_key == "amber_coordinator"',
     OPTIMIZATION.parent / 'automations/ev_charging_session.py': 'solar = min(max(solar, 0.0), 1.0 - grid)',
 }
+_AMBER_CONFIDENCE_DEFAULT = '1ec72f3d1c935190556913ff090e672b97a7b506'
+
+
+def _before_amber_confidence_default(actual: str, path: Path) -> str:
+    if path == COORDINATOR and actual == _git_show(_AMBER_CONFIDENCE_DEFAULT, path):
+        return _git_show(_AMBER_CONFIDENCE_DEFAULT + '^', path)
+    return actual
+
+
+def test_amber_confidence_default_only_admits_reviewed_setting_restore():
+    actual = (ROOT / COORDINATOR).read_text(encoding='utf-8')
+    assert _before_amber_confidence_default(actual, COORDINATOR) == _git_show(_AMBER_CONFIDENCE_DEFAULT + '^', COORDINATOR)
+    for before, after in (
+        ('self._entry.options.get(\n                    CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,',
+         'self._entry.data.get(\n                    CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,'),
+        ('_provider == "amber" and self.amber_forecast_confidence_enabled',
+         'self.amber_forecast_confidence_enabled'),
+    ):
+        assert before in actual
+        changed = actual.replace(before, after, 1)
+        assert _before_amber_confidence_default(changed, COORDINATOR) == changed
 
 
 def _before_ev_history_source_split(actual: str, path: Path) -> str:
@@ -761,6 +782,7 @@ def test_ev_history_only_admits_reviewed_cost_source_changes(path, guard):
 
 
 def _before_grid_ev_hold_release(actual: str, path: Path) -> str:
+    actual = _before_amber_confidence_default(actual, path)
     actual = _before_ev_history_source_split(actual, path)
     if path in _GRID_EV_HOLD_RELEASE_PATHS and actual == _git_show(_GRID_EV_HOLD_RELEASE, path):
         return _git_show(_GRID_EV_HOLD_RELEASE + '^', path)
