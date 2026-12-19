@@ -17787,7 +17787,7 @@ async def _dynamic_ev_update_surplus_impl(
             armed_retest = retest
             if not smart_retest and active_native_test:
                 from ..solar_ev_headroom import price_solar_load_sample
-                sent_at = dt_util.utcnow()
+                sent_at = datetime.now(dt_timezone.utc)
                 state.pop('_running_solar_paid_shortfall', None)
                 state.pop('_running_solar_paid_fallback', None)
                 retest['price_baseline'] = price_solar_load_sample(live_status,

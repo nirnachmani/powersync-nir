@@ -330,6 +330,9 @@ def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch
     rig.live.update(battery_soc=85, battery_power=-1000, grid_power=0, solar_power=2940,
                     load_power=1940, native_zero_export=True, is_curtailed=True,
                     site_observed_at=clock, evac_plant_observed_at=clock)
+    if outcome == 'grid_deficit':
+        monkeypatch.setattr(actions, '_dynamic_ev_rate_meter', lambda *_: (
+            float(rig.power.state) / 1000, rig.live['site_observed_at']))
     def refresh_site():
         rig.live['evac_site_observed_at'] = rig.live['evac_plant_observed_at']
         rig.live['evac_power_at_site_sample'] = float(rig.power.state)
@@ -451,6 +454,8 @@ def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch
         measured = datetime.now(timezone.utc)
         # Move the trial's settling boundary without changing process clocks.
         rig.runtime['_zero_export_active_retest']['settled_after'] = measured
+        if outcome == 'grid_deficit':
+            rig.runtime['_zero_export_active_retest']['price_sent_at'] = measured - timedelta(seconds=16)
         rig.power.last_reported = measured
         rig.live.update(site_observed_at=measured, evac_plant_observed_at=measured)
         if outcome != 'no_uptake':
@@ -477,6 +482,10 @@ def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch
         supported = outcome in {'solar', 'above_plan_solar', 'above_plan_second_miss'}
         assert [call.args[3] for call in rate.await_args_list] == ([7] if supported else [7, 6])
         assert rig.runtime['current_amps'] == (7 if supported else 6)
+        if outcome == 'grid_deficit':
+            evidence = rig.runtime['_running_solar_paid_shortfall']
+            assert evidence[1] == 'observed-session' and evidence[3] == pytest.approx(1.44)
+            assert evidence[2][4] == pytest.approx(.24)
         await tick()
         assert rate.await_count == (1 if supported else 2)
         if supported:
@@ -1876,6 +1885,8 @@ def test_grid_import_limit_refreshes_without_overriding_site_cap(rig, monkeypatc
         params = {'max_grid_import_kw': None}
         assert await actions._resolve_max_grid_import_kw(rig.hass, rig.entry, params) == 13
         config.max_grid_import_w = 0
+        assert await actions._resolve_max_grid_import_kw(rig.hass, rig.entry, params) == 0
+        config.max_grid_import_w = None
         assert await actions._resolve_max_grid_import_kw(rig.hass, rig.entry, params) == 19.2
         config.max_grid_import_w = 10000
         assert await actions._resolve_max_grid_import_kw(rig.hass, rig.entry, params) == 10
