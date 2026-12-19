@@ -481,7 +481,12 @@ canonical identity and ownership checks; they are not API payload bypasses.
   Use actual instants through a repeated local hour. The site optimizer still
   owns its allocation: Generic and EVAC joint fixtures assigned the same
   3.68 kWh free and 2.00 kWh later paid before and after, within the site cap.
-  This is not an independent charging command or a new site-solver policy.
+  Offline dispatch on both chargers skipped the old paid Start and reached
+  the later Start only with valid tariff, site headroom and selected owner.
+  Equal-cost solar did not fall back to paid grid when live surplus vanished.
+  A valid adopted slot authorized Start; a draft alone did not, and revoking
+  the allocation after the rate write prevented Start. No site-solver policy
+  or independent charging command changed.
 
 - Upstream `900f54a1`: an explicit 0 W is a planning and managed charging
   limit, not an islanding mode. Migration clears legacy zero-as-unset values;

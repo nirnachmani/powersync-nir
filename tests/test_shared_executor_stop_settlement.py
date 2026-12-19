@@ -1013,6 +1013,166 @@ def _idle_shared_smart_site(monkeypatch, backend):
 
 
 @pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
+@pytest.mark.parametrize('case,expected_starts', [
+    ('old_paid', 0), ('late_paid', 1), ('price_above_cap', 0), ('missing_price', 0),
+    ('no_headroom', 0), ('selector_changed', 0), ('selector_during_rate', 0),
+    ('solar_old_paid', 0), ('solar_shortfall', 0), ('draft_only', 0), ('adopted', 1),
+    ('adopted_withdrawn', 0), ('adopted_withdrawn_during_rate', 0),
+])
+def test_cheapest_departure_reaches_only_authorized_charger_start(monkeypatch, backend, case, expected_starts):
+    from importlib import import_module
+
+    ev_pricing = import_module('power_sync.automations.ev_pricing')
+    hass, entry, controller, _ = _idle_shared_smart_site(monkeypatch, backend)
+    site = hass.data['power_sync'][entry.entry_id]
+    entry.options['electricity_provider'] = 'amber'
+    profile = 'shared_ev_profile_a'
+    planner = ev_planner.ChargingPlanner(hass, entry)
+    monkeypatch.setattr(planner, '_get_grid_capacity_kw', lambda: 12.5)
+    monkeypatch.setattr(ev_planner, 'get_ev_location', AsyncMock(return_value='home'))
+    monkeypatch.setattr(ev_planner, 'is_ev_plugged_in', AsyncMock(return_value=True))
+    monkeypatch.setattr(actions, '_is_vehicle_charge_complete', AsyncMock(return_value=False))
+    monkeypatch.setattr(actions.dt_util, 'UTC', timezone.utc, raising=False)
+    monkeypatch.setattr(actions.dt_util, 'DEFAULT_TIME_ZONE', timezone.utc, raising=False)
+    monkeypatch.setattr(actions.dt_util, 'parse_datetime', datetime.fromisoformat, raising=False)
+    monkeypatch.setattr(ev_planner.dt_util, 'as_local', lambda stamp: stamp.astimezone(timezone.utc), raising=False)
+
+    def set_clock(stamp):
+        monkeypatch.setattr(actions.dt_util, 'now', lambda: stamp, raising=False)
+        monkeypatch.setattr(actions.dt_util, 'utcnow', lambda: stamp, raising=False)
+        monkeypatch.setattr(ev_pricing.dt_util, 'now', lambda: stamp, raising=False)
+        monkeypatch.setattr(ev_planner.dt_util, 'now', lambda: stamp, raising=False)
+
+    def make_draft(slot, *, solver_case=False):
+        # Both paid slots have the same price. At the 5-minute scale a free
+        # slot supplies 0.61 kWh, leaving a 0.40 kWh paid remainder.
+        is_solar = case.startswith('solar_')
+        step = timedelta(hours=1) if is_solar else timedelta(minutes=5)
+        costs = [16., 16.] if solver_case else [31., 0., 31.]
+        if is_solar:
+            costs = [10., 10.]
+        prices = [ev_planner.PriceForecast(hour=(slot + i * step).isoformat(),
+                    end_time=(slot + (i + 1) * step).isoformat(),
+                    import_cents=cost, export_cents=10. if is_solar else 0., period='offpeak')
+                  for i, cost in enumerate(costs)]
+        solar = [ev_planner.SurplusForecast(hour=prices[1].hour, solar_kw=3.,
+                    load_kw=0., surplus_kw=3., confidence=.9)] if is_solar else []
+        energy = 7.36 / 12 if solver_case else .20 if is_solar else 7.36 / 12 + .40
+        set_clock(slot)
+        return asyncio.run(planner._plan_cost_optimized(
+            profile, 45, 80, slot + len(costs) * step, energy, 7.36,
+            solar, prices, max_grid_price_cents=35.,
+        ))
+
+    if case.startswith('adopted'):
+        def draft_factory(_profile, current):
+            return make_draft(current - timedelta(minutes=5), solver_case=True)
+
+        coordinator, adopted, now = _adopt_solved_smart_overlap(
+            monkeypatch, hass, entry, slot_kw=7.36, draft_factory=draft_factory,
+        )
+        set_clock(now)
+        executor = ev_planner.get_auto_schedule_executor()
+        executor.planner = planner
+        draft = executor.get_state(profile).current_plan
+        settings = executor.get_settings(profile)
+        state = executor.get_state(profile)
+        state.current_plan = draft
+        assert executor.get_execution_plan(profile, state) is adopted['plan']
+        if case != 'adopted':
+            assert asyncio.run(planner.should_charge_now(profile, draft, 0., 16., 90.))[0]
+        if case == 'adopted_withdrawn':
+            # Keep the same clock, price, headroom and draft, lose only the
+            # current site allocation. The later draft is not Start authority.
+            coordinator._adopted_smart_handover = {}
+            assert executor.get_execution_plan(profile, state) is state.current_plan
+    else:
+        first = datetime(2026, 12, 19, 8, tzinfo=timezone.utc)
+        executor = ev_planner.AutoScheduleExecutor(hass, entry, planner)
+        monkeypatch.setattr(ev_planner, '_auto_schedule_executor', executor)
+        settings = executor.get_settings(profile)
+        state = executor.get_state(profile)
+        state.current_plan = make_draft(first)
+        now = first + timedelta(minutes={'old_paid': 0, 'solar_old_paid': 0, 'solar_shortfall': 60}.get(case, 10))
+        hass.states.get('sensor.connected_vehicle').last_changed = first - timedelta(minutes=1)
+        if case == 'draft_only':
+            site['optimization_coordinator'] = SimpleNamespace(_enabled=True, _adopted_smart_handover={})
+
+    set_clock(now)
+    if case == 'selector_changed':
+        hass.states.get('sensor.connected_vehicle').state = 'tesla'
+    executor._get_vehicle_soc = AsyncMock(return_value=45)
+    executor._resolve_effective_charger_capability = AsyncMock(return_value=None)
+    settings.charger_type = backend
+    settings.enabled, settings.target_soc = True, 80
+    settings.priority = ev_planner.ChargingPriority.COST_OPTIMIZED
+    settings.limit_grid_import = False
+    settings.max_grid_price_cents = 35.
+    settings.min_charge_amps, settings.max_charge_amps = 6, 32
+    settings.voltage, settings.phases = 230, 1
+    state.last_plan_update = now.replace(tzinfo=None)
+    live_cents = 16. if case.startswith('adopted') else {
+        'solar_old_paid': 10., 'solar_shortfall': 10., 'price_above_cap': 35.01, 'missing_price': None,
+    }.get(case, 31.)
+    site['amber_coordinator'] = SimpleNamespace(data={'current': [dict(
+        channelType='general', type='CurrentInterval', estimate=False, duration=5,
+        endTime=(now + timedelta(minutes=5)).isoformat(), perKwh=live_cents,
+    ), dict(channelType='feedIn', perKwh=-10.)]})
+    grid_w = 12500. if case == 'no_headroom' else 0.
+    live = dict(battery_soc=90., grid_power=grid_w, load_power=grid_w,
+                battery_power=0., solar_power=0.)
+    sample_live = AsyncMock(return_value=live)
+    monkeypatch.setattr(actions, '_get_initial_smart_schedule_live_status', sample_live)
+    if case == 'solar_shortfall':
+        assert state.current_plan.estimated_solar_kwh == pytest.approx(.20)
+        assert state.current_plan.estimated_grid_kwh == 0.
+        site['sigenergy_coordinator'] = SimpleNamespace(last_update_success=True, data={
+            'grid_power': 0., 'solar_power': 0., 'battery_power': 0., 'last_update': now,
+        })
+
+    if case.endswith('_during_rate'):
+        def revoke():
+            if case == 'selector_during_rate':
+                hass.states.get('sensor.connected_vehicle').state = 'tesla'
+            else:
+                site['optimization_coordinator']._adopted_smart_handover = {}
+
+        async def set_rate(amps):
+            assert await controller.set_amps(amps)
+            revoke()
+            return True
+
+        async def generic_service(domain, service, *_args, **_kwargs):
+            if (domain, service) == ('number', 'set_value'):
+                revoke()
+
+        controller.set_charging_amps.side_effect = set_rate
+        hass.services.async_call.side_effect = generic_service
+
+    try:
+        actions._begin_automated_shared_loadpoint_cycle(hass, entry)
+        asyncio.run(executor._evaluate_vehicle(profile, settings, live, live_cents))
+        generic_starts = [call for call in hass.services.async_call.await_args_list
+                          if call.args[:2] == ('switch', 'turn_on')]
+        assert len(generic_starts) == (expected_starts if backend == 'generic' else 0), state.last_decision_reason
+        assert controller.start_charging.await_count == (expected_starts if backend == 'sigenergy' else 0), state.last_decision_reason
+        if case == 'solar_shortfall':
+            assert state.last_decision_reason.startswith('Surplus 0.0kW < min')
+        if case == 'no_headroom':
+            sample_live.assert_awaited()
+        if not expected_starts:
+            generic_rate = any(call.args[:2] == ('number', 'set_value')
+                               for call in hass.services.async_call.await_args_list)
+            assert generic_rate is (backend == 'generic' and case.endswith('_during_rate'))
+            assert bool(controller.set_charging_amps.await_count) is (
+                backend == 'sigenergy' and case.endswith('_during_rate')
+            )
+    finally:
+        actions._dynamic_ev_state.clear()
+        actions._smart_schedule_effective_authorizations.clear()
+
+
+@pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
 def test_paid_smart_draft_cannot_start_an_idle_shared_charger(monkeypatch, backend):
     hass, entry, controller, incoming = _idle_shared_smart_site(monkeypatch, backend)
     site = hass.data['power_sync'][entry.entry_id]
