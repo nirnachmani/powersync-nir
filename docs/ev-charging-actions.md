@@ -29,3 +29,5 @@ These actions change the mode's saved eligibility, not the physical charger dire
 ## Smart Schedule charging rules
 
 In the EV dashboard, open **Smart Schedule → Charging rules** for the logical vehicle you want to edit. Set its default strategy, import price limit, and battery or grid protections. A blank weekday override inherits that vehicle's default. Strategy and price use the Home Assistant weekday of the next departure (or today if none is set); battery and grid protections use the local weekday when charging runs. **Meet Deadline** can use grid energy above the price limit. Saving the rules does not select another vehicle or start a charge.
+
+**Learn from my trips** treats the target saved for each logical vehicle as its floor. For example, a week of short trips won't lower a saved 80% target; a learned target must be at least 10 percentage points higher to be suggested. To lower the target, edit it under **Advanced** or explicitly accept the lower target offered for a no-grid conflict. See [Smart Schedule trip learning](wiki/Smart-Optimization.md#smart-schedule-setup-in-home-assistant) for how PowerSync uses local trip history.

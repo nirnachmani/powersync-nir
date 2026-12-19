@@ -610,6 +610,13 @@ caller and port only the missing outcome; don't copy a second planning path.
   explicit weekday choice. The dashboard opts into these fields on existing
   authenticated routes; Android's default status/settings shape is unchanged.
 
+- Upstream `09c9a1f7`: trip learning can suggest a raise of at least 10
+  percentage points but cannot lower the saved target. Auto-apply recomputes
+  under the settings lock and previously displayed advice must still match.
+  Explicit edits and no-grid conflict choices can lower the target. The EV
+  charging actions guide and Smart Optimization wiki cover this behavior;
+  Tesla target sync and its car-side ownership rules are not included.
+
 - Upstream `d9d3ad3e`: the Home Assistant Smart Schedule card shows learning
   and Charge from first; target, capacity, departure times and detailed rules
   remain editable under Advanced. Presets are derived from saved rules and

@@ -1194,6 +1194,108 @@ def test_stored_sigenergy_smart_uses_only_the_current_selected_binding(monkeypat
         actions._dynamic_ev_state.clear()
 
 
+@pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
+def test_queued_trip_learning_respects_explicit_target_at_next_shared_stop(monkeypatch, backend):
+    from importlib import import_module
+
+    from test_shared_pause_evac_behavior import FakeEvac, setup
+
+    recorder_module = import_module('power_sync.optimization.ev_history_recorder')
+    conflict = import_module('power_sync.ev_mode_settings').SmartScheduleSettingsConflict
+
+    async def scenario():
+        hass, entry, stop_store, physical, params, runtime, lease = setup(backend)
+        profile, sibling = 'shared_ev_profile_a', 'shared_ev_profile_b'
+        now = datetime.now(timezone.utc)
+        entry.options = {**entry.options, 'shared_loadpoint_profile_a_soc_entity': 'sensor.tank_soc'}
+        get_state = hass.states.get
+        charge = _Hass(profile_a_soc='62').states.get('sensor.tank_soc')
+        hass.states.get = lambda entity: charge if entity == 'sensor.tank_soc' else get_state(entity)
+        params.update(owner_mode='smart_schedule', dynamic_mode='battery_target')
+        runtime.update(charging_started=True, session_id='learned-target-stop')
+        lease.update(owner_mode='smart_schedule', session_id=runtime['session_id'])
+        controller = FakeEvac()
+        monkeypatch.setattr(actions, '_new_sigenergy_charger', lambda config: controller)
+        executor = ev_planner.AutoScheduleExecutor(hass, entry, ev_planner.ChargingPlanner(hass, entry))
+        settings = executor.get_settings(profile)
+        settings.enabled, settings.auto_apply_suggestions, settings.target_soc = True, True, 50
+        executor.get_settings(sibling).target_soc = 80
+        executor.get_state(profile).is_charging = True
+        pair = recorder_module.EVHistorySources('sensor.tank_soc', 'device_tracker.tank')
+        recorder = object.__new__(recorder_module.EVHistoryRecorder)
+        recorder.points = {pair.identity: [
+            [(first + timedelta(minutes=minute)).timestamp(), soc, home]
+            for days in range(1, 7)
+            for first in [(now - timedelta(days=days)).replace(hour=7, minute=0)]
+            for minute, soc, home in ((0, 90, True), (25, 90, False), (75, 40, True))
+        ]}
+        store = SimpleNamespace(async_load=AsyncMock(return_value={}), async_save=AsyncMock())
+        site = hass.data['power_sync'][entry.entry_id]
+        site.update(store=store, auto_schedule_executor=executor, optimization_coordinator=SimpleNamespace(
+            _entry=entry, _use_historical_ev_data=True, _historical_ev_status={'vehicles': {profile: {}}},
+            _ev_history_recorder=recorder,
+        ))
+        monkeypatch.setattr(recorder_module, 'discover_sources', lambda *_: {profile: pair})
+        monkeypatch.setattr(ev_planner.dt_util, 'now', lambda: now)
+        monkeypatch.setattr(ev_planner, 'get_ev_location', AsyncMock(return_value='home'))
+        monkeypatch.setattr(ev_planner, 'is_ev_plugged_in', AsyncMock(return_value=True))
+        monkeypatch.setattr(executor, '_resolve_effective_charger_capability', AsyncMock(return_value=None))
+
+        old_advice = executor.setting_suggestions(profile)
+        assert [(row['kind'], row['suggested']) for row in old_advice['suggestions']] == [('target_soc', 65)]
+        saving, queued, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        class ObservedLock(asyncio.Lock):
+            async def acquire(self):
+                if self.locked():
+                    queued.set()
+                return await super().acquire()
+
+        store._power_sync_ev_lock = ObservedLock()
+
+        async def hold_owner_edit(data):
+            assert data['auto_schedule_settings'][profile]['target_soc'] == 60
+            saving.set()
+            await release.wait()
+
+        store.async_save.side_effect = hold_owner_edit
+        owner_edit = asyncio.create_task(executor.async_save_settings_update(store, profile, {'target_soc': 60}))
+        await asyncio.wait_for(saving.wait(), 2)
+        reads = Mock(wraps=executor.setting_suggestions)
+        monkeypatch.setattr(executor, 'setting_suggestions', reads)
+        learn = asyncio.create_task(executor._auto_apply_setting_suggestions())
+        try:
+            await asyncio.wait_for(queued.wait(), 2)
+            assert not learn.done()
+            reads.assert_not_called()
+        finally:
+            release.set()
+            await asyncio.wait_for(asyncio.gather(owner_edit, learn), 2)
+        reads.assert_called_once_with(profile)
+        with pytest.raises(conflict):
+            await executor.async_apply_setting_suggestions(store, profile, expected=old_advice)
+        store.async_save.assert_awaited_once()
+        assert store.async_save.await_args.args[0]['auto_schedule_settings'][sibling]['target_soc'] == 80
+        assert executor.get_settings(profile).target_soc == 60
+        assert executor.get_settings(sibling).target_soc == 80
+
+        # 62% would not stop a running session at the obsolete 65% target.
+        await executor._evaluate_vehicle(profile, executor.get_settings(profile), {}, 20.)
+        assert executor.get_state(profile).last_decision_reason.startswith('EV reached target 60%')
+        pending = stop_store.saved['_shared_pending_stops'][physical]
+        assert pending['profile_id'] == profile and pending['dispatch_at']
+        if backend == 'sigenergy':
+            controller.stop_charging.assert_awaited_once()
+            controller.start_charging.assert_not_awaited()
+        else:
+            assert [c.args[:2] for c in hass.services.async_call.await_args_list] == [('switch', 'turn_off')]
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        actions._dynamic_ev_state.clear()
+
+
 @pytest.mark.parametrize('command', ['start', 'rate', 'stop'])
 def test_disabling_sigenergy_during_connection_revokes_cached_smart_write(monkeypatch, command):
     hass, entry, controller, _ = _idle_shared_smart_site(monkeypatch, 'sigenergy')

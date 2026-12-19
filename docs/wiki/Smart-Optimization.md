@@ -551,7 +551,9 @@ or charging away do not train the target. Learning can suggest a raise of at
 least 10 percentage points, but it never lowers your saved target after short
 trips. You can still set a lower target yourself or explicitly accept a lower
 target to resolve a no-grid conflict. Battery and grid policy changes always
-require explicit confirmation.
+require explicit confirmation. If you edit the target while a suggestion is
+open, refresh the suggestion before accepting it. Automatic learning checks
+the current saved target before applying advice.
 
 ### Battery Boost for a Generic-controlled Sigenergy EVAC
 
