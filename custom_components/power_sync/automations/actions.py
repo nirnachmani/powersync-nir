@@ -3766,12 +3766,29 @@ def _shared_zero_import_write_fits(hass, config_entry, physical, params, amps):
     return 0 < amps <= cap
 
 
+def _smart_sigenergy_command(params):
+    from .ev_ownership import owner_family
+
+    return (params.get("charger_type") == "sigenergy"
+            and owner_family(params.get("owner_mode")) == "smart_schedule")
+
+
+def _sigenergy_ev_charger_enabled(config_entry):
+    from ..const import CONF_SIGENERGY_CHARGER_ENABLED as key
+
+    return config_entry is not None and bool(config_entry.options.get(key, config_entry.data.get(key)))
+
+
 def _shared_positive_write_guard(hass, config_entry, params, *, amps=None, starting=False):
     """Capture exact shared authority for rechecking at each write boundary."""
     preserve_ready = params.get("_price_preserve_ready", lambda: True)
     solar_ready = params.get("_unmodeled_solar_write_ready", lambda: True)
     boost_ready = params.get("_evac_smart_boost_start_ready", lambda: True)
     physical = str(params.get("vehicle_id") or "")
+    smart_sigenergy = _smart_sigenergy_command(params)
+
+    def charger_enabled():
+        return not smart_sigenergy or _sigenergy_ev_charger_enabled(config_entry)
 
     def policy_data_ready():
         runtime = _dynamic_ev_state.get(config_entry.entry_id, {}).get(physical) if config_entry is not None else None
@@ -3779,7 +3796,7 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None, start
                     and (runtime.get("params") or {}).get("owner_mode") == params.get("owner_mode"))
 
     if not params.get("shared_loadpoint_binding"):
-        return lambda: preserve_ready() and solar_ready() and policy_data_ready()
+        return lambda: charger_enabled() and preserve_ready() and solar_ready() and policy_data_ready()
     from .ev_ownership import get_ev_ownership
     from .shared_loadpoint import resolve_shared_loadpoint_command, resolve_shared_profile_soc
     from .shared_start_receipt import generic_start_waiting
@@ -3800,6 +3817,8 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None, start
             _trace_ev_check(hass, config_entry, params, 'positive_ev_write', reason, requested_amps=amps)
             return False
 
+        if not charger_enabled():
+            return denied('sigenergy_charger_disabled')
         if not preserve_ready():
             return denied('price_preserve_not_ready')
         if not solar_ready():
@@ -3940,7 +3959,8 @@ async def _start_sigenergy_charger(
         start_guard = authorize_observed_start
     else:
         start_guard = shared_guard
-    if params.get("shared_loadpoint_binding") or "_price_preserve_ready" in params or "_unmodeled_solar_write_ready" in params:
+    if (params.get("shared_loadpoint_binding") or _smart_sigenergy_command(params)
+            or "_price_preserve_ready" in params or "_unmodeled_solar_write_ready" in params):
         controller._shared_write_authorized = start_guard
     try:
         success = await controller.start_charging(amps=start_amps)
@@ -4002,6 +4022,9 @@ async def _stop_sigenergy_charger(
     if params.get("shared_loadpoint_binding") and pending is None:
         _LOGGER.warning("Shared Sigenergy stop blocked without fenced dispatch")
         return False
+    smart = _smart_sigenergy_command(params)
+    if pending is None and smart and not _sigenergy_ev_charger_enabled(config_entry):
+        return False
     controller = _new_sigenergy_charger(config)
     _attach_evac_write_diagnostics(controller, hass, config_entry, params)
     if pending is not None:
@@ -4053,6 +4076,8 @@ async def _stop_sigenergy_charger(
         controller._shared_write_authorized = write_authorized
     else:
         authorized = None
+        if smart:
+            controller._shared_write_authorized = lambda: _sigenergy_ev_charger_enabled(config_entry)
     try:
         if pending is not None:
             assert authorized is not None
@@ -4092,9 +4117,15 @@ async def _set_sigenergy_charger_amps(
         _LOGGER.error("Sigenergy charger set amps: no Modbus host configured")
         return False
 
+    guard = None
+    if (params.get("shared_loadpoint_binding") or _smart_sigenergy_command(params)
+            or "_price_preserve_ready" in params or "_unmodeled_solar_write_ready" in params):
+        guard = _shared_positive_write_guard(hass, config_entry, params, amps=amps)
+        if not guard():
+            return False
     controller = _new_sigenergy_charger(config)
-    if params.get("shared_loadpoint_binding") or "_price_preserve_ready" in params or "_unmodeled_solar_write_ready" in params:
-        setattr(controller, '_shared_write_authorized', _shared_positive_write_guard(hass, config_entry, params, amps=amps))
+    if guard is not None:
+        setattr(controller, '_shared_write_authorized', guard)
     _attach_evac_write_diagnostics(controller, hass, config_entry, params)
     try:
         return await controller.set_charging_amps(amps)

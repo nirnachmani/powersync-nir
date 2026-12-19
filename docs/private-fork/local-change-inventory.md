@@ -474,6 +474,13 @@ canonical identity and ownership checks; they are not API payload bypasses.
   write. A bound meter can credit the EV's measured current draw, not its
   requested pilot. Existing manual battery force ownership is unchanged.
 
+- Upstream `e7e5e276`: disabling Sigenergy EVAC stops stale Smart Schedule
+  profiles from allocating EV energy or issuing new commands to that charger.
+  If a logical profile maps to the selected, enabled shared Generic charger,
+  it can use that configured charger instead. Old physical IDs and VIN rows
+  do not grant authority over a different charger. Saved profiles and the
+  existing fenced stop settlement are unchanged.
+
 Review the affected behavior against the fork's adopted plan, not against the
 upstream planner's decomposition. A change in a shared optimizer or EV file
 may still fix a real fork issue (for example, export shaping dropping EV power

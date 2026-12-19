@@ -1593,6 +1593,44 @@ def test_real_vin_preserves_explicit_ocpp_backend():
     ) == "ocpp"
 
 
+@pytest.mark.parametrize("vehicle_id", ["LRWYTEST000000001", "sigenergy_charger", "shared_ev_profile_a"])
+@pytest.mark.parametrize("generic", [False, True])
+def test_disabled_sigenergy_schedule_does_not_dispatch_to_an_unbound_charger(monkeypatch, vehicle_id, generic):
+    executor = object.__new__(ev_planner.AutoScheduleExecutor)
+    executor.hass = types.SimpleNamespace(data={}, states=types.SimpleNamespace(get=lambda _: None))
+    executor.config_entry = types.SimpleNamespace(
+        entry_id="entry-1", data={"sigenergy_charger_enabled": True},
+        options={"sigenergy_charger_enabled": False, "generic_charger_enabled": generic},
+    )
+    executor._state = {}
+    executor._last_external_smart_schedule_stops = {}
+    executor._current_charge_amps = {}
+    executor._charge_rate_change_threshold = 1
+    executor._resolve_vehicle_vin = lambda _: vehicle_id
+    executor._resolve_effective_charger_capability = AsyncMock(return_value=None)
+    executor.get_execution_plan = lambda _, state: state.current_plan
+    settings = ev_planner.AutoScheduleSettings(vehicle_id=vehicle_id, charger_type="sigenergy", enabled=True)
+    state = ev_planner.AutoScheduleState(vehicle_id=vehicle_id)
+    start = AsyncMock(return_value=True)
+    rate = AsyncMock(return_value=True)
+    monkeypatch.setitem(sys.modules, "power_sync.automations.actions", types.SimpleNamespace(
+        _action_start_ev_charging_dynamic=start, _set_vehicle_amps=rate,
+    ))
+    stop = AsyncMock(return_value=True)
+    monkeypatch.setattr(ev_planner, "_stop_coordinated_charging", stop)
+    monkeypatch.setattr(ev_planner, "_get_optimizer_battery_params", lambda *args, **kw: {})
+    monkeypatch.setattr(ev_planner.dt_util, "now", lambda: types.SimpleNamespace(weekday=lambda: 0))
+
+    started = asyncio.run(executor._start_charging(vehicle_id, settings, state, "price_level_charging"))
+    updated = asyncio.run(executor._set_vehicle_charge_rate(vehicle_id, 3000, settings))
+    stopped = asyncio.run(executor._stop_charging(vehicle_id, settings, state))
+    start.assert_not_awaited()
+    rate.assert_not_awaited()
+    stop.assert_not_awaited()
+    assert not (started or updated or stopped)
+    assert settings.charger_type == "sigenergy"
+
+
 def test_stale_synthetic_ocpp_start_uses_configured_generic_backend(monkeypatch):
     captured = {}
     fake_actions = types.ModuleType("power_sync.automations.actions")

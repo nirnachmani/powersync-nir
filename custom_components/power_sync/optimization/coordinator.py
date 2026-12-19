@@ -11773,6 +11773,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             from ..automations.ev_charging_planner import (
                 FREE_GRID_PRICE_EPSILON_CENTS,
+                _effective_auto_schedule_charger_type,
                 get_auto_schedule_executor,
                 is_smart_schedule_grid_price_allowed,
             )
@@ -11887,6 +11888,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 settings = (getattr(executor, "_settings", {}) or {}).get(vehicle_id)
                 if settings is None or not getattr(settings, "enabled", True):
                     continue
+                if _effective_auto_schedule_charger_type(settings, ev_options) is None:
+                    continue  # A cached draft must not reserve power for a retired charger.
                 unshared_native_ev = shared_binding is None and (
                     (vehicle_id == "generic_ev" and ev_options.get("generic_charger_enabled"))
                     or (vehicle_id == "sigenergy_charger" and ev_options.get("sigenergy_charger_enabled")

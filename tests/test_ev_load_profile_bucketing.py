@@ -2901,6 +2901,37 @@ def test_smart_solar_continuity_input_requires_bound_running_draw(monkeypatch, b
         actions._dynamic_ev_state.pop(entry.entry_id, None)
 
 
+def test_joint_plan_drops_cached_ev_demand_for_disabled_sigenergy(monkeypatch):
+    from test_shared_loadpoint_action_guard import _Entry, _Hass
+
+    now = datetime(2026, 12, 2, 0, 5, tzinfo=timezone.utc)
+    monkeypatch.setattr(_ha_dt, 'now', lambda: now)
+    monkeypatch.setattr(_ha_dt, 'parse_datetime', datetime.fromisoformat, raising=False)
+    monkeypatch.setattr(_ha_dt, 'UTC', timezone.utc, raising=False)
+    slots = [now + timedelta(minutes=5 * i) for i in range(3)]
+    hass, entry = _Hass(profile_a_soc='35'), _Entry()
+    entry.options = {**entry.options, 'generic_charger_enabled': False,
+                     'sigenergy_charger_enabled': True, 'sigenergy_charger_type': 'evac'}
+    profile = 'shared_ev_profile_a'
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, ev_planner.ChargingPlanner(hass, entry))
+    executor._settings[profile] = ev_planner.AutoScheduleSettings(vehicle_id=profile, enabled=True, charger_type='sigenergy')
+    draft = ev_planner.ChargingPlan(profile, 35, 50, slots[-1].isoformat(), 0.5, windows=[
+        ev_planner.PlannedChargingWindow(slots[0].isoformat(), slots[-1].isoformat(),
+                                         'grid_offpeak', 7.36, 0.5, 20., 'legacy'),
+    ])
+    draft.charger_power_kw = 7.36
+    executor.get_state(profile).current_plan = draft
+    monkeypatch.setattr(ev_planner, 'get_auto_schedule_executor', lambda: executor)
+    coordinator = SimpleNamespace(hass=hass, config_entry=entry, _ev_integration_enabled=True,
+                                  _enabled=True, _config=SimpleNamespace(interval_minutes=5))
+    build = _extract_coordinator_method('_build_ev_charge_plan')
+    [intent] = build(coordinator, slots, retail_import_prices=[0.2] * 3)
+    assert intent.vehicle_id == profile and intent.energy_needed_kwh == 0.5
+    entry.options['sigenergy_charger_enabled'] = False
+    assert not build(coordinator, slots, retail_import_prices=[0.2] * 3)
+    assert executor.get_state(profile).current_plan is draft
+
+
 @pytest.mark.parametrize(('backend', 'configured_min', 'hardware_min'), [
     ('generic', 5, 6), ('sigenergy', 5, 6), ('sigenergy', 8, 8),
 ])

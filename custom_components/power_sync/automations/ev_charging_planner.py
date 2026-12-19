@@ -6057,6 +6057,9 @@ class AutoScheduleExecutor:
         """
         from .actions import _set_vehicle_amps
 
+        opts = {**self.config_entry.data, **self.config_entry.options}
+        if _effective_auto_schedule_charger_type(settings, opts) is None:
+            return False
         active_charger = await self._resolve_effective_charger_capability(
             vehicle_id,
             settings,
@@ -6099,6 +6102,8 @@ class AutoScheduleExecutor:
         vehicle_vin = self._resolve_vehicle_vin(vehicle_id) if vehicle_id != "_default" else None
         opts = {**self.config_entry.data, **self.config_entry.options}
         charger_type = _effective_auto_schedule_charger_type(settings, opts)
+        if charger_type is None:
+            return False
         params = {
             "owner_mode": "smart_schedule",
             "current_charge_amps": current_amps,
@@ -6134,6 +6139,8 @@ class AutoScheduleExecutor:
             "pre_charge_wake_on_service_data": settings.pre_charge_wake_on_service_data,
             "pre_charge_wake_off_service_data": settings.pre_charge_wake_off_service_data,
         }
+        if charger_type == "generic" and settings.charger_type == "sigenergy":
+            params["vehicle_id"] = "generic_ev"  # Use configured entities, not the retired route's fields.
         params = _with_configured_charger_entities(self.hass, params, opts, charger_type)
         if charger_type == "sigenergy" and not params.get("supports_rate_control", True):
             _LOGGER.debug(
@@ -7722,13 +7729,14 @@ class AutoScheduleExecutor:
                             **getattr(self.config_entry, "data", {}),
                             **getattr(self.config_entry, "options", {}),
                         }
-                        settings.charger_type = (
-                            _effective_auto_schedule_charger_type(
-                                settings,
-                                opts,
-                            )
-                        )
-                        if settings.charger_type == "generic":
+                        backend = _effective_auto_schedule_charger_type(settings, opts)
+                        # An unavailable or replacement backend is a runtime
+                        # decision, not a reason to rewrite a saved EVAC row.
+                        if backend is not None and not (
+                            settings.charger_type == "sigenergy" and backend != "sigenergy"
+                        ):
+                            settings.charger_type = backend
+                        if backend == "generic":
                             _with_configured_charger_entities(
                                 self.hass, settings.__dict__, opts, "generic"
                             )
@@ -7918,6 +7926,13 @@ class AutoScheduleExecutor:
         state = self.get_state(vehicle_id)
         state.unshared_charge_intent_at = None
         if not self._reconcile_shared_profile_plan_eligibility(vehicle_id):
+            return
+        opts = {**self.config_entry.data, **self.config_entry.options}
+        if _effective_auto_schedule_charger_type(settings, opts) is None:
+            state.current_plan = None
+            state.current_window = None
+            state.last_decision = "waiting"
+            state.last_decision_reason = "No configured charger for this Smart Schedule"
             return
         now = datetime.now()
         ha_now = dt_util.now()
@@ -9002,6 +9017,10 @@ class AutoScheduleExecutor:
         """Regenerate the charging plan based on current forecasts."""
         if getattr(state, "settings_write_pending", False):
             return
+        opts = {**self.config_entry.data, **self.config_entry.options}
+        if _effective_auto_schedule_charger_type(settings, opts) is None:
+            state.current_plan = None
+            return
         settings_revision = getattr(state, "settings_revision", 0)
         # HA-local, not OS-local: on UTC-container installs with a non-UTC HA
         # timezone, datetime.now() can disagree with the true local weekday
@@ -10014,6 +10033,8 @@ class AutoScheduleExecutor:
 
         opts = {**self.config_entry.data, **self.config_entry.options}
         charger_type = _effective_auto_schedule_charger_type(settings, opts)
+        if charger_type is None:
+            return False
         # Resolve an anonymous Tesla loadpoint before any curtailment override,
         # dynamic-session state, or ownership claim can be created.  A default
         # start with multiple (or no) plugged-in Teslas is fail-closed.
@@ -10161,6 +10182,8 @@ class AutoScheduleExecutor:
                 source == "solar_surplus" and force_max_rate
             ),
         }
+        if charger_type == "generic" and settings.charger_type == "sigenergy":
+            params["vehicle_id"] = "generic_ev"
         params = _with_configured_charger_entities(self.hass, params, opts, charger_type)
         if charger_type != "tesla":
             configured_vehicle_id = None if settings.vehicle_id == "_default" else settings.vehicle_id
@@ -10396,12 +10419,15 @@ class AutoScheduleExecutor:
         from ..const import DOMAIN
 
         opts = {**self.config_entry.data, **self.config_entry.options}
+        charger_type = _effective_auto_schedule_charger_type(settings, opts)
+        if charger_type is None:
+            return False
         vehicle_vin = (
             self._resolve_vehicle_vin(vehicle_id)
             if vehicle_id != "_default"
             else None
         )
-        if vehicle_vin is None and _effective_auto_schedule_charger_type(settings, opts) == "tesla":
+        if vehicle_vin is None and charger_type == "tesla":
             vehicle_vin = await _resolve_unspecified_tesla_start_vin(
                 self.hass,
                 self.config_entry,
@@ -10943,10 +10969,25 @@ def _matching_shared_mode_owner(hass: Any, config_entry: Any, profile: str, fami
 def _effective_auto_schedule_charger_type(
     settings: AutoScheduleSettings,
     opts: Mapping[str, Any],
-) -> str:
-    """Return the physical charger backend for Smart Schedule actions."""
+) -> str | None:
+    """Return the current Smart Schedule backend, or no authorized fallback."""
+    from ..const import CONF_SIGENERGY_CHARGER_ENABLED
+
     configured_charger_type = _configured_charger_type(opts)
-    vehicle_id = str(settings.vehicle_id or "_default").lower()
+    vehicle_id = str(getattr(settings, "vehicle_id", None) or "_default").lower()
+    charger_type = str(getattr(settings, "charger_type", None) or "").lower()
+    if ((charger_type == "sigenergy" or vehicle_id == "sigenergy_charger")
+            and not opts.get(CONF_SIGENERGY_CHARGER_ENABLED)):
+        from .shared_loadpoint import PROFILE_A_ID, PROFILE_B_ID, SharedLoadpointBinding
+
+        if configured_charger_type == "generic" and (
+            vehicle_id in {"_default", "ev", "generic_ev"}
+            or (vehicle_id in (PROFILE_A_ID, PROFILE_B_ID) and SharedLoadpointBinding.from_options(opts) is not None)
+        ):
+            return "generic"
+        # Do not turn a retired physical ID or VIN into permission to use
+        # another car or backend. Shared Generic still needs live selection.
+        return None
     configured_synthetic_ids = {
         "generic": {"_default", "ev", "generic_ev"},
         "ocpp": {"_default", "ocpp_charger"},
@@ -10968,7 +11009,6 @@ def _effective_auto_schedule_charger_type(
     ):
         return configured_charger_type
 
-    charger_type = str(settings.charger_type or "").lower()
     if not charger_type or charger_type == "tesla":
         return configured_charger_type
     return charger_type

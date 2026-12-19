@@ -1027,6 +1027,76 @@ def test_paid_smart_draft_cannot_start_an_idle_shared_charger(monkeypatch, backe
         actions._dynamic_ev_state.clear()
 
 
+@pytest.mark.parametrize('enabled,selected,starts', [
+    (True, 'tank', True), (False, 'tank', True), (False, 'tesla', False),
+])
+def test_stored_sigenergy_smart_uses_only_the_current_selected_binding(monkeypatch, enabled, selected, starts):
+    from importlib import import_module
+
+    ev_pricing = import_module('power_sync.automations.ev_pricing')
+
+    backend = 'sigenergy' if enabled else 'generic'
+    hass, entry, controller, _ = _idle_shared_smart_site(monkeypatch, backend)
+    entry.options = {**entry.options, 'sigenergy_charger_enabled': enabled}
+    profile = 'shared_ev_profile_a'
+    _, _, now = _adopt_solved_smart_overlap(monkeypatch, hass, entry, slot_kw=7.36)
+    site = hass.data['power_sync'][entry.entry_id]
+    entry.options['electricity_provider'] = 'amber'
+    site['amber_coordinator'] = SimpleNamespace(data={'current': [dict(
+        channelType='general', type='CurrentInterval', estimate=False, duration=5,
+        endTime=(now + timedelta(minutes=5)).isoformat(), perKwh=16.,
+    )]})
+    hass.states.get('sensor.connected_vehicle').state = selected
+    monkeypatch.setattr(actions.dt_util, 'utcnow', lambda: now)
+    monkeypatch.setattr(ev_pricing.dt_util, 'now', lambda: now + timedelta(seconds=1), raising=False)
+    executor = ev_planner.get_auto_schedule_executor()
+    executor.planner = ev_planner.ChargingPlanner(hass, entry)
+    settings = ev_planner.AutoScheduleSettings(vehicle_id=profile, charger_type='sigenergy', enabled=True,
+                                               max_grid_price_cents=35.)
+    state = executor.get_state(profile)
+
+    try:
+        assert asyncio.run(executor._start_charging(profile, settings, state, 'grid_offpeak')) is starts
+        generic_start = any(call.args[:2] == ('switch', 'turn_on') for call in hass.services.async_call.await_args_list)
+        assert generic_start is (starts and not enabled)
+        assert bool(controller.start_charging.await_count) is (starts and enabled)
+        assert settings.charger_type == 'sigenergy'
+    finally:
+        actions._dynamic_ev_state.clear()
+
+
+@pytest.mark.parametrize('command', ['start', 'rate', 'stop'])
+def test_disabling_sigenergy_during_connection_revokes_cached_smart_write(monkeypatch, command):
+    hass, entry, controller, _ = _idle_shared_smart_site(monkeypatch, 'sigenergy')
+    params = {'charger_type': 'sigenergy', 'owner_mode': 'smart_schedule', 'vehicle_id': 'sigenergy_charger'}
+    writes = []
+    controller._shared_write_authorized = lambda: True  # An unguarded old path would write.
+
+    async def after_connect(amps=None):
+        entry.options['sigenergy_charger_enabled'] = False
+        if not getattr(controller, '_shared_write_authorized', lambda: True)():
+            return False
+        writes.append(amps)
+        return True
+
+    controller.start_charging.side_effect = after_connect
+    controller.set_charging_amps.side_effect = after_connect
+    controller.stop_charging.side_effect = after_connect
+    try:
+        if command == 'start':
+            result = asyncio.run(actions._start_sigenergy_charger(hass, entry, params, 8))
+            controller.start_charging.assert_awaited_once()
+        elif command == 'rate':
+            result = asyncio.run(actions._set_sigenergy_charger_amps(hass, entry, params, 8))
+            controller.set_charging_amps.assert_awaited_once_with(8)
+        else:
+            result = asyncio.run(actions._stop_sigenergy_charger(hass, entry, params))
+            controller.stop_charging.assert_awaited_once()
+        assert not result and not writes
+    finally:
+        actions._dynamic_ev_state.clear()
+
+
 @pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
 @pytest.mark.parametrize('grid_kw,age,late,starts', [
     (1.5, 1, False, False), (-8., 120, False, False), (-8., 1, False, True), (-8., 1, True, False),
