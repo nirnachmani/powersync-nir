@@ -1,3 +1,12 @@
+<!-- release: v2.12.2152-nir.3 -->
+
+## Charge Now respects measured solar and preserves running Solar Surplus
+
+- **While Solar Surplus is charging:** An all-solar forecast no longer lets Charge Now take over the shared charger or stop the Solar Surplus session. An approved paid grid top-up can still take over when the existing handover checks pass.
+- **Starting under zero export:** If the existing Solar Surplus load test measures less PV than the charger needs, Charge Now can use that measurement in a fresh optimizer decision. It waits for verified idle after the test, a matching paid allocation and current site checks before starting. The charger, site and home-battery protections still apply.
+
+No settings migration is required.
+
 <!-- release: v2.12.2152-nir.2 -->
 
 ## Price Level uses measured solar before buying a top-up

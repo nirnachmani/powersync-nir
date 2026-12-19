@@ -908,10 +908,23 @@ _MERGED_PRICE_PATHS = {
     OPTIMIZATION.parent / 'automations/actions.py', OPTIMIZATION.parent / 'automations/ev_charging_planner.py',
     OPTIMIZATION.parent / 'regression/contract.py', OPTIMIZATION.parent / 'solar_ev_headroom.py',
 }
+_CHARGE_NOW_AUDIT_REVIEWED = '3fb04b64bbf22465563d8bd5d392c50e9aaf07f4'
+_CHARGE_NOW_AUDIT_GUARDS = {
+    COORDINATOR: "return _discard_plan('idle_price_shortfall_changed')",
+    OPTIMIZATION.parent / 'automations/actions.py': "if receipt.get('request') is not request or not budget or budget[0] <= .001:",
+    OPTIMIZATION.parent / 'automations/ev_charging_planner.py': "if runtime.get('_idle_price_comparison') != proof[0]:",
+}
+
+
+def _before_charge_now_audit(actual, path):
+    if path in _CHARGE_NOW_AUDIT_GUARDS and actual == _git_show(_CHARGE_NOW_AUDIT_REVIEWED, path):
+        return _git_show(_MERGED_PRICE_REVIEWED, path)
+    return actual
 
 
 def _before_merged_price(actual, path, *, base=_MERGED_PRICE_UPSTREAM):
     """On exact equality, verify both independently reviewed parent lineages."""
+    actual = _before_charge_now_audit(actual, path)
     if path in _MERGED_PRICE_PATHS and actual == _git_show(_MERGED_PRICE_REVIEWED, path):
         return _git_show(base, path)
     return actual
@@ -924,11 +937,21 @@ def _read_price_history(path):
 @pytest.mark.parametrize('path', sorted(_MERGED_PRICE_PATHS))
 def test_merged_price_surface_requires_exact_reviewed_source(path):
     actual = (ROOT / path).read_text(encoding='utf-8')
-    assert actual == _git_show(_MERGED_PRICE_REVIEWED, path)
+    assert _before_charge_now_audit(actual, path) == _git_show(_MERGED_PRICE_REVIEWED, path)
     assert _before_merged_price(actual, path) == _git_show(_MERGED_PRICE_UPSTREAM, path)
     changed = actual + '\n# unreviewed control edit\n'
     assert _before_merged_price(changed, path) == changed
     assert _before_merged_price(changed, path, base=_MERGED_PRICE_LOCAL) == changed
+
+
+@pytest.mark.parametrize('path,guard', _CHARGE_NOW_AUDIT_GUARDS.items())
+def test_charge_now_source_lineage_rejects_bypassed_shortfall_or_paid_guard(path, guard):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert actual == _git_show(_CHARGE_NOW_AUDIT_REVIEWED, path)
+    assert guard in actual
+    bypassed = actual.replace(guard, 'pass # unreviewed Charge Now bypass', 1)
+    assert _before_merged_price(bypassed, path) == bypassed
+    assert _before_merged_price(bypassed, path, base=_MERGED_PRICE_LOCAL) == bypassed
 
 
 _PRICE_SOLAR_DISCOVERY_GUARDS = {
