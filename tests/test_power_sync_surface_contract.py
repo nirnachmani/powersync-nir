@@ -731,6 +731,15 @@ _PRICE_LOCAL_BASE = 'e9e796b382986ca4a6cd6635f5bdcf705dba9648'
 _PRICE_LOCAL_REVIEWED = 'e6bd36f0ede18a2b07e706b421aebe66672250c7'
 _PRICE_RUNTIME_LOCAL = 'e82f1f5862804d59642ed753a26c849f413a377e'
 _PRICE_ZERO_RELEASE_REVIEWED = '292bc4c9cbedf3bae42d1f6ee7d89caf5385153f'
+_PRICE_PAID_HOLD_REVIEWED = 'b3fa4bc0930c7982822d63b73dcce4661ca06089'
+_PRICE_PAID_HOLD_GUARDS = {
+    BATTERY_OPTIMIZER: 'row[ev_on_var(v, 0)] = self.max_discharge_kw',
+    COORDINATOR: "if getattr(admitted, 'price_site_hold_now', False) and price_budget[0] > .001:",
+    OPTIMIZATION / 'ev_load_plan.py': 'price_site_hold_now=plan.price_site_hold_now is True',
+    OPTIMIZATION.parent / 'automations/actions.py': 'or not await verify(intent) or not paid_increase_current()',
+    OPTIMIZATION.parent / 'automations/ev_charging_planner.py': "and _shared_opportunity_handover_adopted(hass, entry, physical, params)):",
+    OPTIMIZATION.parent / 'regression/contract.py': 'previous_schema = expected - {"price_site_hold_now"}',
+}
 _PRICE_ZERO_RELEASE_GUARDS = {
     COORDINATOR: 'and series[0] <= final_ev + 1.0 and grid <= site_grid + 1.0',
     OPTIMIZATION.parent / 'automations/actions.py': "or request.get('price_cents', 0) <= 0 or adopted.get('first_slot_kw') != 0",
@@ -750,7 +759,14 @@ _PRICE_LOCAL_GUARDS = {
 }
 
 
+def _before_price_paid_hold(actual: str, path: Path) -> str:
+    if path in _PRICE_PAID_HOLD_GUARDS and actual == _git_show(_PRICE_PAID_HOLD_REVIEWED, path):
+        return _git_show(_PRICE_PAID_HOLD_REVIEWED + '^', path)
+    return actual
+
+
 def _before_price_zero_release(actual: str, path: Path) -> str:
+    actual = _before_price_paid_hold(actual, path)
     if path in _PRICE_ZERO_RELEASE_GUARDS and actual == _git_show(_PRICE_ZERO_RELEASE_REVIEWED, path):
         return _git_show(_PRICE_ZERO_RELEASE_REVIEWED + '^', path)
     return actual
@@ -797,9 +813,19 @@ def test_price_runtime_lineage_rejects_live_proof_bypasses(path, guard):
 
 @pytest.mark.parametrize('path,guard', list(_PRICE_ZERO_RELEASE_GUARDS.items()))
 def test_price_zero_release_lineage_rejects_unreviewed_changes(path, guard):
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _before_price_paid_hold((ROOT / path).read_text(encoding='utf-8'), path)
     assert actual == _git_show(_PRICE_ZERO_RELEASE_REVIEWED, path)
     assert _before_price_zero_release(actual, path) == _git_show(_PRICE_ZERO_RELEASE_REVIEWED + '^', path)
+    assert guard in actual
+    changed = actual.replace(guard, 'unreviewed', 1)
+    assert _before_price_local(changed, path) == changed
+
+
+@pytest.mark.parametrize('path,guard', list(_PRICE_PAID_HOLD_GUARDS.items()))
+def test_price_paid_hold_lineage_rejects_unreviewed_changes(path, guard):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert actual == _git_show(_PRICE_PAID_HOLD_REVIEWED, path)
+    assert _before_price_paid_hold(actual, path) == _git_show(_PRICE_PAID_HOLD_REVIEWED + '^', path)
     assert guard in actual
     changed = actual.replace(guard, 'unreviewed', 1)
     assert _before_price_local(changed, path) == changed
