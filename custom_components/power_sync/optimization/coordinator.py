@@ -8690,6 +8690,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if rollover_prepared is not None and rollover_prepared[0].get('price_solar_discovery'):
                 solar_forecast = list(solar_forecast)
                 solar_forecast[0] = rollover_prepared[0]['price_solar_discovery'][1][3]
+            elif rollover_prepared is not None and rollover_prepared[0].get('running_solar_topup'):
+                solar_forecast = list(solar_forecast)
+                solar_forecast[0] = rollover_prepared[0]['running_solar_topup'][2][3]
             solver_solar_forecast = list(solar_forecast)
 
             if solar_forecast and load_forecast:
@@ -9858,6 +9861,16 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if rollover_prepared is not None:
                 _, winner = rollover_results.get(id(result), (None, None))
                 snapshot = rollover_prepared[0]
+                if snapshot.get('running_solar_topup'):
+                    if winner != 'price' or not await self._running_solar_topup_live(rollover_prepared, result):
+                        site = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id, {})
+                        if site.get('_shared_solar_rollover') is snapshot:
+                            site.pop('_shared_solar_rollover', None)
+                        return _discard_plan('solar_rollover_commit_rejected')
+                    try:
+                        planning_run.check_current()
+                    except OptimizerPlanSuperseded:
+                        return _discard_plan('planning_run_superseded')
                 if snapshot.get('price_solar_discovery'):
                     if winner is None or not await self._price_solar_comparison_live(snapshot, result):
                         site = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id, {})
@@ -11575,6 +11588,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             options.get('solar_opportunistic_policy') == 'economic'
             and options.get('price_level_timing', 'charge_now') == 'charge_now'
         )
+        if snapshot.get('running_solar_topup'):
+            evidence = snapshot['running_solar_topup']
+            policy_current = ((runtime.get('_running_solar_paid_shortfall') is evidence
+                    or (price_facts.get('price_level_timing') == 'charge_now'
+                        and runtime.get('_running_solar_paid_fallback') is evidence))
+                and not runtime.get('_zero_export_active_retest')
+                and (getattr(self, '_adopted_shared_opportunity', None) or {}).get('request') is current
+                and options.get('price_level_timing', 'charge_now') == price_facts.get('price_level_timing')
+                and options.get('solar_opportunistic_policy', 'surplus') == snapshot.get('price_solar_policy'))
         return bool(
             getattr(self, '_enabled', False) and runtime.get('active') and runtime.get('charging_started')
             and not runtime.get('pending_stop') and runtime.get('session_id') == snapshot['session_id']
@@ -11610,7 +11632,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         candidates = {}
         old_pending = getattr(self, '_pending_shared_opportunity', None)
         try:
-            if snapshot.get('price_solar_discovery') and snapshot['price'].get('economic_solar') is not None:
+            if (snapshot.get('price_solar_discovery') or snapshot.get('running_solar_topup')) and snapshot['price'].get('economic_solar') is not None:
                 request = {**snapshot['price'], 'decided_at': snapshot['decided_at'],
                            'generation': snapshot['generation']}
                 plan = self._merge_shared_opportunity(plans, timestamps, request_override=request)
@@ -11658,7 +11680,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if solar_request.get('price_solar_discovery'):
             decision = (stats.get('ev_current_economic_mode') or {}).get(profile)
             sources = (result.ev_source_by_vehicle_w.get(profile) or {}).get('grid')
-            if decision == 'solar' or (decision == 'price' and sources and sources[0] > 1.0):
+            if ((decision == 'solar' and not solar_request.get('solar_discovery_topup'))
+                    or (decision == 'price' and sources and sources[0] > 1.0)):
                 return result, 'price'  # Adoption of the pair selects the actual mode.
             return result, None
         solar_power = result.ev_charge_by_vehicle_w.get(profile)
@@ -11696,7 +11719,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         data = self.hass.data[DOMAIN][self.config_entry.entry_id]
         data['_shared_opportunity_request'] = request
         data.pop('_shared_solar_rollover', None)
-        if winner == 'price':
+        if winner == 'price' and not snapshot.get('running_solar_topup'):
             from ..automations.actions import _dynamic_ev_state
 
             runtime = _dynamic_ev_state[self.config_entry.entry_id][snapshot['physical']]
@@ -11713,6 +11736,67 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # once after publication to budget the following boundary too.
             self._schedule_settings_reoptimization()
         return True
+
+    async def _running_solar_topup_live(self, prepared, result):
+        """Check paid delivery and inverter readback before publishing over Solar."""
+        from ..automations.actions import (_dynamic_ev_rate_meter, _dynamic_ev_state,
+            _get_tesla_live_status, _optimizer_planned_battery_charge_kw, _price_source_ceiling_kw,
+            _resolve_max_grid_import_kw)
+        from ..automations.ev_ownership import manual_stop_hold_reason
+        from ..solar_ev_headroom import price_solar_load_sample, price_solar_replan_pv_w
+
+        snapshot, candidates = prepared
+        request, plans = candidates['price']
+        entry = self.config_entry
+        physical = snapshot['physical']
+        profile = request['profile']
+        series = result.ev_charge_by_vehicle_w.get(profile)
+        sources = result.ev_source_by_vehicle_w.get(profile) or {}
+        if not series or not all(sources.get(k) for k in ('grid', 'solar', 'battery')):
+            return False
+        grid, solar, battery = (sources[k][0] for k in ('grid', 'solar', 'battery'))
+        action = result.schedule.actions[0]
+        if (not all(math.isfinite(x) and x >= 0 for x in (grid, solar, battery, series[0]))
+                or grid <= 1 or battery > 1 or abs(grid + solar + battery - series[0]) > 1
+                or grid > result.grid_import_w[0] + 1 or series[0] > action.ev_charge_w + 1):
+            return False
+        def authorized():
+            return (self._shared_solar_rollover_is_current(snapshot)
+                    and not manual_stop_hold_reason(self.hass, entry, physical))
+
+        if not authorized():
+            return False
+        runtime = _dynamic_ev_state[entry.entry_id][physical]
+        params = runtime['params']
+        reserve = max(action.battery_charge_w / 1000,
+                      _optimizer_planned_battery_charge_kw(self.hass, entry) or 0.)
+        _, session, evidence, usable = snapshot['running_solar_topup']
+        site_limit = await _resolve_max_grid_import_kw(self.hass, entry, params)
+        held = any(plan.vehicle_id == profile and plan.price_site_hold_now for plan in (plans or ()))
+
+        async def sources_current():
+            live = await _get_tesla_live_status(self.hass, entry)
+            if not authorized() or not live or site_limit is None:
+                return False
+            now = dt_util.utcnow()
+            sample = price_solar_load_sample(live, _dynamic_ev_rate_meter(self.hass, entry, physical, params),
+                                           now, reserve_kw=reserve)
+            if (sample is None or sample[7] + .05 < sample[2] or sample[7] + .05 >= series[0] / 1000
+                    or price_solar_replan_pv_w((session, evidence, usable), session, sample, now) is None):
+                return False
+            cap = _price_source_ceiling_kw(live, draw_kw=sample[2], grid_budget_kw=grid / 1000,
+                reserve_kw=reserve, site_cap_kw=site_limit, site_hold=held)
+            return cap is not None and sample[2] + .05 <= min(series[0] / 1000, cap) + .1
+
+        if not await sources_current():
+            return False
+        if not held and not request.get('preserve_home_battery'):
+            return True
+        hold_request = {'paid_topup': held}
+        try:
+            return await self.prepare_price_ev_preserve(hold_request, authorized) and await sources_current()
+        finally:
+            self.finish_price_ev_preserve(hold_request)
 
     async def _price_solar_comparison_live(self, snapshot, result):
         """Reject a cloud/owner/tariff change before publishing the frozen measurement."""

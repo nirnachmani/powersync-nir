@@ -1767,6 +1767,9 @@ def test_evac_positive_write_guard_rechecks_opportunity(monkeypatch):
     ('generic', 8, False, 'active_compatible'), ('sigenergy', 8, False, 'active_compatible'),
     ('generic', 8, False, 'active_compatible_hold'), ('sigenergy', 8, False, 'active_compatible_hold'),
     ('generic', 8, False, 'active_hold_unverified'), ('sigenergy', 8, False, 'active_hold_unverified'),
+    ('generic', 8, False, 'running_solar_topup'), ('sigenergy', 8, False, 'running_solar_topup'),
+    ('generic', 8, False, 'running_solar_topup_readback'), ('sigenergy', 8, False, 'running_solar_topup_readback'),
+    ('generic', 8, False, 'running_solar_topup_charge_now'), ('sigenergy', 8, False, 'running_solar_topup_charge_now'),
     ('sigenergy', 12, True, 'price_continuation'), ('generic', 12, True, 'price_continuation'),
     pytest.param('generic', 12, True, 'price_continuation_fold', id='adelaide-fold-continuation-generic'),
     pytest.param('sigenergy', 12, True, 'price_continuation_fold', id='adelaide-fold-continuation-evac'),
@@ -1795,8 +1798,10 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
     discovery_charge_now = rollover_winner == 'price_solar_discovery_charge_now'
     discovery_compare = rollover_winner == 'price_solar_discovery_compare' or discovery_charge_now
     conflicting_sources = rollover_winner == 'charge_now_conflicting_final_sources'
-    unverified_hold = rollover_winner == 'active_hold_unverified'
-    active_hold = rollover_winner == 'active_compatible_hold' or unverified_hold
+    private_topup = (rollover_winner or '').startswith('running_solar_topup')
+    private_charge_now = rollover_winner == 'running_solar_topup_charge_now'
+    unverified_hold = rollover_winner in ('active_hold_unverified', 'running_solar_topup_readback')
+    active_hold = rollover_winner == 'active_compatible_hold' or unverified_hold or private_topup
     active_compatible = rollover_winner == 'active_compatible' or active_hold
     price_only = rollover_winner == 'price_only_opportunity_rollover' or zero_release or discovery_compare
     is_opportunity = price_only or rollover_winner == 'both_economic_price_opportunity'
@@ -1971,6 +1976,79 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
                 optional_value_per_ac_kwh=.10 if rollover_winner == 'both_economic_zero' else .35,
                 allow_grid=(False,)*slots, allow_battery=(False,)*slots)]
             solve(projection, .50)  # Bootstrap forecast; no present authority.
+            if private_topup:
+                from power_sync.solar_ev_headroom import price_solar_load_sample
+                from power_sync.automations.shared_opportunity import update_opportunity_request
+
+                entry.options.update(solar_opportunistic_policy='economic',
+                                     price_level_timing='charge_now' if private_charge_now else 'optimize_timing')
+                monkeypatch.setattr(ev_planner.dt_util, 'utcnow', lambda: now)
+                current_pv_kw = 3.0  # Incumbent had forecast margin above the minimum.
+                store._data['solar_surplus_config']['household_buffer_kw'] = 0.
+                monkeypatch.setattr(actions, '_get_observed_ev_power_reading_kw', AsyncMock(return_value=(1.38, True)))
+                live.update(solar_power=1880., grid_power=0., load_power=1880., site_load_power=1880.,
+                            site_observed_at=now, site_measured_at=now, native_zero_export=True)
+                monkeypatch.setattr(actions, '_dynamic_ev_rate_meter', lambda *_: (1.38, now))
+                monkeypatch.setattr(actions, '_resolve_max_grid_import_kw', AsyncMock(return_value=10.))
+                solar_params = ev_planner._build_dynamic_charging_params(hass, 'power_sync', entry, entry.options,
+                    owner_mode='solar_surplus', vehicle_vin='shared_ev_profile_a', allow_ownership_takeover=True)
+                begin(True)
+                _, candidate = await ev_planner._shared_live_opportunity_decision(executor, 'shared_ev_profile_a',
+                    (True, '', 'price_level_recovery'), import_price)
+                assert candidate and candidate['eligible']
+                assert solar_params['vehicle_id'] == physical
+                facts = await ev_planner._request_solar_takeover(executor, 'shared_ev_profile_a', candidate, import_price,
+                                                               prepare_only=True)
+                old, _ = update_opportunity_request(data, {**facts, 'solar_session': session.id}, now)
+                runtime['params']['_opportunity_generation'] = old['generation']
+                old_result = solve(projection, .05)
+                assert old_result.ev_charge_by_vehicle_w['shared_ev_profile_a'][0] >= 1379.9
+                incumbent = coordinator._adopted_shared_opportunity
+                begin(True)
+                await executor.evaluate_all_vehicles(import_price)
+                assert data['_shared_opportunity_request'] is old
+                assert data.get('_shared_solar_rollover') is None
+                for method in ('_shared_solar_rollover_is_current', '_merge_shared_opportunity',
+                               '_prepare_shared_solar_rollover', '_solve_shared_solar_rollover',
+                               '_running_solar_topup_live', '_commit_shared_solar_rollover'):
+                    setattr(coordinator, method, _extract_coordinator_method(method).__get__(coordinator))
+                test_sample = price_solar_load_sample({**live, 'site_load_power': 2110., 'grid_power': 230.},
+                                                     (1.61, now), now, reserve_kw=0.)
+                assert test_sample is not None
+                runtime['_running_solar_paid_fallback' if private_charge_now else '_running_solar_paid_shortfall'] = (
+                    old, session.id, test_sample, 1.38)
+                begin(True)
+                await executor.evaluate_all_vehicles(import_price)
+                assert data['_shared_opportunity_request'] is old
+                assert coordinator._adopted_shared_opportunity is incumbent
+                prepared = coordinator._prepare_shared_solar_rollover(projection, timestamps)
+                assert prepared is not None
+                async def compare(plans):
+                    assert data['_shared_opportunity_request'] is old
+                    assert coordinator._adopted_shared_opportunity is incumbent
+                    return run_candidate(plans, .05)
+                paid, winner = await coordinator._solve_shared_solar_rollover(compare, prepared[1])
+                assert winner == 'price'
+                assert paid.ev_source_by_vehicle_w['shared_ev_profile_a']['grid'][0] > 0
+                assert await coordinator._running_solar_topup_live(prepared, paid) is not unverified_hold
+                assert coordinator._adopted_shared_opportunity is incumbent
+                assert data['_shared_opportunity_request'] is old
+                assert command_count('start') == command_count('stop') == 0
+                if unverified_hold:
+                    await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
+                    assert runtime['params']['owner_mode'] == 'solar_surplus'
+                    assert command_count('start') == command_count('stop') == 0
+                    return
+                assert coordinator._commit_shared_solar_rollover(prepared, winner, paid)
+                _extract_coordinator_method('_adopt_solved_ev_series')(coordinator, paid)
+                coordinator._current_schedule = paid.schedule
+                assert coordinator._adopted_shared_opportunity['price_site_hold'] is True
+                begin(True)
+                await executor.evaluate_all_vehicles(import_price)
+                assert runtime['params']['owner_mode'] == 'price_level_recovery'
+                assert data['session_manager'].active_sessions[physical] is session
+                assert command_count('start') == command_count('stop') == 0
+                return
         elif rollover_winner == 'priority_solar_drops':
             # Create the prior slot's plan through the same projection,
             # solve and adoption path used for this charging backend.

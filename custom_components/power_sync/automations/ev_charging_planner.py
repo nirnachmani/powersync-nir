@@ -12371,6 +12371,72 @@ async def _compare_discovered_price_solar(executor, data, selected, decision, pr
     return current
 
 
+async def _compare_running_solar_topup(executor, data, selected, decision, price, candidate):
+    """Preserve a verified outgoing Solar grant while testing a paid top-up."""
+    from .actions import _dynamic_ev_state, _shared_opportunity_handover_adopted
+    from .ev_ownership import get_ev_ownership
+    from .shared_opportunity import update_opportunity_request
+
+    if not decision[0] or not candidate or not candidate.get('eligible'):
+        return None
+    entry, hass = executor.config_entry, executor.hass
+    physical = candidate['params'].get('vehicle_id')
+    core = data.get('optimization_coordinator')
+    state = _dynamic_ev_state.get(entry.entry_id, {}).get(physical, {})
+    params = state.get('params') or {}
+    if not (state.get('active') and state.get('charging_started') and not state.get('paused')
+            and not state.get('pending_stop') and params.get('owner_mode') == 'solar_surplus'
+            and state.get('active_profile_id') == selected and state.get('session_id')):
+        return None
+    request = data.get('_shared_opportunity_request') or {}
+    adopted = getattr(core, '_adopted_shared_opportunity', None) or {}
+    if request.get('solar_discovery_topup') and adopted.get('request') is request:
+        return request if _shared_opportunity_handover_adopted(hass, entry, physical, {
+            **params, 'owner_mode': decision[2], '_opportunity_generation': request['generation'],
+        }) else False
+    solar = {**params, '_opportunity_generation': request.get('generation')}
+    _, lease = get_ev_ownership(hass, entry, physical)
+    slots = getattr(getattr(core, '_current_schedule', None), 'actions', ())
+    now = dt_util.now()
+    if (not lease or lease.get('session_id') != state['session_id'] or len(slots) < 2
+            or not adopted or adopted.get('request') is not request or request.get('mode') != 'solar_surplus'
+            or not _shared_opportunity_handover_adopted(hass, entry, physical, solar)
+            or not slots[0].timestamp <= now < slots[1].timestamp):
+        return None
+    if candidate.get('native_zero_export') is not True:
+        return None
+    if state.get('_zero_export_active_retest'):
+        return False
+    measurement = state.get('_running_solar_paid_shortfall')
+    if measurement is None and {**entry.data, **entry.options}.get('price_level_timing', 'charge_now') == 'charge_now':
+        measurement = state.get('_running_solar_paid_fallback')
+    if (not measurement or measurement[0] is not request or measurement[1] != state['session_id']
+            or not 0 <= (now - measurement[2][0]).total_seconds() <= 60):
+        return False  # Inconclusive is not permission to displace running Solar.
+    key = (state['session_id'], slots[0].timestamp)
+    if state.get('_running_solar_paid_comparison') == key:
+        return False
+    facts = _publish_price_only_shared_opportunity(executor, selected, True, decision[2], price,
+                                                  solar_arbitrated=True, prepare_only=True)
+    if not isinstance(facts, dict) or facts['selection_changed'] != candidate['selection_changed']:
+        return False
+    solar_facts = {**request, 'power_kw': min(measurement[3], candidate['max_kw'])}
+    policy = {**entry.data, **entry.options}.get('solar_opportunistic_policy', 'surplus')
+    price_facts = {**facts, 'price_solar_discovery': True, 'price_solar_policy': policy,
+                   'solar_discovery_topup': True, 'solar_session': state['session_id']}
+    if facts['price_level_timing'] == 'optimize_timing':
+        price_facts['economic_solar'] = _economic_solar_terms({**candidate, 'max_kw': solar_facts['power_kw']})
+    staged, _ = update_opportunity_request({'_shared_opportunity_request': None}, {
+        'running_solar_topup': measurement, 'price_solar_policy': policy,
+        'solar': solar_facts, 'price': price_facts, 'physical': physical,
+        'runtime_id': id(state), 'session_id': state['session_id'], 'prior_generation': request['generation'],
+    }, now)
+    state['_running_solar_paid_comparison'] = key
+    data['_shared_solar_rollover'] = staged
+    core._schedule_settings_reoptimization()
+    return False
+
+
 async def _select_shared_price_opportunity(executor, selected, decision, price):
     """Keep ordinary free-price handling separate from positive-price arbitration."""
     from ..solar_surplus_config import get_stored_solar_surplus_config
@@ -12414,6 +12480,9 @@ async def _select_shared_price_opportunity(executor, selected, decision, price):
         selector = executor.hass.states.get(binding.connected_vehicle_entity) if binding else None
         selection_changed = getattr(selector, 'last_changed', None)
         choice, candidate = await _shared_live_opportunity_decision(executor, selected, decision, price)
+        outgoing = await _compare_running_solar_topup(executor, data, selected, decision, price, candidate)
+        if outgoing is not None:
+            return outgoing
         comparison = await _compare_discovered_price_solar(executor, data, selected, decision, price, candidate)
         if comparison is not None:
             return comparison

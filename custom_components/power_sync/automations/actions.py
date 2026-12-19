@@ -7639,6 +7639,7 @@ async def _evaluate_shared_solar_candidate(hass, config_entry, params):
                 'min_kw': min_amps * voltage * phases / 1000,
                 'floor_soc': floor / 100, 'parallel': bool(parallel),
                 'measured_running_solar': bool(available and ev_kw > .05 and continuing),
+                'native_zero_export': live.get('native_zero_export') is True,
                 'params': solar_params, 'selection_changed': changed}
     except (TypeError, ValueError, OverflowError):
         return None
@@ -13364,6 +13365,11 @@ async def _shared_opportunity_revalidate(hass, config_entry, vehicle_id, params)
             return False
         request = entry.get('_shared_opportunity_request')
         if isinstance(request, dict) and request.get('solar_arbitrated'):
+            if request.get('solar_discovery_topup'):
+                runtime = _dynamic_ev_state.get(config_entry.entry_id, {}).get(vehicle_id) or {}
+                return bool(runtime.get('charging_started') and not runtime.get('pending_stop')
+                    and runtime.get('session_id') == request.get('solar_session')
+                    and _shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, params))
             from .ev_charging_planner import _economic_solar_terms, _shared_live_opportunity_decision
             choice, candidate = await _shared_live_opportunity_decision(
                 executor, params.get('active_logical_vehicle_id'), (allowed, reason, mode), price)
@@ -16993,6 +16999,8 @@ async def _dynamic_ev_update_surplus_impl(
     )
     active_native_test = active_native_solar and live_status.get('native_zero_export') is True
     retest_offer = None
+    paid_shortfall = None
+    paid_fallback = None
     visible_solar_scope = None
     retest_rollback = False
     baseline_rollback_at = None
@@ -17152,6 +17160,22 @@ async def _dynamic_ev_update_surplus_impl(
             elif above_plan_available and sources_safe and retest.get('above_plan_id') is not None:
                 executable_available_amps = min(cap, current_amps)
             if retest_rollback:
+                paid_baseline = retest.get('price_baseline')
+                if (paid_baseline and retest.get('dispatched') and (settled or expired)
+                        and allowed and paid_baseline[7] + .05 >= paid_baseline[2]):
+                    # Charge Now may use the independently metered baseline
+                    # after an inconclusive step. Optimize Timing cannot.
+                    paid_fallback = (request, token, paid_baseline, min(paid_baseline[2], paid_baseline[7]))
+                if (paid_baseline and settled and not expired and allowed and paired_balance
+                        and current_amps == baseline + 1 and retest.get('dispatched')
+                        and active_trial_cap(retest_params) is not None):
+                    from ..solar_ev_headroom import price_solar_load_sample, solar_trial_paid_shortfall
+                    trial_site = price_solar_load_sample(live_status,
+                        _dynamic_ev_rate_meter(hass, config_entry, vehicle_id, params), now,
+                        reserve_kw=protected_battery_kw)
+                    usable = solar_trial_paid_shortfall(paid_baseline, trial_site, retest['price_sent_at'])
+                    if usable is not None:
+                        paid_shortfall = (request, token, trial_site, usable)
                 if retest.get('above_plan_id') is not None:
                     _trace_smart_solar_step(hass, config_entry, params, 'rollback', baseline, None, sample)
                 if current_amps <= baseline and not _has_pending_sigen_limit(state):
@@ -17212,6 +17236,7 @@ async def _dynamic_ev_update_surplus_impl(
         elif retest:
             state.pop("_zero_export_active_retest", None)
         elif (active_native_test and allowed and cap is not None and cap >= current_amps + 1
+              and not (entry_data.get('_shared_solar_rollover') or {}).get('running_solar_topup')
               and max_amps > current_amps >= min_amps and sources_safe
               and not _site_sample_predates_ev_rate_change(live_status, state)
               and not _has_pending_sigen_limit(state) and sample and optimizer_ceiling_amps is not None
@@ -17760,6 +17785,15 @@ async def _dynamic_ev_update_surplus_impl(
             retest = _arm_active_solar_retest(entry_data, state, probe_lease, effective_current_amps,
                                              probe_sample, baseline_battery_kw, baseline_grid_kw)
             armed_retest = retest
+            if not smart_retest and active_native_test:
+                from ..solar_ev_headroom import price_solar_load_sample
+                sent_at = dt_util.utcnow()
+                state.pop('_running_solar_paid_shortfall', None)
+                state.pop('_running_solar_paid_fallback', None)
+                retest['price_baseline'] = price_solar_load_sample(live_status,
+                    _dynamic_ev_rate_meter(hass, config_entry, vehicle_id, params), sent_at,
+                    reserve_kw=protected_battery_kw)
+                retest['price_sent_at'] = sent_at
             if above_plan:
                 retest['above_plan_id'] = trial_key
                 _trace_smart_solar_step(hass, config_entry, params, 'attempted', effective_current_amps, new_amps, probe_sample)
@@ -17774,6 +17808,10 @@ async def _dynamic_ev_update_surplus_impl(
             retest["dispatched"] = True
         if _session_was_replaced("amp adjustment"):
             return
+        if success and paid_shortfall is not None and retest is not None and new_amps == retest['amps']:
+            state['_running_solar_paid_shortfall'] = paid_shortfall
+        if success and paid_fallback is not None and retest is not None and new_amps == retest['amps']:
+            state['_running_solar_paid_fallback'] = paid_fallback
         if retest_rollback and new_amps > 0 and not success:
             state["reason"] = "Active Solar test rollback was not verified"
             await _set_vehicle_amps(hass, config_entry, vehicle_id, 0, params, expected_pause_lease=retest["lease"])
@@ -22170,7 +22208,8 @@ async def _action_start_ev_charging_dynamic_locked(
         if active_handover is not False:
             return bool(active_handover)
         current = hass.data.get(DOMAIN, {}).get(entry_id, {}).get('_shared_opportunity_request') or {}
-        if (owner_mode == 'solar_surplus' and current.get('price_solar_discovery')
+        if ((owner_mode == 'solar_surplus' and current.get('price_solar_discovery')
+                or str(owner_mode).startswith('price_level_') and current.get('solar_discovery_topup'))
                 and params.get('_opportunity_generation') == current.get('generation')):
             return False  # A discovery transfer must not turn into Stop/Start.
     teardown_ok = await _stop_dynamic_under_transition_lock(

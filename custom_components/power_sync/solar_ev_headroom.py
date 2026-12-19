@@ -171,6 +171,21 @@ def price_solar_probe_amps(sample, *, amps, max_amps, kw_per_amp, grid_limit_kw,
     return amps + 1
 
 
+def solar_trial_paid_shortfall(before, after, dispatched_at):
+    """Prove an incremental grid shortfall without losing the incumbent PV."""
+    if not before or not after:
+        return None
+    site_at, ev_at, ev, pv, grid, battery, house, usable = after
+    if (min(site_at, ev_at) < dispatched_at + timedelta(seconds=15)
+            or site_at <= before[0] or ev_at <= before[1] or ev - before[2] < .06
+            or abs(house - before[6]) > .15 or abs(battery - before[5]) > .05
+            or battery > .05 or abs(pv - before[3]) > .08
+            or before[7] + .05 < before[2] or usable + .05 < before[2]
+            or grid - max(before[4], 0.) < .06):
+        return None
+    return min(before[2], usable)
+
+
 def claim_price_solar_discovery(runtime, scope):
     """A replacement solve or meter jitter cannot rearm discovery in a slot."""
     session, selector, start, _ = scope

@@ -102,3 +102,21 @@ def test_price_solar_replan_revalidates_the_measured_surplus_without_replacing_i
     assert module.price_solar_replan_pv_w(observation, scope, good, later) == 6500.
     assert module.price_solar_replan_pv_w(observation, scope, cloud, later) is None
     assert module.price_solar_replan_pv_w(observation, (*scope[:3], 9.), good, later) is None
+
+
+@pytest.mark.parametrize('case', ['no_response', 'extra_solar', 'stale', 'house_change', 'battery_used', 'no_ev_response'])
+def test_running_solar_proves_a_paid_shortfall_only_after_a_settled_load_step(case):
+    from test_solar_ev_headroom import module
+
+    at = datetime.now(timezone.utc)
+    later = at + timedelta(seconds=20)
+    before = module.price_solar_load_sample(_readings(at, 5., 6.5, 0., -1.), (5., at), at, reserve_kw=1.)
+    pv = 6.73 if case == 'extra_solar' else 6.5
+    ev = 5. if case == 'no_ev_response' else 5.23
+    battery = -.8 if case == 'battery_used' else -1.
+    house = .8 if case == 'house_change' else .5
+    sample_at = at if case == 'stale' else later
+    after = module.price_solar_load_sample(_readings(sample_at, ev, pv, house + ev - pv - battery, battery, house),
+                                         (ev, sample_at), later, reserve_kw=1.)
+    result = module.solar_trial_paid_shortfall(before, after, at + timedelta(seconds=1))
+    assert result == (5. if case == 'no_response' else None)
