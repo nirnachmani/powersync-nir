@@ -2061,7 +2061,7 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
             # Give handover cases executable grid supply. A separate case
             # retains the native discharge that contradicts the raw EV award.
             capacity_wh=40000, max_charge_w=14700,
-            max_discharge_w=0 if economic and not conflicting_sources else 10000,
+            max_discharge_w=10000 if conflicting_sources or active_hold else 0,
             max_grid_import_w=4000 if both_economic else 10000, backup_reserve=.05,
             interval_minutes=interval_minutes, horizon_hours=horizon_hours)
         import_forecast = [import_price / 100] * slots
@@ -2438,6 +2438,13 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
             coordinator._last_diagnostic_plan_trace_id = trace_id
         if running_all_pv:
             current_pv_kw = 7.86
+        if projection is None:
+            # A real paid handover uses the selected EV's joint Price envelope.
+            # The synthetic no-SoC fallback can schedule watts, but supplies no
+            # source receipt and must not displace a running Solar controller.
+            projection = [battery.EVChargePlan(vehicle_id='shared_ev_profile_a', max_power_kw=(0.,)*slots,
+                energy_needed_kwh=0., optional_capacity_kwh=50., optional_value_per_ac_kwh=.35,
+                opportunistic_slots=(True,)*slots, allow_grid=(False,)*slots, allow_battery=(False,)*slots)]
         result = solve(projection, .50 if economic and not running_all_pv else .05)
         sources = result.ev_source_by_vehicle_w['shared_ev_profile_a']
         if running_all_pv:
@@ -2456,6 +2463,9 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
             solar_w = 0 if rollover_winner == 'priority_solar_drops' else 2500
             assert sources['solar'][0] == pytest.approx(solar_w)
             assert sources['grid'][0] == pytest.approx(7360 - solar_w)
+            receipt = coordinator._adopted_shared_opportunity
+            assert receipt and receipt['request'] is data['_shared_opportunity_request']
+            assert receipt['price_source_budget_kw'][0] == pytest.approx((7360 - solar_w) / 1000.)
         assert result.ev_charge_by_vehicle_w['shared_ev_profile_a'][0] == pytest.approx(6500 if both_economic else 7360)
         if active_hold:
             receipt = coordinator._adopted_shared_opportunity
