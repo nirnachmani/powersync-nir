@@ -492,6 +492,22 @@ Notes:
   only the cost-shifting is lost.
 - `ev_charge_w` appears on schedule slots that carry planned EV power.
 
+### When Smart Schedule shares solar with the home battery
+
+In a solar-only Smart Schedule window for a Generic Charger or Sigenergy EVAC,
+the current site plan can assign solar to both the car and the home battery. If
+the home battery is taking more solar than the plan reserved for it, PowerSync
+can use the excess for the car while keeping the battery's planned share. This
+works with either spare-solar measurement method. Battery discharge and power
+drawn from the grid do not count as spare solar.
+
+For example, if the plan reserves 0.7 kW for the battery and up to 2 kW of solar
+for the car, the car can use the solar left after the battery's share and
+household needs, up to 2 kW. The selected vehicle and the current plan must
+still match when the charger starts or increases its rate. This does not
+change the separate [Solar Surplus EV Charging](Solar-Surplus-EV-Charging.md)
+mode or its battery settings.
+
 ### Smart Schedule setup in Home Assistant
 
 In **EV Charging → Smart Schedule**, choose **Charge from** for each car:
