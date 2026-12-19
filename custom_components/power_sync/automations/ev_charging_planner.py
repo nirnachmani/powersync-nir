@@ -12210,6 +12210,26 @@ def _emit_shared_opportunity_decision(executor, selected, decision, price, choic
         _LOGGER.exception('Failed to record shared opportunity decision')
 
 
+def _shared_price_declined_current_purchase(executor, selected, mode):
+    """A verified current Price zero removes eligibility, not just the pilot."""
+    from .actions import _shared_opportunity_handover_adopted
+
+    hass, entry = executor.hass, executor.config_entry
+    data = hass.data.get(executor._domain, {}).get(entry.entry_id, {})
+    request = data.get('_shared_opportunity_request') or {}
+    if request.get('profile') != selected or request.get('mode') != mode:
+        return False
+    params = _build_dynamic_charging_params(
+        hass, executor._domain, entry, {**entry.data, **entry.options},
+        owner_mode=mode, vehicle_vin=selected,
+    )
+    physical = params.get('vehicle_id')
+    return bool(physical and _shared_opportunity_handover_adopted(
+        hass, entry, physical, {**params, '_opportunity_generation': request.get('generation')},
+        allow_zero=True, price_zero=True,
+    ))
+
+
 async def _select_shared_price_opportunity(executor, selected, decision, price):
     """Keep ordinary free-price handling separate from positive-price arbitration."""
     from ..solar_surplus_config import get_stored_solar_surplus_config
@@ -14759,6 +14779,10 @@ class PriceLevelChargingExecutor:
                 ) if shared else None)
                 if shared and _selected_shared_coordinated_vehicle(self.hass, self.config_entry)[1] != selected:
                     return results
+                if should_charge and shared and _shared_price_declined_current_purchase(self, selected, mode):
+                    should_charge = False
+                    reason = "Optimizer declined the current Price Level purchase"
+                    results[pseudo_vin] = (False, reason, mode)
 
                 try:
                     from .actions import _record_automated_shared_loadpoint_decision
@@ -14850,6 +14874,10 @@ class PriceLevelChargingExecutor:
                 ) if shared else None)
                 if shared and _selected_shared_coordinated_vehicle(self.hass, self.config_entry)[1] != selected:
                     return results
+                if should_charge and shared and _shared_price_declined_current_purchase(self, selected, mode):
+                    should_charge = False
+                    reason = "Optimizer declined the current Price Level purchase"
+                    results[pseudo_vin] = (False, reason, mode)
 
                 try:
                     from .actions import _record_automated_shared_loadpoint_decision

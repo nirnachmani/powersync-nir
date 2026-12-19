@@ -11241,8 +11241,17 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if action is not None and all(sources.get(source) for source in ('grid', 'solar', 'battery')):
                     grid, solar, battery = (sources[source][0] for source in ('grid', 'solar', 'battery'))
                     charge = action.battery_charge_w
-                    if (all(math.isfinite(w) and w >= 0 for w in (grid, solar, battery, charge))
-                            and abs(grid + solar + battery - series[0]) <= 1.0 and battery <= 1.0):
+                    site_grid = (getattr(result, 'grid_import_w', None) or [None])[0]
+                    final_ev = getattr(action, 'ev_charge_w', None)
+                    # A Price receipt is command authority. Raw source columns
+                    # alone cannot authorize power absent from the final plan.
+                    if (isinstance(final_ev, (float, int)) and isinstance(site_grid, (float, int))
+                            and all(math.isfinite(w) and w >= 0
+                                    for w in (grid, solar, battery, charge, site_grid, final_ev))
+                            and abs(grid + solar + battery - series[0]) <= 1.0
+                            and series[0] <= final_ev + 1.0 and grid <= site_grid + 1.0
+                            and battery <= 1.0
+                            and (request.get('price_level_timing') != 'optimize_timing' or grid > 1.0)):
                         price_budget = grid / 1000, charge / 1000
                 verified = price_budget is not None
             if (admitted and series and verified and getattr(result, "feasible", False)

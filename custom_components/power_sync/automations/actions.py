@@ -12726,7 +12726,7 @@ def _shared_economic_write_allowed(hass, config_entry, physical, params):
         hass, config_entry, physical, {**params, '_opportunity_generation': request.get('generation')})
 
 
-def _shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, params, *, allow_zero=False):
+def _shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, params, *, allow_zero=False, price_zero=False):
     """Require the selected opportunity's own fresh adopted optimizer result."""
     from .shared_loadpoint import binding_for_entry, canonical_shared_loadpoint_id, resolve_active_shared_profile
     from .shared_opportunity import opportunity_is_in_first_slot, opportunity_is_recent
@@ -12743,7 +12743,7 @@ def _shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, params,
     if _shared_smart_intent(hass, config_entry, vehicle_id, params) is True:
         return denied('smart_has_priority')
     if coordinator is None or not getattr(coordinator, "_enabled", True):
-        return True
+        return not price_zero
     adopted = getattr(coordinator, "_adopted_shared_opportunity", None)
     if not isinstance(adopted, dict):
         return denied('adoption_missing')
@@ -12761,6 +12761,14 @@ def _shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, params,
                       slot_start=_diagnostic_iso(slots[0]) if slots else None)
     paired = request.get('economic_solar') is not None
     winner = _shared_economic_opportunity_mode(entry, request) if paired else request.get('mode')
+    if price_zero:
+        if (request.get('price_level_timing') != 'optimize_timing'
+                or request.get('mode') != params.get('owner_mode')
+                or not str(request.get('mode') or '').startswith('price_level_')
+                or request.get('price_cents', 0) <= 0 or adopted.get('first_slot_kw') != 0
+                or (paired and not (adopted.get('economic_zero') is True and winner is None))):
+            return False
+        winner = request['mode']  # Validate the rejected bidder, not a winning transfer.
     if paired and (winner is None or {**config_entry.data, **config_entry.options}.get(
             'solar_opportunistic_policy') != 'economic'):
         return denied('economic_policy_changed')
@@ -12832,6 +12840,8 @@ def _shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, params,
         return denied('switch_only_rate', granted_amps=ceiling)
     if ceiling is None:
         return denied('no_executable_slot')
+    if price_zero:
+        return ceiling == 0
     return (allow_zero or ceiling > 0) or denied('adopted_zero', granted_amps=ceiling)
 
 

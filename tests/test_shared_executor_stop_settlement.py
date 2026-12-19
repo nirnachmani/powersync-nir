@@ -1130,6 +1130,7 @@ def test_evac_positive_write_guard_rechecks_opportunity(monkeypatch):
     ('sigenergy', 8, False, None), ('sigenergy', 10, False, None), ('sigenergy', 12, False, None),
     ('generic', 12, False, 'priority_solar_drops'), ('sigenergy', 12, False, 'priority_solar_drops'),
     ('sigenergy', 12, True, 'price'), ('sigenergy', 12, True, 'solar'),
+    ('sigenergy', 12, True, 'charge_now_conflicting_final_sources'),
     ('generic', 8, False, 'active_compatible'), ('sigenergy', 8, False, 'active_compatible'),
     ('sigenergy', 12, True, 'price_continuation'), ('generic', 12, True, 'price_continuation'),
     pytest.param('generic', 12, True, 'price_continuation_fold', id='adelaide-fold-continuation-generic'),
@@ -1138,6 +1139,8 @@ def test_evac_positive_write_guard_rechecks_opportunity(monkeypatch):
     ('sigenergy', 8, True, 'both_economic_price_opportunity'),
     ('generic', 8, True, 'both_economic_price_opportunity'),
     ('sigenergy', 8, True, 'price_only_opportunity_rollover'),
+    ('sigenergy', 8, True, 'price_only_opportunity_zero_release'),
+    ('generic', 8, True, 'price_only_opportunity_zero_release'),
     ('generic', 12, True, 'both_economic_solar'), ('generic', 12, True, 'both_economic_zero'),
     ('generic', 12, True, 'both_economic_roll_solar_only'),
     ('sigenergy', 12, True, 'both_economic_roll_price_only'),
@@ -1149,7 +1152,9 @@ def test_evac_positive_write_guard_rechecks_opportunity(monkeypatch):
 def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
     monkeypatch, tmp_path, backend, import_price, economic, rollover_winner,
 ):
-    price_only = rollover_winner == 'price_only_opportunity_rollover'
+    zero_release = rollover_winner == 'price_only_opportunity_zero_release'
+    conflicting_sources = rollover_winner == 'charge_now_conflicting_final_sources'
+    price_only = rollover_winner == 'price_only_opportunity_rollover' or zero_release
     is_opportunity = price_only or rollover_winner == 'both_economic_price_opportunity'
     price_mode = 'price_level_opportunity' if is_opportunity else 'price_level_recovery'
     if is_opportunity:
@@ -1269,7 +1274,10 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
         timestamps = [at_offset(interval * i) for i in range(slots)]
         battery = importlib.import_module('power_sync.optimization.battery_optimizer')
         optimizer = battery.BatteryOptimizer(
-            capacity_wh=40000, max_charge_w=14700, max_discharge_w=0 if both_economic else 10000,
+            # Give handover cases executable grid supply. A separate case
+            # retains the native discharge that contradicts the raw EV award.
+            capacity_wh=40000, max_charge_w=14700,
+            max_discharge_w=0 if economic and not conflicting_sources else 10000,
             max_grid_import_w=4000 if both_economic else 10000, backup_reserve=.05,
             interval_minutes=interval_minutes, horizon_hours=horizon_hours)
         import_forecast = [import_price / 100] * slots
@@ -1578,6 +1586,16 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
             assert sources['solar'][0] == pytest.approx(solar_w)
             assert sources['grid'][0] == pytest.approx(7360 - solar_w)
         assert result.ev_charge_by_vehicle_w['shared_ev_profile_a'][0] == pytest.approx(6500 if both_economic else 7360)
+        if conflicting_sources:
+            assert sources['grid'][0] == pytest.approx(4860.)
+            assert result.grid_import_w[0] == pytest.approx(0.)
+            assert result.schedule.actions[0].battery_discharge_w == pytest.approx(4860.)
+            assert coordinator._adopted_shared_opportunity is None
+            begin(True)
+            await executor.evaluate_all_vehicles(import_price)
+            assert actions._dynamic_ev_state[entry.entry_id][physical] is runtime
+            assert command_count('stop') == command_count('start') == 0
+            return
         begin(True)
         await executor.evaluate_all_vehicles(import_price)
         if rollover_winner == 'active_compatible':
@@ -1640,6 +1658,47 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
             assert price_runtime.get('_optimized_recovery_hold')
             grant = coordinator._adopted_shared_opportunity
             assert price_runtime['current_amps'] * .23 <= grant['first_slot_kw'] + 1e-6
+            from dataclasses import replace
+
+            # A valid solver receipt cannot grant watts missing from the final
+            # inverter schedule, even if the raw per-vehicle source totals agree.
+            final = coordinator._current_schedule
+            forged_schedule = replace(final, actions=[replace(final.actions[0], ev_charge_w=0.), *final.actions[1:]])
+            published = run_candidate(coordinator._pending_ev_charge_plan, .50)
+            published = replace(published, schedule=forged_schedule)
+            _extract_coordinator_method('_adopt_solved_ev_series')(coordinator, published)
+            rejected = coordinator._adopted_shared_opportunity
+            _extract_coordinator_method('_adopt_solved_ev_series')(coordinator, replace(published, schedule=final))
+            assert coordinator._adopted_shared_opportunity is not None
+            assert rejected is None
+            if zero_release:
+                # Keep the live eligibility and label while a real replacement
+                # solve decides there is no viable current Price purchase.
+                current_pv_kw = .5
+                assert projection is not None
+                result = solve([replace(projection[0], optional_value_per_ac_kwh=.01)], .50)
+                assert result.ev_charge_by_vehicle_w['shared_ev_profile_a'][0] == 0.
+                grant = coordinator._adopted_shared_opportunity
+                assert grant and grant['first_slot_kw'] == 0.
+                live.update(solar_power=500., grid_power=0., battery_power=0., load_power=500.)
+                monkeypatch.setattr(actions, '_get_observed_ev_power_reading_kw', AsyncMock(return_value=(0., True)))
+                controller._read_input_registers.return_value = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+                # Price cannot reclaim while the Stop is still awaiting meter proof.
+                begin(False)
+                await executor.evaluate_all_vehicles(import_price)
+                if backend == 'generic':
+                    hass.states.get('switch.shared_ev').state = 'off'
+                    observed_states['sensor.shared_ev_power'] = SimpleNamespace(
+                        state='0', attributes={'unit_of_measurement': 'W'}, last_reported=datetime.now(timezone.utc))
+                await actions.async_reconcile_pending_shared_stops(hass, entry)
+                assert ownership.get_ev_ownership(hass, entry, physical)[1] is None
+                begin(False)
+                await executor.evaluate_all_vehicles(import_price)
+                assert ownership.get_ev_ownership(hass, entry, physical)[1] is None
+                assert command_count('start') == 1
+                assert trace_writer is not None
+                await trace_writer.close()
+                return
             apply_rate = actions._set_vehicle_amps
             rate = AsyncMock(return_value=False)
             monkeypatch.setattr(actions, '_set_vehicle_amps', rate)
