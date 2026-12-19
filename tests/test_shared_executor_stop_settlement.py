@@ -1027,10 +1027,11 @@ def test_paid_smart_draft_cannot_start_an_idle_shared_charger(monkeypatch, backe
         actions._dynamic_ev_state.clear()
 
 
-@pytest.mark.parametrize('enabled,selected,starts', [
-    (True, 'tank', True), (False, 'tank', True), (False, 'tesla', False),
+@pytest.mark.parametrize('enabled,selected,starts,handoff', [
+    (True, 'tank', True, False), (False, 'tank', True, False), (False, 'tesla', False, False),
+    (None, 'tank', True, False), (False, 'tank', True, True),
 ])
-def test_stored_sigenergy_smart_uses_only_the_current_selected_binding(monkeypatch, enabled, selected, starts):
+def test_stored_sigenergy_smart_uses_only_the_current_selected_binding(monkeypatch, enabled, selected, starts, handoff):
     from importlib import import_module
 
     ev_pricing = import_module('power_sync.automations.ev_pricing')
@@ -1038,6 +1039,8 @@ def test_stored_sigenergy_smart_uses_only_the_current_selected_binding(monkeypat
     backend = 'sigenergy' if enabled else 'generic'
     hass, entry, controller, _ = _idle_shared_smart_site(monkeypatch, backend)
     entry.options = {**entry.options, 'sigenergy_charger_enabled': enabled}
+    if enabled is None:
+        entry.options.pop('sigenergy_charger_enabled')
     profile = 'shared_ev_profile_a'
     _, _, now = _adopt_solved_smart_overlap(monkeypatch, hass, entry, slot_kw=7.36)
     site = hass.data['power_sync'][entry.entry_id]
@@ -1055,12 +1058,98 @@ def test_stored_sigenergy_smart_uses_only_the_current_selected_binding(monkeypat
                                                max_grid_price_cents=35.)
     state = executor.get_state(profile)
 
-    try:
-        assert asyncio.run(executor._start_charging(profile, settings, state, 'grid_offpeak')) is starts
+    async def scenario():
+        if handoff:
+            import ast
+            import logging
+            from typing import Any
+
+            from test_config_flow_weather_options import CONFIG_FLOW_PATH, INIT_PATH, _options_flow_method
+
+            generic_options = entry.options
+            physical = 'sigenergy_charger'
+            evac_options = {**generic_options, 'sigenergy_charger_enabled': True, 'generic_charger_enabled': False,
+                            'sigenergy_charger_type': 'evac', 'sigenergy_charger_host': 'charger.invalid'}
+            params = dict(vehicle_id=physical, active_logical_vehicle_id=profile, logical_vehicle_id=profile,
+                          charger_type='sigenergy', sigenergy_charger_type='evac',
+                          shared_loadpoint_binding=True, owner_mode='smart_schedule')
+            runtime = dict(active=True, charging_started=True, current_amps=16, params=params,
+                           active_profile_id=profile, session_id='old-evac-session')
+            actions._dynamic_ev_state[entry.entry_id] = {physical: runtime}
+            ownership.claim_ev_ownership(hass, entry, physical, owner_mode='smart_schedule',
+                                         extra={'active_profile_id': profile, 'session_id': 'old-evac-session'})
+            _, lease = ownership.get_ev_ownership(hass, entry, physical)
+            assert lease is not None
+            save = Mock(return_value='saved')
+            form = _options_flow_method('_save_ev_options_and_capacities')
+            fields = [node for node in ast.parse(CONFIG_FLOW_PATH.read_text()).body
+                      if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name)
+                      and target.id.startswith('CONF_SHARED_PROFILE_') and target.id.endswith('_FORM')
+                      for target in node.targets)]
+            namespace: dict[str, Any] = dict(__package__='power_sync', Any=object, FlowResult=object)
+            exec(compile(ast.Module(body=[*fields, form], type_ignores=[]), str(CONFIG_FLOW_PATH), 'exec'), namespace)
+            flow = SimpleNamespace(hass=hass, config_entry=entry, _get_shared_schedule_store=lambda: None,
+                                   _get_shared_capacity_store=lambda: None, _save_ev_options=save,
+                                   _get_option=lambda key, default=None: entry.options.get(key, default))
+            save_options = namespace[form.name]
+            listener = next(node for node in ast.parse(INIT_PATH.read_text()).body
+                            if isinstance(node, ast.AsyncFunctionDef) and node.name == '_async_options_update_listener')
+            namespace.update(HomeAssistant=object, ConfigEntry=object, DOMAIN='power_sync', _LOGGER=logging.getLogger(__name__))
+            exec(compile(ast.Module(body=[listener], type_ignores=[]), str(INIT_PATH), 'exec'), namespace)
+            reload_entry = AsyncMock()
+            hass.config_entries = SimpleNamespace(async_reload=reload_entry)
+            # Even if an updated caller already sees the Generic binding, the
+            # old exact episode still bars a replacement Start.
+            assert not await executor._start_charging(profile, settings, state, 'grid_offpeak')
+            hass.services.async_call.assert_not_awaited()
+            await namespace[listener.name](hass, entry)
+            reload_entry.assert_not_awaited()
+            entry.options = evac_options
+            controller.read_state = AsyncMock(return_value=SimpleNamespace(
+                status='c2', is_connected=True, is_charging=True, power_kw=3.68,
+            ))
+            with pytest.raises(actions.EvacHandbackRequired):
+                await save_options(flow, generic_options)
+            for reading in (None, SimpleNamespace(status='b1', is_connected=True, is_charging=False, power_kw=0.)):
+                controller.read_state.return_value = reading
+                with pytest.raises(actions.EvacHandbackRequired):
+                    await save_options(flow, generic_options)
+            save.assert_not_called()
+            assert ownership.get_ev_ownership(hass, entry, physical)[1] is lease
+            assert entry.options['sigenergy_charger_enabled']
+
+            # The original owner can issue the real fenced stop; an accepted
+            # Modbus command without idle readback does not release it.
+            await actions._action_stop_ev_charging_dynamic(hass, entry, params)
+            controller.stop_charging.assert_awaited_once()
+            assert actions.is_shared_stop_fenced(hass, entry, physical)
+            entry.options = generic_options
+            assert not await executor._start_charging(profile, settings, state, 'grid_offpeak')
+            hass.services.async_call.assert_not_awaited()
+
+            entry.options = evac_options
+            controller._read_input_registers.return_value = [1] + [0] * 11
+            await actions.async_reconcile_pending_shared_stops(hass, entry)
+            assert not actions.is_shared_stop_fenced(hass, entry, physical)
+            assert ownership.get_ev_ownership(hass, entry, physical)[1] is None
+            controller.read_state.return_value = SimpleNamespace(
+                status='a1_a2', is_connected=False, is_charging=False, power_kw=0.,
+            )
+            assert await save_options(flow, generic_options) == 'saved'
+            save.assert_called_once_with(generic_options)
+            assert not actions._shared_positive_write_guard(hass, entry, {'charger_type': 'sigenergy'})()
+            entry.options = generic_options
+            await namespace[listener.name](hass, entry)
+            reload_entry.assert_awaited_once_with(entry.entry_id)
+
+        assert await executor._start_charging(profile, settings, state, 'grid_offpeak') is starts
         generic_start = any(call.args[:2] == ('switch', 'turn_on') for call in hass.services.async_call.await_args_list)
         assert generic_start is (starts and not enabled)
-        assert bool(controller.start_charging.await_count) is (starts and enabled)
+        assert bool(controller.start_charging.await_count) is (starts and bool(enabled))
         assert settings.charger_type == 'sigenergy'
+
+    try:
+        asyncio.run(scenario())
     finally:
         actions._dynamic_ev_state.clear()
 

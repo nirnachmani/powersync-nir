@@ -3776,7 +3776,73 @@ def _smart_sigenergy_command(params):
 def _sigenergy_ev_charger_enabled(config_entry):
     from ..const import CONF_SIGENERGY_CHARGER_ENABLED as key
 
-    return config_entry is not None and bool(config_entry.options.get(key, config_entry.data.get(key)))
+    data = getattr(config_entry, "data", {})
+    return bool(getattr(config_entry, "options", {}).get(key, data.get(key)))
+
+
+class EvacHandbackRequired(RuntimeError):
+    """The old EVAC has not been confirmed safe to retire."""
+
+
+async def save_after_evac_handback(hass, config_entry, save):
+    """Save a disable only after the original EVAC reports unplugged and idle."""
+    entry = hass.data.setdefault(DOMAIN, {}).setdefault(config_entry.entry_id, {})
+    async with _start_dynamic_lock:
+        if entry.get("_evac_handback"):
+            raise EvacHandbackRequired
+        entry["_evac_handback"] = True
+        try:
+            lock = entry.setdefault("_shared_physical_io_locks", {}).setdefault("sigenergy_charger", asyncio.Lock())
+            async with lock:
+                if is_shared_stop_fenced(hass, config_entry, "sigenergy_charger"):
+                    raise EvacHandbackRequired
+                config = _sigenergy_charger_config(config_entry, {})
+                if not config["host"] or config["charger_type"] != "evac":
+                    raise EvacHandbackRequired
+                try:
+                    controller = _new_sigenergy_charger(config)
+                    try:
+                        async with asyncio.timeout(10):
+                            state = await controller.read_state()
+                    finally:
+                        await controller.disconnect()
+                except Exception as err:
+                    raise EvacHandbackRequired from err
+                if (state is None or state.status != "a1_a2" or state.is_connected is not False
+                        or state.is_charging is not False or state.power_kw != 0
+                        or not _sigenergy_ev_charger_enabled(config_entry)
+                        or _sigenergy_charger_config(config_entry, {}) != config
+                        or is_shared_stop_fenced(hass, config_entry, "sigenergy_charger")):
+                    raise EvacHandbackRequired
+        except BaseException:
+            entry.pop("_evac_handback", None)
+            raise
+    try:
+        # Do not hold the transition lock while the form's store saves run.
+        # Reload drops this fence with the old runtime; until then Stop still works.
+        return await save()
+    except BaseException:
+        entry.pop("_evac_handback", None)
+        raise
+
+
+def _retired_evac_unresolved(hass, config_entry):
+    if _sigenergy_ev_charger_enabled(config_entry):
+        return False
+    if is_shared_stop_fenced(hass, config_entry, "sigenergy_charger"):
+        return True
+    from .ev_ownership import get_ev_ownerships
+
+    if get_ev_ownerships(hass, config_entry).get("sigenergy_charger"):
+        return True
+    runtime = _dynamic_ev_state.get(config_entry.entry_id, {}).get("sigenergy_charger")
+    return bool(runtime and (runtime.get("charging_started") or runtime.get("active")))
+
+
+def evac_reload_requires_handback(hass, config_entry):
+    """Do not discard an unresolved old EVAC runtime without unplug evidence."""
+    entry = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {})
+    return not entry.get("_evac_handback") and _retired_evac_unresolved(hass, config_entry)
 
 
 def _shared_positive_write_guard(hass, config_entry, params, *, amps=None, starting=False):
@@ -3788,6 +3854,12 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None, start
     smart_sigenergy = _smart_sigenergy_command(params)
 
     def charger_enabled():
+        if hass is not None and config_entry is not None:
+            if params.get("charger_type") == "sigenergy" and hass.data.get(DOMAIN, {}).get(
+                    config_entry.entry_id, {}).get("_evac_handback"):
+                return False
+            if params.get("charger_type") == "generic" and _retired_evac_unresolved(hass, config_entry):
+                return False
         return not smart_sigenergy or _sigenergy_ev_charger_enabled(config_entry)
 
     def policy_data_ready():
@@ -3959,7 +4031,7 @@ async def _start_sigenergy_charger(
         start_guard = authorize_observed_start
     else:
         start_guard = shared_guard
-    if (params.get("shared_loadpoint_binding") or _smart_sigenergy_command(params)
+    if (config["charger_type"] == "evac" or params.get("shared_loadpoint_binding") or _smart_sigenergy_command(params)
             or "_price_preserve_ready" in params or "_unmodeled_solar_write_ready" in params):
         controller._shared_write_authorized = start_guard
     try:
@@ -4118,7 +4190,7 @@ async def _set_sigenergy_charger_amps(
         return False
 
     guard = None
-    if (params.get("shared_loadpoint_binding") or _smart_sigenergy_command(params)
+    if (config["charger_type"] == "evac" or params.get("shared_loadpoint_binding") or _smart_sigenergy_command(params)
             or "_price_preserve_ready" in params or "_unmodeled_solar_write_ready" in params):
         guard = _shared_positive_write_guard(hass, config_entry, params, amps=amps)
         if not guard():
@@ -20376,6 +20448,9 @@ async def _action_start_ev_charging_dynamic_locked(
                 return False
             params = resolved_params
             vehicle_id = params["vehicle_id"]
+            if params.get("charger_type") == "generic" and _retired_evac_unresolved(hass, config_entry):
+                _explain_start_refusal("stop_unconfirmed")
+                return False
             if _shared_generic_automatic_start(params) and not _generic_start_feedback_configured(params):
                 _explain_start_refusal("charger_feedback_not_configured")
                 _LOGGER.warning("Shared Generic charger Start blocked: configure charger power or charging status feedback")

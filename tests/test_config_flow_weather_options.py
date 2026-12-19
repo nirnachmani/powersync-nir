@@ -724,6 +724,7 @@ def test_options_flow_price_cap_save_updates_store_and_runtime_without_entry_opt
     flow = SimpleNamespace(
         _get_shared_schedule_store=lambda: store,
         _get_shared_capacity_store=lambda: None,
+        _get_option=lambda _key, default=None: default,
         hass=SimpleNamespace(data={"power_sync": {"entry-1": {"auto_schedule_executor": executor}}}),
         config_entry=SimpleNamespace(entry_id="entry-1"),
         _save_ev_options=lambda data: {"options": data},
@@ -783,6 +784,7 @@ def test_options_flow_capacity_save_round_trips_through_shared_vehicle_store():
     settings_store = SimpleNamespace()
     flow = SimpleNamespace(_get_shared_capacity_store=lambda: store,
                            _get_shared_schedule_store=lambda: settings_store,
+                           _get_option=lambda _key, default=None: default,
                            _save_ev_options=lambda data: {"options": data})
     data = {
         "generic_charger_enabled": True,
@@ -826,6 +828,7 @@ def test_options_capacity_omission_preserves_existing_vehicle_capacity():
     settings_store = SimpleNamespace()
     flow = SimpleNamespace(_get_shared_capacity_store=lambda: Store(),
                            _get_shared_schedule_store=lambda: settings_store,
+                           _get_option=lambda _key, default=None: default,
                            _save_ev_options=lambda data: {"options": data})
     base = {"generic_charger_enabled": True,
             "shared_loadpoint_connected_vehicle_entity": "sensor.connected_ev",

@@ -46330,6 +46330,12 @@ async def _async_options_update_listener(hass: HomeAssistant, entry: ConfigEntry
         entry_data.pop("_skip_reload", None)
         _LOGGER.info("Config entry options updated via API — skipping reload")
         return
+    from .automations.actions import evac_reload_requires_handback
+
+    if evac_reload_requires_handback(hass, entry):
+        _LOGGER.warning("Reload deferred for an unresolved Sigenergy EVAC session. Restore the previous "
+                        "EVAC settings, stop and unplug the vehicle, then retry the charger change in Options.")
+        return
     _LOGGER.info("Config entry options updated — reloading PowerSync integration")
     await hass.config_entries.async_reload(entry.entry_id)
 

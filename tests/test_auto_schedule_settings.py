@@ -1631,6 +1631,15 @@ def test_disabled_sigenergy_schedule_does_not_dispatch_to_an_unbound_charger(mon
     assert settings.charger_type == "sigenergy"
 
 
+def test_legacy_sigenergy_profile_requires_effective_enable_flag():
+    settings = ev_planner.AutoScheduleSettings(vehicle_id="sigenergy_charger", charger_type="sigenergy")
+    data = {"sigenergy_charger_enabled": True}
+    options = {}
+    assert ev_planner._effective_auto_schedule_charger_type(settings, {**data, **options}) == "sigenergy"
+    assert ev_planner._effective_auto_schedule_charger_type(settings, {**data, "sigenergy_charger_enabled": False}) is None
+    assert ev_planner._effective_auto_schedule_charger_type(settings, {}) is None
+
+
 def test_stale_synthetic_ocpp_start_uses_configured_generic_backend(monkeypatch):
     captured = {}
     fake_actions = types.ModuleType("power_sync.automations.actions")

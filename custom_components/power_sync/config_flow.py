@@ -8663,20 +8663,31 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
             return self._save_ev_options(ev_input)
 
 
-        settings_store = self._get_shared_schedule_store()
-        if settings_store is None:
-            return await apply_options()
-        from .automations.ev_store_lock import run_ev_store_transaction
-        from .automations.shared_loadpoint import PROFILE_A_ID, PROFILE_B_ID
-        generations = vars(settings_store).setdefault("_power_sync_ev_generations", {})
-        captured = {profile: generations.get(profile, 0) for profile in (PROFILE_A_ID, PROFILE_B_ID)}
+        async def save():
+            settings_store = self._get_shared_schedule_store()
+            if settings_store is None:
+                return await apply_options()
+            from .automations.ev_store_lock import run_ev_store_transaction
+            from .automations.shared_loadpoint import PROFILE_A_ID, PROFILE_B_ID
+            generations = vars(settings_store).setdefault("_power_sync_ev_generations", {})
+            captured = {profile: generations.get(profile, 0) for profile in (PROFILE_A_ID, PROFILE_B_ID)}
 
-        async def guarded_apply():
-            if any(generations.get(profile, 0) != value for profile, value in captured.items()):
-                raise RuntimeError("Logical EV was deleted while saving options")
-            return await apply_options()
+            async def guarded_apply():
+                if any(generations.get(profile, 0) != value for profile, value in captured.items()):
+                    raise RuntimeError("Logical EV was deleted while saving options")
+                return await apply_options()
 
-        return await run_ev_store_transaction(settings_store, guarded_apply)
+            return await run_ev_store_transaction(settings_store, guarded_apply)
+
+        from .const import CONF_SIGENERGY_CHARGER_ENABLED, CONF_SIGENERGY_CHARGER_TYPE, SIGENERGY_CHARGER_EVAC
+
+        if (self._get_option(CONF_SIGENERGY_CHARGER_ENABLED, False)
+                and self._get_option(CONF_SIGENERGY_CHARGER_TYPE, SIGENERGY_CHARGER_EVAC) == SIGENERGY_CHARGER_EVAC
+                and not ev_input.get(CONF_SIGENERGY_CHARGER_ENABLED, False)):
+            from .automations.actions import save_after_evac_handback
+
+            return await save_after_evac_handback(self.hass, self.config_entry, save)
+        return await save()
 
     def _get_option(self, key: str, default: Any = None) -> Any:
         """Get option value with fallback to data for backwards compatibility."""
@@ -16531,8 +16542,12 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                 if now_standalone and (not was_standalone or not has_credentials):
                     return await self.async_step_zaptec_cloud_options()
 
+                from .automations.actions import EvacHandbackRequired
+
                 try:
                     return await self._save_ev_options_and_capacities(user_input)
+                except EvacHandbackRequired:
+                    errors["base"] = "sigenergy_evac_handback_required"
                 except (RuntimeError, ValueError, OSError) as err:
                     _LOGGER.error("Logical EV settings were not saved: %s", err)
                     errors["base"] = "shared_profile_settings_save_failed"
