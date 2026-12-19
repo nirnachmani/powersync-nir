@@ -729,7 +729,32 @@ _NATIVE_AC_INPUT_REVIEWED = 'ea0605b72381758e5579d837d3932b4b2e7c8734'
 _SMART_SOLAR_PARTIAL_RESERVE_SHA256 = '9e7dc1d3e9f9a8be165c7e729670a1307331194d6212aa56802e264fe43ce64a'
 
 
+_GRID_EV_HOUSE_DEFICIT = '64635fb04763ef289fcb5f29d61a3d98818fcf1b'
+
+
+def _before_grid_ev_house_deficit(actual: str, path: Path) -> str:
+    if path == BATTERY_OPTIMIZER and actual == _git_show(_GRID_EV_HOUSE_DEFICIT, path):
+        return _git_show(_GRID_EV_HOUSE_DEFICIT + '^', path)
+    return actual
+
+
+def test_grid_ev_house_deficit_lineage_rejects_scope_and_source_changes():
+    path = BATTERY_OPTIMIZER
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_grid_ev_house_deficit(actual, path) == _git_show(_GRID_EV_HOUSE_DEFICIT + '^', path)
+    for old, new in (
+        ('exact_ev_sources = any(cost_neutral_slots)', 'exact_ev_sources = True'),
+        ('and plan.allow_grid[idx]\n                    and (not plan.allow_battery', '\n                    and (not plan.allow_battery'),
+        ('min_house_deficit = min(min_house_deficit, deficit)', 'min_house_deficit = deficit'),
+        ('and action.soc > floor + 1e-6', 'and True'),
+    ):
+        assert actual.count(old) == 1
+        changed = actual.replace(old, new, 1)
+        assert _before_grid_ev_house_deficit(changed, path) == changed
+
+
 def _before_native_ac_input(actual: str, path: Path) -> str:
+    actual = _before_grid_ev_house_deficit(actual, path)
     if path in {BATTERY_OPTIMIZER, COORDINATOR, OPTIMIZATION.parent / 'native_ac_output.py'} and actual == _git_show(_NATIVE_AC_INPUT_REVIEWED, path):
         return _git_show(_NATIVE_AC_INPUT_REVIEWED + '^', path)
     return actual
@@ -2926,6 +2951,7 @@ _SMART_SOLAR_PROJECTION_RETRY_DELTA = "80f62100e33417e8fa178f5dad17f96eb62a183f3
 
 
 def _smart_solar_projection_retry_is_allowlisted(actual: str) -> bool:
+    actual = _before_grid_ev_house_deficit(actual, BATTERY_OPTIMIZER)
     actual = _before_ev_native_reuse(actual, BATTERY_OPTIMIZER)
     previous = _git_show(_SMART_SOLAR_PROJECTION_RETRY_BASE, BATTERY_OPTIMIZER)
     delta = "\n".join(difflib.unified_diff(
