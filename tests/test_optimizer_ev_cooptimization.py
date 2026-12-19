@@ -1173,6 +1173,35 @@ def test_charge_now_uses_only_leftover_capacity_when_house_needs_battery_charge(
     assert result.grid_import_w[0] == pytest.approx(7000, abs=1)
 
 
+@pytest.mark.parametrize('charge_now', [True, False], ids=['charge-now', 'optimize-timing'])
+def test_price_live_purchase_does_not_replace_independent_battery_pv(optimizer_module, charge_now):
+    module = optimizer_module
+    optimizer = _optimizer(module, max_grid_import_w=12000)
+    optimizer.terminal_weight = 0.0
+    args = _kwargs()
+    args.update(current_soc=0.05, solar_forecast=[6.0] + [0.0] * 7,
+                load_forecast=[0.0, 0.0, 6.0] + [0.0] * 5,
+                import_prices=[.12, .025, .60] + [.60] * 5,
+                export_prices=[0.0] * 8, allow_battery_export=False,
+                allow_grid_charge=True)
+    ev = _ev_plan(module, energy_needed_kwh=0.0, optional_capacity_kwh=4.0,
+                  optional_value_per_ac_kwh=.35, allow_battery=(False,) * 8,
+                  max_power_kw=(0.0,) * 8, opportunity_power_kw=4.0,
+                  opportunity_min_power_kw=1.4, charge_now=charge_now)
+
+    reference = optimizer.optimize(**args)
+    result = optimizer.optimize(**args, ev_plan=ev)
+
+    assert reference.feasible and result.feasible and not result.degraded
+    battery_pv = reference.schedule.actions[0].battery_charge_w
+    assert battery_pv >= 5500  # Independent use for this PV, not spare capacity.
+    assert result.schedule.actions[0].battery_charge_w == pytest.approx(battery_pv, abs=1)
+    sources = result.ev_source_by_vehicle_w['car']
+    assert sources['battery'][0] == 0.
+    assert sources['solar'][0] <= 6000. - battery_pv + 1.
+    assert sources['grid'][0] > 3000.
+
+
 def test_charge_now_timeout_does_not_adopt_a_feasible_but_unproven_zero(
     optimizer_module, monkeypatch,
 ):
