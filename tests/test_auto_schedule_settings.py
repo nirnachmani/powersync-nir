@@ -1449,6 +1449,34 @@ def test_trip_advice_apply_is_guarded_and_policy_is_never_auto_applied(trip_advi
     assert ev_planner.AutoScheduleSettings.from_dict(persisted).auto_apply_suggestions is True
 
 
+@pytest.mark.parametrize("saved_target,daily_use,effective_target", [(80, 16, 80), (60, 50, 60), (55, 50, 65)])
+def test_trip_learning_keeps_saved_target_floor_when_auto_applying(
+    trip_advice_executor, saved_target, daily_use, effective_target,
+):
+    executor, store, runtime, sources = trip_advice_executor
+    key = "generic_ev"
+    settings = executor._settings[key]
+    settings.target_soc = saved_target
+    settings.auto_apply_suggestions = True
+    recorder = runtime["optimization_coordinator"]._ev_history_recorder
+    now = ev_planner.dt_util.now()
+    recorder.points[sources[key].identity] = [
+        [(first + timedelta(minutes=minute)).timestamp(), soc, home]
+        for days_ago in (6, 7, 13, 14, 20, 21)
+        for first in [(now - timedelta(days=days_ago)).replace(hour=7)]
+        for minute, soc, home in ((0, 90, True), (25, 90, False), (75, 90 - daily_use, True))
+    ]
+
+    advice = executor.setting_suggestions(key)
+    targets = [row["suggested"] for row in advice["suggestions"] if row["kind"] == "target_soc"]
+    asyncio.run(executor._auto_apply_setting_suggestions())
+    store.async_save.assert_awaited_once()
+    persisted = store.async_save.await_args.args[0]["auto_schedule_settings"][key]
+    assert persisted["target_soc"] == executor.get_settings(key).target_soc == effective_target
+    assert targets == ([effective_target] if effective_target > saved_target else [])
+    assert persisted["departure_times"]["0"] == "07:15"
+
+
 def test_trip_learning_defaults_on_only_for_a_new_schedule():
     model = ev_planner.AutoScheduleSettings
     assert model(vehicle_id="generic_ev").auto_apply_suggestions is True

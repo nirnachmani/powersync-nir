@@ -547,8 +547,11 @@ comparable departure days can suggest a weekday time, rounded down to the
 quarter hour. Removing a departure requires fully observed days at home.
 At least five days of usable trip data can suggest a target from the 80th
 percentile of daily use plus a 15-point reserve. Trips with missing evidence
-or charging away do not train the target. Battery and grid policy changes
-always require explicit confirmation.
+or charging away do not train the target. Learning can suggest a raise of at
+least 10 percentage points, but it never lowers your saved target after short
+trips. You can still set a lower target yourself or explicitly accept a lower
+target to resolve a no-grid conflict. Battery and grid policy changes always
+require explicit confirmation.
 
 ### Battery Boost for a Generic-controlled Sigenergy EVAC
 

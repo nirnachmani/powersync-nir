@@ -154,7 +154,8 @@ def suggest_settings(
     if len(use) >= _MIN_USE_DAYS:
         high_use = _high_use(use)
         learned_target = min(100, max(30, math.ceil((high_use + 15) / 5) * 5))
-        if target is None or abs(learned_target - target) >= 10:
+        # The saved target is a floor for learning, not for explicit edits.
+        if target is None or learned_target - target >= 10:
             rows.append({"kind": "target_soc", "current": target, "suggested": learned_target,
                          "typical_daily_use_soc": round(median(use), 1),
                          "sample_days": len(use), "auto_applicable": True})

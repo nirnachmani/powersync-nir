@@ -34,7 +34,7 @@ def test_same_vehicle_history_suggests_local_departure_and_daily_soc(advice_modu
         day = start + timedelta(days=offset)
         for minute, soc, home in ((0, 80, True), (25, 75, False), (75, 63, False), (125, 60, True)):
             points.append(history.EVHistoryPoint((day + timedelta(minutes=minute)).astimezone(timezone.utc), soc, home))
-    settings = {"departure_times": {"0": "08:00"}, "target_soc": 80, "limit_grid_import": True,
+    settings = {"departure_times": {"0": "08:00"}, "target_soc": 25, "limit_grid_import": True,
                 "stop_at_battery_floor": True, "consume_battery_level": 30}
     advice = advisor.suggest_settings(points, settings, now=start + timedelta(days=17),
                                       car_capacity_kwh=60, home_battery_capacity_kwh=20)
@@ -45,7 +45,7 @@ def test_same_vehicle_history_suggests_local_departure_and_daily_soc(advice_modu
     assert advisor.settings_patch(settings, advice, ["departure_time", "target_soc"]) == {
         "departure_times": {"0": "07:15"}, "target_soc": 35,
     }
-    assert settings["target_soc"] == 80
+    assert settings["target_soc"] == 25
 
 
 def test_sparse_history_does_not_remove_departures(advice_modules):
@@ -71,7 +71,7 @@ def test_departure_advice_can_bridge_a_short_tracker_outage(advice_modules, outa
         for minute, soc, home in ((-outage_minutes, 60, True), (-5, before_soc, None),
                                   (0, 80, False), (50, 72, False), (110, 63, True)):
             points.append(history.EVHistoryPoint((day + timedelta(minutes=minute)).astimezone(timezone.utc), soc, home))
-    advice = advisor.suggest_settings(points, {"target_soc": 90}, now=start + timedelta(days=18))
+    advice = advisor.suggest_settings(points, {"target_soc": 25}, now=start + timedelta(days=18))
     if outage_minutes < 75:
         expected: list[tuple[str, str | int]] = [("departure_time", "05:30"), ("departure_time", "05:30")]
         if before_soc is not None:
@@ -91,7 +91,7 @@ def test_target_advice_measures_complete_days_not_trips(advice_modules):
         for minute, soc, home in ((0, 80, True), (15, 79, False), (60, 70, True),
                                   (120, 70, True), (135, 68, False), (180, 55 if offset < 5 else None, True)):
             points.append(history.EVHistoryPoint(day + timedelta(minutes=minute), soc, home))
-    advice = advisor.suggest_settings(points, {"target_soc": 90}, now=start + timedelta(days=7))
+    advice = advisor.suggest_settings(points, {"target_soc": 30}, now=start + timedelta(days=7))
     row = next(row for row in advice["suggestions"] if row["kind"] == "target_soc")
     assert (row["sample_days"], row["typical_daily_use_soc"], row["suggested"]) == (5, 25, 40)
 

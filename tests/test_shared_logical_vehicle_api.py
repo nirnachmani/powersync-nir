@@ -661,7 +661,10 @@ def test_failed_smart_settings_save_does_not_publish_candidate(monkeypatch, back
 
 
 @pytest.mark.parametrize("backend", ["generic", "evac"])
-def test_trip_advice_is_opt_in_to_read_and_guarded_to_exact_entry_and_profile(monkeypatch, backend):
+@pytest.mark.parametrize("resolve_conflict,expected_target", [(False, 90), (True, 45)])
+def test_trip_advice_is_opt_in_to_read_and_guarded_to_exact_entry_and_profile(
+    monkeypatch, backend, resolve_conflict, expected_target,
+):
     from unittest.mock import AsyncMock
 
     power_sync = _power_sync_module()
@@ -674,8 +677,10 @@ def test_trip_advice_is_opt_in_to_read_and_guarded_to_exact_entry_and_profile(mo
     hass.data["power_sync"][entry.entry_id]["auto_schedule_executor"] = executor
     executor.get_settings(a).enabled = True
     executor.get_settings(b).enabled = True
-    advice = {"suggestions": [{"kind": "target_soc", "suggested": 45, "auto_applicable": True}],
-              "conflicts": [], "auto_apply": False}
+    advice = {"suggestions": [{"kind": "target_soc", "suggested": 90, "auto_applicable": True}],
+              "conflicts": [{"kind": "target_unreachable_without_grid", "weekday": 0,
+                             "battery_only_target_soc": 45, "auto_applicable": False}],
+              "auto_apply": False}
     monkeypatch.setattr(executor, "setting_suggestions", lambda _key: advice)
     executor._regenerate_plan = AsyncMock()
     monkeypatch.setattr(power_sync.web, "json_response", lambda body, **kw: (kw.get("status", 200), body))
@@ -690,6 +695,8 @@ def test_trip_advice_is_opt_in_to_read_and_guarded_to_exact_entry_and_profile(mo
         a: {**advice, "vehicle_id": a}, b: {**advice, "vehicle_id": b},
     }}
     payload = {"entry_id": entry.entry_id, "vehicle_id": a, "expected_trip_suggestions": envelope["vehicles"][a]}
+    if resolve_conflict:
+        payload["trip_conflict_resolution"] = {"weekday": 0, "action": "set_target_soc"}
     def post(data):
         return asyncio.run(settings.post(SimpleNamespace(json=AsyncMock(return_value=data))))
     assert post({**payload, "entry_id": "another"})[0] == 409
@@ -697,7 +704,7 @@ def test_trip_advice_is_opt_in_to_read_and_guarded_to_exact_entry_and_profile(mo
     store.async_save.assert_not_awaited()
     assert post(payload)[0] == 200
     saved = store.async_save.await_args.args[0]["auto_schedule_settings"]
-    assert saved[a]["target_soc"] == 45
+    assert saved[a]["target_soc"] == expected_target
     assert saved[b]["target_soc"] == 80
     executor._regenerate_plan.assert_awaited_once()
 
