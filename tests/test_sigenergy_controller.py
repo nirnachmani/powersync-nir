@@ -10,10 +10,18 @@ import math
 import sys
 import types
 import typing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+
+from test_battery_export_allowed_slots import (
+    _FakeBattery,
+    _execution_coordinator,
+    opt_module,
+)
+from test_battery_optimizer_export_guard import battery_optimizer_module
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -397,6 +405,170 @@ def _stub_force_discharge_reads(controller, *, rated_discharge_w=19200):
 
     controller._read_holding_registers = read_holding
     controller._read_input_registers = read_input
+
+
+@pytest.mark.parametrize("elapsed_minutes", [2, 5], ids=["shortened-timer", "post-timer-slot"])
+def test_projected_manual_discharge_cannot_write_after_sigenergy_handoff(
+    opt_module, sigenergy_module, battery_optimizer_module, monkeypatch, elapsed_minutes,
+):
+    """Manual projections are display-only until a fresh automatic plan wins."""
+    inverter = sigenergy_module.SigenergyController("test-host")
+    _stub_force_discharge_reads(inverter)
+    inverter.connect = AsyncMock(return_value=True)
+    inverter.get_status = AsyncMock(return_value=types.SimpleNamespace(attributes={"pv_power_kw": 0.0}))
+    writes = []
+    force_targets = []
+
+    async def write(address, values, slave_id=None):
+        writes.append((address, list(values)))
+        return True
+
+    inverter._write_holding_registers = write
+
+    class Battery(_FakeBattery):
+        async def force_discharge(
+            self, duration_minutes=60, power_w=5000, _extend_hardware=False,
+            _tariff_duration=None, *, battery_discharge_w=None,
+        ):
+            # Fake HA service transport; keep the native Modbus command logic real.
+            assert battery_discharge_w is not None
+            force_targets.append((power_w, battery_discharge_w))
+            return await inverter.force_discharge(
+                power_kw=power_w / 1000, battery_discharge_kw=battery_discharge_w / 1000,
+                optimizer_owned=True,
+            )
+
+    coordinator = _execution_coordinator(opt_module, Battery(), soc=0.70)
+    coordinator.battery_system = "sigenergy"
+    coordinator._enabled = True
+    coordinator._config.backup_reserve = 0.10
+    coordinator._config.max_grid_export_w = 5000
+    coordinator.get_api_data = lambda: {}
+    coordinator.async_set_updated_data = lambda data: None
+    start = datetime(2026, 12, 16, 11, 10, tzinfo=timezone.utc)
+    now = start
+    monkeypatch.setattr(opt_module.dt_util, "now", lambda: now)
+    monkeypatch.setattr(opt_module.dt_util, "utcnow", lambda: now)
+    manual = {"active": True, "type": "discharge", "source": "user", "power_w": 21_000,
+              "expires_at": start + timedelta(minutes=4)}
+    coordinator._force_state_getter = lambda: dict(manual)
+    schedule_model = importlib.import_module("power_sync.optimization.schedule_reader")
+    timestamps = [start, start + timedelta(minutes=5)]
+    projection = opt_module.build_manual_control_projection(
+        manual, timestamps, current_soc=0.70, capacity_wh=13_500, max_charge_w=5000,
+        max_discharge_w=21_000, hardware_reserve=0.10, efficiency=0.92, interval_minutes=5,
+    )
+    stale = schedule_model.OptimizationSchedule([
+        schedule_model.ScheduleAction(t, "export", 5000, soc=0.65, battery_discharge_w=6000)
+        for t in timestamps
+    ], 0, 0)
+    coordinator._current_schedule = coordinator._annotate_manual_control_schedule(stale, projection)
+    assert stale.actions[0].control_source == "manual"
+    assert getattr(stale.actions[1], "control_source", None) is None  # Still uses projected SOC.
+
+    async def scenario():
+        nonlocal now
+        coordinator._execute_lock = asyncio.Lock()
+        await coordinator._execute_current_action_and_publish(stale.actions[0])
+        manual.update(type="charge", expires_at=start + timedelta(minutes=elapsed_minutes))
+        coordinator._entry.options["optimization_max_grid_export_w"] = 2000
+        await coordinator._execute_cached_current_action_if_changed()
+        assert writes == []  # The original and replacement user forces both own control.
+
+        now = start + timedelta(minutes=elapsed_minutes)
+        manual.clear()  # Service timer restored the battery; a new solve is still pending.
+        await coordinator._execute_cached_current_action_if_changed()
+        assert writes == []  # Neither the old manual row nor its projected successor can write.
+
+        optimizer = battery_optimizer_module.BatteryOptimizer(
+            capacity_wh=13_500, max_charge_w=5000, max_discharge_w=6000,
+            backup_reserve=0.10, hardware_reserve=0.10, interval_minutes=5,
+            horizon_hours=1, allow_greedy_fallback=False,
+        )
+        coordinator._optimizer = optimizer
+        coordinator._sync_grid_export_cap_to_optimizer()
+        result = optimizer.optimize(
+            import_prices=[0.25] * 12, export_prices=[0.70] + [0.0] * 11,
+            solar_forecast=[0.0] * 12, load_forecast=[1.0] * 12,
+            current_soc=0.70, allow_battery_export=True,
+            schedule_timestamps=[now + timedelta(minutes=5 * idx) for idx in range(12)],
+        )
+        assert result.feasible and result.schedule.actions[0].action == "export"
+        coordinator._current_schedule = result.schedule
+        coordinator._last_optimizer_result = result
+
+        async def at_reserve():
+            return 0.10, 13_500
+
+        safe_battery_state = coordinator._get_battery_state
+        coordinator._get_battery_state = at_reserve  # SOC dropped after the solve.
+        await coordinator._execute_current_action_and_publish(result.schedule.actions[0])
+        assert writes == []
+        coordinator._get_battery_state = safe_battery_state
+        await coordinator._execute_current_action_and_publish(result.schedule.actions[0])
+        assert force_targets == [pytest.approx((2000, 3000))]
+        assert writes == [
+            (inverter.REG_GRID_EXPORT_LIMIT, inverter._from_unsigned32(2000)),
+            (inverter.REG_ESS_MAX_DISCHARGE_LIMIT, inverter._from_unsigned32(19200)),
+            (inverter.REG_REMOTE_EMS_ENABLE, [1]),
+            (inverter.REG_REMOTE_EMS_CONTROL_MODE, [inverter.REMOTE_EMS_MODE_DISCHARGE_ESS]),
+        ]
+
+    asyncio.run(scenario())
+
+
+def test_manual_discharge_projection_only_releases_owned_sigenergy_export(
+    opt_module, sigenergy_module, monkeypatch,
+):
+    """An old optimizer lease can be stopped, not retargeted by a projection."""
+    inverter = sigenergy_module.SigenergyController("test-host")
+    mode = inverter.REG_REMOTE_EMS_CONTROL_MODE
+    cap = inverter.REG_GRID_EXPORT_LIMIT
+    inverter._optimizer_owned_discharge_mode = inverter.REMOTE_EMS_MODE_DISCHARGE_ESS
+    inverter.connect = AsyncMock(return_value=True)
+    inverter._get_effective_export_safety_cap_kw = AsyncMock(return_value=5.0)
+    registers = {mode: [inverter.REMOTE_EMS_MODE_DISCHARGE_ESS],
+                 cap: inverter._from_unsigned32(5000), inverter.REG_REMOTE_EMS_ENABLE: [1]}
+    writes = []
+
+    async def read(address, count=1, **kwargs):
+        return registers[address]
+
+    async def write(address, values, *, authorized=None):
+        if authorized is not None and not authorized():
+            return False
+        writes.append((address, values))
+        registers[address] = values
+        return True
+
+    inverter._read_holding_registers = read
+    inverter._write_holding_registers = write
+    c = _execution_coordinator(opt_module, _FakeBattery(), soc=0.70)
+    c.battery_system = "sigenergy"
+    c._enabled = True
+    c.energy_coordinator = types.SimpleNamespace(_controller=inverter, data={"battery_level": 70})
+    now = datetime(2026, 12, 16, 11, 10, tzinfo=timezone.utc)
+    monkeypatch.setattr(opt_module.dt_util, "now", lambda: now)
+    monkeypatch.setattr(opt_module.dt_util, "utcnow", lambda: now)
+    c._optimizer_force_state.update(active=True, type="discharge", power_w=5000,
+                                    grid_export_limit_w=5000, expires_at=now + timedelta(minutes=5))
+    projection = opt_module.build_manual_control_projection(
+        {"active": True, "source": "user", "type": "discharge", "power_w": 1000,
+         "expires_at": now + timedelta(minutes=5)},
+        [now], current_soc=0.70, capacity_wh=13_500, max_charge_w=5000,
+        max_discharge_w=6000, hardware_reserve=0.10, efficiency=0.92, interval_minutes=5,
+    )
+    row = types.SimpleNamespace(action="export", timestamp=now, battery_discharge_w=1000, soc=0.69)
+    schedule = types.SimpleNamespace(actions=[row])
+    c._current_schedule = c._annotate_manual_control_schedule(schedule, projection)
+
+    async def scenario():
+        c._execute_lock = asyncio.Lock()
+        assert await c._apply_owned_export_boundary()
+        assert writes == [(mode, [inverter.REMOTE_EMS_MODE_SELF_CONSUMPTION])]
+        assert not c._optimizer_force_state["active"]
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize('enabled,mode,limit,force_charge,expected', [

@@ -10704,7 +10704,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     earnings / 100, normalize_min_export_price(getattr(self._config, "min_export_price", 0.0)),
                 )
 
-            exporting = action is not None and action.action in EXPORT_ACTIONS
+            projection_only = getattr(action, "_manual_discharge_projection_only", False)
+            exporting = action is not None and not projection_only and action.action in EXPORT_ACTIONS
             bridged = bool(getattr(action, "_optimizer_bridged_export_gap", False))
             live_block = (self._user_blocks_battery_export() or self._should_block_export_for_demand()
                           or self._sigenergy_zero_export_curtailment_active()
@@ -10736,7 +10737,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     return False
                 if not reserve_allows:
                     target = None  # A known reserve violation ends force, not just the reduction.
-            elif (not live_block and not degraded and price_allowed is not False and action is not None
+            elif (not live_block and not degraded and not projection_only
+                    and price_allowed is not False and action is not None
                     and (bridged or action.action in SELF_USE_ACTIONS or action.action == "idle")):
                 remaining = self._optimizer_force_discharge_commitment_remaining(force, action)
                 if remaining is not None:
@@ -10748,7 +10750,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             return False  # Keep a still-authorized anti-cycling hold.
 
             def may_restore_cap():
-                return (entry.get("sigenergy_export_limit_owner", "normal") == "normal"
+                return (not projection_only
+                        and entry.get("sigenergy_export_limit_owner", "normal") == "normal"
                         and not self._sigenergy_zero_export_curtailment_active()
                         and (guard is None or guard.manager.snapshot.mode == "off")
                         and (not getattr(self, "_is_dynamic_pricing", False)
@@ -13463,6 +13466,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "self_consumption": "self_consumption",
         }.get(projection.control_type)
         for idx, action in enumerate(schedule.actions or []):
+            if projection.control_type in {"discharge", "export"}:
+                # Even the rows beyond the timer depend on the modeled manual
+                # discharge. A fresh solve must observe the actual handoff.
+                setattr(action, "_manual_discharge_projection_only", True)
             if idx >= len(projection.active_slots) or not projection.active_slots[idx]:
                 continue
             if projected_action is not None:
@@ -14492,6 +14499,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # method to behave as if the optimizer is running.
         if not getattr(self, "_enabled", True):
             return
+        if getattr(action, "_manual_discharge_projection_only", False):
+            return  # Projection is never authority to write, even after the force clears.
         degraded = getattr(getattr(self, "_last_optimizer_result", None), "degraded", False)
         if not self._executor or not self._executor.battery_controller:
             return
