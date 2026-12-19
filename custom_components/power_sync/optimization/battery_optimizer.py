@@ -3131,6 +3131,9 @@ class BatteryOptimizer:
         required_discharge_kw = required_discharge_kw or [0.0] * n
         cost_neutral_slots = cost_neutral_slots or [False] * n
         cost_neutral_day_ids = cost_neutral_day_ids or [None] * n
+        # The final EV source ledger covers the whole joint schedule once
+        # Cost Neutral is active, even if some days use a different goal.
+        exact_ev_sources = any(cost_neutral_slots)
         ev_plans = (
             list(ev_plan)
             if isinstance(ev_plan, (list, tuple))
@@ -3227,8 +3230,28 @@ class BatteryOptimizer:
                     end = idx + 1
                 end = min((slot + 1 for plan in ev_plans if plan.opportunistic_slots
                            for slot, _ in plan.staged_requirements if idx <= slot < end), default=end)
+                # In Cost Neutral, averaged household discharge can spill into
+                # the EV's draw when the base slot has less net house load.
+                # Preserve that source boundary in the solve, rather than
+                # changing the emitted flow or adding a hold after the solve.
+                exact_house_deficit = end > idx + 1 and exact_ev_sources and any(
+                    plan.max_power_kw[idx] > 1e-6 and plan.allow_grid[idx]
+                    and (not plan.allow_battery[idx] or plan.preserve_home_battery[idx]
+                         or plan.battery_floor_soc[idx] > 0
+                         or plan.allow_min_start_solar_exception[idx]
+                         or (plan.solar_fallback_slots and plan.solar_fallback_slots[idx]))
+                    for plan in ev_plans
+                )
+                min_house_deficit = max_house_deficit = max(0., load[idx] - solar[idx])
                 first_ev_signature = _ev_signature(idx)
                 for candidate in range(idx + 1, end):
+                    if exact_house_deficit:
+                        deficit = max(0., load[candidate] - solar[candidate])
+                        min_house_deficit = min(min_house_deficit, deficit)
+                        max_house_deficit = max(max_house_deficit, deficit)
+                        if max_house_deficit - min_house_deficit > EV_SOURCE_ROUNDING_TOLERANCE_KW:
+                            end = candidate
+                            break
                     if (_ev_signature(candidate) != first_ev_signature or any(
                         candidate < len(plan.price_soc_gate) and plan.price_soc_gate[candidate]
                         for plan in ev_plans

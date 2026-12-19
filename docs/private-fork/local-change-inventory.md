@@ -624,6 +624,14 @@ caller and port only the missing outcome; don't copy a second planning path.
   non-EV share of self-consumption discharge. Forecast averaging cannot
   widen the exact emitted source proof, import limit or hardware floor.
 
+- Upstream `8e53fed6`: split coarse Cost Neutral periods where a grid-eligible
+  EV has restricted battery access and the household deficit changes. A
+  future-day replay recovered 3.68 kWh of grid EV energy from a discarded
+  plan and retained household self-consumption; the EV got no battery
+  attribution. A 7.2 kW import limit reduced delivery to 3.60 kWh. This uses
+  a more accurate joint solve, not a new battery hold, so Disable Idle and
+  the existing manual, source reconciliation and dispatch guards still apply.
+
 - Upstream `c31f50a3`: the Home Assistant Smart Schedule card can suggest
   weekday departures and charge targets from the exact EV's opted-in local
   history, without collecting new data. Sparse days cannot delete a

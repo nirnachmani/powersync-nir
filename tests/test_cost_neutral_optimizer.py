@@ -1403,6 +1403,71 @@ def test_cost_neutral_ev_reassigns_existing_grid_import_after_projection(
         assert sources is None
 
 
+@pytest.mark.parametrize('allow_battery,disable_idle,import_cap_w,neutral_tomorrow', [
+    (False, False, 8500, True), (False, True, 8500, True),
+    (True, False, 8500, True), (False, False, 7200, True),
+    (False, False, 8500, False),
+])
+def test_future_day_cost_neutral_keeps_ev_sources_with_varying_house_load(
+    optimizer_module, allow_battery, disable_idle, import_cap_w, neutral_tomorrow,
+):
+    """Do not use the period-average house deficit to supply a grid-only EV."""
+    module = optimizer_module
+    n, first, last = 84, 72, 78
+    start = datetime(2026, 12, 18, 18, tzinfo=timezone.utc)
+    times = [start + timedelta(minutes=5 * slot) for slot in range(n)]
+    days = [stamp.date().isoformat() for stamp in times]
+    cost_plan = module.CostNeutralPlan(
+        day_ids=[day if day == days[0] or neutral_tomorrow else None for day in days],
+        earnings_caps_by_day=dict.fromkeys(days, 1.),
+        forecast_import_costs_by_day=dict.fromkeys(days, 0.),
+        fixed_cost_allowances_by_day=dict.fromkeys(days, 1.), current_day=days[0],
+    )
+    window = tuple(first <= slot < last for slot in range(n))
+    ev = module.EVChargePlan(
+        vehicle_id='shared_ev_profile_a', max_power_kw=tuple(7.36 if active else 0. for active in window),
+        energy_needed_kwh=3.68, min_power_kw=1.38, charge_efficiency=1.,
+        allow_grid=window, allow_solar=(False,) * n, allow_battery=(allow_battery,) * n,
+        deadline_requirements=((last - 1, 3.68),), window_source=('grid_cheapest',) * n,
+    )
+    house = [.62, .70] * (n // 2)
+    optimizer = module.BatteryOptimizer(
+        capacity_wh=40_000, max_charge_w=5000, max_discharge_w=5000,
+        efficiency=.95, max_grid_import_w=import_cap_w, backup_reserve=.1,
+        hardware_reserve=.1, interval_minutes=5, horizon_hours=7, terminal_weight=0.,
+    )
+    imports, zeros = [.31] * n, [0.] * n
+    result = optimizer.optimize(
+        import_prices=imports, export_prices=zeros, current_soc=.5,
+        solar_forecast=zeros, load_forecast=house, allow_battery_export=False,
+        allow_grid_charge=False, ev_plan=ev, schedule_timestamps=times,
+        cost_neutral_plan=cost_plan, disable_idle=disable_idle,
+    )
+    assert result.feasible and result.solver_used == 'highs' and not result.degraded
+    result = optimizer.reconcile_result_with_schedule(
+        result, result.schedule, import_prices=imports, export_prices=zeros,
+        solar=zeros, load=house, initial_soc=.5, cost_neutral_plan=cost_plan,
+    )
+    assert result.feasible and result.solver_used == 'highs' and not result.degraded
+    assert result.lp_stats['ev_sources_reconciled_to_schedule']
+    sources = result.ev_source_by_vehicle_w[ev.vehicle_id]
+    actions = result.schedule.actions[first:last]
+    assert all(action.action == 'self_consumption' for action in actions)
+    assert max(result.grid_import_w) <= import_cap_w + .1
+    assert not any(result.grid_export_w)
+    if allow_battery:
+        assert sum(sources['battery']) > 0.
+    else:
+        assert sum(sources['battery']) == 0.
+        assert result.grid_import_w[first:last] == pytest.approx([min(7360, import_cap_w)] * 6)
+        assert [action.battery_discharge_w for action in actions] == pytest.approx(
+            [1000 * kw for kw in house[first:last]],
+        )
+    assert sum(action.ev_charge_w for action in actions) / 12000 == pytest.approx(
+        min(3.68, import_cap_w / 2000),
+    )
+
+
 def test_cost_neutral_keeps_grid_enabled_ev_plan_during_free_battery_charge(
     optimizer_module,
 ):
