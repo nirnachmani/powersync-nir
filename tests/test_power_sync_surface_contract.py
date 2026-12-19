@@ -732,9 +732,21 @@ _SMART_SOLAR_PARTIAL_RESERVE_SHA256 = '9e7dc1d3e9f9a8be165c7e729670a1307331194d6
 _GRID_EV_HOUSE_DEFICIT = '64635fb04763ef289fcb5f29d61a3d98818fcf1b'
 _GRID_EV_HOLD = '34e42cdb2f0d5c2fb72a5eede2e44c02b8508184'
 _GRID_EV_HOLD_PATHS = {BATTERY_OPTIMIZER, COORDINATOR, _SOLAR_RETEST_ROLLBACK_ACTIONS}
+_GRID_EV_HOLD_RELEASE = '55b25d2c8fe1c0242c5a8eb6112be29d7a1bf4dd'
+_SIGENERGY_INVERTER = COORDINATOR.parent.parent / 'inverters/sigenergy.py'
+_GRID_EV_HOLD_RELEASE_PATHS = _GRID_EV_HOLD_PATHS | {
+    _SIGENERGY_INVERTER, COORDINATOR.parent.parent / 'coordinator.py',
+}
+
+
+def _before_grid_ev_hold_release(actual: str, path: Path) -> str:
+    if path in _GRID_EV_HOLD_RELEASE_PATHS and actual == _git_show(_GRID_EV_HOLD_RELEASE, path):
+        return _git_show(_GRID_EV_HOLD_RELEASE + '^', path)
+    return actual
 
 
 def _before_grid_ev_hold(actual: str, path: Path) -> str:
+    actual = _before_grid_ev_hold_release(actual, path)
     if path in _GRID_EV_HOLD_PATHS and actual == _git_show(_GRID_EV_HOLD, path):
         return _git_show(_GRID_EV_HOLD + '^', path)
     return actual
@@ -752,6 +764,21 @@ def test_grid_ev_hold_lineage_rejects_unreviewed_solver_or_dispatch_changes(path
     assert guard in actual
     changed = actual.replace(guard, 'unreviewed', 1)
     assert _before_grid_ev_hold(changed, path) == changed
+
+
+@pytest.mark.parametrize('path, guard', [
+    (BATTERY_OPTIMIZER, 'disable_idle and grid_only_needs_hold(vehicle, t)'),
+    (COORDINATOR, 'and not grid_only_ev_hold_in_use(self.hass, self._entry)'),
+    (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'or hold_lease is not expected_ownership'),
+    (_SIGENERGY_INVERTER, 'await self._write_holding_registers(address, previous, authorized=authorized)'),
+    (COORDINATOR.parent.parent / 'coordinator.py', 'self._controller.release_grid_only_ev_hold(authorized=authorized)'),
+])
+def test_grid_ev_hold_release_lineage_rejects_solver_or_ownership_mutations(path, guard):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_grid_ev_hold_release(actual, path) == _git_show(_GRID_EV_HOLD_RELEASE + '^', path)
+    assert guard in actual
+    changed = actual.replace(guard, 'unreviewed', 1)
+    assert _before_grid_ev_hold_release(changed, path) == changed
 
 
 def _before_grid_ev_house_deficit(actual: str, path: Path) -> str:
