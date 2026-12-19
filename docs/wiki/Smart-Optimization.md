@@ -430,10 +430,11 @@ Flow Power Profit Max Happy Hour behavior, export boost, saving sessions, or
 provider-specific bonus windows.
 
 If otherwise feasible solver passes do not settle on battery modes, the
-five-minute schedule can land just short of the target. PowerSync keeps the
-scheduled grid charging and eligible exports if the rendered schedule passes
-the site and EV checks. It reports the shortfall without changing the saved
-target. This does not turn an infeasible solve into a usable schedule.
+five-minute schedule can fall short of the target. A shortfall alone does not
+discard the plan: PowerSync keeps scheduled grid charging and eligible exports
+if the rendered schedule passes the site and EV checks. It reports the
+projected miss without changing the saved target. A failed solve or a plan
+that fails verification does not gain authority to charge or export.
 
 ## Spread controls
 

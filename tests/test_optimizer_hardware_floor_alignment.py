@@ -1539,11 +1539,11 @@ def test_reduced_deadline_projection_drift_uses_a_physically_verified_plan(
         assert result.lp_stats["ev_sources_reconciled_to_schedule"] is True
 
 
-@pytest.mark.parametrize("site_verifies", [True, False])
+@pytest.mark.parametrize("case", ["near_miss", "material_miss", "site_rejects"])
 def test_non_converged_projection_keeps_verified_charge_by_time_plan(
-    opt_module, battery_optimizer_module, monkeypatch, site_verifies,
+    opt_module, battery_optimizer_module, monkeypatch, case,
 ):
-    """A slight rendered deadline miss doesn't erase usable charge and export slots."""
+    """Retain a feasible projection on site/EV proof, not closeness to the target."""
     module = battery_optimizer_module
     _select_backend(module, monkeypatch, "highs")
     monkeypatch.setattr(module.BatteryOptimizer, "_mode_constraints_match",
@@ -1558,11 +1558,23 @@ def test_non_converged_projection_keeps_verified_charge_by_time_plan(
     optimizer.pre_window_slot = deadline
     optimizer.pre_window_soc_target = 1.0
     verify = optimizer._verify_retained_deadline_plan
+    if case == "material_miss":
+        solve = optimizer._solve_lp_inner
+
+        def project_larger_miss(*args, **kwargs):
+            # Keep the actual HiGHS solve and command rows; vary the rendered
+            # deadline observation to isolate the missed-target decision.
+            result = solve(*args, **kwargs)
+            assert result.feasible and result.solver_used == "highs"
+            result.schedule.actions[deadline - 1].soc = 0.93
+            return result
+
+        monkeypatch.setattr(optimizer, "_solve_lp_inner", project_larger_miss)
 
     def verify_site(result, solar, load):
         # Exercise the real verifier's cap check against a now lower site limit.
         with monkeypatch.context() as patch:
-            if not site_verifies:
+            if case == "site_rejects":
                 patch.setattr(optimizer, "max_grid_import_w", 1000)
             return verify(result, solar, load)
 
@@ -1623,7 +1635,7 @@ def test_non_converged_projection_keeps_verified_charge_by_time_plan(
     observed = (result.solver_used, actions[deadline - 1].soc,
                 sum(action.action == "charge" for action in actions[:deadline]),
                 sum(action.action == "export" for action in actions), battery.force_charge_calls)
-    if not site_verifies:
+    if case == "site_rejects":
         assert result.solver_used == "self_consumption_hold", observed
         assert result.degraded and not result.feasible
         assert not battery.force_charge_calls
@@ -1633,9 +1645,13 @@ def test_non_converged_projection_keeps_verified_charge_by_time_plan(
     assert battery.force_charge_calls, observed
     target = result.lp_stats["pre_window_effective_target"]
     assert target == pytest.approx(0.995)
-    assert target - 0.01 < actions[deadline - 1].soc < (
-        target - module.MODE_PROJECTION_DEADLINE_TOLERANCE_SOC
-    )
+    if case == "material_miss":
+        assert actions[deadline - 1].soc == pytest.approx(0.93)
+    else:
+        assert target - 0.01 < actions[deadline - 1].soc < (
+            target - module.MODE_PROJECTION_DEADLINE_TOLERANCE_SOC
+        )
+    assert optimizer.pre_window_soc_target == 1.0
     assert result.feasible and not result.degraded
     assert result.lp_stats["mode_iterations"] == module.MODE_PROJECTION_MAX_ITERATIONS
     assert result.lp_stats["mode_converged"] is False
@@ -1686,6 +1702,108 @@ def test_non_converged_no_idle_ranks_cheaper_pass_only_without_worse_deadline(
     assert result.feasible and not result.degraded
     assert result.lp_stats["deadline_unmet_after_mode_projection"] is True
     assert result.schedule.actions[1].soc == expected_soc
+
+
+@pytest.mark.parametrize("cheaper_case", ["verified", "ev_deferred", "missing_ev_source"])
+def test_non_converged_no_idle_dispatch_uses_verified_joint_ev_projection(
+    opt_module, battery_optimizer_module, monkeypatch, cheaper_case,
+):
+    module = battery_optimizer_module
+    _select_backend(module, monkeypatch, "highs")
+    optimizer = _optimizer(module, max_charge_w=5000, horizon_hours=3)
+    optimizer.allow_greedy_fallback = False
+    optimizer.pre_window_slot = 2
+    optimizer.pre_window_soc_target = 0.60
+    monkeypatch.setattr(module, "MODE_PROJECTION_MAX_ITERATIONS", 2)
+    monkeypatch.setattr(optimizer, "_mode_constraints_match", lambda *_args: False)
+    profile = "shared_ev_profile_a"
+    ev = module.EVChargePlan(
+        vehicle_id=profile, max_power_kw=(0.0, 2.0, 2.0),
+        energy_needed_kwh=2.0, charge_efficiency=1.0, min_power_kw=1.0,
+        allow_grid=(False, True, True), allow_solar=(False,) * 3,
+        allow_battery=(False,) * 3,
+    )
+    solve = optimizer._solve_lp_inner
+    reference = None
+    earlier = None
+
+    def projected(*args, **kwargs):
+        nonlocal reference, earlier
+        if reference is not None:
+            return deepcopy(reference)
+        reference = solve(*args, **kwargs)
+        assert reference.feasible and reference.solver_used == "highs"
+        assert reference.ev_charge_by_vehicle_w[profile] == pytest.approx([0, 2000, 0])
+        assert reference.schedule.actions[0].action == "charge"
+        # Model the later, verified rendering of this grid-only EV slot.
+        reference.grid_import_w[1] = 2000
+        reference.schedule.actions[1].battery_discharge_w = 0
+        reference.schedule.actions[1].soc = 0.590
+        earlier = deepcopy(reference)
+        earlier.schedule.actions[1].soc = 0.594
+        # A lower grid-charge rate identifies the cheaper pass at the actuator.
+        earlier.schedule.actions[0].power_w -= 500
+        earlier.schedule.actions[0].battery_charge_w -= 500
+        earlier.grid_import_w[0] -= 500
+        if cheaper_case == "ev_deferred":
+            # Equal total EV energy, but the selected profile misses the earlier slot.
+            earlier.ev_charge_by_vehicle_w[profile] = [0, 0, 2000]
+            earlier.ev_source_by_vehicle_w[profile]["grid"] = [0, 0, 2000]
+            earlier.schedule.actions[1].ev_charge_w = 0
+            earlier.schedule.actions[2].ev_charge_w = 2000
+            earlier.grid_import_w[1:3] = [0, 2000]
+        elif cheaper_case == "missing_ev_source":
+            # Keep the watts in the correct slot but leave no grid, sun or
+            # battery energy to back them. The real reconciliation must fail.
+            earlier.grid_import_w[1] = 0
+        return earlier
+
+    monkeypatch.setattr(optimizer, "_solve_lp_inner", projected)
+    start = datetime(2026, 7, 13, tzinfo=timezone.utc)
+    prices = [0.20, 0.25, 0.26]
+    result = optimizer.optimize(
+        import_prices=prices, export_prices=[0.0] * 3, solar_forecast=[0.0] * 3,
+        load_forecast=[0.0] * 3, current_soc=0.20, allow_battery_export=False,
+        allow_grid_charge=True, grid_charge_allowed=[True, False, False],
+        disable_idle=True, ev_plan=ev,
+        schedule_timestamps=[start + timedelta(hours=slot) for slot in range(3)],
+    )
+    assert result.feasible and not result.degraded
+    assert result.lp_stats["deadline_unmet_after_mode_projection"] is True
+    assert earlier is not None and reference is not None
+    assert sum(p * w for p, w in zip(prices, earlier.grid_import_w, strict=True)) < sum(
+        p * w for p, w in zip(prices, reference.grid_import_w, strict=True)
+    )
+    if cheaper_case == "missing_ev_source":
+        assert not optimizer._verify_retained_deadline_plan(earlier, [0.0] * 3, [0.0] * 3)
+    else:
+        assert optimizer._verify_retained_deadline_plan(earlier, [0.0] * 3, [0.0] * 3)
+
+    battery = _FakeBattery(force_charge_result=True)
+    coordinator = _execution_coordinator(opt_module, battery, soc=0.20)
+    coordinator.battery_system = "sigenergy"
+    coordinator._enabled = True
+    coordinator._current_schedule = result.schedule
+    coordinator._last_optimizer_result = result
+    coordinator._pending_ev_charge_plan = [ev]
+    coordinator.get_api_data = lambda: {}
+    coordinator.async_set_updated_data = lambda data: None
+    monkeypatch.setattr(opt_module.dt_util, "now", lambda: start)
+    monkeypatch.setattr(opt_module.dt_util, "utcnow", lambda: start)
+    coordinator._adopt_solved_ev_series(result, settlement_import_prices=prices)
+
+    async def dispatch():
+        coordinator._execute_lock = asyncio.Lock()
+        await coordinator._execute_current_action_and_publish(result.schedule.actions[0])
+
+    asyncio.run(dispatch())
+    assert coordinator._last_ev_charge_by_vehicle_w[profile] == pytest.approx([0, 2000, 0])
+    assert coordinator._last_ev_source_by_vehicle_w[profile]["grid"] == pytest.approx([0, 2000, 0])
+    expected = earlier if cheaper_case == "verified" else reference
+    assert result.schedule.actions[1].soc == expected.schedule.actions[1].soc
+    assert [call[1] for call in battery.force_charge_calls] == pytest.approx([
+        expected.schedule.actions[0].power_w,
+    ])
 
 
 @pytest.mark.parametrize("cost_neutral_enabled", [False, True])
