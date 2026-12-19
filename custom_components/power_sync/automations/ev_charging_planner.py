@@ -11978,6 +11978,7 @@ def _publish_price_only_shared_opportunity(executor, selected, should_charge, mo
     from .shared_loadpoint import binding_for_entry, resolve_active_shared_profile
     from .shared_opportunity import update_opportunity_request, withdraw_opportunity_request
     from ..solar_surplus_config import get_stored_solar_surplus_config
+    from .actions import _effective_min_charge_amps
 
     hass, config_entry = executor.hass, executor.config_entry
     entry = hass.data.get(executor._domain, {}).get(config_entry.entry_id, {})
@@ -12017,7 +12018,7 @@ def _publish_price_only_shared_opportunity(executor, selected, should_charge, mo
         voltage = float(params.get("voltage", 240))
         phases = float(params.get("phases", 1))
         maximum = float(params.get("max_charge_amps", 32))
-        minimum = float(params.get("min_charge_amps", 6))
+        minimum = float(_effective_min_charge_amps(params, hass))
         floor = float(settings.get("home_battery_minimum", 20)) / 100
         if not all(math.isfinite(x) for x in (voltage, phases, maximum, minimum, floor)):
             raise ValueError("invalid limits")
@@ -12042,7 +12043,9 @@ def _publish_price_only_shared_opportunity(executor, selected, should_charge, mo
              "power_kw": maximum * voltage * phases / 1000,
              "min_power_kw": minimum * voltage * phases / 1000,
              "allow_grid": not bool(settings.get("no_grid_import", False)),
-             "allow_battery": not preserve, "battery_floor_soc": floor,
+             # Price Level never budgets battery power for the EV. The
+             # optional preserve flag is a separate whole-house discharge hold.
+             "allow_battery": False, "battery_floor_soc": floor,
              "min_start_soc": floor, "preserve_home_battery": preserve}
     if solar_deferred_until is not None:
         facts['solar_deferred_until'] = solar_deferred_until
@@ -12261,6 +12264,113 @@ def _emit_shared_opportunity_decision(executor, selected, decision, price, choic
         _LOGGER.exception('Failed to record shared opportunity decision')
 
 
+def _shared_price_declined_current_purchase(executor, selected, mode):
+    """A verified current Price zero removes eligibility, not just the pilot."""
+    from .actions import _shared_opportunity_handover_adopted
+
+    hass, entry = executor.hass, executor.config_entry
+    data = hass.data.get(executor._domain, {}).get(entry.entry_id, {})
+    request = data.get('_shared_opportunity_request') or {}
+    if request.get('profile') != selected or request.get('mode') != mode:
+        return False
+    params = _build_dynamic_charging_params(
+        hass, executor._domain, entry, {**entry.data, **entry.options},
+        owner_mode=mode, vehicle_vin=selected,
+    )
+    physical = params.get('vehicle_id')
+    return bool(physical and _shared_opportunity_handover_adopted(
+        hass, entry, physical, {**params, '_opportunity_generation': request.get('generation')},
+        allow_zero=True, price_zero=True,
+    ))
+
+
+async def _compare_discovered_price_solar(executor, data, selected, decision, price, candidate):
+    """Stage one comparison without withdrawing the running Price grant."""
+    from .actions import _dynamic_ev_state, _shared_opportunity_handover_adopted
+    from .shared_loadpoint import canonical_shared_loadpoint_id
+    from .shared_opportunity import update_opportunity_request
+
+    entry = executor.config_entry
+    core = data.get('optimization_coordinator')
+    physical = canonical_shared_loadpoint_id(entry, selected) if selected else None
+    if not physical or not getattr(core, '_enabled', False) or not decision[0] or price <= 0:
+        return None
+    runtime = _dynamic_ev_state.get(entry.entry_id, {}).get(physical, {})
+    current = data.get('_shared_opportunity_request') or {}
+    adopted = getattr(core, '_adopted_shared_opportunity', None) or {}
+    snapshot = data.get('_shared_solar_rollover') or {}
+    mode = (runtime.get('params') or {}).get('owner_mode')
+    if mode != decision[2] or not runtime.get('charging_started') or runtime.get('pending_stop'):
+        return None
+    if (current.get('price_solar_discovery') and adopted.get('request') is current
+            and current.get('profile') == selected and current.get('price_cents') == price):
+        if adopted.get('winning_mode') == 'solar_surplus':
+            if candidate and candidate.get('eligible') and _shared_opportunity_handover_adopted(
+                executor.hass, entry, physical, {**candidate['params'], 'owner_mode': 'solar_surplus',
+                                                 '_opportunity_generation': current['generation']},
+            ):
+                await _request_solar_takeover(executor, selected, candidate, price, economic_request=current)
+                return False
+        if adopted.get('winning_mode') == mode and _shared_opportunity_handover_adopted(
+            executor.hass, entry, physical, {**runtime['params'], '_opportunity_generation': current['generation']},
+        ):
+            _refresh_running_economic_price(executor, selected, current)
+            return current
+    if (snapshot.get('price_solar_discovery') and snapshot.get('session_id') == runtime.get('session_id')
+            and snapshot.get('prior_generation') == current.get('generation')
+            and snapshot.get('price', {}).get('price_cents') == price
+            and (dt_util.now() - snapshot['decided_at']).total_seconds() < 60):
+        return current
+    if snapshot.get('price_solar_discovery'):
+        data.pop('_shared_solar_rollover', None)
+    if runtime.get('_price_solar_probe') and adopted.get('request') is current:
+        return current  # Keep charge authority unchanged until the tiny pulse is restored.
+    observation = runtime.get('_price_solar_discovery_result')
+    if (not observation or not candidate or not candidate.get('eligible')
+            or adopted.get('request') is not current or current.get('mode') != mode
+            or observation[0] == runtime.get('_price_solar_comparison_scope')):
+        return None
+    scope, measured, usable = observation
+    schedule = getattr(core, '_current_schedule', None)
+    slots = getattr(schedule, 'actions', ())
+    now = dt_util.now()
+    if (len(slots) < 2 or scope != (runtime.get('session_id'), candidate['selection_changed'], slots[0].timestamp, price)
+            or not 0 <= (now - measured[0]).total_seconds() <= 60
+            or not slots[0].timestamp <= now < slots[1].timestamp):
+        return None
+    facts = _publish_price_only_shared_opportunity(
+        executor, selected, True, mode, price, solar_arbitrated=True, prepare_only=True)
+    if not isinstance(facts, dict):
+        return None
+    solar_max = min(candidate['max_kw'], usable)
+    if solar_max < candidate['min_kw']:
+        return None
+    solar = _economic_solar_terms({**candidate, 'max_kw': solar_max})
+    policy = {**entry.data, **entry.options}.get('solar_opportunistic_policy', 'surplus')
+    timing = facts.get('price_level_timing')
+    solar_facts = None
+    if timing == 'charge_now':
+        solar_facts = await _request_solar_takeover(executor, selected, candidate, price, prepare_only=True)
+        if not isinstance(solar_facts, dict) or data.get('_shared_opportunity_request') is not current:
+            return None
+        solar_facts = {**solar_facts, 'power_kw': solar_max, 'price_solar_discovery': True}
+    elif timing != 'optimize_timing':
+        return None
+    pending = {'_shared_opportunity_request': None}
+    staged, _ = update_opportunity_request(pending, {
+        'price_solar_discovery': observation, 'price_solar_policy': policy,
+        'price': {**facts, 'economic_solar': solar if timing == 'optimize_timing' else None,
+                  'price_solar_discovery': True, 'price_solar_policy': policy},
+        'solar': solar_facts,
+        'prior_generation': current['generation'], 'physical': physical,
+        'runtime_id': id(runtime), 'session_id': runtime['session_id'],
+    }, now)
+    runtime['_price_solar_comparison_scope'] = scope
+    data['_shared_solar_rollover'] = staged
+    core._schedule_settings_reoptimization()
+    return current
+
+
 async def _select_shared_price_opportunity(executor, selected, decision, price):
     """Keep ordinary free-price handling separate from positive-price arbitration."""
     from ..solar_surplus_config import get_stored_solar_surplus_config
@@ -12304,6 +12414,9 @@ async def _select_shared_price_opportunity(executor, selected, decision, price):
         selector = executor.hass.states.get(binding.connected_vehicle_entity) if binding else None
         selection_changed = getattr(selector, 'last_changed', None)
         choice, candidate = await _shared_live_opportunity_decision(executor, selected, decision, price)
+        comparison = await _compare_discovered_price_solar(executor, data, selected, decision, price, candidate)
+        if comparison is not None:
+            return comparison
         if economic_pairing:
             # Both policies must refer to the same current tariff and selector
             # episode, including any await in Solar's read-only observation.
@@ -12376,8 +12489,12 @@ def _refresh_running_economic_price(executor, selected, request):
         return
     runtime = _dynamic_ev_state.get(entry.entry_id, {}).get(physical, {})
     params = runtime.get('params') or {}
+    data = executor.hass.data.get(executor._domain, {}).get(entry.entry_id, {})
+    grant = getattr(data.get('optimization_coordinator'), '_adopted_shared_opportunity', None) or {}
     nonpositive = request.get('price_cents', math.inf) <= 0
     if (not nonpositive and not params.get('_shared_nonpositive_price_grant')
+            and not params.get('_price_paid_hold')
+            and not (grant.get('request') is request and grant.get('price_source_budget_kw') is not None)
             and request.get('price_level_timing') != 'optimize_timing'):
         return
     generation = request['generation']
@@ -12680,6 +12797,7 @@ async def _start_coordinated_charging(
             params["_price_preserve_authorized"] = authorized
             params["_price_preserve_prepare"] = prepare
             params["_price_preserve_ready"] = lambda: price_preserve_prestart.get("ready", lambda: False)()
+            params["_price_paid_hold"] = price_preserve_prestart.get("paid_topup", False)
         success = await _action_start_ev_charging_dynamic(
             hass,
             config_entry,
@@ -14059,7 +14177,7 @@ class PriceLevelChargingExecutor:
         if shared:
             _bind_shared_executor_runtime(self, state, active_profile_id, "price_level")
 
-    def _set_preserve_home_battery_intent(self, reason: str) -> None:
+    def _set_preserve_home_battery_intent(self, reason: str, *, paid_topup: bool = False) -> None:
         """Publish price-level EV preserve intent for the optimiser to execute."""
         entry_data = self.hass.data.setdefault(self._domain, {}).setdefault(
             self.config_entry.entry_id,
@@ -14100,6 +14218,7 @@ class PriceLevelChargingExecutor:
             "mode": "no_discharge_charge_allowed",
             "source": "price_level_charging",
             "reason": reason,
+            **({"paid_topup": True} if paid_topup else {}),
             **({"active_profile_id": profile_id} if binding else {}),
         }
         _notify_ev_preserve_transition(entry_data, was_active)
@@ -14191,8 +14310,45 @@ class PriceLevelChargingExecutor:
         preserve_enabled = self._get_settings().get("preserve_home_battery", False)
         if wants_charge and preserve_enabled:
             self._set_preserve_home_battery_intent(reason)
+        elif wants_charge and self._paid_topup_hold_is_current():
+            self._set_preserve_home_battery_intent(reason, paid_topup=True)
         else:
             self._clear_preserve_home_battery_intent(reason)
+
+    def _paid_topup_hold_is_current(self):
+        from .actions import _dynamic_ev_state, _optimized_recovery_rate_scope, _shared_opportunity_handover_adopted
+        from .ev_ownership import get_ev_ownership
+        from .shared_loadpoint import canonical_shared_loadpoint_id, resolve_active_shared_profile
+
+        hass, entry = self.hass, self.config_entry
+        data = hass.data.get(self._domain, {}).get(entry.entry_id, {})
+        intent = data.get('scheduled_ev_preserve_state') or {}
+        profile = resolve_active_shared_profile(hass, entry)
+        if (not profile or intent.get('active_profile_id') != profile
+                or intent.get('source') != 'price_level_charging' or not intent.get('paid_topup')):
+            return False
+        physical = canonical_shared_loadpoint_id(entry, profile)
+        if physical is None:
+            return False
+        runtime = _dynamic_ev_state.get(entry.entry_id, {}).get(physical, {})
+        params = runtime.get('params') or {}
+        _, lease = get_ev_ownership(hass, entry, physical)
+        if (lease is None or lease.get('owner') != 'powersync' or lease.get('active_profile_id') != profile
+                or lease.get('session_id') != runtime.get('session_id')
+                or not str(params.get('owner_mode') or '').startswith('price_level_')
+                or lease.get('owner_mode') != params.get('owner_mode')):
+            return False
+        if runtime.get('pending_stop'):
+            return True  # Do not drop a verified hold until the paid session stops.
+        if not runtime.get('active') or runtime.get('paused'):
+            return False
+        opt = data.get('optimization_coordinator')
+        grant = getattr(opt, '_adopted_shared_opportunity', None) or {}
+        if (grant.get('price_site_hold') is True
+                and _shared_opportunity_handover_adopted(hass, entry, physical, params)):
+            return True
+        recovery = _optimized_recovery_rate_scope(hass, entry, physical, runtime, params)
+        return recovery is not None and recovery[0] == 'hold'
 
     def _price_preserve_prestart_request(self, vehicle_vin, state, settings):
         """Capture the exact live Price-Level request, without publishing an intent."""
@@ -14287,6 +14443,7 @@ class PriceLevelChargingExecutor:
             )
             return False
 
+        paid_topup_hold = False
         if opportunity_generation is not None:
             from .actions import _shared_opportunity_handover_adopted
             opts = {**self.config_entry.data, **self.config_entry.options}
@@ -14304,6 +14461,15 @@ class PriceLevelChargingExecutor:
                 state.last_decision = "waiting"
                 state.last_decision_reason = "Waiting for an adopted optimizer opportunity"
                 return False
+            data = self.hass.data.get(self._domain, {}).get(self.config_entry.entry_id, {})
+            opt = data.get('optimization_coordinator')
+            grant = getattr(opt, '_adopted_shared_opportunity', None) or {}
+            if grant.get('price_site_hold') is True:
+                paid_topup_hold = True
+                if prestart is None:
+                    prestart = self._price_preserve_prestart_request(vehicle_vin, state, settings)
+                if prestart is not None:
+                    prestart['paid_topup'] = True
 
         if prestart is None:
             settings = self._get_settings()
@@ -14340,7 +14506,10 @@ class PriceLevelChargingExecutor:
                 **start_options,
             )
             if prestart is not None and success:
-                await self.apply_preserve_home_battery(True, reason)
+                if paid_topup_hold and not settings.get('preserve_home_battery'):
+                    self._set_preserve_home_battery_intent(reason, paid_topup=True)
+                else:
+                    await self.apply_preserve_home_battery(True, reason)
         finally:
             if prestart is not None:
                 prestart["optimizer"].finish_price_ev_preserve(prestart)
@@ -14810,6 +14979,10 @@ class PriceLevelChargingExecutor:
                 ) if shared else None)
                 if shared and _selected_shared_coordinated_vehicle(self.hass, self.config_entry)[1] != selected:
                     return results
+                if should_charge and shared and _shared_price_declined_current_purchase(self, selected, mode):
+                    should_charge = False
+                    reason = "Optimizer declined the current Price Level purchase"
+                    results[pseudo_vin] = (False, reason, mode)
 
                 try:
                     from .actions import _record_automated_shared_loadpoint_decision
@@ -14901,6 +15074,10 @@ class PriceLevelChargingExecutor:
                 ) if shared else None)
                 if shared and _selected_shared_coordinated_vehicle(self.hass, self.config_entry)[1] != selected:
                     return results
+                if should_charge and shared and _shared_price_declined_current_purchase(self, selected, mode):
+                    should_charge = False
+                    reason = "Optimizer declined the current Price Level purchase"
+                    results[pseudo_vin] = (False, reason, mode)
 
                 try:
                     from .actions import _record_automated_shared_loadpoint_decision

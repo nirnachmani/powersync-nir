@@ -305,6 +305,7 @@ def _publication_pipeline(*, rerun=True, rollover_prepared=None, rollover_result
     (True, "scoped_reserve"),
     (False, None), (False, "external"), (False, "smart_change"), (True, "smart_selector_changed"),
     (True, "rollover_stale"), (True, "rollover_unproven"), (True, "rollover_price"),
+    (True, "rollover_discovery_cloud"),
     (True, "continuation_waiting"), (True, "economic_pair_replaced"),
     (True, "economic_pair_repriced"), (True, "economic_pair_selector_changed"),
     (True, "economic_pair_fresh"),
@@ -619,7 +620,17 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
         subject._prepare_external_energy_plan = external
         subject._commit_external_energy_plan = commit_external
         subject._schedule_settings_reoptimization = lambda: committed_prices.append('retry')
-        rollover = object() if (failure_stage or '').startswith('rollover_') else None
+        rollover = ({}, {}) if (failure_stage or '').startswith('rollover_') else None
+        if failure_stage == 'rollover_discovery_cloud':
+            snapshot = {'price_solar_discovery': object()}
+            rollover = (snapshot, {})
+            subject.config_entry = SimpleNamespace(entry_id='entry')
+            site = {'_shared_solar_rollover': snapshot}
+            subject.hass = SimpleNamespace(data={'power_sync': {'entry': site}})
+            async def frozen_measurement_no_longer_valid(*_):
+                assert_previous_plan()
+                return False
+            subject._price_solar_comparison_live = frozen_measurement_no_longer_valid
         commit_calls = []
         def commit_rollover(prepared, winner, result):
             assert_previous_plan()
@@ -650,7 +661,12 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
                           ),
                           'dt_util': SimpleNamespace(now=lambda: now, utcnow=lambda: now)},
             rollover_results={id(final): (final, None if failure_stage == 'rollover_unproven' else 'price')})
-        if failure_stage in ('rollover_stale', 'rollover_unproven'):
+        if failure_stage == 'rollover_discovery_cloud':
+            assert await publish(subject, reference, solve_again, resolved_parameters) is False
+            assert commit_calls == []
+            assert_previous_plan()
+            assert '_shared_solar_rollover' not in site
+        elif failure_stage in ('rollover_stale', 'rollover_unproven'):
             assert await publish(subject, reference, solve_again, resolved_parameters) is False
             assert commit_calls == [(rollover, None if failure_stage == 'rollover_unproven' else 'price', final)]
             assert_previous_plan()

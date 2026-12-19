@@ -1294,6 +1294,23 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._price_ev_preserve_prestart = request
             return True
 
+    async def verify_paid_price_hold(self, intent: dict) -> bool:
+        """Read back the existing hold before any new paid rate increase."""
+        if not self._price_ev_preserve_control_available():
+            return False
+        data = self.hass.data.get('power_sync', {}).get(self.entry_id, {})
+        force = self._get_active_force_state()
+        try:
+            established = await self.energy_coordinator.read_ev_no_discharge_mode(
+                allow_force_charge=bool(force.get('active')),
+            )
+        except Exception:
+            _LOGGER.debug('Price-Level inverter hold readback unavailable', exc_info=True)
+            return False
+        return (established is True and self._get_active_force_state() == force
+                and self._price_ev_preserve_control_available()
+                and data.get('scheduled_ev_preserve_state') is intent)
+
     def finish_price_ev_preserve(self, request: dict) -> None:
         if getattr(self, "_price_ev_preserve_prestart", None) is request:
             self._price_ev_preserve_prestart = None
@@ -8670,6 +8687,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 demand_slots=demand_slots,
             )
 
+            if rollover_prepared is not None and rollover_prepared[0].get('price_solar_discovery'):
+                solar_forecast = list(solar_forecast)
+                solar_forecast[0] = rollover_prepared[0]['price_solar_discovery'][1][3]
             solver_solar_forecast = list(solar_forecast)
 
             if solar_forecast and load_forecast:
@@ -9837,6 +9857,17 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             if rollover_prepared is not None:
                 _, winner = rollover_results.get(id(result), (None, None))
+                snapshot = rollover_prepared[0]
+                if snapshot.get('price_solar_discovery'):
+                    if winner is None or not await self._price_solar_comparison_live(snapshot, result):
+                        site = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id, {})
+                        if site.get('_shared_solar_rollover') is snapshot:
+                            site.pop('_shared_solar_rollover', None)
+                        return _discard_plan('price_discovery_no_longer_supported')
+                    try:
+                        planning_run.check_current()
+                    except OptimizerPlanSuperseded:
+                        return _discard_plan('planning_run_superseded')
                 if not self._commit_shared_solar_rollover(rollover_prepared, winner, result):
                     # Don't expose the losing or unproven Solar preview to
                     # the still-active Price controller or the battery.
@@ -11279,6 +11310,27 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 verified = (verified and getattr(admitted, 'current_economic_solar', None) is not None
                             and profile in decisions)
                 winning_mode = {'solar': 'solar_surplus', 'price': winning_mode}.get(decisions.get(profile))
+            price_budget = None
+            if (verified and series and series[0] > 0 and getattr(admitted, 'price_battery_priority_now', False)
+                    and str(winning_mode or '').startswith('price_level_')):
+                sources = (getattr(result, 'ev_source_by_vehicle_w', None) or {}).get(profile) or {}
+                action = (getattr(schedule, 'actions', ()) or [None])[0]
+                if action is not None and all(sources.get(source) for source in ('grid', 'solar', 'battery')):
+                    grid, solar, battery = (sources[source][0] for source in ('grid', 'solar', 'battery'))
+                    charge = action.battery_charge_w
+                    site_grid = (getattr(result, 'grid_import_w', None) or [None])[0]
+                    final_ev = getattr(action, 'ev_charge_w', None)
+                    # A Price receipt is command authority. Raw source columns
+                    # alone cannot authorize power absent from the final plan.
+                    if (isinstance(final_ev, (float, int)) and isinstance(site_grid, (float, int))
+                            and all(math.isfinite(w) and w >= 0
+                                    for w in (grid, solar, battery, charge, site_grid, final_ev))
+                            and abs(grid + solar + battery - series[0]) <= 1.0
+                            and series[0] <= final_ev + 1.0 and grid <= site_grid + 1.0
+                            and battery <= 1.0
+                            and (request.get('price_level_timing') != 'optimize_timing' or grid > 1.0)):
+                        price_budget = grid / 1000, charge / 1000
+                verified = price_budget is not None
             if (admitted and series and verified and getattr(result, "feasible", False)
                     and not getattr(result, "degraded", False)):
                 self._adopted_shared_opportunity = {
@@ -11287,6 +11339,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "economic_zero": profile in stats.get("ev_joint_economic_zero_vehicles", ()),
                     "winning_mode": winning_mode,
                 }
+                if price_budget is not None:
+                    self._adopted_shared_opportunity['price_source_budget_kw'] = price_budget
+                    if getattr(admitted, 'price_site_hold_now', False) and price_budget[0] > .001:
+                        self._adopted_shared_opportunity['price_site_hold'] = True
                 if request.get('price_level_timing') == 'optimize_timing':
                     # Retain the first-slot decision, not the forecast power
                     # at whichever row happens to be current later.
@@ -11510,6 +11566,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         selector = self.hass.states.get(binding.connected_vehicle_entity) if binding else None
         selected = resolve_active_shared_profile(self.hass, entry) if binding else None
         _, lease = get_ev_ownership(self.hass, entry, physical)
+        discovery = snapshot.get('price_solar_discovery')
+        policy_current = (
+            options.get('price_level_timing', 'charge_now') == price_facts.get('price_level_timing')
+            and options.get('solar_opportunistic_policy', 'surplus') == snapshot.get('price_solar_policy')
+            and runtime.get('_price_solar_discovery_result') is discovery
+        ) if discovery else (
+            options.get('solar_opportunistic_policy') == 'economic'
+            and options.get('price_level_timing', 'charge_now') == 'charge_now'
+        )
         return bool(
             getattr(self, '_enabled', False) and runtime.get('active') and runtime.get('charging_started')
             and not runtime.get('pending_stop') and runtime.get('session_id') == snapshot['session_id']
@@ -11519,8 +11584,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             and lease and lease.get('owner') == 'powersync' and not lease.get('stop_settling')
             and lease.get('active_profile_id') == selected and lease.get('owner_mode') == current.get('mode')
             and current.get('generation') == snapshot['prior_generation']
-            and options.get('solar_opportunistic_policy') == 'economic'
-            and options.get('price_level_timing', 'charge_now') == 'charge_now'
+            and policy_current
             and _shared_smart_intent(self.hass, entry, physical, params) is not True
             and shared_arbitration_request_matches(
                 {**price_facts, 'decided_at': snapshot['decided_at']},
@@ -11546,10 +11610,18 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         candidates = {}
         old_pending = getattr(self, '_pending_shared_opportunity', None)
         try:
+            if snapshot.get('price_solar_discovery') and snapshot['price'].get('economic_solar') is not None:
+                request = {**snapshot['price'], 'decided_at': snapshot['decided_at'],
+                           'generation': snapshot['generation']}
+                plan = self._merge_shared_opportunity(plans, timestamps, request_override=request)
+                if self._pending_shared_opportunity is not request:
+                    return None
+                pair = (request, plan)
+                return snapshot, {'solar': pair, 'price': pair}
             for mode in ('solar', 'price'):
                 request = {**snapshot[mode], 'decided_at': snapshot['decided_at'],
                            'generation': f"{snapshot['generation']}-{mode}"}
-                if mode == 'price':
+                if mode == 'price' and not snapshot.get('price_solar_discovery'):
                     request['solar_deferred_until'] = until
                 plan = self._merge_shared_opportunity(plans, timestamps, request_override=request)
                 if self._pending_shared_opportunity is not request:
@@ -11563,9 +11635,31 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Return only the winning site plan as an executable candidate."""
         solar_request, solar_plan = candidates['solar']
         profile = solar_request['profile']
+        price_request, price_plan = candidates['price']
+        if price_request.get('price_solar_discovery') and price_request.get('price_level_timing') == 'charge_now':
+            paid = await solve(price_plan)
+            if not paid.feasible or paid.degraded or not (paid.lp_stats.get('ev_charge_now_joint') or {}).get('adoptable'):
+                return paid, None
+            sources = (paid.ev_source_by_vehicle_w.get(profile) or {}).get('grid')
+            if sources and sources[0] > 1.0:
+                return paid, 'price'
+            solar_only = await solve(solar_plan)
+            solar_w = solar_only.ev_charge_by_vehicle_w.get(profile)
+            verified = (profile in solar_only.lp_stats.get('ev_joint_economic_vehicles', ())
+                        or (solar_only.lp_stats.get('ev_charge_now_joint') or {}).get('adoptable') is True)
+            if (solar_only.feasible and not solar_only.degraded and verified and solar_w
+                    and solar_w[0] >= solar_request['min_power_kw'] * 1000 - 1e-6):
+                return solar_only, 'solar'
+            return solar_only, None
         result = await solve(solar_plan)
         stats = result.lp_stats
         if not result.feasible or result.degraded:
+            return result, None
+        if solar_request.get('price_solar_discovery'):
+            decision = (stats.get('ev_current_economic_mode') or {}).get(profile)
+            sources = (result.ev_source_by_vehicle_w.get(profile) or {}).get('grid')
+            if decision == 'solar' or (decision == 'price' and sources and sources[0] > 1.0):
+                return result, 'price'  # Adoption of the pair selects the actual mode.
             return result, None
         solar_power = result.ev_charge_by_vehicle_w.get(profile)
         if not solar_power or profile not in stats.get('ev_joint_economic_vehicles', ()):
@@ -11611,12 +11705,47 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 runtime['params'] = {**params, '_opportunity_generation': request['generation']}
         self._pending_shared_opportunity = request
         self._pending_ev_charge_plan = plan
-        if (winner == 'price' and powers[0] >= request['min_power_kw'] * 1000 - 1e-6
+        if (winner == 'price' and not request.get('price_solar_discovery')
+                and powers[0] >= request['min_power_kw'] * 1000 - 1e-6
                 and request['allow_grid'] and not request.get('preserve_home_battery')):
             # The winning private comparison cannot carry a next-slot
             # continuation for a request that was not yet adopted. Refresh
             # once after publication to budget the following boundary too.
             self._schedule_settings_reoptimization()
+        return True
+
+    async def _price_solar_comparison_live(self, snapshot, result):
+        """Reject a cloud/owner/tariff change before publishing the frozen measurement."""
+        from ..automations.actions import _dynamic_ev_rate_meter, _dynamic_ev_state, _get_tesla_live_status
+        from ..solar_ev_headroom import price_solar_load_sample, price_solar_replan_pv_w
+        from ..const import DOMAIN
+
+        if not self._shared_solar_rollover_is_current(snapshot):
+            return False
+        entry = self.config_entry
+        physical = snapshot['physical']
+        site = self.hass.data[DOMAIN][entry.entry_id]
+        runtime = _dynamic_ev_state[entry.entry_id][physical]
+        observation = snapshot['price_solar_discovery']
+        live = await _get_tesla_live_status(self.hass, entry)
+        if (not self._shared_solar_rollover_is_current(snapshot) or not live
+                or site.get('inverter_last_state') == 'curtailed'
+                or (site.get('solar_production_stop') or {}).get('restore_required')):
+            return False
+        measured = _dynamic_ev_rate_meter(self.hass, entry, physical, runtime['params'])
+        now = dt_util.utcnow()
+        grant = getattr(self, '_adopted_shared_opportunity', None) or {}
+        budget = grant.get('price_source_budget_kw')
+        if not budget:
+            return False
+        sample = price_solar_load_sample(live, measured, now, reserve_kw=budget[1])
+        if sample is None or price_solar_replan_pv_w(observation, observation[0], sample, now) is None:
+            return False
+        profile = snapshot['price']['profile']
+        sources = result.ev_source_by_vehicle_w.get(profile) or {}
+        if sources.get('grid') and sources['grid'][0] <= 1.0:
+            draw = result.ev_charge_by_vehicle_w.get(profile)
+            return bool(draw and draw[0] + 50 >= sample[2] * 1000 and sample[7] + .05 >= sample[2])
         return True
 
     def _merge_shared_opportunity(self, plans, schedule_timestamps, *, request_override=None):
@@ -11705,8 +11834,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 from ..automations.ev_pricing import get_automation_import_price
                 from ..automations.shared_opportunity import shared_arbitration_request_matches
 
+                measured_pair = request.get('price_solar_discovery') and (
+                    request.get('price_solar_policy') == options.get('solar_opportunistic_policy', 'surplus'))
                 if (not price_request or not optimize_timing
-                        or options.get('solar_opportunistic_policy') != 'economic'
+                        or (options.get('solar_opportunistic_policy') != 'economic' and not measured_pair)
                         or not shared_arbitration_request_matches(
                             request, now=now, profile=selected, selection_changed=changed,
                             price=get_automation_import_price(entry_data),
@@ -11739,6 +11870,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             if joint is not None and price_request:
                 merged = [replace(plan, charge_now=plan.opportunity_power_kw > 0 and not optimize_timing,
+                                  price_battery_priority_now=plan.opportunity_power_kw > 0 and request.get('price_cents', 0) > 0,
+                                  price_site_hold_now=plan.opportunity_power_kw > 0 and request.get('price_cents', 0) > 0
+                                  and getattr(self, 'battery_system', None) == 'sigenergy',
                                   current_economic_solar=economic_solar if plan.opportunity_power_kw > 0 else None,
                                   opportunistic_slots=(True, *plan.opportunistic_slots[1:])
                                   if not plan.optional_only and plan.opportunity_power_kw > 0
@@ -22611,7 +22745,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 charge_efficiency=CHARGING_EFFICIENCY,
                 allow_grid=tuple(bool(power and grid) for power in capability),
                 allow_solar=(True,) * n_intervals,
-                allow_battery=tuple(bool(power and not preserve) for power in capability),
+                allow_battery=(False,) * n_intervals,
                 min_start_soc=tuple(solar_floor if solar else floor / 100 for solar in solar_slots),
                 battery_floor_soc=tuple(max(0., solar_floor - .1) if solar else floor / 100 for solar in solar_slots),
                 stop_at_battery_floor=tuple(not (solar and solar_parallel) for solar in solar_slots),

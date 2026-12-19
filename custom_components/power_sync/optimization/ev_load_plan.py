@@ -248,6 +248,10 @@ class EVChargePlan:
     # Confirmed selected shared Smart Solar owner at the time of the solve.
     # Forecast arbitration only; this never grants runtime actuator authority.
     smart_solar_continuity: bool = False
+    # Current live Price-Level request: reserve independently planned battery PV.
+    price_battery_priority_now: bool = False
+    # The live paid Price lane can enforce a whole-site no-discharge hold.
+    price_site_hold_now: bool = False
 
     @property
     def optional_only(self) -> bool:
@@ -411,6 +415,8 @@ def normalize_ev_charge_plan(
         current_economic_solar=plan.current_economic_solar,
         smart_boost_cutoff_soc=boost_cutoff if 0 <= boost_cutoff < 1 else None,
         smart_solar_continuity=plan.smart_solar_continuity is True,
+        price_battery_priority_now=plan.price_battery_priority_now is True,
+        price_site_hold_now=plan.price_site_hold_now is True,
     )
     return normalized if normalized.active else None
 

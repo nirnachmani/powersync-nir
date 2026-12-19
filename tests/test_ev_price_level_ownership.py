@@ -3181,7 +3181,8 @@ def test_price_opportunity_waits_for_adoption_without_start_failure(monkeypatch)
     assert state.start_cooldown_until == 0
 
 
-def test_real_price_decision_publishes_fresh_shared_opportunity(monkeypatch):
+@pytest.mark.parametrize('backend, configured_min', [('generic', 6), ('sigenergy', 5), ('sigenergy', 8)])
+def test_real_price_decision_publishes_fresh_shared_opportunity(monkeypatch, backend, configured_min):
     from unittest.mock import Mock
     now = datetime(2026, 11, 21, 12, tzinfo=timezone.utc)
     hass = _FakeHass(states={'sensor.connected_vehicle': 'tank'}, price_settings={
@@ -3202,13 +3203,15 @@ def test_real_price_decision_publishes_fresh_shared_opportunity(monkeypatch):
     monkeypatch.setattr(ev_planner, 'is_ev_plugged_in', AsyncMock(return_value=True))
     monkeypatch.setattr(ev_planner.dt_util, 'now', lambda: now)
     monkeypatch.setattr(ev_planner, '_build_dynamic_charging_params', lambda *a, **k: {
-        'active_logical_vehicle_id': 'shared_ev_profile_a',
-        'min_charge_amps': 6, 'max_charge_amps': 32, 'voltage': 230, 'phases': 1})
+        'active_logical_vehicle_id': 'shared_ev_profile_a', 'charger_type': backend,
+        'min_charge_amps': configured_min, 'max_charge_amps': 32, 'voltage': 230, 'phases': 1})
     should, _, mode = asyncio.run(executor.get_charging_decision(8))
     request = ev_planner._publish_price_only_shared_opportunity(executor, 'shared_ev_profile_a', should, mode, 8)
     assert request['mode'] == 'price_level_opportunity'
     assert request['power_kw'] == pytest.approx(7.36)
-    assert request['min_power_kw'] == pytest.approx(1.38)
+    assert request['min_power_kw'] == pytest.approx(max(6, configured_min) * .23)
+    assert request['allow_grid'] is True
+    assert request['allow_battery'] is False  # Even without the optional whole-house hold.
     coordinator._schedule_settings_reoptimization.assert_called_once()
     same = ev_planner._publish_price_only_shared_opportunity(executor, 'shared_ev_profile_a', should, mode, 8)
     assert same is request

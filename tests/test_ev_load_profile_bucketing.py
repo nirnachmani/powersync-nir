@@ -932,9 +932,10 @@ def test_joint_price_forecast_through_real_coordinator_and_solver(monkeypatch, t
     request = {'profile': vehicle_id, 'mode': 'price_level_opportunity', 'generation': object(),
                'price_level_timing': timing,
                'selection_changed': selector.last_changed, 'decided_at': now,
-               'allow_grid': True, 'allow_battery': True, 'power_kw': 4., 'min_power_kw': 1.4}
+               'price_cents': 25., 'allow_grid': True, 'allow_battery': False, 'power_kw': 4., 'min_power_kw': 1.4}
     hass.data['power_sync'][entry.entry_id]['_shared_opportunity_request'] = request
     plans = merge(coordinator, [plan], timestamps)
+    assert plans[0].price_battery_priority_now
     coordinator._pending_ev_charge_plan = plans
     optimizer = battery_optimizer.BatteryOptimizer(interval_minutes=60, horizon_hours=8)
     result = optimizer.optimize(import_prices=prices, export_prices=[0.0] * 8,
@@ -3890,7 +3891,7 @@ def test_shared_projection_uses_bound_charger_instead_of_tesla_location(monkeypa
         lucky_now = now.replace(second=0, microsecond=0)
         stamps = [lucky_now + timedelta(minutes=5*i) for i in range(4)]
         monkeypatch.setattr(_ha_dt, 'now', lambda: lucky_now)
-        prices = [.01, .60, .60, .60]
+        prices = [.01, .04, .60, .60]
         coordinator = SimpleNamespace(hass=hass, config_entry=entry, _enabled=True,
             _last_display_import_prices=prices, _price_timestamps=lambda _: stamps,
             _config=SimpleNamespace(interval_minutes=5), _last_planned_ev_load_forecast_w=None,
@@ -3899,6 +3900,8 @@ def test_shared_projection_uses_bound_charger_instead_of_tesla_location(monkeypa
         projection = asyncio.run(build(coordinator, len(stamps)))
         joint, = projection.joint_price_plans
         assert joint.max_power_kw[0] == 0. and joint.optional_capacity_kwh > 0
+        assert joint.max_power_kw[1] > 0. and joint.allow_grid[1]
+        assert not any(joint.allow_battery)
         request = {'mode': 'price_level_recovery', 'profile': profile, 'generation':'test',
             'decided_at': lucky_now, 'selection_changed': now, 'allow_grid': False, 'allow_battery': False,
             'power_kw': 3., 'min_power_kw': 1.38, 'solar_arbitrated': True, 'price_cents': 1.,
