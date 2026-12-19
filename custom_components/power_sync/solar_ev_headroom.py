@@ -118,6 +118,92 @@ def active_load_retest_supported(baseline, sample, *, deficit_kw):
                 and abs(house - old_house) <= 150 and pv - old_pv >= ev - old_ev - 80)
 
 
+def price_solar_load_sample(status, meter, now, *, reserve_kw):
+    """Pair the configured EV meter with a balanced zero-export site sample."""
+    if (not meter or status.get('native_zero_export') is not True
+            or status.get('ac_production_curtailed')):
+        return None
+    site_at = status.get('site_measured_at') or status.get('site_observed_at')
+    ev_kw, ev_at = meter
+    if (not all(isinstance(t, datetime) and t.utcoffset() is not None for t in (site_at, ev_at))
+            or not all(0 <= (now - t).total_seconds() <= 30 for t in (site_at, ev_at))
+            or abs((site_at - ev_at).total_seconds()) > 5):
+        return None
+    pv, grid, battery = (status.get(k) for k in ('solar_power', 'grid_power', 'battery_power'))
+    load = status.get('site_load_power')
+    if load is None and status.get('home_load_basis', 'includes_ev') == 'includes_ev':
+        load = status.get('load_power')
+    if (not all(type(x) in (int, float) and math.isfinite(x)
+                for x in (pv, grid, battery, load, ev_kw, reserve_kw))
+            or min(pv, ev_kw, reserve_kw) < 0 or load < ev_kw * 1000
+            or abs(pv + grid + battery - load) > 150):
+        return None
+    house = load - ev_kw * 1000
+    usable = max(0., (pv - house - max(reserve_kw * 1000, -battery)) / 1000)
+    return site_at, ev_at, ev_kw, pv / 1000, grid / 1000, battery / 1000, house / 1000, usable
+
+
+def price_solar_load_result(before, after, *, dispatched_at):
+    """Prove extra PV on independent post-write clocks, not grid or battery substitution."""
+    if not before or not after:
+        return None
+    site_at, ev_at, ev, pv, _, battery, house, usable = after
+    if (site_at <= max(before[0], dispatched_at) or ev_at <= max(before[1], dispatched_at)
+            or ev - before[2] < .06 or pv - before[3] < ev - before[2] - .08
+            or abs(house - before[6]) > .15 or battery > max(.05, before[5] + .05)
+            or battery - before[5] > .05 or usable <= before[7] + .05):
+        return None
+    return min(usable, ev)
+
+
+def price_solar_probe_amps(sample, *, amps, max_amps, kw_per_amp, grid_limit_kw,
+                          inverter_limit_kw, reserve_kw, tried):
+    """Permit at most one increment, even if it draws entirely from the grid."""
+    if (not sample or tried or not 0 < amps < max_amps
+            or not all(type(v) in (int, float) and math.isfinite(v) and v > 0
+                       for v in (kw_per_amp, grid_limit_kw, inverter_limit_kw))):
+        return None
+    _, _, ev, pv, grid, battery, house, _ = sample
+    if (pv <= .05 or battery > .05 or -battery + .05 < reserve_kw
+            or max(0., grid) + kw_per_amp > grid_limit_kw
+            or house + max(ev + kw_per_amp, (amps + 1) * kw_per_amp) > inverter_limit_kw):
+        return None
+    return amps + 1
+
+
+def claim_price_solar_discovery(runtime, scope):
+    """A replacement solve or meter jitter cannot rearm discovery in a slot."""
+    session, selector, start, _ = scope
+    previous = runtime.get('_price_solar_discovery_scope')
+    if previous and previous[:2] == (session, selector):
+        if previous[2].timestamp() >= start.timestamp():
+            return False
+    runtime['_price_solar_discovery_scope'] = scope
+    return True
+
+
+def finish_price_solar_probe(probe, sample, now):
+    if now >= probe['deadline']:
+        return True, None
+    settled = probe['sent_at'] + timedelta(seconds=15)
+    if not sample or min(sample[:2]) < settled:
+        return False, None
+    return True, price_solar_load_result(probe['sample'], sample, dispatched_at=probe['sent_at'])
+
+
+def price_solar_replan_pv_w(observation, scope, live, now):
+    """Keep the originally measured PV input, or reject it; don't chase noisy watts."""
+    if not observation or observation[0] != scope or not live:
+        return None
+    _, observed, usable = observation
+    if (not 0 <= (now - observed[0]).total_seconds() <= 75
+            or live[0] < observed[0] or live[1] < observed[1]
+            or live[7] + .1 < min(usable, live[2]) or live[3] + .3 < observed[3]
+            or abs(live[6] - observed[6]) > .15 or live[5] > .05):
+        return None
+    return observed[3] * 1000
+
+
 def solar_retry_forecast(snapshot, now):
     """Average potential PV (watts) over two consecutive absolute 5-min windows."""
     if snapshot is None:

@@ -12230,6 +12230,93 @@ def _shared_price_declined_current_purchase(executor, selected, mode):
     ))
 
 
+async def _compare_discovered_price_solar(executor, data, selected, decision, price, candidate):
+    """Stage one comparison without withdrawing the running Price grant."""
+    from .actions import _dynamic_ev_state, _shared_opportunity_handover_adopted
+    from .shared_loadpoint import canonical_shared_loadpoint_id
+    from .shared_opportunity import update_opportunity_request
+
+    entry = executor.config_entry
+    core = data.get('optimization_coordinator')
+    physical = canonical_shared_loadpoint_id(entry, selected) if selected else None
+    if not physical or not getattr(core, '_enabled', False) or not decision[0] or price <= 0:
+        return None
+    runtime = _dynamic_ev_state.get(entry.entry_id, {}).get(physical, {})
+    current = data.get('_shared_opportunity_request') or {}
+    adopted = getattr(core, '_adopted_shared_opportunity', None) or {}
+    snapshot = data.get('_shared_solar_rollover') or {}
+    mode = (runtime.get('params') or {}).get('owner_mode')
+    if mode != decision[2] or not runtime.get('charging_started') or runtime.get('pending_stop'):
+        return None
+    if (current.get('price_solar_discovery') and adopted.get('request') is current
+            and current.get('profile') == selected and current.get('price_cents') == price):
+        if adopted.get('winning_mode') == 'solar_surplus':
+            if candidate and candidate.get('eligible') and _shared_opportunity_handover_adopted(
+                executor.hass, entry, physical, {**candidate['params'], 'owner_mode': 'solar_surplus',
+                                                 '_opportunity_generation': current['generation']},
+            ):
+                await _request_solar_takeover(executor, selected, candidate, price, economic_request=current)
+                return False
+        if adopted.get('winning_mode') == mode and _shared_opportunity_handover_adopted(
+            executor.hass, entry, physical, {**runtime['params'], '_opportunity_generation': current['generation']},
+        ):
+            _refresh_running_economic_price(executor, selected, current)
+            return current
+    if (snapshot.get('price_solar_discovery') and snapshot.get('session_id') == runtime.get('session_id')
+            and snapshot.get('prior_generation') == current.get('generation')
+            and snapshot.get('price', {}).get('price_cents') == price
+            and (dt_util.now() - snapshot['decided_at']).total_seconds() < 60):
+        return current
+    if snapshot.get('price_solar_discovery'):
+        data.pop('_shared_solar_rollover', None)
+    if runtime.get('_price_solar_probe') and adopted.get('request') is current:
+        return current  # Keep charge authority unchanged until the tiny pulse is restored.
+    observation = runtime.get('_price_solar_discovery_result')
+    if (not observation or not candidate or not candidate.get('eligible')
+            or adopted.get('request') is not current or current.get('mode') != mode
+            or observation[0] == runtime.get('_price_solar_comparison_scope')):
+        return None
+    scope, measured, usable = observation
+    schedule = getattr(core, '_current_schedule', None)
+    slots = getattr(schedule, 'actions', ())
+    now = dt_util.now()
+    if (len(slots) < 2 or scope != (runtime.get('session_id'), candidate['selection_changed'], slots[0].timestamp, price)
+            or not 0 <= (now - measured[0]).total_seconds() <= 60
+            or not slots[0].timestamp <= now < slots[1].timestamp):
+        return None
+    facts = _publish_price_only_shared_opportunity(
+        executor, selected, True, mode, price, solar_arbitrated=True, prepare_only=True)
+    if not isinstance(facts, dict):
+        return None
+    solar_max = min(candidate['max_kw'], usable)
+    if solar_max < candidate['min_kw']:
+        return None
+    solar = _economic_solar_terms({**candidate, 'max_kw': solar_max})
+    policy = {**entry.data, **entry.options}.get('solar_opportunistic_policy', 'surplus')
+    timing = facts.get('price_level_timing')
+    solar_facts = None
+    if timing == 'charge_now':
+        solar_facts = await _request_solar_takeover(executor, selected, candidate, price, prepare_only=True)
+        if not isinstance(solar_facts, dict) or data.get('_shared_opportunity_request') is not current:
+            return None
+        solar_facts = {**solar_facts, 'power_kw': solar_max, 'price_solar_discovery': True}
+    elif timing != 'optimize_timing':
+        return None
+    pending = {'_shared_opportunity_request': None}
+    staged, _ = update_opportunity_request(pending, {
+        'price_solar_discovery': observation, 'price_solar_policy': policy,
+        'price': {**facts, 'economic_solar': solar if timing == 'optimize_timing' else None,
+                  'price_solar_discovery': True, 'price_solar_policy': policy},
+        'solar': solar_facts,
+        'prior_generation': current['generation'], 'physical': physical,
+        'runtime_id': id(runtime), 'session_id': runtime['session_id'],
+    }, now)
+    runtime['_price_solar_comparison_scope'] = scope
+    data['_shared_solar_rollover'] = staged
+    core._schedule_settings_reoptimization()
+    return current
+
+
 async def _select_shared_price_opportunity(executor, selected, decision, price):
     """Keep ordinary free-price handling separate from positive-price arbitration."""
     from ..solar_surplus_config import get_stored_solar_surplus_config
@@ -12273,6 +12360,9 @@ async def _select_shared_price_opportunity(executor, selected, decision, price):
         selector = executor.hass.states.get(binding.connected_vehicle_entity) if binding else None
         selection_changed = getattr(selector, 'last_changed', None)
         choice, candidate = await _shared_live_opportunity_decision(executor, selected, decision, price)
+        comparison = await _compare_discovered_price_solar(executor, data, selected, decision, price, candidate)
+        if comparison is not None:
+            return comparison
         if economic_pairing:
             # Both policies must refer to the same current tariff and selector
             # episode, including any await in Solar's read-only observation.
@@ -12345,9 +12435,12 @@ def _refresh_running_economic_price(executor, selected, request):
         return
     runtime = _dynamic_ev_state.get(entry.entry_id, {}).get(physical, {})
     params = runtime.get('params') or {}
+    data = executor.hass.data.get(executor._domain, {}).get(entry.entry_id, {})
+    grant = getattr(data.get('optimization_coordinator'), '_adopted_shared_opportunity', None) or {}
     nonpositive = request.get('price_cents', math.inf) <= 0
     if (not nonpositive and not params.get('_shared_nonpositive_price_grant')
             and not params.get('_price_paid_hold')
+            and not (grant.get('request') is request and grant.get('price_source_budget_kw') is not None)
             and request.get('price_level_timing') != 'optimize_timing'):
         return
     generation = request['generation']

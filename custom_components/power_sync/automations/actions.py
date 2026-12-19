@@ -3723,6 +3723,7 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None, start
     preserve_ready = params.get("_price_preserve_ready", lambda: True)
     price_source_ready = params.get("_price_source_ready", lambda: True)
     price_reduce_ready = params.get('_price_rollover_reduce_ready')
+    price_probe_ready = params.get('_price_solar_probe_ready')
     solar_ready = params.get("_unmodeled_solar_write_ready", lambda: True)
     boost_ready = params.get("_evac_smart_boost_start_ready", lambda: True)
     physical = str(params.get("vehicle_id") or "")
@@ -3764,6 +3765,11 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None, start
                         and price_reduce_ready())
         if price_reduce_ready is not None and not price_reduce:
             return denied('opportunity_not_adopted')
+        price_probe = (callable(price_probe_ready) and not starting and not nonpositive_price
+                       and params.get('_solar_rate_only') is True and current is not None
+                       and amps == current.get('current_amps', 0) + 1 and price_probe_ready())
+        if price_probe_ready is not None and not price_probe:
+            return denied('solar_trial_not_authorized')
         if not solar_ready():
             return denied('solar_trial_not_authorized')
         if not boost_ready():
@@ -3836,7 +3842,7 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None, start
             return denied('price_class_changed')
         if not (not (paired or nonpositive_price) or getattr(coordinator, '_adopted_shared_opportunity', None) is adopted_pair):
             return denied('opportunity_replaced')
-        if not (price_reduce or not (paired or nonpositive_price) or amps is None or amps <= (_shared_opportunity_ceiling_amps(hass, config_entry, physical, params) or 0)):
+        if not (price_reduce or price_probe or not (paired or nonpositive_price) or amps is None or amps <= (_shared_opportunity_ceiling_amps(hass, config_entry, physical, params) or 0)):
             return denied('opportunity_rate_exceeded')
         if not (not nonpositive_price or (params.get('_opportunity_generation') and _shared_opportunity_handover_adopted(hass, config_entry, physical, params))):
             return denied('free_grid_grant_missing')
@@ -11665,6 +11671,186 @@ def _price_source_meter(hass, entry, physical, params, live):
     return meter[0]
 
 
+async def _finish_running_price_solar_test(hass, entry, physical, state, probe, live=None):
+    """Remove the one-amp experiment under its exact original lease, even on timeout."""
+    from .ev_ownership import get_ev_ownership, update_ev_ownership_details
+    from ..solar_ev_headroom import finish_price_solar_probe, price_solar_load_sample
+
+    if state.get('_price_solar_probe') is not probe or probe.get('closing') or probe.get('sending'):
+        return True
+    params = state.get('params') or {}
+    site = hass.data[DOMAIN][entry.entry_id]
+    optimizer = site.get('optimization_coordinator')
+    grant = probe['grant']
+    lease = probe['lease']
+    def owns():
+        return (_dynamic_ev_state.get(entry.entry_id, {}).get(physical) is state
+                and state.get('session_id') == probe['scope'][0]
+                and state.get('params') is params and state.get('active') and not state.get('pending_stop')
+                and params.get('owner_mode') == grant.get('winning_mode')
+                and state.get('_price_solar_probe') is probe
+                and get_ev_ownership(hass, entry, physical)[1] is lease
+                and not is_shared_stop_fenced(hass, entry, physical))
+
+    def grant_current():
+        return (owns() and getattr(optimizer, '_adopted_shared_opportunity', None) is grant
+                and _shared_opportunity_handover_adopted(hass, entry, physical, params))
+
+    if not owns():
+        return False
+    now = datetime.now(dt_timezone.utc)
+    sample = price_solar_load_sample(live or {}, _dynamic_ev_rate_meter(hass, entry, physical, params), now,
+                                   reserve_kw=grant['price_source_budget_kw'][1])
+    finished, measured = finish_price_solar_probe(probe, sample, now)
+    production_blocked = (site.get('inverter_last_state') == 'curtailed'
+                          or (site.get('solar_production_stop') or {}).get('restore_required')
+                          or (live or {}).get('ac_production_curtailed'))
+    if not finished and grant_current() and not production_blocked:
+        return True
+    probe['closing'] = True
+    baseline = probe['amps']
+    try:
+        restored = False
+        restore_grant = getattr(optimizer, '_adopted_shared_opportunity', None) or {}
+        restore_request = restore_grant.get('request') or {}
+        restore_params = {**params, '_opportunity_generation': restore_request.get('generation')}
+        restore_budget = restore_grant.get('price_source_budget_kw')
+
+        def restore_current():
+            return (owns() and restore_budget is not None
+                    and getattr(optimizer, '_adopted_shared_opportunity', None) is restore_grant
+                    and _shared_opportunity_handover_adopted(hass, entry, physical, restore_params))
+
+        if (restore_budget is not None and restore_current() and not production_blocked
+                and (restore_grant is grant or sample is not None)):
+            cap = _shared_opportunity_ceiling_amps(hass, entry, physical, restore_params) or 0
+            target = min(baseline, cap)
+            if sample is not None:
+                ceiling = _price_source_ceiling_kw(live, draw_kw=sample[2], grid_budget_kw=restore_budget[0],
+                    reserve_kw=restore_budget[1], site_cap_kw=probe['grid_limit'],
+                    site_hold=restore_grant.get('price_site_hold') is True)
+                target = min(target, math.floor((ceiling or 0.) / probe['kw_per_amp'] + .05))
+            if target >= probe['minimum']:
+                command = {**restore_params, '_exact_runtime_rate_params': params, '_solar_rate_only': True,
+                           '_price_source_ready': restore_current}
+                restored = await _set_vehicle_amps(hass, entry, physical, target, command)
+                if restored and owns():
+                    applied = _phase_applied_amps(command, target)
+                    state['current_amps'] = state['target_amps'] = applied
+                    state['_ev_rate_changed_at'] = datetime.now(dt_timezone.utc)
+                    state['ownership'] = update_ev_ownership_details(hass, entry, physical, last_commanded_amps=applied)
+                    if measured is not None and grant_current():
+                        state['_price_solar_discovery_result'] = (probe['scope'], sample, measured)
+        if not restored and owns():
+            await _set_vehicle_amps(hass, entry, physical, 0, params, expected_pause_lease=lease)
+    finally:
+        if state.get('_price_solar_probe') is probe:
+            state.pop('_price_solar_probe', None)
+        for cancel in probe.get('cancel', ()):
+            cancel()
+    return True
+
+
+async def _try_running_price_solar_test(hass, entry, physical, state, params, live, grant, *,
+                                      amps, minimum, maximum, kw_per_amp, grid_limit, inverter_limit):
+    """A rate-only discovery pulse; never a new sustained purchase or Start."""
+    from .ev_ownership import get_ev_ownership, manual_stop_hold_reason
+    from ..solar_ev_headroom import claim_price_solar_discovery, price_solar_load_sample, price_solar_probe_amps
+    from ..solar_surplus_config import get_stored_solar_surplus_config
+
+    site = hass.data[DOMAIN][entry.entry_id]
+    optimizer = site.get('optimization_coordinator')
+    request = grant.get('request') or {}
+    store = getattr(site.get('automation_store'), '_data', {}) or {}
+    solar_disabled_for_profile = any(
+        v.get('vehicle_id') == state.get('active_profile_id') and v.get('solar_charging_enabled') is False
+        for v in store.get('vehicle_charging_configs', ()) if isinstance(v, dict)
+    )
+    lease = get_ev_ownership(hass, entry, physical)[1]
+    edge = _optimizer_ev_slot(hass, entry, physical, params)
+    now = datetime.now(dt_timezone.utc)
+    if (not edge or edge[2] != 0 or not lease or not state.get('session_id')
+            or not state.get('charging_started') or state.get('paused') or state.get('pending_stop')
+            or state.get('_price_solar_probe') or state.get('_price_solar_start_sample')
+            or params.get('owner_mode') != lease.get('owner_mode')
+            or lease.get('session_id') != state['session_id'] or lease.get('owner') != 'powersync'
+            or not request.get('allow_grid') or not request.get('price_cents', 0) > 0
+            or not live.get('native_zero_export') or not get_stored_solar_surplus_config(site).get('enabled')
+            or solar_disabled_for_profile
+            or not _active_solar_retest_rate_verifiable(hass, params, state)
+            or _has_pending_sigen_limit(state)):
+        return False
+    actions = optimizer._current_schedule.actions
+    if len(actions) < 2 or actions[1].timestamp.timestamp() - now.timestamp() < 35:
+        return False  # Don't start a trial we cannot restore in the same slot.
+    scope = (state['session_id'], request.get('selection_changed'), actions[0].timestamp, request['price_cents'])
+    budget = grant['price_source_budget_kw']
+    sample = price_solar_load_sample(live, _dynamic_ev_rate_meter(hass, entry, physical, params), now,
+                                   reserve_kw=budget[1])
+    target = price_solar_probe_amps(sample, amps=amps, max_amps=maximum, kw_per_amp=kw_per_amp,
+        grid_limit_kw=grid_limit, inverter_limit_kw=inverter_limit, reserve_kw=budget[1],
+        tried=state.get('_price_solar_discovery_scope') == scope)
+    if target is None or sample is None:
+        return False
+    # A test cannot mask an already necessary reduction or redirect battery power.
+    allowed = _price_source_ceiling_kw(live, draw_kw=sample[2], grid_budget_kw=budget[0],
+        reserve_kw=budget[1], site_cap_kw=grid_limit, site_hold=grant.get('price_site_hold') is True)
+    if allowed is None or sample[2] > min(allowed, edge[3]) + .05:
+        return False
+
+    def ready():
+        return (_dynamic_ev_state.get(entry.entry_id, {}).get(physical) is state
+                and state.get('params') is params and state.get('current_amps') == amps
+                and state.get('charging_started') and not state.get('paused') and not state.get('pending_stop')
+                and get_ev_ownership(hass, entry, physical)[1] is lease
+                and getattr(optimizer, '_adopted_shared_opportunity', None) is grant
+                and _shared_opportunity_handover_adopted(hass, entry, physical, params)
+                and not manual_stop_hold_reason(hass, entry, physical)
+                and not getattr(site.get('solar_ev_headroom'), 'lease', None)
+                and not site.get('solar_ev_load_probe') and not site.get('_shared_solar_rollover')
+                and site.get('inverter_last_state') != 'curtailed'
+                and get_stored_solar_surplus_config(site).get('enabled')
+                and not (site.get('solar_production_stop') or {}).get('restore_required')
+                and is_current_ev_power_observation(sample[0], max_age=timedelta(seconds=30)))
+
+    if not ready():
+        return False
+    if grant.get('price_site_hold') is True:
+        verify = getattr(optimizer, 'verify_paid_price_hold', None)
+        intent = site.get('scheduled_ev_preserve_state') or {}
+        if (not callable(verify) or not intent.get('active') or not await verify(intent)
+                or site.get('scheduled_ev_preserve_state') is not intent or not ready()):
+            return False
+    if not claim_price_solar_discovery(state, scope):
+        return False
+    now = datetime.now(dt_timezone.utc)
+    deadline = min(now + timedelta(seconds=30), actions[1].timestamp - timedelta(seconds=5))
+    probe: dict[str, Any] = dict(scope=scope, grant=grant, lease=lease, amps=amps, minimum=minimum,
+        kw_per_amp=kw_per_amp, grid_limit=grid_limit, sample=sample, sent_at=now, deadline=deadline, sending=True)
+    state['_price_solar_probe'] = probe
+    async def expire(_):
+        await _finish_running_price_solar_test(hass, entry, physical, state, probe)
+    async def sample_later(_):
+        if state.get('_price_solar_probe') is probe and not probe.get('sending'):
+            live_after = await _get_tesla_live_status(hass, entry)
+            await _finish_running_price_solar_test(hass, entry, physical, state, probe, live_after)
+    probe['cancel'] = (async_track_point_in_time(hass, expire, probe['deadline']),
+                       async_track_point_in_time(hass, sample_later, now + timedelta(seconds=20)))
+    command = {**params, '_exact_runtime_rate_params': params, '_solar_rate_only': True,
+               '_price_solar_probe_ready': lambda: (state.get('_price_solar_probe') is probe
+                   and datetime.now(dt_timezone.utc) < probe['deadline'] and ready())}
+    try:
+        changed = await _set_vehicle_amps(hass, entry, physical, target, command)
+        if changed and ready():
+            state['current_amps'] = state['target_amps'] = _phase_applied_amps(command, target)
+            state['_ev_rate_changed_at'] = now
+    finally:
+        probe['sending'] = False
+        if datetime.now(dt_timezone.utc) >= probe['deadline']:
+            await expire(None)
+    return True
+
+
 def _optimized_recovery_rate_scope(hass, config_entry, physical, state, params):
     """Price-Level first-slot rate or bounded hold that cannot authorize I/O."""
     from .ev_pricing import get_automation_import_price
@@ -12706,9 +12892,11 @@ def _shared_economic_request_for(entry, config_entry, params):
         return None
     request = entry.get('_shared_opportunity_request') or {}
     opts = {**config_entry.data, **config_entry.options}
+    measured_pair = request.get('price_solar_discovery') and (
+        request.get('price_solar_policy') == opts.get('solar_opportunistic_policy', 'surplus'))
     if (request.get('economic_solar') is None
             or not getattr(entry.get('optimization_coordinator'), '_enabled', False)
-            or opts.get('solar_opportunistic_policy') != 'economic'
+            or (opts.get('solar_opportunistic_policy') != 'economic' and not measured_pair)
             or opts.get('price_level_timing') != 'optimize_timing'):
         return None
     from .ev_pricing import get_automation_import_price
@@ -12771,8 +12959,9 @@ def _shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, params,
                 or (paired and not (adopted.get('economic_zero') is True and winner is None))):
             return False
         winner = request['mode']  # Validate the rejected bidder, not a winning transfer.
-    if paired and (winner is None or {**config_entry.data, **config_entry.options}.get(
-            'solar_opportunistic_policy') != 'economic'):
+    policy = {**config_entry.data, **config_entry.options}.get('solar_opportunistic_policy', 'surplus')
+    measured_pair = request.get('price_solar_discovery') and request.get('price_solar_policy') == policy
+    if paired and (winner is None or (policy != 'economic' and not measured_pair)):
         return denied('economic_policy_changed')
     if str(request.get("mode") or "").startswith("price_level"):
         from ..solar_surplus_config import get_stored_solar_surplus_config
@@ -12889,6 +13078,27 @@ async def _shared_opportunity_revalidate(hass, config_entry, vehicle_id, params)
         entry = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {})
         request = entry.get('_shared_opportunity_request')
         if isinstance(request, dict) and request.get('solar_arbitrated'):
+            if request.get('price_solar_discovery'):
+                from ..solar_ev_headroom import price_solar_load_sample, price_solar_replan_pv_w
+
+                runtime = _dynamic_ev_state.get(config_entry.entry_id, {}).get(vehicle_id) or {}
+                observation = runtime.get('_price_solar_discovery_result')
+                if (not observation or observation[0] != runtime.get('_price_solar_comparison_scope')
+                        or runtime.get('session_id') != observation[0][0]
+                        or not runtime.get('charging_started') or runtime.get('pending_stop')):
+                    return False
+                candidate = await _evaluate_shared_solar_candidate(hass, config_entry, params)
+                if not candidate or not candidate.get('eligible'):
+                    return False
+                live = await _get_tesla_live_status(hass, config_entry)
+                now = datetime.now(dt_timezone.utc)
+                sample = price_solar_load_sample(live or {}, _dynamic_ev_rate_meter(
+                    hass, config_entry, vehicle_id, params), now,
+                    reserve_kw=_optimizer_planned_battery_charge_kw(hass, config_entry) or 0.)
+                return bool(sample and sample[7] + .05 >= sample[2]
+                    and price_solar_replan_pv_w(observation, observation[0], sample, now) is not None
+                    and _dynamic_ev_state.get(config_entry.entry_id, {}).get(vehicle_id) is runtime
+                    and _shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, params))
             from .ev_charging_planner import (_economic_solar_terms, get_price_level_executor,
                                               _shared_live_opportunity_decision)
             from .ev_pricing import get_automation_import_price
@@ -18787,10 +18997,34 @@ async def _dynamic_ev_update(
     params = state.get("params") or {}
 
     prioritise_ev = _prioritise_switch_only_price_level(hass, config_entry, params)
+    price_probe = state.get('_price_solar_probe')
+    if price_probe and await _finish_running_price_solar_test(
+            hass, config_entry, vehicle_id, state, price_probe, live_status):
+        return
     # The current optimizer interval outranks the battery target at session start.
     planned_battery_charge_kw = _optimizer_planned_battery_charge_kw(hass, config_entry)
     battery_window = params.get("_smart_home_battery_window")
     entry_data = hass.data.get("power_sync", {}).get(entry_id, {})
+    # The paired solve can publish Solar between controller ticks. A proven
+    # solar-only pilot needs no write while the ordinary arbiter transfers it.
+    if (live_status and str(params.get('owner_mode') or '').startswith('price_level_')
+            and state.get('charging_started') and not state.get('pending_stop')):
+        current_grant = getattr(entry_data.get('optimization_coordinator'), '_adopted_shared_opportunity', None) or {}
+        discovered = current_grant.get('request') or {}
+        observation = state.get('_price_solar_discovery_result')
+        if (discovered.get('price_solar_discovery') and current_grant.get('winning_mode') == 'solar_surplus'
+                and observation and observation[0] == state.get('_price_solar_comparison_scope')
+                and _shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, {
+                    **params, 'owner_mode': 'solar_surplus', '_opportunity_generation': discovered['generation'],
+                })):
+            from ..solar_ev_headroom import price_solar_load_sample, price_solar_replan_pv_w
+            instant = datetime.now(dt_timezone.utc)
+            sample = price_solar_load_sample(live_status,
+                _dynamic_ev_rate_meter(hass, config_entry, vehicle_id, params), instant,
+                reserve_kw=(planned_battery_charge_kw or 0.))
+            if (sample is not None and sample[7] + .05 >= sample[2]
+                    and price_solar_replan_pv_w(observation, observation[0], sample, instant) is not None):
+                return
 
     def battery_window_is_current() -> bool:
         return bool(
@@ -19307,6 +19541,20 @@ async def _dynamic_ev_update(
                 **params, '_opportunity_generation': price_request.get('generation'),
             })):
         active_price_budget = active_price_grant['price_source_budget_kw']
+        start_trial = state.get('_price_solar_start_sample')
+        if start_trial and state.get('charging_started'):
+            from ..solar_ev_headroom import price_solar_load_sample, finish_price_solar_probe
+
+            instant = datetime.now(dt_timezone.utc)
+            sample = price_solar_load_sample(live_status,
+                _dynamic_ev_rate_meter(hass, config_entry, vehicle_id, params), instant,
+                reserve_kw=active_price_budget[1])
+            done, measured = finish_price_solar_probe(start_trial, sample, instant)
+            if done or start_trial['grant'] is not active_price_grant:
+                state.pop('_price_solar_start_sample', None)
+                if measured is not None and start_trial['grant'] is active_price_grant:
+                    state['_price_solar_discovery_result'] = (
+                        (state['session_id'], *start_trial['scope']), sample, measured)
         price_draw = _price_source_meter(hass, config_entry, vehicle_id, params, live_status)
         price_cap = (None if price_draw is None else _price_source_ceiling_kw(live_status,
             draw_kw=price_draw, grid_budget_kw=active_price_budget[0], reserve_kw=active_price_budget[1],
@@ -19542,6 +19790,15 @@ async def _dynamic_ev_update(
             and _site_sample_predates_ev_rate_change(live_status or {}, state)):
         # Do not spend the cached headroom again. Reductions are never delayed.
         new_amps = current_amps
+
+    if (active_price_budget is not None and not no_grid_import and not rate_control_unsupported
+            and not physical_restart_required and min_amps <= current_amps == new_amps < max_amps
+            and _session_still_owns_vehicle()
+            and not _site_sample_predates_ev_rate_change(live_status, state)
+            and await _try_running_price_solar_test(hass, config_entry, vehicle_id, state, params,
+                live_status, active_price_grant, amps=current_amps, minimum=min_amps, maximum=max_amps,
+                kw_per_amp=voltage * phases / 1000, grid_limit=max_grid_import_kw, inverter_limit=max_inverter_kw)):
+        return
 
     probe_offer = None
     probe_rollback = False
@@ -20143,11 +20400,20 @@ async def _try_active_shared_opportunity_handover(
                                     min_amps=incoming["min_charge_amps"], max_amps=incoming["max_charge_amps"])
            if slot is not None else _shared_opportunity_ceiling_amps(hass, entry, physical, incoming))
     minimum = incoming.get("min_charge_amps", 6)
-    if cap is None or cap < minimum or amps < minimum or (amps > cap and not from_smart):
+    # A solver tolerance of a fraction of a watt can floor an exactly matched
+    # pilot by one amp. Retain only this already-running measured Solar pilot;
+    # the live/source checks below still have to prove its actual draw.
+    measured_roundoff = (incoming_mode == 'solar_surplus' and request.get('price_solar_discovery')
+        and cap is not None and amps == cap + 1 and (grant or {}).get('first_slot_kw', 0.) + .001
+        >= amps * incoming['voltage'] * incoming['phases'] / 1000)
+    if cap is None or amps < minimum or (cap < minimum and not measured_roundoff) or (
+            amps > cap and not from_smart and not measured_roundoff):
         return False
     if not to_smart and incoming_mode != "solar_surplus" and (amps > start_amps
             or (incoming.get("fixed_charge_amps") is not None and amps > incoming["fixed_charge_amps"])):
         return False
+    if runtime.get('_price_solar_probe'):
+        return None
     probe = runtime.get("_zero_export_active_retest")
     if probe and time.monotonic() < probe["deadline"]:
         return None  # Do not displace the session while its finite test settles.
@@ -21536,6 +21802,10 @@ async def _action_start_ev_charging_dynamic_locked(
         )
         if active_handover is not False:
             return bool(active_handover)
+        current = hass.data.get(DOMAIN, {}).get(entry_id, {}).get('_shared_opportunity_request') or {}
+        if (owner_mode == 'solar_surplus' and current.get('price_solar_discovery')
+                and params.get('_opportunity_generation') == current.get('generation')):
+            return False  # A discovery transfer must not turn into Stop/Start.
     teardown_ok = await _stop_dynamic_under_transition_lock(
         hass,
         config_entry,
@@ -21886,6 +22156,20 @@ async def _action_start_ev_charging_dynamic_locked(
                         return False
                     start_amps = min(start_amps, source_amps)
                     start_params['_price_source_ready'] = price_source_ready
+                    if sample and sample.get('native_zero_export') is True:
+                        from ..solar_ev_headroom import price_solar_load_sample
+                        from ..solar_surplus_config import get_stored_solar_surplus_config
+                        site_at = sample.get('site_measured_at') or sample.get('site_observed_at')
+                        idle = price_solar_load_sample(sample, (0., site_at), datetime.now(dt_timezone.utc),
+                                                       reserve_kw=budget[1])
+                        slots = getattr(getattr(core, '_current_schedule', None), 'actions', ())
+                        request = grant.get('request') or {}
+                        if idle is not None and slots and get_stored_solar_surplus_config(site).get('enabled'):
+                            start_params['_price_solar_start_sample'] = dict(
+                                sample=idle, grant=grant,
+                                scope=(request.get('selection_changed'), slots[0].timestamp, request.get('price_cents')),
+                                sent_at=datetime.now(dt_timezone.utc),
+                                deadline=datetime.now(dt_timezone.utc) + timedelta(seconds=45))
             if charger_type == "sigenergy":
                 start_params["_sigenergy_start_after_rate_limit"] = True
             start_entry = hass.data.get(DOMAIN, {}).get(entry_id, {})
@@ -22221,7 +22505,10 @@ async def _action_start_ev_charging_dynamic_locked(
         opportunity_entry = hass.data.get(DOMAIN, {}).get(entry_id, {})
         opportunity = opportunity_entry.get('_shared_opportunity_request') or {}
         nonpositive = _nonpositive_shared_price_requires_grant(opportunity_entry, params)
-        if ((opportunity.get('economic_solar') is not None or nonpositive or params.get('_price_paid_hold') is True
+        admitted = (getattr(opportunity_entry.get('optimization_coordinator'), '_adopted_shared_opportunity', None) or {})
+        protected_price = (owner_mode in ('price_level_recovery', 'price_level_opportunity')
+                           and admitted.get('request') is opportunity and admitted.get('price_source_budget_kw') is not None)
+        if ((opportunity.get('economic_solar') is not None or nonpositive or protected_price or params.get('_price_paid_hold') is True
              or (owner_mode in ('price_level_recovery', 'price_level_opportunity')
                  and opportunity.get('price_level_timing') == 'optimize_timing'))
                 and opportunity.get('generation') == params['_opportunity_generation']):
@@ -22366,6 +22653,10 @@ async def _action_start_ev_charging_dynamic_locked(
         _LOGGER.debug(f"Could not start session tracking: {e}")
 
     session_runtime = _dynamic_ev_state[entry_id][vehicle_id]
+    if (dynamic_mode == 'battery_target' and owner_mode in ('price_level_recovery', 'price_level_opportunity')
+            and not defer_battery_target_start and charger_type in ('generic', 'sigenergy')
+            and (start_trial := start_params.get('_price_solar_start_sample'))):
+        session_runtime['_price_solar_start_sample'] = start_trial
     session_id = session_runtime.get("session_id")
     dispatch_lease = None
     if shared_binding is not None:
