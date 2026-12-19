@@ -1952,6 +1952,10 @@ class BatteryOptimizer:
             if self._active_grid_export_limits_w is not None
             else None
         )
+        manual_required_discharge_kw = self._project_manual_discharge_at_site_limit(
+            manual_mode_slots, manual_required_discharge_kw, manual_control,
+            solar_forecast, load_forecast, current_soc, native_ac_output_limit_kw,
+        )
         self._prevent_simultaneous_grid_flow = bool(prevent_simultaneous_grid_flow)
         if export_reserve_floor is not None:
             if isinstance(export_reserve_floor, list):
@@ -2627,6 +2631,55 @@ class BatteryOptimizer:
             limit = default_kw
         return limit
 
+    def _project_manual_discharge_at_site_limit(
+        self,
+        modes: list[str | None],
+        required_discharge_kw: list[float],
+        manual_control: dict[str, Any] | None,
+        solar: list[float],
+        load: list[float],
+        current_soc: float,
+        native_ac_output_limit_kw: float | None,
+    ) -> list[float]:
+        """Fit manual discharge to the site's limits before pinning either solver."""
+        if "export" not in modes:
+            return required_discharge_kw
+        payload = manual_control if isinstance(manual_control, dict) else {}
+        try:
+            command_kw = float(payload.get("command_discharge_kw") or 0.0)
+        except (TypeError, ValueError, OverflowError):
+            command_kw = 0.0
+        reproject = math.isfinite(command_kw) and command_kw > 0 and self.capacity_kwh > 0
+        available_kwh = (
+            max(0.0, current_soc - self._natural_self_consumption_floor(current_soc))
+            * self.capacity_kwh * self.efficiency
+        )
+        projected = list(required_discharge_kw)
+        for idx, mode in enumerate(modes):
+            if mode != "export":
+                continue
+            discharge_kw = min(
+                self.max_discharge_kw, command_kw if reproject else projected[idx],
+            )
+            net_load_kw = load[idx] - solar[idx]
+            site_limit_kw = self._grid_export_limit_kw_for_range(idx, idx + 1)
+            if site_limit_kw is not None:
+                # PV uses the export headroom first; discharge must not displace it.
+                discharge_kw = min(discharge_kw, max(0.0, site_limit_kw + net_load_kw))
+            if self.max_battery_export_kw is not None:
+                discharge_kw = min(
+                    discharge_kw, self.max_battery_export_kw + max(0.0, net_load_kw),
+                )
+            if native_ac_output_limit_kw is not None:
+                discharge_kw = min(
+                    discharge_kw, max(0.0, native_ac_output_limit_kw - solar[idx]),
+                )
+            if reproject:
+                discharge_kw = min(discharge_kw, available_kwh / self.dt_hours)
+                available_kwh = max(0.0, available_kwh - discharge_kw * self.dt_hours)
+            projected[idx] = discharge_kw
+        return projected
+
     def _normalize_priority_export_slots(
         self,
         priority_export_slots: bool | list[bool] | None,
@@ -3087,7 +3140,10 @@ class BatteryOptimizer:
             # Settle today's executable actions at base resolution. Future
             # days will be re-planned before execution; the existing split
             # logic still preserves quota, permission and deadline boundaries.
-            if cost_neutral_slots[idx] and (
+            if manual_control_slots[idx] == "export":
+                # Fixed discharge and available export headroom are per-slot.
+                width = 1
+            elif cost_neutral_slots[idx] and (
                 cost_neutral_current_day is None
                 or cost_neutral_day_ids[idx] == cost_neutral_current_day
             ):

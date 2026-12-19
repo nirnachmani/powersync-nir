@@ -243,6 +243,73 @@ def test_manual_discharge_projection_stays_fixed_in_both_solver_paths(
     )
 
 
+@pytest.mark.parametrize(
+    ("use_highs", "legacy_payload", "solar_kw", "slot_caps", "ac_limit_w", "expected_discharge"),
+    [
+        (True, False, 0.0, None, None, (6000, 6000)),
+        (True, True, 0.0, None, None, (6000, 6000)),
+        (False, False, 0.0, None, None, (6000, 6000)),
+        (True, False, 3.0, [1000.0] * 12, None, (0, 3000)),
+        (True, False, 3.0, None, 4000, (1000, 1000)),
+    ],
+    ids=["highs", "legacy", "greedy", "dynamic-cap-with-pv", "native-ac-rating"],
+)
+def test_manual_discharge_uses_site_headroom_until_timer_or_floor(
+    battery_optimizer_module, monkeypatch, use_highs, legacy_payload, solar_kw,
+    slot_caps, ac_limit_w, expected_discharge,
+):
+    """A manual request uses the same site cap as the plan without displacing PV."""
+    if use_highs:
+        assert battery_optimizer_module.HIGHS_AVAILABLE
+    else:
+        monkeypatch.setattr(battery_optimizer_module, "HIGHS_AVAILABLE", False)
+    manual_control = importlib.import_module("power_sync.optimization.manual_control")
+
+    n = 96
+    start = datetime(2026, 12, 16, 11, 10, tzinfo=timezone.utc)
+    timestamps = [start + timedelta(minutes=5 * idx) for idx in range(n)]
+    optimizer = battery_optimizer_module.BatteryOptimizer(
+        capacity_wh=40_000, max_charge_w=10_000, max_discharge_w=21_000,
+        max_grid_export_w=5_000, backup_reserve=0.1, hardware_reserve=0.1,
+        efficiency=0.92, interval_minutes=5, horizon_hours=8,
+        allow_greedy_fallback=not use_highs,
+    )
+    projection = manual_control.build_manual_control_projection(
+        {"active": True, "type": "discharge", "source": "user", "power_w": 21_000,
+         "expires_at": start + timedelta(hours=4)},
+        timestamps, current_soc=0.70, capacity_wh=40_000, max_charge_w=10_000,
+        max_discharge_w=21_000, hardware_reserve=0.1, efficiency=0.92,
+        interval_minutes=5,
+    )
+    payload = projection.optimizer_payload()
+    if legacy_payload:
+        payload.pop("command_discharge_kw", None)
+    result = optimizer.optimize(
+        import_prices=[0.25] * n, export_prices=[0.16] * n,
+        solar_forecast=[solar_kw] * n, load_forecast=[1.0] * n, current_soc=0.70,
+        allow_battery_export=[False] * n, schedule_timestamps=timestamps,
+        grid_export_limits_w=slot_caps, manual_control=payload,
+        native_ac_output_limit_w=ac_limit_w,
+    )
+
+    assert result.feasible and not result.degraded
+    assert result.solver_used == ("highs" if use_highs else "greedy")
+    actions = result.schedule.actions
+    assert max(result.grid_export_w) <= 5_000.1
+    if slot_caps:
+        assert max(result.grid_export_w[:12]) <= 1_000.1
+        assert result.grid_export_w[0] == pytest.approx(1000, abs=0.1)
+    if ac_limit_w:
+        assert result.grid_export_w[0] == pytest.approx(ac_limit_w - 1000, abs=0.1)
+    assert actions[0].battery_discharge_w == pytest.approx(expected_discharge[0], abs=0.1)
+    assert actions[12].battery_discharge_w == pytest.approx(expected_discharge[1], abs=0.1)
+    assert actions[47].soc >= 0.1 - 0.001
+    assert actions[48].action != "export"
+    if not legacy_payload and solar_kw == 0.0:
+        assert actions[30].battery_discharge_w == pytest.approx(6000, abs=0.1)
+        assert actions[47].soc == pytest.approx(0.1, abs=0.001)
+
+
 @pytest.mark.parametrize("load_scale", [1.0, 1.6])
 @pytest.mark.parametrize("hardware_reserve", [0.0, 0.1])
 def test_no_idle_charges_enough_for_the_whole_demand_window(
