@@ -730,9 +730,32 @@ _SMART_SOLAR_PARTIAL_RESERVE_SHA256 = '9e7dc1d3e9f9a8be165c7e729670a1307331194d6
 
 
 _GRID_EV_HOUSE_DEFICIT = '64635fb04763ef289fcb5f29d61a3d98818fcf1b'
+_GRID_EV_HOLD = '34e42cdb2f0d5c2fb72a5eede2e44c02b8508184'
+_GRID_EV_HOLD_PATHS = {BATTERY_OPTIMIZER, COORDINATOR, _SOLAR_RETEST_ROLLBACK_ACTIONS}
+
+
+def _before_grid_ev_hold(actual: str, path: Path) -> str:
+    if path in _GRID_EV_HOLD_PATHS and actual == _git_show(_GRID_EV_HOLD, path):
+        return _git_show(_GRID_EV_HOLD + '^', path)
+    return actual
+
+
+@pytest.mark.parametrize('path, guard', [
+    (BATTERY_OPTIMIZER, 'and p_ev_allow_grid[vehicle][t] and not p_ev_allow_battery[vehicle][t]'),
+    (COORDINATOR, 'and i < len(intent.allow_battery) and not intent.allow_battery[i]'),
+    (_SOLAR_RETEST_ROLLBACK_ACTIONS, "hold_scope != params.get('_grid_only_hold_proof')"),
+    (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'and await _read_shared_grid_only_hold(hass, config_entry)'),
+])
+def test_grid_ev_hold_lineage_rejects_unreviewed_solver_or_dispatch_changes(path, guard):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_grid_ev_hold(actual, path) == _git_show(_GRID_EV_HOLD + '^', path)
+    assert guard in actual
+    changed = actual.replace(guard, 'unreviewed', 1)
+    assert _before_grid_ev_hold(changed, path) == changed
 
 
 def _before_grid_ev_house_deficit(actual: str, path: Path) -> str:
+    actual = _before_grid_ev_hold(actual, path)
     if path == BATTERY_OPTIMIZER and actual == _git_show(_GRID_EV_HOUSE_DEFICIT, path):
         return _git_show(_GRID_EV_HOUSE_DEFICIT + '^', path)
     return actual
@@ -761,6 +784,7 @@ def _before_native_ac_input(actual: str, path: Path) -> str:
 
 
 def _before_smart_solar_partial_reserve(actual: str, path: Path) -> str:
+    actual = _before_grid_ev_hold(actual, path)
     if (path == _SOLAR_RETEST_ROLLBACK_ACTIONS
             and hashlib.sha256(actual.encode('utf-8')).hexdigest() == _SMART_SOLAR_PARTIAL_RESERVE_SHA256):
         return _git_show(_EVAC_SOLAR_REATTACH_REVIEWED, path)
