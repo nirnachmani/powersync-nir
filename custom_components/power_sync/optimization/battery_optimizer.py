@@ -3982,12 +3982,27 @@ class BatteryOptimizer:
                         )
                     ) * self.dt_hours / 1000
 
+                last_meets_deadline = self._schedule_meets_effective_deadline(last.schedule, last.lp_stats)
+
+                def preserves_deadline(plan: OptimizerResult) -> bool:
+                    if last_meets_deadline:
+                        return self._schedule_meets_effective_deadline(plan.schedule, last.lp_stats)
+                    # An earlier pass may be cheaper without reaching the target,
+                    # but it must not worsen the final pass's deadline SoC.
+                    if not deadline_slot or deadline_slot > min(
+                        len(last.schedule.actions), len(plan.schedule.actions),
+                    ):
+                        return False
+                    prior_soc = plan.schedule.actions[deadline_slot - 1].soc
+                    last_soc = last.schedule.actions[deadline_slot - 1].soc
+                    return prior_soc is not None and last_soc is not None and prior_soc >= last_soc
+
                 best, best_cost = last, cost(last) - 0.005
                 for plan in projections:
                     if (
                         plan is not last and plan.feasible and not plan.degraded
                         and plan.schedule.actions[-1].soc >= last.schedule.actions[-1].soc - 0.001
-                        and self._schedule_meets_effective_deadline(plan.schedule, last.lp_stats)
+                        and preserves_deadline(plan)
                         and retains_ev_energy(plan, last)
                         and (plan_cost := cost(plan)) < best_cost
                         and self._verify_retained_deadline_plan(plan, solar, load)
@@ -4315,16 +4330,19 @@ class BatteryOptimizer:
                 retained = retain_deadline_plan(last_result, MODE_PROJECTION_MAX_ITERATIONS)
                 if retained is not None:
                     return retained
-                last_result.feasible = False
-                last_result.lp_stats.update(
-                    {
-                        "fallback_reason": (
-                            "mode_non_convergence_executable_deadline"
-                        ),
-                        "deadline_unmet_after_mode_projection": True,
-                    }
-                )
-                last_result.reserve_recommendation = {}
+                last_result.lp_stats["deadline_unmet_after_mode_projection"] = True
+                # A feasible solve can drift below its deadline when converted
+                # to executable modes. Keep the useful schedule if the rendered
+                # site and EV allocations verify. Do not override the stricter
+                # witness requirement after an infeasible deadline retry.
+                if (
+                    projected_deadline_soc_limit is not None
+                    or not last_result.feasible or last_result.degraded
+                    or not self._verify_retained_deadline_plan(last_result, solar, load)
+                ):
+                    last_result.feasible = False
+                    last_result.lp_stats["fallback_reason"] = "mode_non_convergence_executable_deadline"
+                    last_result.reserve_recommendation = {}
             return finish_projection(last_result)
         finally:
             if _soc_below_reserve:

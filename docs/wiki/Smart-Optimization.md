@@ -429,6 +429,12 @@ eligible on its own. Export eligibility still comes from positive export prices,
 Flow Power Profit Max Happy Hour behavior, export boost, saving sessions, or
 provider-specific bonus windows.
 
+If otherwise feasible solver passes do not settle on battery modes, the
+five-minute schedule can land just short of the target. PowerSync keeps the
+scheduled grid charging and eligible exports if the rendered schedule passes
+the site and EV checks. It reports the shortfall without changing the saved
+target. This does not turn an infeasible solve into a usable schedule.
+
 ## Spread controls
 
 ### Spread export across window
