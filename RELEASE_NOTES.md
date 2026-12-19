@@ -1,3 +1,15 @@
+<!-- release: v2.12.2152-nir.1 -->
+
+## Smarter EV charging and Amber export planning
+
+- **Smart Schedule:** With a fixed departure, Cheapest takes equally valuable solar first and schedules equally priced paid grid top-ups closer to departure. Free energy and plans without a departure still charge early. Learn no longer suggests a lower target than the one you saved; you can still lower it yourself.
+- **Shared charger:** Smart Solar uses the car's allocation without taking the battery share reserved by the same plan. Disabling Sigenergy EVAC stops new EVAC work. A Generic replacement waits until the outgoing charger is confirmed idle; unplugging is not required.
+- **Manual charging:** Dashboard Start offers **Keep home battery for the house** in Limited Grid + Solar and Full Grid + Solar. The choice is for that session. In Cost Neutral, an adopted shared grid-only Smart slot needs a verified Sigenergy battery hold; it will not start that allocation if Disable Idle prevents the hold.
+- **Optimizer:** Manual battery exports are forecast at the rate the site can actually export, not the requested rate; automatic control resumes from a fresh plan. Charge By Time can keep a verified plan that falls short rather than drop it when the optimizer alternates between plans. The saved target is unchanged.
+- **Maximum grid import:** Blank removes the custom site cap, not hardware limits. Zero blocks planned grid import while allowing solar charging; it cannot prevent unavoidable household import. Old saved zeros that meant no custom limit are cleared. Set a deliberate zero in Home Assistant or the PowerSync dashboard; older Android clients still use zero to clear the cap.
+- **History:** The generated Optimiser card distinguishes measured solar charging from generic Charge. EV session history estimates grid and solar costs separately when site readings support the split, without pricing the unexplained share or counting the same grid import twice.
+- **Amber Forecast Confidence:** On when no choice was saved. It may export earlier rather than wait for a forecast spike, and can miss a real later spike. Saved off stays off; switch it off in Optimiser settings for the old preference. Tariffs and dispatch safeguards are unchanged.
+
 <!-- release: v2.12.2118-nir.6 -->
 
 ## Inverter AC input and Solar Surplus continuity
