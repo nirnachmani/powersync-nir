@@ -33,7 +33,7 @@ import re
 import time
 from collections.abc import Awaitable, Mapping
 from contextvars import ContextVar
-from typing import List, Dict, Any, Optional, Callable
+from typing import List, Dict, Any, Optional, Callable, NamedTuple
 from inspect import isawaitable
 
 _shared_stop_dispatch = ContextVar("shared_stop_dispatch", default=None)
@@ -10210,7 +10210,13 @@ async def _resolve_shared_loadpoint_direct_command(
     return str(resolved_params["vehicle_id"]), resolved_params
 
 
-_SHARED_PHASE_STOP_REQUIRED = object()
+class _SharedRatePause(NamedTuple):
+    """Carry the exact running episode across the I/O-to-transition handoff."""
+
+    state: dict
+    lease: dict
+    params: dict
+    session: str | None
 
 
 def _active_shared_sigen_limit(hass, params, state) -> bool:
@@ -10241,6 +10247,7 @@ async def _set_vehicle_amps(
     *,
     headroom_abort_id: str | None = None,
     expected_pause_lease: dict | None = None,
+    rate_pause: _SharedRatePause | None = None,
 ) -> bool | None:
     """Route shared runtime pauses through the transition fence before I/O."""
     # Each rate request must derive its own applied limit; a previous phase
@@ -10272,6 +10279,8 @@ async def _set_vehicle_amps(
             lease_id, lease = get_ev_ownership(hass, config_entry, physical)
             if (not state or not state.get("active") or state.get("pending_stop")
                     or state.get("params") is not params or lease_id != physical or not lease
+                    or (rate_pause is not None and (state is not rate_pause.state
+                        or state.get("session_id") != rate_pause.session))
                     or (expected_pause_lease is not None and (lease is not expected_pause_lease
                         or lease.get("session_id") != state.get("session_id")))
                     or lease.get("owner") != "powersync" or lease.get("active_profile_id") != profile
@@ -10296,9 +10305,10 @@ async def _set_vehicle_amps(
             })
             return None
     result = await _set_vehicle_amps_io(hass, config_entry, vehicle_id, amps, params)
-    if result is _SHARED_PHASE_STOP_REQUIRED:
+    if isinstance(result, _SharedRatePause):
         # Both physical I/O and phase locks are released before transition lock.
-        return await _set_vehicle_amps(hass, config_entry, vehicle_id, 0, params)
+        return await _set_vehicle_amps(hass, config_entry, vehicle_id, 0, result.params,
+                                       expected_pause_lease=result.lease, rate_pause=result)
     return result
 
 
@@ -10375,13 +10385,23 @@ async def _set_vehicle_amps_io(
         return False
     runtime = _dynamic_ev_state.get(config_entry.entry_id, {}).get(vehicle_id) if config_entry else None
     requested_amps = amps
+    rate_pause = None
     if amps > 0 and params.get("shared_loadpoint_binding"):
+        from .ev_ownership import get_ev_ownership
+
+        runtime_params = runtime.get("params") if runtime else None
+        if runtime_params is not None and (runtime_params is caller_params
+                                           or runtime_params is caller_params.get("_exact_runtime_rate_params")):
+            lease_id, lease = get_ev_ownership(hass, config_entry, vehicle_id)
+            if lease_id == vehicle_id and lease and lease.get("session_id") == runtime.get("session_id"):
+                rate_pause = _SharedRatePause(runtime, lease, runtime_params, runtime.get("session_id"))
         cap = _shared_zero_import_cap_amps(hass, config_entry, vehicle_id, params)
-        if cap is not None and amps > cap:
+        switch_only = params.get("charger_type") == "generic" and not params.get("charger_amps_entity")
+        load_amps = _effective_max_charge_amps(params, hass) if cap is not None and switch_only else amps
+        if cap is not None and load_amps > cap:
             # Switch-only chargers cannot be throttled by a rate write.
-            if ((params.get("charger_type") == "generic" and not params.get("charger_amps_entity"))
-                    or cap < _effective_min_charge_amps(params, hass)):
-                return _SHARED_PHASE_STOP_REQUIRED if runtime and runtime.get("charging_started") else False
+            if switch_only or cap < _effective_min_charge_amps(params, hass):
+                return rate_pause if rate_pause and runtime.get("charging_started") else False
             amps = cap
     confirm_limit = amps > 0 and _active_shared_sigen_limit(hass, params, runtime)
     if not _phase_load_management_applies(hass, config_entry, params):
@@ -10420,7 +10440,7 @@ async def _set_vehicle_amps_io(
         if (amps > 0 and applied_amps <= 0 and current_amps > 0
                 and params.get("shared_loadpoint_binding")
                 and params.get("charger_type") in ("generic", "sigenergy")):
-            return _SHARED_PHASE_STOP_REQUIRED
+            return rate_pause or False
         if amps > 0 and applied_amps <= 0 and current_amps <= 0:
             _explain_start_refusal("phase_headroom")
             _LOGGER.info(

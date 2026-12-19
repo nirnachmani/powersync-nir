@@ -471,13 +471,14 @@ show those periods as self-consumption and battery-to-home power.
 When Smart Schedule EV charging is configured, the optimizer plans the car and
 the home battery together against one grid import limit.
 
-For Maximum grid import, leave the field blank to use the system limit. Enter
-zero to prevent planned grid import; solar can still charge the battery and
-the car. This does not disconnect the mains or prevent unavoidable household
-import. At zero, PowerSync leaves battery charging to the inverter's native
-self-consumption mode instead of forcing a grid charge. Shared chargers need
-fresh meter evidence that their rate fits. Existing zeros that meant no custom
-limit are cleared on upgrade.
+For Maximum grid import, leave the field blank to remove the custom site cap;
+the battery's own limits still apply, including the known AC input limit on a
+compatible Sigenergy installation. Enter zero to prevent planned grid import;
+solar can still charge the battery and the car. This does not disconnect the
+mains or prevent unavoidable household import. At zero, PowerSync leaves
+battery charging to the inverter's native self-consumption mode instead of
+forcing a grid charge. Shared chargers need fresh meter evidence that their
+rate fits. Existing zeros that meant no custom limit are cleared on upgrade.
 Older Android clients still use zero to clear the limit; set a strict zero in
 Home Assistant or the PowerSync dashboard.
 

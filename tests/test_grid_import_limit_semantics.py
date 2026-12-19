@@ -77,9 +77,22 @@ def test_optimizer_http_import_limit_preserves_legacy_and_new_contracts(
     coordinator.battery_system = "sigenergy"
     coordinator._enabled = False
     coordinator._optimizer = battery_optimizer_module.BatteryOptimizer()
-    coordinator._entry.data.update({KEY: 7000, "keep_data": 1})
+    coordinator._entry.data.update({
+        KEY: 7000, "keep_data": 1, "battery_system": "sigenergy",
+        "optimization_native_ac_output_single_hybrid_attested": True,
+        "optimization_native_ac_input_limit_w": 4200,
+    })
     coordinator._entry.options["keep_options"] = 2
     coordinator.update_config(max_grid_import_w=7000)
+    coordinator._config.max_charge_w = 7000
+    coordinator._last_import_prices = [0.0]
+    coordinator.energy_coordinator = SimpleNamespace(data={
+        "solar_power": 0.0, "load_power": 1.0, "grid_power": 1.0, "battery_power": 0.0,
+    })
+    def battery_command_w():
+        # Exercise the Sigenergy command calculation, not just HTTP readback.
+        return coordinator._charge_command_power_w(SimpleNamespace(power_w=7000))
+
     entry = coordinator._entry
     entry.entry_id = coordinator.entry_id
     updates = []
@@ -140,6 +153,7 @@ def test_optimizer_http_import_limit_preserves_legacy_and_new_contracts(
     assert read_saved_limit() == (0, 0)
     if loaded:
         assert coordinator._config.max_grid_import_w == coordinator._optimizer.max_grid_import_w == 0
+        assert battery_command_w() == 0
     assert send({"max_grid_export_w": 0})[0]["success"]
     assert entry.options[KEY] == 0
     assert send({LIMIT: None})[0]["success"]
@@ -153,6 +167,17 @@ def test_optimizer_http_import_limit_preserves_legacy_and_new_contracts(
     assert entry.data["keep_data"] == 1 and entry.options["keep_options"] == 2
     if loaded:
         assert coordinator._config.max_grid_import_w is coordinator._optimizer.max_grid_import_w is None
+        assert battery_command_w() == 4200
+
+    for clear in ({LIMIT: None}, {LEGACY: 0}):
+        assert send({LEGACY: 2000})[0]["success"]
+        if loaded:
+            assert battery_command_w() == 1000
+        assert send(clear)[0]["success"]
+        assert read_saved_limit() == (0, None)
+        if loaded:
+            assert coordinator._config.max_grid_import_w is None
+            assert battery_command_w() == 4200
 
 
 def test_zero_setting_retires_cached_plan_and_blocks_queued_force_charge(opt_module):

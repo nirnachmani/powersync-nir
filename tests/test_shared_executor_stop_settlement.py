@@ -1164,7 +1164,7 @@ def test_shared_zero_import_rate_credits_only_paired_draw(monkeypatch, backend):
     monkeypatch.setattr(actions.dt_util, 'utcnow', lambda: now)
     params.update(voltage=230, phases=1)
     entry.version = 11
-    entry.options['optimization_max_grid_import_w'] = 0
+    entry.options = {**entry.options, 'optimization_max_grid_import_w': 0}
     site = dict(grid_power=0.46, solar_power=4., battery_power=0., last_update=now,
                 evac_plant_observed_at=now, evac_site_observed_at=now, evac_power_at_site_sample=2.3)
     meter = SimpleNamespace(state='2300', attributes={'unit_of_measurement': 'W'}, last_reported=now)

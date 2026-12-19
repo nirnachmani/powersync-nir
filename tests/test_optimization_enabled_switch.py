@@ -132,7 +132,15 @@ def test_optimizer_mode_switches_reoptimize_after_change():
         for state in (True, False):
             assert f"self._coordinator.{setter}({state})" in switch_source
             assert f"changed = self._coordinator.{setter}({state})" not in switch_source
-    assert coordinator_source.count("self._invalidate_economic_plan()") == 2
+    # Check the two mode setters themselves; grid-limit invalidation is an
+    # independent settings boundary with its own behavioral regression test.
+    coordinator_tree = ast.parse(coordinator_source)
+    for setter in ("set_profit_max_mode", "set_cost_neutral_enabled"):
+        method = next(node for node in ast.walk(coordinator_tree)
+                      if isinstance(node, ast.FunctionDef) and node.name == setter)
+        calls = [node for node in ast.walk(method) if isinstance(node, ast.Call)
+                 and ast.unparse(node.func) == "self._invalidate_economic_plan"]
+        assert len(calls) == 1
     assert "changed = self._coordinator.set_charge_by_time_enabled(True)" in switch_source
     assert "changed = self._coordinator.set_charge_by_time_enabled(False)" in switch_source
     assert "changed = self._coordinator.set_disable_idle_enabled(True)" in switch_source

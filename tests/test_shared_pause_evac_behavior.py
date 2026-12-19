@@ -1,6 +1,8 @@
 """Production-path shared pauses: physical dispatch, readback, and ownership."""
 import asyncio
 from copy import deepcopy
+from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -41,6 +43,7 @@ def setup(charger):
 
 class FakeEvac:
     def __init__(self):
+        self._shared_write_authorized = lambda: False
         self.connect = AsyncMock(return_value=True)
         self.disconnect = AsyncMock()
         self._read_input_registers = AsyncMock(return_value=None)
@@ -244,6 +247,101 @@ def test_positive_phase_clamp_to_zero_fences_before_physical_stop(monkeypatch, c
         assert actions.is_shared_stop_fenced(hass, entry, physical)
         assert actions._dynamic_ev_state[entry.entry_id][physical] is runtime
         assert ownership.get_ev_ownership(hass, entry, physical)[1] is lease
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(('charger', 'loss'), [
+    (charger, loss) for charger in ('generic', 'sigenergy')
+    for loss in ('reduce', 'stop', 'replacement', 'replacement_before_rate')
+] + [('generic', 'switch_only')])
+def test_running_shared_zero_import_writes_only_to_the_original_session(monkeypatch, charger, loss):
+    async def scenario():
+        hass, entry, _, physical, params, runtime, lease = setup(charger)
+        controller = FakeEvac()
+        monkeypatch.setattr(actions, '_new_sigenergy_charger', lambda config: controller)
+        now = datetime.now(timezone.utc)
+        monkeypatch.setattr(actions.dt_util, 'utcnow', lambda: now)
+        runtime.update(charging_started=True, current_amps=10, session_id='running')
+        lease['session_id'] = 'running'
+        params.update(voltage=230, phases=1)
+        entry.version = 11
+        entry.options = {**entry.options, 'optimization_max_grid_import_w': 0}
+        enough_for_8a = loss in ('reduce', 'switch_only', 'replacement_before_rate')
+        site = dict(grid_power=0.46 if enough_for_8a else 1.38, solar_power=4., battery_power=0.,
+                    last_update=now, evac_plant_observed_at=now, evac_site_observed_at=now,
+                    evac_power_at_site_sample=2.3)
+        if charger == 'generic':
+            entry.options['generic_charger_power_entity'] = 'sensor.shared_power'
+            meter = SimpleNamespace(state='2300', attributes={'unit_of_measurement': 'W'}, last_reported=now)
+            original_get = hass.states.get
+            hass.states.get = lambda entity: meter if entity == 'sensor.shared_power' else original_get(entity)
+        if loss == 'switch_only':
+            entry.options.pop('generic_charger_amps_entity')
+            params.pop('charger_amps_entity')
+        hass.data['power_sync'][entry.entry_id]['sigenergy_coordinator'] = SimpleNamespace(
+            data=site, last_update_success=True,
+        )
+
+        replacement = dict(lease)
+
+        def replace_lease():
+            ownership.get_ev_ownerships(hass, entry)[physical] = replacement
+
+        if loss == 'replacement':
+            original_io = actions._set_vehicle_amps_io
+
+            async def replace_at_lock_handoff(*args, **kwargs):
+                decision = await original_io(*args, **kwargs)
+                # The I/O decision is already made. A replacement lease for
+                # the same profile and owner family must not inherit the stop.
+                replace_lease()
+                return decision
+
+            monkeypatch.setattr(actions, '_set_vehicle_amps_io', replace_at_lock_handoff)
+        elif loss == 'replacement_before_rate':
+            if charger == 'generic':
+                async def replace_during_wake(*_args):
+                    replace_lease()
+                    return True
+
+                monkeypatch.setattr(actions, '_run_pre_charge_wake_sequence', replace_during_wake)
+            else:
+                async def replace_before_modbus_write(amps):
+                    replace_lease()
+                    return await controller.set_verified_amps(amps) if controller._shared_write_authorized() else None
+
+                controller.set_verified_evac_charging_amps.side_effect = replace_before_modbus_write
+
+        result = await actions._set_vehicle_amps(hass, entry, physical, 6 if loss == 'switch_only' else 10, params)
+        if loss == 'reduce':
+            assert result is True
+            assert actions._phase_applied_amps(params, 10) == 8
+            if charger == 'generic':
+                hass.services.async_call.assert_awaited_once_with(
+                    'number', 'set_value', {'entity_id': 'number.shared_ev_amps', 'value': 8}, blocking=True,
+                )
+            else:
+                controller.set_charging_amps.assert_awaited_once_with(8)
+            assert not actions.is_shared_stop_fenced(hass, entry, physical)
+        elif loss in ('stop', 'switch_only'):
+            if charger == 'generic':
+                hass.services.async_call.assert_awaited_once_with(
+                    'switch', 'turn_off', {'entity_id': 'switch.shared_ev'}, blocking=True,
+                )
+            else:
+                controller.stop_charging.assert_awaited_once_with()
+            controller.set_charging_amps.assert_not_awaited()
+            assert actions.is_shared_stop_fenced(hass, entry, physical)
+            assert ownership.get_ev_ownership(hass, entry, physical)[1] is lease
+        else:
+            hass.services.async_call.assert_not_awaited()
+            controller.set_charging_amps.assert_not_awaited()
+            controller.stop_charging.assert_not_awaited()
+            assert result is False
+            assert not actions.is_shared_stop_fenced(hass, entry, physical)
+            assert ownership.get_ev_ownership(hass, entry, physical)[1] is replacement
+        controller.start_charging.assert_not_awaited()
+
     asyncio.run(scenario())
 
 
