@@ -1817,7 +1817,7 @@ def test_manual_charge_forecast_uses_only_the_exact_running_session(monkeypatch,
 
 
 @pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
-@pytest.mark.parametrize('opportunity', ['price', 'solar', 'both', 'prior_request'])
+@pytest.mark.parametrize('opportunity', ['price', 'solar', 'both', 'prior_request', 'preserve'])
 def test_measured_manual_load_reaches_site_plan_before_opportunistic_forecasts(monkeypatch, backend, opportunity):
     from unittest.mock import AsyncMock
     from test_ev_price_level_ownership import ev_planner
@@ -1862,12 +1862,14 @@ def test_measured_manual_load_reaches_site_plan_before_opportunistic_forecasts(m
         hass.states.get = lambda entity: physical_states.get(entity) or old_get(entity)
     lease = ownership.claim_ev_ownership(hass, entry, physical, owner_mode='manual',
         session_id='active-manual', extra={'active_profile_id': profile})
-    runtime = dict(active=True, active_profile_id=profile, charging_started=True,
+    runtime: dict[str, Any] = dict(active=True, active_profile_id=profile, charging_started=True,
                    current_amps=16, session_id='active-manual', ownership=lease,
                    params={**_generic_params(), 'charger_type': backend, 'sigenergy_charger_type': 'evac',
                            'owner_mode': 'manual', 'active_logical_vehicle_id': profile, 'fixed_charge_amps': 16,
                            'min_charge_amps': 6, 'max_charge_amps': 32, 'voltage': 240, 'phases': 1,
                            'expires_at': (now + timedelta(minutes=90)).isoformat()})
+    if opportunity == 'preserve':
+        runtime['params']['manual_preserve_home_battery'] = True
     monkeypatch.setattr(actions, '_dynamic_ev_state', {entry.entry_id: {physical: runtime}})
     monkeypatch.setattr(ev_planner, 'discover_all_tesla_vehicles', AsyncMock(return_value=[]))
     monkeypatch.setattr(ev_planner, '_configured_ble_prefixes', lambda *a, **k: [])
@@ -1897,13 +1899,23 @@ def test_measured_manual_load_reaches_site_plan_before_opportunistic_forecasts(m
     plan, = subject._pending_ev_charge_plan
     assert plan.forecast_only and set(plan.window_source) == {'manual_session'}
     assert plan.opportunity_power_kw == 0 and subject._pending_shared_opportunity is None
-    result = opt.BatteryOptimizer(interval_minutes=60, horizon_hours=4).optimize(
-        import_prices=subject._last_display_import_prices, export_prices=[0.] * 4,
-        solar_forecast=[0.] * 4, load_forecast=[1.] * 4, current_soc=1., allow_grid_charge=False,
-        allow_battery_export=False, ev_plan=[plan], schedule_timestamps=slots,
-    )
+    def solve(demand):
+        return opt.BatteryOptimizer(interval_minutes=60, horizon_hours=4).optimize(
+            import_prices=subject._last_display_import_prices, export_prices=[0.] * 4,
+            solar_forecast=[0.] * 4, load_forecast=[0. if opportunity == 'preserve' else 1.] * 4,
+            current_soc=1., allow_grid_charge=False,
+            allow_battery_export=False, ev_plan=[demand], schedule_timestamps=slots,
+        )
+
+    result = solve(plan)
     assert result.feasible and not result.degraded
     assert result.ev_charge_by_vehicle_w[profile] == pytest.approx([3840., 1920., 0., 0.])
+    if opportunity == 'preserve':
+        assert result.ev_source_by_vehicle_w[profile]['battery'] == pytest.approx([0.] * 4)
+        assert result.ev_source_by_vehicle_w[profile]['grid'] == pytest.approx([3840., 1920., 0., 0.])
+        runtime['params'].pop('manual_preserve_home_battery')
+        unprotected, = asyncio.run(build(subject, 4)).independent_mode_plans
+        assert solve(unprotected).ev_source_by_vehicle_w[profile]['battery'] == pytest.approx([3840., 1920., 0., 0.])
     _extract_coordinator_method('_adopt_solved_ev_series')(subject, result)
     assert subject._last_ev_charge_by_vehicle_w is None and subject._adopted_shared_opportunity is None
     hass.services.async_call.assert_not_awaited()

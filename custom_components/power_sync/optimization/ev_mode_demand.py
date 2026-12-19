@@ -171,4 +171,7 @@ def manual_session_forecast(
         begin = moment.timestamp()
         end = min(begin + seconds, stop.timestamp()) if stop else begin + seconds
         rates.append(rate * max(0., end - max(begin, now.timestamp())) / seconds)
-    return _mode_plan(vehicle, rates, interval_minutes=interval_minutes, source="manual_session", fixed=True)
+    return _mode_plan(
+        vehicle, rates, interval_minutes=interval_minutes, source="manual_session", fixed=True,
+        preserve=params.get("manual_preserve_home_battery") is True,
+    )
