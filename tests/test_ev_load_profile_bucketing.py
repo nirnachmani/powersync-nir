@@ -932,9 +932,10 @@ def test_joint_price_forecast_through_real_coordinator_and_solver(monkeypatch, t
     request = {'profile': vehicle_id, 'mode': 'price_level_opportunity', 'generation': object(),
                'price_level_timing': timing,
                'selection_changed': selector.last_changed, 'decided_at': now,
-               'allow_grid': True, 'allow_battery': True, 'power_kw': 4., 'min_power_kw': 1.4}
+               'price_cents': 25., 'allow_grid': True, 'allow_battery': False, 'power_kw': 4., 'min_power_kw': 1.4}
     hass.data['power_sync'][entry.entry_id]['_shared_opportunity_request'] = request
     plans = merge(coordinator, [plan], timestamps)
+    assert plans[0].price_battery_priority_now
     coordinator._pending_ev_charge_plan = plans
     optimizer = battery_optimizer.BatteryOptimizer(interval_minutes=60, horizon_hours=8)
     result = optimizer.optimize(import_prices=prices, export_prices=[0.0] * 8,

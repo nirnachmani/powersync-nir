@@ -11685,6 +11685,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             if joint is not None and price_request:
                 merged = [replace(plan, charge_now=plan.opportunity_power_kw > 0 and not optimize_timing,
+                                  price_battery_priority_now=plan.opportunity_power_kw > 0 and request.get('price_cents', 0) > 0,
                                   current_economic_solar=economic_solar if plan.opportunity_power_kw > 0 else None,
                                   opportunistic_slots=(True, *plan.opportunistic_slots[1:])
                                   if not plan.optional_only and plan.opportunity_power_kw > 0

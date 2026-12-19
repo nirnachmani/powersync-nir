@@ -1173,8 +1173,15 @@ def test_charge_now_uses_only_leftover_capacity_when_house_needs_battery_charge(
     assert result.grid_import_w[0] == pytest.approx(7000, abs=1)
 
 
-@pytest.mark.parametrize('charge_now', [True, False], ids=['charge-now', 'optimize-timing'])
-def test_price_live_purchase_does_not_replace_independent_battery_pv(optimizer_module, charge_now):
+@pytest.mark.parametrize('charge_now,later_solar,disable_idle', [
+    pytest.param(True, False, False, id='charge-now'),
+    pytest.param(False, False, False, id='optimize-timing'),
+    pytest.param(False, False, True, id='native-self-use'),
+    pytest.param(False, True, False, id='wait-for-later-solar'),
+])
+def test_price_live_purchase_does_not_replace_independent_battery_pv(
+    optimizer_module, charge_now, later_solar, disable_idle,
+):
     module = optimizer_module
     optimizer = _optimizer(module, max_grid_import_w=12000)
     optimizer.terminal_weight = 0.0
@@ -1183,11 +1190,17 @@ def test_price_live_purchase_does_not_replace_independent_battery_pv(optimizer_m
                 load_forecast=[0.0, 0.0, 6.0] + [0.0] * 5,
                 import_prices=[.12, .025, .60] + [.60] * 5,
                 export_prices=[0.0] * 8, allow_battery_export=False,
-                allow_grid_charge=True)
+                allow_grid_charge=True, disable_idle=disable_idle)
+    if later_solar:
+        args.update(solar_forecast=[6.0, 0.0, 8.0] + [0.0] * 5,
+                    load_forecast=[0.0, 6.0] + [0.0] * 6,
+                    import_prices=[.12, .60, .60] + [.60] * 5)
     ev = _ev_plan(module, energy_needed_kwh=0.0, optional_capacity_kwh=4.0,
                   optional_value_per_ac_kwh=.35, allow_battery=(False,) * 8,
-                  max_power_kw=(0.0,) * 8, opportunity_power_kw=4.0,
-                  opportunity_min_power_kw=1.4, charge_now=charge_now)
+                  max_power_kw=(0.0, 0.0, 4.0 if later_solar else 0.0) + (0.,) * 5,
+                  allow_grid=(True,) + (False,) * 7, opportunity_power_kw=4.0,
+                  opportunity_min_power_kw=1.4, charge_now=charge_now,
+                  price_battery_priority_now=True)
 
     reference = optimizer.optimize(**args)
     result = optimizer.optimize(**args, ev_plan=ev)
@@ -1198,8 +1211,31 @@ def test_price_live_purchase_does_not_replace_independent_battery_pv(optimizer_m
     assert result.schedule.actions[0].battery_charge_w == pytest.approx(battery_pv, abs=1)
     sources = result.ev_source_by_vehicle_w['car']
     assert sources['battery'][0] == 0.
-    assert sources['solar'][0] <= 6000. - battery_pv + 1.
-    assert sources['grid'][0] > 3000.
+    assert sources['solar'][0] <= max(0.0, 6000. - battery_pv) + 1.
+    if later_solar:
+        assert result.ev_charge_by_vehicle_w['car'][0] == pytest.approx(0.0, abs=1)
+        assert sources['solar'][2] == pytest.approx(4000.0, abs=1)
+    else:
+        assert sources['grid'][0] > 3000.
+
+
+def test_paid_price_optimize_does_not_claim_an_all_solar_award(optimizer_module):
+    module = optimizer_module
+    optimizer = _optimizer(module)
+    args = _kwargs()
+    args.update(current_soc=1.0, solar_forecast=[6.0] + [0.0] * 7,
+                load_forecast=[1.0] + [0.0] * 7, import_prices=[.12] * 8,
+                export_prices=[0.0] * 8, allow_battery_export=False,
+                allow_grid_charge=False)
+    price = _ev_plan(module, energy_needed_kwh=0.0, optional_capacity_kwh=4.0,
+                     optional_value_per_ac_kwh=.35, allow_battery=(False,) * 8,
+                     max_power_kw=(0.0,) * 8, opportunity_power_kw=4.0,
+                     opportunity_min_power_kw=1.4, price_battery_priority_now=True)
+
+    result = optimizer.optimize(**args, ev_plan=price)
+    assert result.feasible and not result.degraded
+    assert result.ev_charge_by_vehicle_w.get('car', [0.0])[0] == 0.0
+    assert 'car' in result.lp_stats['ev_joint_economic_zero_vehicles']
 
 
 def test_charge_now_timeout_does_not_adopt_a_feasible_but_unproven_zero(

@@ -1419,15 +1419,15 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
             coordinator._decision_diagnostic_trace_id = 'b' * 32
             try:
                 # Keep the real feasible HiGHS point, but simulate an expired
-                # primary solve budget without relying on machine timing.
+                # protected Price solve without relying on machine timing.
                 high_solver = battery._solve_lp_highs
                 timed_out_status = int(battery.highspy.HighsModelStatus.kTimeLimit)
                 optimal_status = int(battery.highspy.HighsModelStatus.kOptimal)
                 limited_solves = []
 
-                def limited_primary(*args, **kwargs):
+                def limited_price(*args, **kwargs):
                     solution = high_solver(*args, **kwargs)
-                    if kwargs.get('solve_role', 'primary') == 'primary':
+                    if kwargs.get('solve_role') == 'price_battery_priority':
                         assert solution.success and solution.status == optimal_status
                         solution.status = timed_out_status
                         limited_solves.append(solution)
@@ -1435,15 +1435,13 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
 
                 export_price = .01 if expected == 'solar' else .50
                 with monkeypatch.context() as limited:
-                    limited.setattr(battery, '_solve_lp_highs', limited_primary)
+                    limited.setattr(battery, '_solve_lp_highs', limited_price)
                     unfinished = solve(projection, export_price)
                 assert limited_solves
-                assert unfinished.lp_stats['status'] == timed_out_status
+                # The battery reference, not the unproved paid candidate, is published.
+                assert unfinished.lp_stats['status'] == optimal_status
                 unfinished_w = unfinished.ev_charge_by_vehicle_w['shared_ev_profile_a'][0]
-                if expected is None:
-                    assert unfinished_w == 0
-                else:
-                    assert unfinished_w >= 1380
+                assert unfinished_w == 0
                 assert not unfinished.lp_stats['ev_current_economic_mode']
                 assert not unfinished.lp_stats['ev_joint_economic_zero_vehicles']
                 assert coordinator._adopted_shared_opportunity is None
