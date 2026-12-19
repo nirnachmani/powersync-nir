@@ -12347,6 +12347,7 @@ def _refresh_running_economic_price(executor, selected, request):
     params = runtime.get('params') or {}
     nonpositive = request.get('price_cents', math.inf) <= 0
     if (not nonpositive and not params.get('_shared_nonpositive_price_grant')
+            and not params.get('_price_paid_hold')
             and request.get('price_level_timing') != 'optimize_timing'):
         return
     generation = request['generation']
@@ -12649,6 +12650,7 @@ async def _start_coordinated_charging(
             params["_price_preserve_authorized"] = authorized
             params["_price_preserve_prepare"] = prepare
             params["_price_preserve_ready"] = lambda: price_preserve_prestart.get("ready", lambda: False)()
+            params["_price_paid_hold"] = price_preserve_prestart.get("paid_topup", False)
         success = await _action_start_ev_charging_dynamic(
             hass,
             config_entry,
@@ -14028,7 +14030,7 @@ class PriceLevelChargingExecutor:
         if shared:
             _bind_shared_executor_runtime(self, state, active_profile_id, "price_level")
 
-    def _set_preserve_home_battery_intent(self, reason: str) -> None:
+    def _set_preserve_home_battery_intent(self, reason: str, *, paid_topup: bool = False) -> None:
         """Publish price-level EV preserve intent for the optimiser to execute."""
         entry_data = self.hass.data.setdefault(self._domain, {}).setdefault(
             self.config_entry.entry_id,
@@ -14069,6 +14071,7 @@ class PriceLevelChargingExecutor:
             "mode": "no_discharge_charge_allowed",
             "source": "price_level_charging",
             "reason": reason,
+            **({"paid_topup": True} if paid_topup else {}),
             **({"active_profile_id": profile_id} if binding else {}),
         }
         _notify_ev_preserve_transition(entry_data, was_active)
@@ -14160,8 +14163,45 @@ class PriceLevelChargingExecutor:
         preserve_enabled = self._get_settings().get("preserve_home_battery", False)
         if wants_charge and preserve_enabled:
             self._set_preserve_home_battery_intent(reason)
+        elif wants_charge and self._paid_topup_hold_is_current():
+            self._set_preserve_home_battery_intent(reason, paid_topup=True)
         else:
             self._clear_preserve_home_battery_intent(reason)
+
+    def _paid_topup_hold_is_current(self):
+        from .actions import _dynamic_ev_state, _optimized_recovery_rate_scope, _shared_opportunity_handover_adopted
+        from .ev_ownership import get_ev_ownership
+        from .shared_loadpoint import canonical_shared_loadpoint_id, resolve_active_shared_profile
+
+        hass, entry = self.hass, self.config_entry
+        data = hass.data.get(self._domain, {}).get(entry.entry_id, {})
+        intent = data.get('scheduled_ev_preserve_state') or {}
+        profile = resolve_active_shared_profile(hass, entry)
+        if (not profile or intent.get('active_profile_id') != profile
+                or intent.get('source') != 'price_level_charging' or not intent.get('paid_topup')):
+            return False
+        physical = canonical_shared_loadpoint_id(entry, profile)
+        if physical is None:
+            return False
+        runtime = _dynamic_ev_state.get(entry.entry_id, {}).get(physical, {})
+        params = runtime.get('params') or {}
+        _, lease = get_ev_ownership(hass, entry, physical)
+        if (lease is None or lease.get('owner') != 'powersync' or lease.get('active_profile_id') != profile
+                or lease.get('session_id') != runtime.get('session_id')
+                or not str(params.get('owner_mode') or '').startswith('price_level_')
+                or lease.get('owner_mode') != params.get('owner_mode')):
+            return False
+        if runtime.get('pending_stop'):
+            return True  # Do not drop a verified hold until the paid session stops.
+        if not runtime.get('active') or runtime.get('paused'):
+            return False
+        opt = data.get('optimization_coordinator')
+        grant = getattr(opt, '_adopted_shared_opportunity', None) or {}
+        if (grant.get('price_site_hold') is True
+                and _shared_opportunity_handover_adopted(hass, entry, physical, params)):
+            return True
+        recovery = _optimized_recovery_rate_scope(hass, entry, physical, runtime, params)
+        return recovery is not None and recovery[0] == 'hold'
 
     def _price_preserve_prestart_request(self, vehicle_vin, state, settings):
         """Capture the exact live Price-Level request, without publishing an intent."""
@@ -14256,6 +14296,7 @@ class PriceLevelChargingExecutor:
             )
             return False
 
+        paid_topup_hold = False
         if opportunity_generation is not None:
             from .actions import _shared_opportunity_handover_adopted
             opts = {**self.config_entry.data, **self.config_entry.options}
@@ -14273,6 +14314,15 @@ class PriceLevelChargingExecutor:
                 state.last_decision = "waiting"
                 state.last_decision_reason = "Waiting for an adopted optimizer opportunity"
                 return False
+            data = self.hass.data.get(self._domain, {}).get(self.config_entry.entry_id, {})
+            opt = data.get('optimization_coordinator')
+            grant = getattr(opt, '_adopted_shared_opportunity', None) or {}
+            if grant.get('price_site_hold') is True:
+                paid_topup_hold = True
+                if prestart is None:
+                    prestart = self._price_preserve_prestart_request(vehicle_vin, state, settings)
+                if prestart is not None:
+                    prestart['paid_topup'] = True
 
         if prestart is None:
             settings = self._get_settings()
@@ -14309,7 +14359,10 @@ class PriceLevelChargingExecutor:
                 **start_options,
             )
             if prestart is not None and success:
-                await self.apply_preserve_home_battery(True, reason)
+                if paid_topup_hold and not settings.get('preserve_home_battery'):
+                    self._set_preserve_home_battery_intent(reason, paid_topup=True)
+                else:
+                    await self.apply_preserve_home_battery(True, reason)
         finally:
             if prestart is not None:
                 prestart["optimizer"].finish_price_ev_preserve(prestart)

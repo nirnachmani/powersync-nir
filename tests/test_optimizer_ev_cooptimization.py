@@ -1219,6 +1219,32 @@ def test_price_live_purchase_does_not_replace_independent_battery_pv(
         assert sources['grid'][0] > 3000.
 
 
+@pytest.mark.parametrize('charge_now', [False, True], ids=['optimize-timing', 'charge-now'])
+def test_paid_price_models_house_import_and_selects_ev_discharge_hold(optimizer_module, charge_now):
+    module = optimizer_module
+    optimizer = _optimizer(module, max_grid_import_w=6000)
+    args = _kwargs()
+    args.update(current_soc=.8, solar_forecast=[0.] * 8, load_forecast=[2.] * 8,
+                import_prices=[.08] + [.35] * 7, export_prices=[0.] * 8,
+                allow_battery_export=False, allow_grid_charge=False, disable_idle=True)
+    price = _ev_plan(module, energy_needed_kwh=0., optional_capacity_kwh=4.,
+                     optional_value_per_ac_kwh=.35, allow_battery=(False,) * 8,
+                     max_power_kw=(0.,) * 8, opportunity_power_kw=5.,
+                     opportunity_min_power_kw=1.4, price_battery_priority_now=True,
+                     price_site_hold_now=True, charge_now=charge_now)
+
+    reference = optimizer.optimize(**args)
+    result = optimizer.optimize(**args, ev_plan=price)
+
+    assert result.feasible and not result.degraded
+    assert reference.schedule.actions[0].battery_discharge_w > 0
+    assert result.schedule.actions[0].action == 'no_discharge'
+    assert result.schedule.actions[0].battery_discharge_w == 0.
+    assert result.ev_source_by_vehicle_w['car']['grid'][0] == pytest.approx(4000.)
+    assert result.grid_import_w[0] == pytest.approx(6000.)
+    assert result.schedule.actions[1].action != 'no_discharge'
+
+
 def test_paid_price_optimize_does_not_claim_an_all_solar_award(optimizer_module):
     module = optimizer_module
     optimizer = _optimizer(module)

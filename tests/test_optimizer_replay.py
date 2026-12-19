@@ -264,6 +264,7 @@ def test_departure_and_opportunity_mask_share_capacity_through_strict_replay(api
         current_economic_solar=(3., 1.5, .55, .45, .2, True, 1.),
         partial_departure_slot=(2, .25),
         price_battery_priority_now=True,
+        price_site_hold_now=True,
     )
     _, bundle, _ = capture_one(api, values={**inputs(), 'ev_plan': [plan]})
     trusted.validate_bundle(bundle)
@@ -283,6 +284,7 @@ def test_departure_and_opportunity_mask_share_capacity_through_strict_replay(api
     assert decoded.partial_departure_slot == (2, .25)
     assert decoded.physical_energy_cap_kwh == plan.physical_energy_cap_kwh
     assert decoded.price_battery_priority_now is True
+    assert decoded.price_site_hold_now is True
     assert 'VIN_PRIVATE' not in json.dumps(bundle)
     from regression_runner.runtime import replay
     assert replay(bundle, COMPONENT) is not None
@@ -302,6 +304,10 @@ def test_ev_window_sources_round_trip_in_strict_replay_and_unknown_is_private(ap
     assert decoded.smart_boost_cutoff_soc == .40
     assert decoded.smart_solar_continuity is True
     legacy = json.loads(json.dumps(bundle))
+    del legacy['inputs']['ev_plan'][0]['fields']['price_site_hold_now']
+    legacy['digest'] = contract.digest({key: value for key, value in legacy.items() if key != 'digest'})
+    trusted.validate_bundle(legacy)
+    assert contract.decode(legacy['inputs']['ev_plan'], module)[0].price_site_hold_now is False
     del legacy['inputs']['ev_plan'][0]['fields']['price_battery_priority_now']
     del legacy['inputs']['ev_plan'][0]['fields']['smart_boost_cutoff_soc']
     del legacy['inputs']['ev_plan'][0]['fields']['smart_solar_continuity']

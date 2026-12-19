@@ -8312,6 +8312,21 @@ class BatteryOptimizer:
             v for v, plan in ev_optional_plans
             if plan.price_battery_priority_now and plan.opportunity_power_kw > 1e-6
         ]
+        paid_price_hold_vehicles = {
+            v for v, plan in ev_optional_plans
+            if plan.price_site_hold_now and v in protected_price_vehicles and p_import[0] > 0 and p_ev_allow_grid[v][0]
+        }
+        for v in paid_price_hold_vehicles:
+            # A live paid Price bid must pay for the whole site's residual
+            # load while the inverter holds discharge. Do not make the same
+            # requirement of the independently selected Solar alternative.
+            row = [0.0] * num_vars
+            row[discharge_var(0)] = 1.0
+            row[ev_on_var(v, 0)] = self.max_discharge_kw
+            if (solar_branch := ev_solar_fallback_columns.get((v, 0))) is not None:
+                row[solar_branch] = -self.max_discharge_kw
+            A_ub = A_ub.with_row(row)
+            b_ub.append(self.max_discharge_kw)
         if price_pv_floor is not None and price_pv_floor > 1e-6:
             for v in protected_price_vehicles:
                 row = [0.0] * num_vars
@@ -8846,7 +8861,9 @@ class BatteryOptimizer:
             # Preserve-home-battery requests no discharge *while charging*.
             # Predicted self-use without the EV is not itself a reason to
             # deny an eligible start. Manual/physical lower bounds still apply.
-            preserve_during_charge = any(p_ev_preserve_battery[v][0] for v in charge_now_vehicles)
+            preserve_during_charge = any(
+                p_ev_preserve_battery[v][0] or v in paid_price_hold_vehicles for v in charge_now_vehicles
+            )
             if preserve_during_charge:
                 for idx in current_battery[1:]:
                     if idx != grid_charge_var(0):
@@ -9320,7 +9337,9 @@ class BatteryOptimizer:
                     periods, p_ev_preserve_battery[vehicle], period_values,
                 )):
                     solar_col = ev_solar_fallback_columns.get((vehicle, period_index))
-                    if (preserve and power > 1e-6
+                    paid_price = (period_index == 0 and vehicle in paid_price_hold_vehicles
+                                  and x[ev_grid_source_var(vehicle, period_index)] > .001)
+                    if ((preserve or paid_price) and power > 1e-6
                             and (solar_col is None or x[solar_col] < .5)):
                         for t in range(period.start, period.end):
                             preserve_ev_slots[t] = True

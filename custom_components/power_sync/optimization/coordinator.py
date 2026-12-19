@@ -1287,6 +1287,23 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._price_ev_preserve_prestart = request
             return True
 
+    async def verify_paid_price_hold(self, intent: dict) -> bool:
+        """Read back the existing hold before any new paid rate increase."""
+        if not self._price_ev_preserve_control_available():
+            return False
+        data = self.hass.data.get('power_sync', {}).get(self.entry_id, {})
+        force = self._get_active_force_state()
+        try:
+            established = await self.energy_coordinator.read_ev_no_discharge_mode(
+                allow_force_charge=bool(force.get('active')),
+            )
+        except Exception:
+            _LOGGER.debug('Price-Level inverter hold readback unavailable', exc_info=True)
+            return False
+        return (established is True and self._get_active_force_state() == force
+                and self._price_ev_preserve_control_available()
+                and data.get('scheduled_ev_preserve_state') is intent)
+
     def finish_price_ev_preserve(self, request: dict) -> None:
         if getattr(self, "_price_ev_preserve_prestart", None) is request:
             self._price_ev_preserve_prestart = None
@@ -11264,6 +11281,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 }
                 if price_budget is not None:
                     self._adopted_shared_opportunity['price_source_budget_kw'] = price_budget
+                    if getattr(admitted, 'price_site_hold_now', False) and price_budget[0] > .001:
+                        self._adopted_shared_opportunity['price_site_hold'] = True
                 if request.get('price_level_timing') == 'optimize_timing':
                     # Retain the first-slot decision, not the forecast power
                     # at whichever row happens to be current later.
@@ -11709,6 +11728,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if joint is not None and price_request:
                 merged = [replace(plan, charge_now=plan.opportunity_power_kw > 0 and not optimize_timing,
                                   price_battery_priority_now=plan.opportunity_power_kw > 0 and request.get('price_cents', 0) > 0,
+                                  price_site_hold_now=plan.opportunity_power_kw > 0 and request.get('price_cents', 0) > 0
+                                  and getattr(self, 'battery_system', None) == 'sigenergy',
                                   current_economic_solar=economic_solar if plan.opportunity_power_kw > 0 else None,
                                   opportunistic_slots=(True, *plan.opportunistic_slots[1:])
                                   if not plan.optional_only and plan.opportunity_power_kw > 0
