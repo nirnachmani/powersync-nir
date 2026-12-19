@@ -465,6 +465,15 @@ canonical identity and ownership checks; they are not API payload bypasses.
   including without a departure. Neither case bypasses the site's dispatch
   or stop-settlement guards. No live installation was changed.
 
+- Upstream `900f54a1`: an explicit 0 W is a planning and managed charging
+  limit, not an islanding mode. Migration clears legacy zero-as-unset values;
+  older Android clients still clear with zero. The joint plan can allocate
+  solar to an EV and the battery. At dispatch the battery uses native solar
+  charging instead of forcing a mode that can supplement from the grid;
+  shared EV charging must still fit fresh site measurements at the final
+  write. A bound meter can credit the EV's measured current draw, not its
+  requested pilot. Existing manual battery force ownership is unchanged.
+
 Review the affected behavior against the fork's adopted plan, not against the
 upstream planner's decomposition. A change in a shared optimizer or EV file
 may still fix a real fork issue (for example, export shaping dropping EV power

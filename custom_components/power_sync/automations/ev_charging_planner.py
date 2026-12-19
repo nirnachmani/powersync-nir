@@ -3445,6 +3445,8 @@ class ChargingPlanner:
 
     def _get_grid_capacity_kw(self) -> float:
         """Return the configured site import limit used by EV power sharing."""
+        from ..grid_import_limit import strict_zero_import_configured
+
         entry_data: dict[str, Any] = {}
         # Home Power is the runtime EV controller's configured site capacity,
         # so it is authoritative for Smart Schedule too. Otherwise a stale or
@@ -3455,6 +3457,9 @@ class ChargingPlanner:
                 self.config_entry.entry_id,
                 {},
             )
+            optimizer_config = getattr(entry_data.get("optimization_coordinator"), "_config", None)
+            if strict_zero_import_configured(self.config_entry, optimizer_config):
+                return 0.0
             automation_store = entry_data.get("automation_store")
             stored_data = getattr(automation_store, "_data", {}) or {}
             settings = stored_data.get("home_power_settings", {}) or {}

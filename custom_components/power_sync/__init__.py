@@ -35772,6 +35772,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
         # Warn if calibration suspected (don't block — user manual command)
         _fc_entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+        optimizer = _fc_entry_data.get("optimization_coordinator")
+        if source == "optimizer" and optimizer is not None:
+            from .grid_import_limit import strict_zero_import_configured
+
+            # Settings may change while a dispatch is queued for the service.
+            # Reject before touching battery ownership, timers or hardware.
+            if strict_zero_import_configured(entry, getattr(optimizer, "_config", None)):
+                raise HomeAssistantError("Optimizer force charge is blocked by the zero grid import limit")
         if _fc_entry_data.get("calibration_suspected"):
             _LOGGER.warning("Force charge called during suspected calibration — command may not stick")
 

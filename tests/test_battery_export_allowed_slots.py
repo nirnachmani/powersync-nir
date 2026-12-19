@@ -208,6 +208,7 @@ def _install_power_sync_stubs() -> None:
     const_module.CONF_OPTIMIZATION_MAX_GRID_IMPORT_W = "max_grid_import_w"
     const_module.CONF_OPTIMIZATION_MAX_GRID_EXPORT_W = "optimization_max_grid_export_w"
     vars(const_module).update(
+        CONF_OPTIMIZATION_NATIVE_AC_INPUT_LIMIT_W="optimization_native_ac_input_limit_w",
         CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_LIMIT_W="optimization_native_ac_output_limit_w",
         CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_SINGLE_HYBRID_ATTESTED="optimization_native_ac_output_single_hybrid_attested",
         CONF_SIGENERGY_CHARGE_RATE_LIMIT_KW="sigenergy_charge_rate_limit_kw",
@@ -8319,6 +8320,30 @@ def test_sigenergy_mains_block_holds_only_when_site_load_fits(opt_module, site_k
     assert coordinator._last_executed_action == expected
     assert holds == ([True] if expected == "idle" else [])
     assert battery.force_charge_calls == []
+
+
+@pytest.mark.parametrize("active", [False, True])
+def test_sigenergy_zero_grid_limit_never_starts_or_refreshes_a_grid_force(opt_module, active):
+    battery = _FakeBattery()
+    coordinator = _execution_coordinator(opt_module, battery, soc=0.25)
+    coordinator.battery_system = "sigenergy"
+    coordinator._config.max_grid_import_w = None
+    coordinator._last_import_prices = [0.12]
+    action = SimpleNamespace(action="charge", power_w=5000)
+    if active:
+        asyncio.run(coordinator._execute_optimizer_action(action))
+        assert battery.force_charge_calls
+        battery.force_charge_calls.clear()
+        battery.restore_normal_result = False
+    coordinator._config.max_grid_import_w = 0
+    asyncio.run(coordinator._execute_optimizer_action(action))
+    assert battery.force_charge_calls == []
+    if active:
+        assert coordinator._optimizer_force_state["active"] is True
+        battery.restore_normal_result = True
+        asyncio.run(coordinator._execute_optimizer_action(action))
+        assert coordinator._optimizer_force_state["active"] is False
+    assert coordinator._last_executed_action == "self_consumption"
 
 
 def test_sigenergy_spread_import_keeps_scheduled_free_charge_target(opt_module):

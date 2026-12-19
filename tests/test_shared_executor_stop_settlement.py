@@ -1028,6 +1028,48 @@ def test_paid_smart_draft_cannot_start_an_idle_shared_charger(monkeypatch, backe
 
 
 @pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
+@pytest.mark.parametrize('grid_kw,age,late,starts', [
+    (1.5, 1, False, False), (-8., 120, False, False), (-8., 1, False, True), (-8., 1, True, False),
+])
+def test_strict_site_import_rechecks_live_headroom_for_shared_start(monkeypatch, backend, grid_kw, age, late, starts):
+    hass, entry, controller, incoming = _idle_shared_smart_site(monkeypatch, backend)
+    optimizer, adopted, now = _adopt_solved_smart_overlap(monkeypatch, hass, entry, slot_kw=7.36, solar_only=True)
+    optimizer._config.max_grid_import_w = 0
+    monkeypatch.setattr(actions.dt_util, 'utcnow', lambda: now + timedelta(seconds=1))
+    site = hass.data['power_sync'][entry.entry_id]
+    site['amber_prices'] = {'import_cents': 16.}
+    site['sigenergy_coordinator'] = SimpleNamespace(last_update_success=True, data={
+        'grid_power': grid_kw, 'solar_power': 10., 'battery_power': 0.,
+        'last_update': now - timedelta(seconds=age),
+    })
+    monkeypatch.setattr(actions, '_get_initial_smart_schedule_live_status', AsyncMock(return_value={
+        'grid_power': grid_kw * 1000, 'solar_power': 10000., 'battery_power': 0., 'battery_soc': 75.,
+    }))
+    if late:
+        async def lose_solar(*_args, **_kwargs):
+            site['sigenergy_coordinator'].data['grid_power'] = 1.5
+            return True
+
+        async def lose_solar_after_generic_pilot(domain, service, *_args, **_kwargs):
+            if (domain, service) == ('number', 'set_value'):
+                await lose_solar()
+
+        controller.set_charging_amps.side_effect = lose_solar
+        hass.services.async_call.side_effect = lose_solar_after_generic_pilot
+    incoming.update(_smart_handover_plan_id=id(adopted['plan']), _optimizer_smart_start=True,
+                    _smart_handover_source=adopted['sources_by_slot'][1])
+    try:
+        assert asyncio.run(actions._action_start_ev_charging_dynamic(hass, entry, incoming)) is starts
+        assert bool(controller.start_charging.await_count or any(
+            call.args[:2] == ('switch', 'turn_on') for call in hass.services.async_call.await_args_list
+        )) is starts
+        if late:
+            assert site['sigenergy_coordinator'].data['grid_power'] == 1.5
+    finally:
+        actions._dynamic_ev_state.clear()
+
+
+@pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
 @pytest.mark.parametrize('live_cents,estimate,late,starts', [
     (16., False, False, True), (34.41, False, False, False),
     (16., False, True, False), (16.5, True, False, True),
@@ -1109,6 +1151,35 @@ def test_paused_paid_smart_resume_requires_the_current_grant_but_rate_control_do
         assert not resume()
         rate_update = actions._shared_positive_write_guard(hass, entry, params, amps=6)
         assert rate_update()  # The new Start policy is not a running-session tariff check.
+    finally:
+        actions._dynamic_ev_state.clear()
+
+
+@pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
+def test_shared_zero_import_rate_credits_only_paired_draw(monkeypatch, backend):
+    from test_shared_pause_evac_behavior import setup
+
+    hass, entry, _, physical, params, runtime, _ = setup(backend)
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(actions.dt_util, 'utcnow', lambda: now)
+    params.update(voltage=230, phases=1)
+    entry.version = 11
+    entry.options['optimization_max_grid_import_w'] = 0
+    site = dict(grid_power=0.46, solar_power=4., battery_power=0., last_update=now,
+                evac_plant_observed_at=now, evac_site_observed_at=now, evac_power_at_site_sample=2.3)
+    meter = SimpleNamespace(state='2300', attributes={'unit_of_measurement': 'W'}, last_reported=now)
+    if backend == 'generic':
+        entry.options['generic_charger_power_entity'] = 'sensor.shared_power'
+        original_get = hass.states.get
+        hass.states.get = lambda entity: meter if entity == 'sensor.shared_power' else original_get(entity)
+    hass.data['power_sync'][entry.entry_id]['sigenergy_coordinator'] = SimpleNamespace(data=site, last_update_success=True)
+    try:
+        assert asyncio.run(actions._resolve_max_grid_import_kw(hass, entry, params)) == 0.0
+        assert actions._shared_zero_import_cap_amps(hass, entry, physical, params) == 8
+        meter.last_reported = site['evac_site_observed_at'] = now - timedelta(seconds=20)
+        assert actions._shared_zero_import_cap_amps(hass, entry, physical, params) == 0
+        entry.version = 10
+        assert actions._shared_zero_import_cap_amps(hass, entry, physical, params) is None
     finally:
         actions._dynamic_ev_state.clear()
 

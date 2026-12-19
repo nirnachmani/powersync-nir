@@ -153,3 +153,31 @@ def test_optimizer_http_import_limit_preserves_legacy_and_new_contracts(
     assert entry.data["keep_data"] == 1 and entry.options["keep_options"] == 2
     if loaded:
         assert coordinator._config.max_grid_import_w is coordinator._optimizer.max_grid_import_w is None
+
+
+def test_zero_setting_retires_cached_plan_and_blocks_queued_force_charge(opt_module):
+    coordinator = _coordinator(opt_module, "amber")
+    coordinator._enabled = True
+    pending_replans = []
+    coordinator._schedule_settings_reoptimization = lambda: pending_replans.append(True)
+    coordinator._current_schedule = object()
+    coordinator._adopted_smart_handover = {"ev": object()}
+    entry = coordinator._entry
+    entry.entry_id = coordinator.entry_id
+    hass = coordinator.hass
+    hass.data["power_sync"] = {entry.entry_id: {"optimization_coordinator": coordinator}}
+    coordinator.update_config(max_grid_import_limit_w=0)
+    assert coordinator._current_schedule is None and coordinator._adopted_smart_handover == {}
+    assert pending_replans == [True]
+
+    handler = next(node for node in ast.walk(ast.parse(INIT.read_text()))
+                   if isinstance(node, ast.AsyncFunctionDef) and node.name == "handle_force_charge")
+    namespace = _functions(
+        handler, __package__="power_sync", ServiceCall=Any, hass=hass, entry=entry,
+        DOMAIN="power_sync", HomeAssistantError=RuntimeError,
+        _control_call_source=lambda call: call.source,
+    )
+    # No force state, timer or hardware dependencies are injected: this must
+    # reject before reaching any of them, not record a successful zero command.
+    with pytest.raises(RuntimeError, match="zero grid import limit"):
+        asyncio.run(namespace["handle_force_charge"](SimpleNamespace(source="optimizer")))

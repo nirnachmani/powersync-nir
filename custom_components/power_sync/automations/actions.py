@@ -3718,6 +3718,54 @@ def _attach_evac_write_diagnostics(controller, hass, entry, params):
         )
 
 
+def _shared_zero_import_cap_amps(hass, config_entry, physical, params):
+    """Bound a shared write using fresh grid power and *paired* charger draw."""
+    if not params.get("shared_loadpoint_binding") or physical not in ("generic_ev", "sigenergy_charger"):
+        return None
+    from ..grid_import_limit import strict_zero_import_configured
+    from .live_status import site_live_status
+
+    entry = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {})
+    config = getattr(entry.get("optimization_coordinator"), "_config", None)
+    if not strict_zero_import_configured(config_entry, config):
+        return None
+    now = dt_util.utcnow()
+    live, sample, _ = site_live_status(entry, now)
+    if sample is None:
+        return 0
+    site_at = sample.get("evac_plant_observed_at") or live.get("site_measured_at")
+    if (not isinstance(site_at, datetime) or site_at.tzinfo is None
+            or not is_current_ev_power_observation(site_at, at=now, max_age=timedelta(seconds=45))):
+        return 0
+    draw_kw = 0.0
+    if physical == "sigenergy_charger":
+        draw_kw = _evac_meter_kw_at_site_sample(live) or 0.0
+    else:
+        meter = _dynamic_ev_rate_meter(hass, config_entry, physical, params)
+        if meter is not None and abs(meter[1] - site_at) <= timedelta(seconds=5):
+            draw_kw = meter[0]
+    # Credit neither a commanded pilot nor a sample predating the latest rate.
+    state = _dynamic_ev_state.get(config_entry.entry_id, {}).get(physical) or {}
+    if _site_sample_predates_ev_rate_change({"site_measured_at": site_at}, state):
+        return 0
+    grid_kw = sample["grid_power"]
+    voltage = _coerce_positive_float(params.get("voltage", 240))
+    if voltage is None:
+        return 0
+    watts_per_amp = voltage * _get_phases_from_config(hass, config_entry, params)
+    return max(0, math.floor((draw_kw - grid_kw) * 1000 / watts_per_amp + 1e-9))
+
+
+def _shared_zero_import_write_fits(hass, config_entry, physical, params, amps):
+    cap = _shared_zero_import_cap_amps(hass, config_entry, physical, params)
+    if cap is None:
+        return True
+    # Without a proven programmed limit, budget the full physical rate.
+    if amps is None or (physical == "generic_ev" and not params.get("charger_amps_entity")):
+        amps = _effective_max_charge_amps(params, hass)
+    return 0 < amps <= cap
+
+
 def _shared_positive_write_guard(hass, config_entry, params, *, amps=None, starting=False):
     """Capture exact shared authority for rechecking at each write boundary."""
     preserve_ready = params.get("_price_preserve_ready", lambda: True)
@@ -3782,6 +3830,9 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None, start
             return denied('selector_or_binding_rejected')
         if not (resolved.get('vehicle_id') == physical):
             return denied('selector_or_binding_rejected')
+        requested_rate = amps if amps is not None else params.get('_smart_start_requested_amps')
+        if not _shared_zero_import_write_fits(hass, config_entry, physical, params, requested_rate):
+            return denied('zero_import_headroom')
         if not (params.get('_shared_idle_free_grid') is not _SHARED_IDLE_FREE_GRID or _shared_free_grid_authorized(hass, config_entry, physical, params)):
             return denied('free_grid_authority_lost')
         smart_start = params
@@ -6950,6 +7001,9 @@ async def _action_set_ev_charging_amps(
             return False
         applied_amps = _normalize_generic_charger_amps(hass, amps_entity, int(amps))
         if applied_amps is None:
+            return False
+        if (applied_amps > 0 and params.get("shared_loadpoint_binding")
+                and not _shared_zero_import_write_fits(hass, config_entry, _physical_vehicle_id, params, applied_amps)):
             return False
         if await _set_generic_charger_amps_entity(hass, amps_entity, int(amps)):
             _LOGGER.info("Generic charger set to %dA via %s", applied_amps, amps_entity)
@@ -10320,10 +10374,22 @@ async def _set_vehicle_amps_io(
     if amps > 0 and params.get("shared_loadpoint_binding") and not _shared_callback_authorized(config_entry, vehicle_id):
         return False
     runtime = _dynamic_ev_state.get(config_entry.entry_id, {}).get(vehicle_id) if config_entry else None
+    requested_amps = amps
+    if amps > 0 and params.get("shared_loadpoint_binding"):
+        cap = _shared_zero_import_cap_amps(hass, config_entry, vehicle_id, params)
+        if cap is not None and amps > cap:
+            # Switch-only chargers cannot be throttled by a rate write.
+            if ((params.get("charger_type") == "generic" and not params.get("charger_amps_entity"))
+                    or cap < _effective_min_charge_amps(params, hass)):
+                return _SHARED_PHASE_STOP_REQUIRED if runtime and runtime.get("charging_started") else False
+            amps = cap
     confirm_limit = amps > 0 and _active_shared_sigen_limit(hass, params, runtime)
     if not _phase_load_management_applies(hass, config_entry, params):
         if not confirm_limit:
-            return await _set_vehicle_amps_unchecked(hass, config_entry, vehicle_id, amps, params)
+            success = await _set_vehicle_amps_unchecked(hass, config_entry, vehicle_id, amps, params)
+            if success and amps != requested_amps:
+                caller_params["_phase_load_management_applied_amps"] = _phase_applied_amps(params, amps)
+            return success
         success = await _set_vehicle_amps_unchecked(
             hass, config_entry, vehicle_id, amps, params, confirmed_rate=confirmed_rate,
         )
@@ -10370,6 +10436,8 @@ async def _set_vehicle_amps_io(
             if confirmed_rate:
                 applied_amps = confirmed_rate[0]
                 caller_params["_phase_load_management_applied_amps"] = applied_amps
+            elif amps != requested_amps:
+                caller_params["_phase_load_management_applied_amps"] = _phase_applied_amps(params, applied_amps)
             entry_targets = _phase_load_management_targets.setdefault(entry_id, {})
             if applied_amps > 0:
                 target_params = dict(params)
@@ -10803,6 +10871,9 @@ async def _set_vehicle_amps_unchecked(
                         )
                     if (normalized_amps is None or (boost_pilot and normalized_amps != amps)
                             or (power_request_limited and normalized_amps > amps)):
+                        return False
+                    if (shared_lease is not None and not _shared_zero_import_write_fits(
+                            hass, config_entry, vehicle_id, params, normalized_amps)):
                         return False
                     applied_amps = normalized_amps
                     if (automatic and not automatic_start and start_runtime is not None and shared_lease is not None
@@ -13102,7 +13173,7 @@ def _initial_smart_schedule_battery_target_amps(
         not math.isfinite(max_grid_import_kw)
         or not math.isfinite(target_battery_charge_kw)
         or not math.isfinite(voltage)
-        or max_grid_import_kw <= 0
+        or max_grid_import_kw < 0
         or voltage <= 0
         or phases <= 0
         or min_amps <= 0
@@ -13592,9 +13663,8 @@ async def _update_smart_schedule_battery_target_group(
     max_grid_limits = []
     for _vehicle_id, state in sessions:
         params = state.get("params") or {}
-        max_grid_limits.append(
-            await _resolve_max_grid_import_kw(hass, config_entry, params) or 12.5
-        )
+        limit = await _resolve_max_grid_import_kw(hass, config_entry, params)
+        max_grid_limits.append(12.5 if limit is None else limit)
         if not _plan_is_current():
             return
     max_grid_import_kw = min(max_grid_limits)
@@ -17765,6 +17835,8 @@ async def _resolve_max_grid_import_kw(
     params: Optional[dict] = None,
 ) -> Optional[float]:
     """Resolve site import capacity without bypassing a lower safety limit."""
+    from ..grid_import_limit import strict_zero_import_configured
+
     if params is None:
         params = {}
     explicit = _coerce_positive_float(params.get("max_grid_import_kw"))
@@ -17779,6 +17851,8 @@ async def _resolve_max_grid_import_kw(
         getattr(config_entry, "entry_id", None), {}
     )
     optimizer = runtime.get("optimization_coordinator")
+    if strict_zero_import_configured(config_entry, getattr(optimizer, "_config", None)):
+        return 0.0
     optimizer_limit_w = _coerce_positive_float(
         getattr(getattr(optimizer, "_config", None), "max_grid_import_w", None)
     )
@@ -18748,10 +18822,8 @@ async def _dynamic_ev_update(
         planned_charge_kw=planned_battery_charge_kw,
         max_battery_charge_rate_kw=params.get("max_battery_charge_rate_kw"),
     )
-    max_grid_import_kw = (
-        await _resolve_max_grid_import_kw(hass, config_entry, params)
-        or 12.5
-    )
+    import_limit = await _resolve_max_grid_import_kw(hass, config_entry, params)
+    max_grid_import_kw = 12.5 if import_limit is None else import_limit
     if not _session_is_current():
         return
 

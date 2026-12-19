@@ -14018,6 +14018,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def _live_site_import_charge_limit_w(self) -> float | None:
         """Return live battery charge headroom under the site and native AC limits."""
+        if self._strict_zero_grid_import():
+            return 0.0
         from ..native_ac_input import grid_charge_headroom_w, native_ac_input_limit
 
         ac_input_w = native_ac_input_limit(getattr(self, "hass", None), getattr(self, "_entry", None))
@@ -14095,7 +14097,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return math.floor(headroom / 250.0) * 250.0
 
     def _mains_limited_hold_allowed(self) -> bool:
-        return (self.battery_system == "sigenergy" and not self._should_disable_idle_schedule()
+        return (self.battery_system == "sigenergy" and not self._strict_zero_grid_import()
+                and not self._should_disable_idle_schedule()
                 and self._home_power_mains_charge_limit_w(require_load_fits=True) == 0.0)
 
     async def _hold_for_mains_limited_charge(self, battery, action) -> bool:
@@ -14113,8 +14116,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._last_executed_action = "idle"
         return True
 
+    def _strict_zero_grid_import(self) -> bool:
+        return getattr(self._config, "max_grid_import_w", None) == 0
+
     def _charge_command_power_w(self, action: Any) -> float:
         """Return a safe charge command power for the scheduled action."""
+        if self._strict_zero_grid_import():
+            # Force-charge can draw from the grid if PV falls after the write.
+            # Leave local PV charging to the inverter's self-consumption mode.
+            return 0.0
         command_w = self._scheduled_charge_command_power_w(action)
         if not self._supports_target_charge_power():
             return command_w
@@ -14968,11 +14978,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         return
 
                     force_charge_w = self._charge_command_power_w(force_window_action) if force_type == "charge" else None
-                    if (force_charge_w == 0 and self._supports_target_charge_power()
-                            and self._home_power_mains_charge_limit_w() is not None):
+                    if (force_charge_w == 0 and (self._strict_zero_grid_import()
+                            or (self._supports_target_charge_power()
+                                and self._home_power_mains_charge_limit_w() is not None))):
                         # A zero force-charge request can mean full power at
                         # the hardware boundary. Restore before releasing ownership.
-                        _LOGGER.info("Optimizer: Ending force charge without Home Power mains headroom")
+                        _LOGGER.info("Optimizer: Ending force charge at the site import limit")
                         restored = False
                         if hasattr(battery, "restore_normal"):
                             restored = await battery.restore_normal()
@@ -15906,8 +15917,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     return
                 if hasattr(battery, "force_charge"):
                     charge_power_w = self._charge_command_power_w(action)
-                    mains_blocked = (charge_power_w == 0 and self._supports_target_charge_power()
-                                     and self._home_power_mains_charge_limit_w() is not None)
+                    mains_blocked = (charge_power_w == 0 and (self._strict_zero_grid_import()
+                                     or (self._supports_target_charge_power()
+                                         and self._home_power_mains_charge_limit_w() is not None)))
                     if mains_blocked and await self._hold_for_mains_limited_charge(battery, action):
                         return
                     if mains_blocked or self._tesla_force_charge_should_yield_to_live_solar(action):
@@ -16952,6 +16964,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Return True when optimizer charge actions should be flattened."""
         return (
             self._config.spread_import_enabled
+            and not self._strict_zero_grid_import()
             and self._supports_target_charge_power()
         )
 
@@ -16968,6 +16981,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         manual_control_projection: ManualControlProjection | None = None,
     ) -> OptimizationSchedule:
         """Spread planned grid-charge energy across same-price import windows."""
+        if self._strict_zero_grid_import():
+            return schedule
         from ..native_ac_input import grid_charge_headroom_w, native_ac_input_limit
 
         ac_input_w = native_ac_input_limit(getattr(self, "hass", None), getattr(self, "_entry", None))
@@ -24703,6 +24718,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def update_config(self, **kwargs) -> None:
         """Update optimization configuration."""
+        was_zero_import = self._strict_zero_grid_import()
         if "max_grid_import_limit_w" in kwargs:
             from ..grid_import_limit import parse_grid_import_limit_w
 
@@ -24735,6 +24751,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if hasattr(self._config, key):
                 setattr(self._config, key, value)
         self._config.interval_minutes = FIXED_OPTIMIZATION_INTERVAL_MINUTES
+
+        if was_zero_import != self._strict_zero_grid_import() and getattr(self, "_enabled", False):
+            self._invalidate_economic_plan()
 
         # Sync config to optimizer
         if self._optimizer:
