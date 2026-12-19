@@ -10089,8 +10089,11 @@ async def _observe_shared_loadpoint_for_direct_lease(
     if not config.get("host"):
         return evac_observation_from_state(binding_id=physical_vehicle_id, state=None)
     controller = _new_sigenergy_charger(config)
+    observed_at = None
     try:
         state = await controller.read_state()
+        if require_idle_proof:
+            observed_at = datetime.now(dt_timezone.utc)
     except Exception:
         state = None
     finally:
@@ -10102,7 +10105,7 @@ async def _observe_shared_loadpoint_for_direct_lease(
                 or not isinstance(power_kw, (int, float))
                 or not 0 <= power_kw <= _GENERIC_ACTIVE_POWER_EPSILON_KW):
             return None
-    return evac_observation_from_state(binding_id=physical_vehicle_id, state=state)
+    return evac_observation_from_state(binding_id=physical_vehicle_id, state=state, observed_at=observed_at)
 
 
 async def _resolve_shared_loadpoint_direct_command(
@@ -11904,6 +11907,57 @@ def _price_source_meter(hass, entry, physical, params, live):
             or abs(site_at - meter[1]) > timedelta(seconds=5)):
         return None
     return meter[0]
+
+
+def _idle_charge_now_solar_proof(hass, entry, physical, request, first_slot):
+    """Only a fresh, exactly settled, below-minimum Solar trial can seed paid planning."""
+    from .ev_ownership import get_ev_ownership, manual_stop_hold_reason
+    from .ev_pricing import get_automation_import_price
+    from .shared_loadpoint import binding_for_entry, resolve_active_shared_profile
+    from .shared_opportunity import shared_arbitration_request_matches
+
+    data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+    state = _dynamic_ev_state.get(entry.entry_id, {}).get(physical, {})
+    evidence = state.get('_idle_price_solar_shortfall')
+    headroom = data.get('solar_ev_headroom')
+    pause = state.get('_shared_confirmed_pause')
+    if (not evidence or not headroom or headroom.lease is not None or headroom.saved.get('pending')
+            or not pause or not state.get('active') or state.get('pending_stop')
+            or state.get('charging_started') or state.get('current_amps')
+            or (state.get('params') or {}).get('owner_mode') != 'solar_surplus'
+            or is_shared_stop_fenced(hass, entry, physical) or manual_stop_hold_reason(hass, entry, physical)):
+        return None
+    original, discovery_id, slot_epoch, sample = evidence
+    lease = get_ev_ownership(hass, entry, physical)[1]
+    binding = binding_for_entry(entry)
+    selector = hass.states.get(binding.connected_vehicle_entity) if binding else None
+    if (not lease or pause[1] is not lease or pause[2] != state.get('session_id')
+            or lease.get('session_id') != pause[2] or pause[0] < sample[0]
+            or not 0 <= (datetime.now(dt_timezone.utc) - sample[0]).total_seconds() <= 60
+            or headroom.saved.get('discovery_id') != discovery_id
+            or not (headroom.saved.get('load_retry') or {}).get('last', {}).get('shortfall')
+            or first_slot.timestamp() != slot_epoch
+            or (request.get('idle_solar_shortfall') != discovery_id and request is not original)
+            or request.get('profile') != state.get('active_profile_id')
+            or {**entry.data, **entry.options}.get('price_level_timing', 'charge_now') != 'charge_now'
+            or not shared_arbitration_request_matches(request, now=dt_util.now(),
+                profile=resolve_active_shared_profile(hass, entry), selection_changed=getattr(selector, 'last_changed', None),
+                price=get_automation_import_price(data), stored=getattr(data.get('automation_store'), '_data', {}) or {})
+            or any(request.get(key) != original.get(key) for key in (
+                'profile', 'selection_changed', 'price_cents', 'mode', 'price_level_timing',
+                'price_config', 'solar_config', 'power_kw', 'min_power_kw', 'allow_grid'))):
+        return None
+    return discovery_id, sample
+
+
+def _idle_charge_now_site_matches(live, evidence):
+    """Reject stale or changed post-trial plant evidence; idle PV can be lower."""
+    from ..solar_ev_headroom import price_solar_load_sample
+
+    at = live.get('site_measured_at') or live.get('site_observed_at')
+    sample = price_solar_load_sample(live, (0., at), datetime.now(dt_timezone.utc), reserve_kw=0.)
+    return bool(sample and at >= evidence[0] and sample[3] <= evidence[3] + .15
+                and abs(sample[6] - evidence[6]) <= .5)
 
 
 async def _finish_running_price_solar_test(hass, entry, physical, state, probe, live=None):
@@ -15320,6 +15374,26 @@ async def _shared_zero_export_idle_trial(
         if safe_amps < minimum:
             if sustainable_w < minimum * watts_per_amp:
                 probe['load_retry_shortfall'] = (home_w, sustainable_w)
+                # Do not treat a partial/no-uptake probe as proof of a shortfall.
+                # Keep the exact original Price grant with the paired observation;
+                # only the subsequent confirmed Stop makes it usable for planning.
+                core = data.get('optimization_coordinator')
+                receipt = getattr(core, '_adopted_shared_opportunity', None) or {}
+                request = data.get('_shared_opportunity_request') or {}
+                budget = receipt.get('price_source_budget_kw')
+                slots = getattr(getattr(core, '_current_schedule', None), 'actions', ())
+                discovery_id = headroom.saved.get('discovery_id')
+                if (not smart_trial and not probe.get('reduced_at') and discovery_id and slots
+                        and probe.get('idle_price_grant') is receipt and receipt.get('request') is request
+                        and budget and budget[0] <= .001
+                        and request.get('price_level_timing') == 'charge_now' and request.get('allow_grid') is True
+                        and request.get('profile') == profile and request.get('selection_changed') == selector
+                        and request.get('price_cents', 0) > 0 and draw_w >= minimum * watts_per_amp - 100):
+                    from ..solar_ev_headroom import price_solar_load_sample
+                    measured = price_solar_load_sample({**live, 'site_measured_at': at}, (draw_w / 1000, at),
+                        datetime.now(dt_timezone.utc), reserve_kw=budget[1])
+                    if measured:
+                        state['_idle_price_solar_shortfall'] = (request, discovery_id, slots[0].timestamp.timestamp(), measured)
             note('below_charger_minimum', safe_amps=safe_amps, min_amps=minimum, **balance)
             await headroom.expire(probe)
             return
@@ -15416,6 +15490,9 @@ async def _shared_zero_export_idle_trial(
         await headroom.expire(probe)
         return
     probe["policy"] = current_policy
+    if not smart_trial:
+        core = data.get('optimization_coordinator')
+        probe['idle_price_grant'] = getattr(core, '_adopted_shared_opportunity', None)
     # Smart must preserve its separately authorised battery priority.
     probe["protected_battery_w"] = protected_battery_w
     if not await headroom.command_started(own, amps * watts_per_amp / 1000):
@@ -22129,7 +22206,33 @@ async def _action_start_ev_charging_dynamic_locked(
     teardown_stop_charging = True
     free_grid_idle = params.get('_shared_idle_free_grid') is _SHARED_IDLE_FREE_GRID
     outgoing = entry_vehicles.get(vehicle_id)
+    if (shared_binding is not None and owner_mode in ('price_level_recovery', 'price_level_opportunity')
+            and outgoing is not None and outgoing.get('active')
+            and (outgoing.get('params') or {}).get('owner_mode') == 'solar_surplus'):
+        site = hass.data.get(DOMAIN, {}).get(entry_id, {})
+        request = site.get('_shared_opportunity_request') or {}
+        core = site.get('optimization_coordinator')
+        if (getattr(core, '_enabled', False) and request.get('price_level_timing') == 'charge_now'
+                and request.get('mode') == owner_mode and (request.get('price_cents') or 0) > 0):
+            receipt = getattr(core, '_adopted_shared_opportunity', None) or {}
+            budget = receipt.get('price_source_budget_kw')
+            if receipt.get('request') is not request or not budget or budget[0] <= .001:
+                return False  # All-PV watts cannot displace Solar or trigger a fallback Stop.
     paid_smart_idle = False
+    paid_idle_shortfall = None
+    paid_idle_slot = None
+    if '_opportunity_generation' in params and shared_binding and owner_mode in (
+            'price_level_recovery', 'price_level_opportunity'):
+        site = hass.data.get(DOMAIN, {}).get(entry_id, {})
+        request = site.get('_shared_opportunity_request') or {}
+        if request.get('idle_solar_shortfall'):
+            core = site.get('optimization_coordinator')
+            action = next(iter(getattr(getattr(core, '_current_schedule', None), 'actions', ())), None)
+            paid_idle_slot = getattr(action, 'timestamp', None)
+            paid_idle_shortfall = _idle_charge_now_solar_proof(
+                hass, config_entry, vehicle_id, request, paid_idle_slot) if paid_idle_slot else None
+            if not paid_idle_shortfall:
+                return False
     if (shared_binding is not None and outgoing and dynamic_mode == 'battery_target'
             and _coordinated_paid_smart_start(hass.data.get(DOMAIN, {}).get(entry_id, {}), params)):
         slot = _optimizer_ev_slot(hass, config_entry, vehicle_id, params)
@@ -22150,7 +22253,7 @@ async def _action_start_ev_charging_dynamic_locked(
         from .ev_ownership import get_ev_ownership
         lease_before = get_ev_ownership(hass, config_entry, vehicle_id)[1]
         outgoing_session = outgoing.get('session_id')
-        idle_read_options = {'require_idle_proof': True} if paid_smart_idle else {}
+        idle_read_options = {'require_idle_proof': True} if paid_smart_idle or paid_idle_shortfall else {}
         observation = await _observe_shared_loadpoint_for_direct_lease(
             hass, config_entry, vehicle_id, outgoing.get('params') or {}, **idle_read_options)
         if free_grid_idle:
@@ -22170,6 +22273,17 @@ async def _action_start_ev_charging_dynamic_locked(
         if (entry_vehicles.get(vehicle_id) is not outgoing or outgoing.get('pending_stop')
                 or lease_before is None or get_ev_ownership(hass, config_entry, vehicle_id)[1] is not lease_before):
             return False
+        if paid_idle_shortfall:
+            if (not observation or not observation.fresh or observation.charging is not False
+                    or observation.power_kw is None or not 0 <= observation.power_kw <= _GENERIC_ACTIVE_POWER_EPSILON_KW):
+                return False  # Unknown feedback cannot replace a trial with a paid Start.
+            plant = await _get_tesla_live_status(hass, config_entry)
+            if (paid_idle_slot is None or not is_current_ev_power_observation(observation.observed_at)
+                    or not _idle_charge_now_solar_proof(hass, config_entry, vehicle_id, request, paid_idle_slot)
+                    or not _idle_charge_now_site_matches(plant or {}, paid_idle_shortfall[1])
+                    or get_ev_ownership(hass, config_entry, vehicle_id)[1] is not lease_before
+                    or not _shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, params)):
+                return False
         if paid_smart_idle:
             # An idle monitor is not a physical session to stop. Only skip
             # Stop for a fresh reading tied to this unchanged owner and EVSE.
@@ -22555,6 +22669,8 @@ async def _action_start_ev_charging_dynamic_locked(
                 if budget is not None and grant.get('winning_mode') == owner_mode:
                     sampled_at = time.monotonic()
                     sample = await _get_initial_smart_schedule_live_status(hass, config_entry)
+                    if paid_idle_shortfall and not _idle_charge_now_site_matches(sample or {}, paid_idle_shortfall[1]):
+                        return False
                     def price_source_ready():
                         return (site.get('optimization_coordinator') is core
                                 and getattr(core, '_adopted_shared_opportunity', None) is grant

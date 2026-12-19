@@ -12051,6 +12051,27 @@ def _publish_price_only_shared_opportunity(executor, selected, should_charge, mo
         facts['solar_deferred_until'] = solar_deferred_until
     if prepare_only:
         return facts
+    if (old and facts['price_level_timing'] == 'charge_now' and facts['allow_grid']
+            and facts['price_cents'] > 0 and solar_arbitrated):
+        from .actions import _dynamic_ev_state, _idle_charge_now_solar_proof
+
+        physical = params['vehicle_id']
+        rows = getattr(getattr(coordinator, '_current_schedule', None), 'actions', ())
+        now = dt_util.now()
+        if (len(rows) >= 2 and rows[0].timestamp.timestamp() <= now.timestamp() < rows[1].timestamp.timestamp()
+                and all(old.get(key) == value for key, value in facts.items())):
+            runtime = _dynamic_ev_state.get(config_entry.entry_id, {}).get(physical, {})
+            token = old.get('idle_solar_shortfall')
+            if token and (runtime.get('params') or {}).get('_opportunity_generation') == old['generation']:
+                return old  # The measured first-slot grant has already started this session.
+            proof = _idle_charge_now_solar_proof(hass, config_entry, physical, old, rows[0].timestamp)
+            if proof:
+                if token == proof[0]:
+                    return old
+                # Do not queue a new comparison for the same physical test.
+                if runtime.get('_idle_price_comparison') != proof[0]:
+                    runtime['_idle_price_comparison'] = proof[0]
+                    facts['idle_solar_shortfall'] = proof[0]
     request, changed = update_opportunity_request(entry, facts, dt_util.now())
     if changed:
         coordinator._schedule_settings_reoptimization()

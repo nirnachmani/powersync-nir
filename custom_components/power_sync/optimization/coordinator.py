@@ -8693,6 +8693,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             elif rollover_prepared is not None and rollover_prepared[0].get('running_solar_topup'):
                 solar_forecast = list(solar_forecast)
                 solar_forecast[0] = rollover_prepared[0]['running_solar_topup'][2][3]
+            idle_shortfall = getattr(self, '_pending_shared_opportunity', None) or {}
+            measured_pv = None
+            if solar_forecast and idle_shortfall.get('idle_solar_shortfall'):
+                measured_pv = self._charge_now_measured_pv_kw(idle_shortfall, schedule_timestamps)
+                if measured_pv is not None:
+                    solar_forecast = list(solar_forecast)
+                    solar_forecast[0] = min(solar_forecast[0], measured_pv)
             solver_solar_forecast = list(solar_forecast)
 
             if solar_forecast and load_forecast:
@@ -9822,6 +9829,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     or request.get('solar_config', {}) != (stored.get('solar_surplus_config') or {})
                 ):
                     rejection = 'opportunity_solar_policy_or_settings_changed'
+                if rejection is None and measured_pv is not None and request is idle_shortfall:
+                    from ..automations.actions import _get_tesla_live_status, _idle_charge_now_site_matches
+
+                    plant = await _get_tesla_live_status(self.hass, entry)
+                    proof = self._charge_now_measured_pv_kw(request, schedule_timestamps, proof_only=True)
+                    if (not proof or live.get('_shared_opportunity_request') is not request
+                            or get_automation_import_price(live) != price
+                            or not _idle_charge_now_site_matches(plant or {}, proof)):
+                        return _discard_plan('idle_price_shortfall_changed')
                 if rejection is not None:
                     # Reject the battery schedule too; it assumes this exact
                     # current-slot EV load, not just a forecast for the car.
@@ -11831,6 +11847,28 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             draw = result.ev_charge_by_vehicle_w.get(profile)
             return bool(draw and draw[0] + 50 >= sample[2] * 1000 and sample[7] + .05 >= sample[2])
         return True
+
+    def _charge_now_measured_pv_kw(self, request, timestamps, *, proof_only=False):
+        """Use the existing joint solve, changing only the measured first-slot PV input."""
+        from ..automations.actions import _idle_charge_now_solar_proof
+        from ..automations.shared_loadpoint import binding_for_entry, canonical_shared_loadpoint_id, resolve_active_shared_profile
+        from ..automations.shared_opportunity import opportunity_is_in_first_slot
+
+        if not request.get('idle_solar_shortfall') or not opportunity_is_in_first_slot(
+                timestamps, now=dt_util.now(), decided_at=request.get('decided_at')):
+            return None
+        entry = self.config_entry
+        binding = binding_for_entry(entry)
+        profile = resolve_active_shared_profile(self.hass, entry) if binding else None
+        selector = self.hass.states.get(binding.connected_vehicle_entity) if binding else None
+        if (not profile or profile != request.get('profile')
+                or getattr(selector, 'last_changed', None) != request.get('selection_changed')):
+            return None
+        physical = canonical_shared_loadpoint_id(entry, profile)
+        proof = _idle_charge_now_solar_proof(self.hass, entry, physical, request, timestamps[0])
+        if proof is not None:
+            return proof[1] if proof_only else proof[1][3]
+        return None
 
     def _merge_shared_opportunity(self, plans, schedule_timestamps, *, request_override=None):
         """Add only a recent decision for the unchanged selected loadpoint."""

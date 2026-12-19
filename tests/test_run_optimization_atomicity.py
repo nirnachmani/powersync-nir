@@ -311,6 +311,7 @@ def _publication_pipeline(*, rerun=True, rollover_prepared=None, rollover_result
     (True, "economic_pair_fresh"),
     (True, "single_price_repriced"), (True, "single_price_withdrawn"),
     (False, "single_price_settings_changed"), (False, "single_price_unknown"), (False, "single_price_fresh"),
+    (True, "single_price_idle_shortfall_superseded"),
     (True, "single_solar_new_episode"), (False, "single_solar_policy_changed"),
     (False, "single_solar_fresh"), (True, "single_solar_settings_changed"),
     (True, "single_price_slot_expired"), (False, "single_solar_slot_expired"),
@@ -472,6 +473,16 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
                             'solar_surplus_config': dict(pair['solar_config']),
                         })
                 live['_shared_opportunity_request'] = subject._pending_shared_opportunity = pair
+                if failure_stage == 'single_price_idle_shortfall_superseded':
+                    pair.update(price_level_timing='charge_now', idle_solar_shortfall='trial')
+                    actions = ModuleType(f'{root}.automations.actions')
+                    async def read_plant(*_):
+                        assert_previous_plan()
+                        return {'solar_power': 4200.}
+                    actions.__dict__['_get_tesla_live_status'] = read_plant
+                    actions.__dict__['_idle_charge_now_site_matches'] = lambda *_: False
+                    monkeypatch.setitem(sys.modules, actions.__name__, actions)
+                    subject._charge_now_measured_pv_kw = lambda *args, **kwargs: object()
             elif joint_forecast:
                 # No live request or Smart plan: only the future Price/Solar
                 # envelope binds the candidate site schedule to this episode.
@@ -658,13 +669,18 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
                           'raw_solar_forecast': [2., 3.],
                           'adjusted_solar_forecast': [2., 3.],
                           'solver_solar_forecast': [2., 3.],
+                          'measured_pv': 1.1 if failure_stage == 'single_price_idle_shortfall_superseded' else None,
+                          'idle_shortfall': pair,
                           'regression_recorder': recorder, 'joint_forecast_settings': joint_forecast_settings,
                           'diagnostic_observer': SimpleNamespace(
                               emit=lambda stream, event: publication_events.append((stream, event)),
                           ),
                           'dt_util': SimpleNamespace(now=lambda: now, utcnow=lambda: now)},
             rollover_results={id(final): (final, None if failure_stage == 'rollover_unproven' else 'price')})
-        if private_comparison_rejected:
+        if failure_stage == 'single_price_idle_shortfall_superseded':
+            assert await publish(subject, reference, solve_again, resolved_parameters) is False
+            assert_previous_plan()
+        elif private_comparison_rejected:
             assert await publish(subject, reference, solve_again, resolved_parameters) is False
             assert commit_calls == []
             assert_previous_plan()
