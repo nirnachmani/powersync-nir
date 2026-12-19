@@ -1838,13 +1838,16 @@ def test_dashboard_settings_render_server_groups_and_keep_older_fields():
     assert out['legacy'] == '<input name="allow_grid_charge"><input name="backup_reserve"><input name="unmapped">'
 
 
-def test_settings_save_accepts_unset_grid_import_limit():
-    out = _run_board(r"""
+@pytest.mark.parametrize("modern", [False, True])
+def test_settings_save_accepts_unset_grid_import_limit(modern):
+    key = "max_grid_import_limit_w" if modern else "max_grid_import_w"
+    out = _run_board(f"const key = {json.dumps(key)};\n" + r"""
   (async () => {
     const results = {};
     for (const [name, before, typed, after] of [
       ['untouched', null, null, null], ['clear', 7000, '', null],
       ['stale', 7000, '0', 7000], ['set', null, '7000', 7000],
+      ['zero', 7000, '0', key === 'max_grid_import_w' ? null : 0],
     ]) {
       const dialog = new T.PsSettingsDialog();
       const posts = [], errors = [], nodes = {};
@@ -1856,7 +1859,7 @@ def test_settings_save_accepts_unset_grid_import_limit():
       dialog.querySelector = sel => {
         const field = sel.match(/name="(.*?)"/)?.[1];
         if (field === 'block_battery_export') return { checked: true };
-        if (field) return { value: typed ?? nodes['[data-body]'].innerHTML.match(/name="max_grid_import_w"[^>]*value="(.*?)"/)[1] };
+        if (field) return { value: typed ?? nodes['[data-body]'].innerHTML.match(new RegExp(`name="${key}"[^>]*value="(.*?)"`))[1] };
         return nodes[sel] ||= {
           addEventListener() {}, removeAttribute() {}, showModal() {},
           close() { closed = true; }, reportValidity: () => true,
@@ -1864,10 +1867,12 @@ def test_settings_save_accepts_unset_grid_import_limit():
       };
       const hass = { callApi: async (method, path, data) => {
         if (method === 'POST') { posts.push(data); blocked = true; importLimit = after; return { success: true }; }
-        return { success: true, block_battery_export: blocked, config: { max_grid_import_w: importLimit } };
+        return { success: true, block_battery_export: blocked,
+          config: { max_grid_import_w: importLimit, [key]: importLimit },
+          settings_schema: {fields: {max_grid_import_w: {}, [key]: {}, block_battery_export: {}}} };
       } };
       await dialog.open(hass, { editor: 'optimizer', label: 'Smart Optimization' }, { closest: () => ({}) });
-      const required = /name="max_grid_import_w"[^>]*required/.test(nodes['[data-body]'].innerHTML);
+      const required = new RegExp(`name="${key}"[^>]*required`).test(nodes['[data-body]'].innerHTML);
       await dialog._save();
       results[name] = { posts, errors, closed, required };
     }
@@ -1876,12 +1881,14 @@ def test_settings_save_accepts_unset_grid_import_limit():
 """)
     assert out["untouched"] == {"posts": [{"block_battery_export": True}], "errors": [],
                                "closed": True, "required": False}
-    assert out["clear"]["posts"] == [{"max_grid_import_w": 0, "block_battery_export": True}]
+    assert out["clear"]["posts"] == [{key: None if modern else 0, "block_battery_export": True}]
     assert out["clear"]["closed"] is True
-    assert out["set"]["posts"][0]["max_grid_import_w"] == 7000
+    assert out["set"]["posts"][0][key] == 7000
     assert out["set"]["closed"] is True
     assert out["stale"]["closed"] is False
     assert "could not be confirmed" in out["stale"]["errors"][0]
+    assert out["zero"]["posts"] == [{key: 0, "block_battery_export": True}]
+    assert out["zero"]["closed"] is True
 
 
 def test_settings_toggle_keeps_entity_index_when_an_earlier_row_is_missing():

@@ -5467,6 +5467,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             horizon_hours=self._config.horizon_hours,
             target_charge_power_supported=self._supports_target_charge_power(),
             allow_greedy_fallback=False,
+            strict_grid_import_limit=self._config.max_grid_import_w == 0,
         )
 
         # Initialize load estimator
@@ -24702,6 +24703,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def update_config(self, **kwargs) -> None:
         """Update optimization configuration."""
+        if "max_grid_import_limit_w" in kwargs:
+            from ..grid_import_limit import parse_grid_import_limit_w
+
+            import_limit_w = parse_grid_import_limit_w(kwargs.pop("max_grid_import_limit_w"))
+            kwargs.pop("max_grid_import_w", None)
+            self._config.max_grid_import_w = import_limit_w
         for key, value in kwargs.items():
             if key == "interval_minutes":
                 value = FIXED_OPTIMIZATION_INTERVAL_MINUTES
@@ -24736,6 +24743,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 max_charge_w=self._config.max_charge_w,
                 max_discharge_w=self._config.max_discharge_w,
                 max_grid_import_w=self._config.max_grid_import_w,
+                strict_grid_import_limit=self._config.max_grid_import_w == 0,
                 max_grid_export_w=self._config.max_grid_export_w,
                 backup_reserve=self._config.backup_reserve,
                 grid_charge_soc_cap=self._config.grid_charge_soc_cap,
@@ -26162,6 +26170,14 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Update optimization settings from API."""
         settings = dict(settings)
         response = {"success": True, "changes": []}
+        if "max_grid_import_limit_w" in settings:
+            from ..grid_import_limit import parse_grid_import_limit_w
+
+            try:
+                settings["max_grid_import_limit_w"] = parse_grid_import_limit_w(settings["max_grid_import_limit_w"])
+            except ValueError as err:
+                return {"success": False, "error": str(err), "changes": []}
+            settings.pop("max_grid_import_w", None)  # Prefer the unambiguous field.
         if "use_historical_ev_data" in settings and not isinstance(settings["use_historical_ev_data"], bool):
             return {"success": False, "error": "use_historical_ev_data must be a boolean", "changes": []}
         if (
@@ -26361,7 +26377,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Handle config updates
         config_keys = [
             "battery_capacity_wh", "max_charge_w", "max_discharge_w",
-            "max_grid_import_w", "max_grid_export_w",
+            "max_grid_import_w", "max_grid_import_limit_w", "max_grid_export_w",
             "native_ac_output_single_hybrid_attested", "native_ac_output_limit_w",
             "max_grid_charge_price", "min_export_price", "grid_charge_soc_cap",
             "grid_charge_blackout_windows",
@@ -26574,9 +26590,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     new_options[CONF_OPTIMIZATION_MAX_CHARGE_W] = int(settings["max_charge_w"])
                 if "max_discharge_w" in settings:
                     new_options[CONF_OPTIMIZATION_MAX_DISCHARGE_W] = int(settings["max_discharge_w"])
-                if "max_grid_import_w" in settings:
-                    grid_import_w = self._normalize_optional_power_w(
-                        settings["max_grid_import_w"]
+                if {"max_grid_import_limit_w", "max_grid_import_w"}.intersection(settings):
+                    grid_import_w = (
+                        settings["max_grid_import_limit_w"]
+                        if "max_grid_import_limit_w" in settings
+                        else self._normalize_optional_power_w(settings["max_grid_import_w"])
                     )
                     if grid_import_w is None:
                         new_options.pop(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W, None)

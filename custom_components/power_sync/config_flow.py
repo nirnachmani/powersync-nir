@@ -2185,7 +2185,7 @@ def resolve_goodwe_port(protocol: str, port: int | None) -> int:
 class PowerSyncConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a config flow for PowerSync."""
 
-    VERSION = 10
+    VERSION = 11
 
     def __init__(self) -> None:
         """Initialize the config flow."""
@@ -3750,9 +3750,8 @@ class PowerSyncConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             max_grid_export_w = _form_optional_kw_to_w(
                 user_input.get(CONF_OPTIMIZATION_MAX_GRID_EXPORT_W)
             )
-            max_grid_import_w = _form_kw_to_w(
-                user_input.get(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W),
-                0,
+            max_grid_import_w = _form_optional_kw_to_w(
+                user_input.get(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W)
             )
             self._optimization_provider = OPT_PROVIDER_POWERSYNC
             self._ml_options.update(
@@ -3859,10 +3858,7 @@ class PowerSyncConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                             mode=NumberSelectorMode.BOX,
                         )
                     ),
-                    vol.Required(
-                        CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
-                        default=0,
-                    ): NumberSelector(
+                    vol.Optional(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W): NumberSelector(
                         NumberSelectorConfig(
                             min=0,
                             max=100,
@@ -4038,9 +4034,8 @@ class PowerSyncConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         user_input.get(CONF_OPTIMIZATION_MAX_DISCHARGE_W),
                         default_discharge_kw,
                     ),
-                    CONF_OPTIMIZATION_MAX_GRID_IMPORT_W: _form_kw_to_w(
-                        user_input.get(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W),
-                        0,
+                    CONF_OPTIMIZATION_MAX_GRID_IMPORT_W: _form_optional_kw_to_w(
+                        user_input.get(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W)
                     ),
                     CONF_OPTIMIZATION_MAX_GRID_CHARGE_PRICE: (
                         _form_optional_cents_to_price(
@@ -4276,10 +4271,7 @@ class PowerSyncConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             vol.Optional(CONF_OPTIMIZATION_NATIVE_AC_INPUT_LIMIT_W): NumberSelector(NumberSelectorConfig(
                 min=0.1, max=100, step=0.1, unit_of_measurement="kW", mode=NumberSelectorMode.BOX,
             )),
-            vol.Required(
-                CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
-                default=0,
-            ): NumberSelector(
+            vol.Optional(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W): NumberSelector(
                 NumberSelectorConfig(
                     min=0,
                     max=100,
@@ -9714,9 +9706,8 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
             max_grid_export_w = _form_optional_kw_to_w(
                 user_input.get(CONF_OPTIMIZATION_MAX_GRID_EXPORT_W)
             )
-            max_grid_import_w = _form_kw_to_w(
-                user_input.get(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W),
-                0,
+            max_grid_import_w = _form_optional_kw_to_w(
+                user_input.get(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W)
             )
             updates = {
                 CONF_BATTERY_SYSTEM: BATTERY_SYSTEM_CUSTOM,
@@ -9776,9 +9767,8 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
         current_max_grid_export_kw = _stored_optional_w_to_kw(
             self._get_option(CONF_OPTIMIZATION_MAX_GRID_EXPORT_W)
         )
-        current_max_grid_import_kw = _stored_w_to_kw(
-            self._get_option(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W, 0),
-            0,
+        current_max_grid_import_kw = _stored_optional_w_to_kw(
+            self._get_option(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W)
         )
         current_backup_reserve = _stored_ratio_to_percent(
             self._get_option(
@@ -9880,9 +9870,10 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                             mode=NumberSelectorMode.BOX,
                         )
                     ),
-                    vol.Required(
+                    vol.Optional(
                         CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
-                        default=current_max_grid_import_kw,
+                        description=({"suggested_value": current_max_grid_import_kw}
+                                     if current_max_grid_import_kw is not None else None),
                     ): NumberSelector(
                         NumberSelectorConfig(
                             min=0,
@@ -12580,9 +12571,8 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                 ))
                 if native_ac_output_limit_w is None and native_ac_input_limit_w is None:
                     native_ac_output_single_hybrid_attested = False
-                max_grid_import_w = _form_kw_to_w(
-                    user_input.get(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W),
-                    0,
+                max_grid_import_w = _form_optional_kw_to_w(
+                    user_input.get(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W)
                 )
                 max_grid_charge_price = _form_optional_cents_to_price(
                     user_input.get(CONF_OPTIMIZATION_MAX_GRID_CHARGE_PRICE)
@@ -12697,8 +12687,12 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                     else:
                         new_data.pop(key, None)
                         new_options.pop(key, None)
-                new_data[CONF_OPTIMIZATION_MAX_GRID_IMPORT_W] = max_grid_import_w
-                new_options[CONF_OPTIMIZATION_MAX_GRID_IMPORT_W] = max_grid_import_w
+                if max_grid_import_w is None:
+                    new_data.pop(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W, None)
+                    new_options.pop(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W, None)
+                else:
+                    new_data[CONF_OPTIMIZATION_MAX_GRID_IMPORT_W] = max_grid_import_w
+                    new_options[CONF_OPTIMIZATION_MAX_GRID_IMPORT_W] = max_grid_import_w
                 if max_grid_charge_price is None:
                     new_data.pop(CONF_OPTIMIZATION_MAX_GRID_CHARGE_PRICE, None)
                     new_options.pop(CONF_OPTIMIZATION_MAX_GRID_CHARGE_PRICE, None)
@@ -12858,16 +12852,15 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                             max_grid_export_w
                         )
                 if CONF_OPTIMIZATION_MAX_GRID_IMPORT_W in submitted_fields:
-                    max_grid_import_w = _form_kw_to_w(
-                        user_input.get(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W),
-                        0,
+                    max_grid_import_w = _form_optional_kw_to_w(
+                        user_input.get(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W)
                     )
-                    new_data[CONF_OPTIMIZATION_MAX_GRID_IMPORT_W] = (
-                        max_grid_import_w
-                    )
-                    new_options[CONF_OPTIMIZATION_MAX_GRID_IMPORT_W] = (
-                        max_grid_import_w
-                    )
+                    if max_grid_import_w is None:
+                        new_data.pop(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W, None)
+                        new_options.pop(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W, None)
+                    else:
+                        new_data[CONF_OPTIMIZATION_MAX_GRID_IMPORT_W] = max_grid_import_w
+                        new_options[CONF_OPTIMIZATION_MAX_GRID_IMPORT_W] = max_grid_import_w
 
             entry_data = self.hass.data.get(DOMAIN, {}).get(
                 self.config_entry.entry_id
@@ -12958,7 +12951,7 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                         native_ac_output_single_hybrid_attested
                     ),
                     "native_ac_output_limit_w": native_ac_output_limit_w,
-                    "max_grid_import_w": max_grid_import_w,
+                    "max_grid_import_limit_w": max_grid_import_w,
                     # Coordinator/mobile settings contract uses cents/kWh;
                     # persisted config remains normalized dollars/kWh.
                     "max_grid_charge_price": (
@@ -13013,7 +13006,7 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                             CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_SINGLE_HYBRID_ATTESTED
                         ),
                         "native_ac_output_limit_w": CONF_OPTIMIZATION_NATIVE_AC_OUTPUT_LIMIT_W,
-                        "max_grid_import_w": CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
+                        "max_grid_import_limit_w": CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
                         "max_grid_charge_price": (
                             CONF_OPTIMIZATION_MAX_GRID_CHARGE_PRICE
                         ),
@@ -13182,15 +13175,11 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
         current_native_ac_input_limit_kw = _stored_optional_w_to_kw(
             self._get_option(CONF_OPTIMIZATION_NATIVE_AC_INPUT_LIMIT_W, self.config_entry.data.get(CONF_OPTIMIZATION_NATIVE_AC_INPUT_LIMIT_W))
         )
-        current_max_grid_import_kw = _stored_w_to_kw(
+        current_max_grid_import_kw = _stored_optional_w_to_kw(
             self._get_option(
                 CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
-                self.config_entry.data.get(
-                    CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
-                    0,
-                ),
-            ),
-            0,
+                self.config_entry.data.get(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W),
+            )
         )
         current_allow_grid_charge = self._get_option(
             CONF_OPTIMIZATION_ALLOW_GRID_CHARGE,
@@ -13672,9 +13661,10 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                 ): NumberSelector(NumberSelectorConfig(
                     min=0.1, max=100, step=0.1, unit_of_measurement="kW", mode=NumberSelectorMode.BOX,
                 )),
-                vol.Required(
+                vol.Optional(
                     CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
-                    default=current_max_grid_import_kw,
+                    description=({"suggested_value": current_max_grid_import_kw}
+                                 if current_max_grid_import_kw is not None else None),
                 ): NumberSelector(NumberSelectorConfig(
                     min=0, max=100, step=0.1, unit_of_measurement="kW",
                     mode=NumberSelectorMode.BOX,

@@ -1529,6 +1529,7 @@ const PS_SETTING_FIELDS = {
   max_charge_w: { label: 'Maximum battery charge power', unit: 'W', min: 1 },
   max_discharge_w: { label: 'Maximum battery discharge power', unit: 'W', min: 1 },
   max_grid_import_w: { label: 'Maximum grid import', unit: 'W', min: 0, blankIsZero: true, help: 'Blank or zero uses the system default.' },
+  max_grid_import_limit_w: { label: 'Maximum grid import', unit: 'W', min: 0, nullable: true, help: 'Leave blank to use the system limit. Zero prevents planned grid import; it does not disconnect household loads.' },
   max_grid_export_w: { label: 'Maximum grid export', unit: 'W', min: 0, nullable: true, help: 'Leave blank to use the system limit. Zero prevents planned export.' },
   allow_grid_charge: { label: 'Allow optimiser to charge from grid', type: 'checkbox', help: 'Lets PowerSync plan grid charging for the home battery. Separate from the battery’s own controls.' },
   max_grid_charge_price: { label: 'Maximum grid charge price', tariffUnit: true, min: 0, max: 5000, step: 'any', help: 'Above this import price the optimiser will not charge the battery from the grid. Zero disables the cap.' },
@@ -1609,7 +1610,10 @@ class PsSettingsDialog extends HTMLElement {
       if (!this.isConnected) return;
       this._values = psSettingValues(data);
       const schema = data.settings_schema?.fields;
-      const available = this._editor.fields.filter(key => key in this._values && (!schema || key in schema));
+      const available = this._editor.fields.map(key =>
+        key === 'max_grid_import_w' && 'max_grid_import_limit_w' in this._values
+          ? 'max_grid_import_limit_w' : key
+      ).filter(key => key in this._values && (!schema || key in schema));
       const {fields, hidden} = await this._gateFields(available);
       if (!this.isConnected) return;
       this._fields = fields;

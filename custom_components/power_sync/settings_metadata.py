@@ -227,6 +227,12 @@ def _optimizer_settings_schema_v2() -> dict[str, Any]:
                 "section": "grid_site_constraints",
                 "order": 70,
             },
+            "max_grid_import_limit_w": {
+                "category": "system",
+                "owner": "optimizer",
+                "section": "grid_site_constraints",
+                "order": 70,
+            },
             "max_grid_export_w": {
                 "category": "system",
                 "owner": "optimizer",

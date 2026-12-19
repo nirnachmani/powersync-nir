@@ -471,6 +471,13 @@ show those periods as self-consumption and battery-to-home power.
 When Smart Schedule EV charging is configured, the optimizer plans the car and
 the home battery together against one grid import limit.
 
+For Maximum grid import, leave the field blank to use the system limit. Enter
+zero to prevent planned grid import; solar can still charge the battery and
+the car. This does not disconnect the mains or prevent unavoidable household
+import. Existing zeros that meant no custom limit are cleared on upgrade.
+Older Android clients still use zero to clear the limit; set a strict zero in
+Home Assistant or the PowerSync dashboard.
+
 The home-load forecast deliberately excludes EV charging, so before this the
 optimizer sized battery charge windows against the whole import limit while the
 car quietly consumed part of it. The battery was then throttled at runtime to

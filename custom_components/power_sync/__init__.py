@@ -5175,6 +5175,29 @@ def _migrate_curtailment_export_threshold_v9(
     return new_data, new_options
 
 
+def _migrate_grid_import_limit_zero_v10(
+    data: Mapping[str, Any], options: Mapping[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Remove old unset sentinels before zero acquires a new meaning."""
+    key = CONF_OPTIMIZATION_MAX_GRID_IMPORT_W
+    new_data, new_options = dict(data), dict(options)
+
+    def old_limit_is_set(value: Any) -> bool:
+        try:
+            return int(float(value)) > 0
+        except (TypeError, ValueError, OverflowError):
+            return False
+
+    if key in new_options and not old_limit_is_set(new_options[key]):
+        # An old cleared option shadowed the data value. Do not revive an
+        # otherwise stale positive limit by removing only the option.
+        new_options.pop(key)
+        new_data.pop(key, None)
+    elif key in new_data and not old_limit_is_set(new_data[key]):
+        new_data.pop(key)
+    return new_data, new_options
+
+
 async def async_migrate_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> bool:
     """Migrate old entry to new format."""
     _LOGGER.info("Migrating PowerSync config entry from version %s", config_entry.version)
@@ -5406,6 +5429,14 @@ async def async_migrate_entry(hass: HomeAssistant, config_entry: ConfigEntry) ->
         )
         _LOGGER.info(
             "Migration to version 10 complete (negative export curtailment default)"
+        )
+
+    if config_entry.version == 10:
+        new_data, new_options = _migrate_grid_import_limit_zero_v10(
+            config_entry.data, config_entry.options,
+        )
+        hass.config_entries.async_update_entry(
+            config_entry, data=new_data, options=new_options, version=11,
         )
 
     # Within-version migration: foxess_cloud_password → foxess_cloud_api_key
@@ -45542,7 +45573,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             saved_max_discharge_w = _nonnegative_optional_int_setting(
                 CONF_OPTIMIZATION_MAX_DISCHARGE_W
             )
-            saved_max_grid_import_w = _positive_int_setting(
+            saved_max_grid_import_w = _nonnegative_optional_int_setting(
                 CONF_OPTIMIZATION_MAX_GRID_IMPORT_W
             )
             saved_max_grid_export_w = _nonnegative_optional_int_setting(
@@ -45666,7 +45697,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                             configured_discharge_limit_kw,
                         )
                     )
-            optimizer_config_updates["max_grid_import_w"] = saved_max_grid_import_w
+            optimizer_config_updates["max_grid_import_limit_w"] = saved_max_grid_import_w
             optimizer_config_updates["max_grid_export_w"] = saved_max_grid_export_w
             optimizer_config_updates["max_grid_charge_price"] = (
                 saved_max_grid_charge_price
@@ -46837,6 +46868,9 @@ class OptimizationSettingsView(HomeAssistantView):
                         if config_entry
                         else 0
                     ),
+                    "max_grid_import_limit_w": _entry_optional_nonnegative_int_setting(
+                        CONF_OPTIMIZATION_MAX_GRID_IMPORT_W
+                    ),
                     "max_grid_charge_price": _entry_price_cents_setting(
                         CONF_OPTIMIZATION_MAX_GRID_CHARGE_PRICE
                     ),
@@ -47046,6 +47080,7 @@ class OptimizationSettingsView(HomeAssistantView):
                 "max_discharge_w": opt_coordinator._config.max_discharge_w,
                 "max_grid_export_w": opt_coordinator._config.max_grid_export_w,
                 "max_grid_import_w": opt_coordinator._config.max_grid_import_w,
+                "max_grid_import_limit_w": opt_coordinator._config.max_grid_import_w,
                 "max_grid_charge_price": (
                     round(opt_coordinator._config.max_grid_charge_price * 100, 3)
                     if opt_coordinator._config.max_grid_charge_price is not None
@@ -47122,6 +47157,14 @@ class OptimizationSettingsView(HomeAssistantView):
         """Handle POST request to update optimization settings."""
         try:
             settings = await request.json()
+            if "max_grid_import_limit_w" in settings:
+                from .grid_import_limit import parse_grid_import_limit_w
+
+                try:
+                    settings["max_grid_import_limit_w"] = parse_grid_import_limit_w(settings["max_grid_import_limit_w"])
+                except ValueError as err:
+                    return web.json_response({"success": False, "error": str(err)}, status=400)
+                settings.pop("max_grid_import_w", None)
             target_key = "cost_neutral_daily_target"
             if target_key in settings:
                 valid, target = parse_cost_neutral_daily_target(settings[target_key])
@@ -47816,6 +47859,15 @@ class OptimizationSettingsView(HomeAssistantView):
                 "max_grid_import_w": CONF_OPTIMIZATION_MAX_GRID_IMPORT_W,
                 "horizon_hours": CONF_OPTIMIZATION_HORIZON,
             }
+            if "max_grid_import_limit_w" in settings:
+                import_limit_w = settings["max_grid_import_limit_w"]
+                if import_limit_w is None:
+                    new_data.pop(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W, None)
+                    new_options.pop(CONF_OPTIMIZATION_MAX_GRID_IMPORT_W, None)
+                    changes.append("Cleared max_grid_import_limit_w")
+                else:
+                    new_options[CONF_OPTIMIZATION_MAX_GRID_IMPORT_W] = import_limit_w
+                    changes.append(f"Set max_grid_import_limit_w to {import_limit_w}")
             for payload_key, option_key in spec_key_map.items():
                 if payload_key not in settings:
                     continue
