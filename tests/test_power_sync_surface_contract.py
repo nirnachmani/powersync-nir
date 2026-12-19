@@ -915,8 +915,21 @@ _CHARGE_NOW_AUDIT_GUARDS = {
     OPTIMIZATION.parent / 'automations/ev_charging_planner.py': "if runtime.get('_idle_price_comparison') != proof[0]:",
 }
 
+_IDLE_MONITOR_REVIEWED = '8f95240cbd1ecb0017d4f86001ced8af07f7051d'
+_IDLE_MONITOR_ACTIONS = OPTIMIZATION.parent / 'automations/actions.py'
+_IDLE_MONITOR_PATHS = {_IDLE_MONITOR_ACTIONS, OPTIMIZATION.parent / 'automations/ev_charging_session.py'}
+
+
+def _before_idle_monitor_fix(actual, path):
+    # Rejoin the previous Charge Now lineage only for the exact reviewed
+    # ownership/observation edit. No optimizer or charger-policy exemption.
+    if path in _IDLE_MONITOR_PATHS and actual == _git_show(_IDLE_MONITOR_REVIEWED, path):
+        return _git_show(_IDLE_MONITOR_REVIEWED + '^', path)
+    return actual
+
 
 def _before_charge_now_audit(actual, path):
+    actual = _before_idle_monitor_fix(actual, path)
     if path in _CHARGE_NOW_AUDIT_GUARDS and actual == _git_show(_CHARGE_NOW_AUDIT_REVIEWED, path):
         return _git_show(_MERGED_PRICE_REVIEWED, path)
     return actual
@@ -946,12 +959,23 @@ def test_merged_price_surface_requires_exact_reviewed_source(path):
 
 @pytest.mark.parametrize('path,guard', _CHARGE_NOW_AUDIT_GUARDS.items())
 def test_charge_now_source_lineage_rejects_bypassed_shortfall_or_paid_guard(path, guard):
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _before_idle_monitor_fix((ROOT / path).read_text(encoding='utf-8'), path)
     assert actual == _git_show(_CHARGE_NOW_AUDIT_REVIEWED, path)
     assert guard in actual
     bypassed = actual.replace(guard, 'pass # unreviewed Charge Now bypass', 1)
     assert _before_merged_price(bypassed, path) == bypassed
     assert _before_merged_price(bypassed, path, base=_MERGED_PRICE_LOCAL) == bypassed
+
+
+def test_idle_monitor_lineage_does_not_accept_weaker_ownership_checks():
+    path = _IDLE_MONITOR_ACTIONS
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_idle_monitor_fix(actual, path) == _git_show(_CHARGE_NOW_AUDIT_REVIEWED, path)
+    for guard in ('and runtime.get("_idle_solar_monitor") is monitor',
+                  'and get_ev_ownership(hass, config_entry, physical)[1] is original_lease'):
+        changed = actual.replace(guard, 'and True', 1)
+        assert changed != actual
+        assert _before_merged_price(changed, path) == changed
 
 
 _PRICE_SOLAR_DISCOVERY_GUARDS = {

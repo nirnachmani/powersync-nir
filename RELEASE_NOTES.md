@@ -1,3 +1,12 @@
+<!-- release: v2.12.2152-nir.4 -->
+
+## External EV charging no longer inherits idle Solar Surplus ownership
+
+- An idle Solar Surplus monitor is not a physical Start. If the charger begins drawing independently, the monitor no longer prevents External Override from stopping an unapproved charge. Yield remains hands-off, and an allowed charge can still be adopted without restarting it.
+- A real Start awaiting confirmation, a paused managed session, and a verified no-stop handover are not treated as an idle monitor. Smart Schedule and Solar Surplus keep the same managed charging session when they hand over without a restart.
+
+No settings migration is required.
+
 <!-- release: v2.12.2152-nir.3 -->
 
 ## Charge Now respects measured solar and preserves running Solar Surplus
