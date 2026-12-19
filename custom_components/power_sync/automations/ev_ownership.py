@@ -1177,7 +1177,7 @@ def release_ev_ownership(
     vehicle_id: Any = None,
     *,
     reason: str | None = None,
-    command: str = "release",
+    command: str | None = "release",
     success: bool = True,
     source: str = "powersync",
 ) -> dict[str, Any] | None:
@@ -1188,15 +1188,11 @@ def release_ev_ownership(
     if vid != DEFAULT_VEHICLE_ID:
         default_previous = leases.pop(DEFAULT_VEHICLE_ID, None)
         previous = previous if previous is not None else default_previous
-    now = _now_iso()
-    last_command = {
-        "command": command,
-        "at": now,
-        "source": source,
-        "success": bool(success),
-        "reason": reason,
-    }
-    get_ev_last_commands(hass, config_entry)[vid] = last_command
+    if command is not None:
+        get_ev_last_commands(hass, config_entry)[vid] = {
+            "command": command, "at": _now_iso(), "source": source,
+            "success": bool(success), "reason": reason,
+        }
     _observe_ownership(hass, config_entry, 'ownership_released', previous if isinstance(previous, dict) else None,
                        command=command, success=success)
     _schedule_runtime_save(hass, config_entry)

@@ -44987,6 +44987,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                                 )
                                 if not solar_decision or not solar_decision["allowed"]:
                                     continue
+                                params["_idle_solar_bootstrap_observation"] = cycle
 
                             _LOGGER.info(
                                 f"☀️ Solar surplus charging enabled in app — starting dynamic solar surplus session "
@@ -45028,6 +45029,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 from .automations.actions import (
                     _clear_automated_shared_loadpoint_cycle,
                     _observe_shared_loadpoint_for_direct_lease,
+                    _prepare_idle_solar_monitor_for_external_policy,
                     _stop_external_shared_session_guarded,
                     is_shared_stop_fenced,
                     _try_recover_shared_evac_solar,
@@ -45226,9 +45228,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     except Exception:
                         _LOGGER.debug("Could not recover running EVAC Solar session", exc_info=True)
                 try:
+                    resolve_external = await _prepare_idle_solar_monitor_for_external_policy(
+                        hass, entry, params=selected_params,
+                    )
                     reconciliation_state = load_reconciliation_state(hass, entry, binding_id or "")
                     await resolve_end_of_cycle_external_shared_session(
-                        binding_id=(None if binding_id and is_shared_stop_fenced(hass, entry, binding_id) else binding_id),
+                        binding_id=(binding_id if resolve_external and binding_id
+                                    and not is_shared_stop_fenced(hass, entry, binding_id) else None),
                         active_profile_id=active_profile_id,
                         selected_params=selected_params,
                         state=reconciliation_state,

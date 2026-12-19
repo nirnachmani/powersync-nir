@@ -142,14 +142,17 @@ def test_external_override_cycle_stop_lifecycle(monkeypatch, backend, policy):
 
 
 @pytest.mark.parametrize('backend', ['generic', 'evac'])
-@pytest.mark.parametrize('external,policy', [(True, 'override'), (True, 'yield'), (False, 'override')])
-def test_solar_monitor_does_not_claim_unsupported_plug_in_charge(monkeypatch, backend, external, policy):
+@pytest.mark.parametrize('when_external,policy', [('first_read', 'override'), ('first_read', 'yield'),
+                                                 ('after_idle', 'override'), ('after_idle', 'yield'),
+                                                 ('never', 'override')])
+def test_solar_monitor_does_not_claim_unsupported_plug_in_charge(monkeypatch, backend, when_external, policy):
     """Run the real cycle, Solar bootstrap, ownership, and physical Stop fence."""
     from test_ev_price_level_ownership import ev_planner as planner
     monkeypatch.setitem(sys.modules, planner.__name__, planner)
 
     async def run():
         now = datetime.now(timezone.utc)
+        external = when_external == 'first_read'
         hass, entry = _Hass(), _Entry()
         hass.states.async_all = lambda *args: []
         hass.states.get('sensor.connected_vehicle').last_changed = now - timedelta(seconds=10)
@@ -189,6 +192,7 @@ def test_solar_monitor_does_not_claim_unsupported_plug_in_charge(monkeypatch, ba
         controller = Controller()
         monkeypatch.setattr(actions, '_new_sigenergy_charger', lambda config: controller)
         monkeypatch.setattr(actions, '_get_tesla_live_status', AsyncMock(return_value=live))
+        monkeypatch.setattr(actions, '_read_sigenergy_charger_power_kw', AsyncMock(side_effect=lambda *_: state.power_kw))
         monkeypatch.setattr(planner, 'get_auto_schedule_executor', lambda: None)
         monkeypatch.setattr(planner, 'get_ev_charging_coordinator', lambda: None)
         # Mock device availability here, not Solar policy, connected profile,
@@ -205,6 +209,16 @@ def test_solar_monitor_does_not_claim_unsupported_plug_in_charge(monkeypatch, ba
                                _read_sigenergy_charger_state_for_entry=lambda *args: read())
         await cycle(now)
         lease = ownership.get_ev_ownership(hass, entry, binding)[1]
+        if when_external == 'after_idle':
+            assert lease and lease['owner_mode'] == 'solar_surplus' and lease['last_commanded_amps'] == 0
+            assert not calls and not hass.services.async_call.await_count
+            state.is_charging, state.raw_state, state.power_kw = True, 5, 6.6
+            now = datetime.now(timezone.utc)
+            states['sensor.shared_ev_power'].state = '6600'
+            states['sensor.shared_ev_power'].last_reported = now
+            await cycle(now)
+            lease = ownership.get_ev_ownership(hass, entry, binding)[1]
+            external = True
         if external:
             writes = calls if backend == 'evac' else [call.args[1] for call in hass.services.async_call.await_args_list]
             assert writes == ([] if policy == 'yield' else ['stop' if backend == 'evac' else 'turn_off'])

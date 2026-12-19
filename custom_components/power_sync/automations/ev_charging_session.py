@@ -782,6 +782,19 @@ class ChargingSessionManager:
 
         return session
 
+    async def discard_unstarted_monitor(self, loadpoint_id: str, session_id: str, *, still_current) -> bool:
+        """Remove only a never-dispatched pending monitor, not a charging record."""
+        async with self._session_lock:
+            session = self.active_sessions.get(loadpoint_id)
+            if not still_current():
+                return False
+            if session is None:
+                return True
+            if session.id != session_id or not session.pending or session.last_reading_time is not None:
+                return False
+            del self.active_sessions[loadpoint_id]
+            return True
+
     async def end_session(
         self,
         vehicle_id: str,

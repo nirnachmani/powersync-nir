@@ -729,6 +729,10 @@ async def reconcile_selected_shared_loadpoint_cycle(
                 and observation.observed_at >= session_started
                 and observation.power_kw is not None and observation.power_kw > 0
             )
+        if runtime and runtime.get("_idle_solar_monitor") and cycle_observation is None:
+            cycle_observation = generic_observation_from_hass(
+                hass, binding_id=loadpoint_id, params=selected_params, now=current,
+            )
         state = reconcile_generic_session_from_hass(
             hass,
             config_entry,
@@ -835,6 +839,30 @@ async def reconcile_selected_shared_loadpoint_cycle(
 
     if loadpoint_id == "sigenergy_charger" and runtime and evac_idle_power_confirmed:
         runtime.pop("_evac_solar_recovered", None)
+    if runtime and (handover := runtime.get("_managed_shared_handover")):
+        from .actions import _shared_stop_binding_snapshot, is_shared_stop_fenced
+        from .ev_ownership import get_ev_ownership
+
+        if state.physical_active is False and (
+            evac_idle_power_confirmed or state.evidence == "fresh_power"
+        ):
+            runtime.pop("_managed_shared_handover", None)
+        elif (state.origin == "external" and state.physical_active is True and session_id
+                and (fresh_start_power if loadpoint_id == "sigenergy_charger" else state.evidence == "fresh_power")
+                and selection_changed is not None and handover == (
+                    session_id, _shared_stop_binding_snapshot(config_entry), selection_changed,
+                ) and getattr(hass.states.get(selector_entity), "last_changed", None) == selection_changed
+                and resolve_active_shared_profile(hass, config_entry) == active_profile_id
+                and runtime.get("active") and runtime.get("active_profile_id") == active_profile_id
+                and runtime.get("session_id") == session_id and runtime.get("charging_started")
+                and entry_data.get("dynamic_ev_state", {}).get(loadpoint_id) is runtime
+                and getattr(manager, "active_sessions", {}).get(loadpoint_id) is session
+                and not getattr(session, "pending", True) and not is_shared_stop_fenced(hass, config_entry, loadpoint_id)):
+            _, lease = get_ev_ownership(hass, config_entry, loadpoint_id)
+            if (lease and lease.get("owner") == "powersync" and not lease.get("stop_settling")
+                    and lease.get("session_id") == session_id and lease.get("active_profile_id") == active_profile_id
+                    and lease.get("owner_mode") == runtime.get("params", {}).get("owner_mode")):
+                state.origin = "powersync"
     if (loadpoint_id == "sigenergy_charger" and runtime and runtime.get("_evac_solar_recovered")
             and session_id and state.origin == "external" and fresh_start_power and state.physical_active):
         from .actions import is_shared_stop_fenced
@@ -904,6 +932,7 @@ async def reconcile_selected_shared_loadpoint_cycle(
         return latest is not None and latest == generic_start_sample
 
     if (not generic_continuation and (trusted_active or managed_active) and session_id and callable(promote)
+            and not (runtime and runtime.get("_idle_solar_monitor") and not managed_active)
             and isinstance(entry_data, dict) and entry_data.get("session_manager") is manager
             and resolve_active_shared_profile(hass, config_entry) == active_profile_id
             and canonical_shared_loadpoint_id(config_entry, active_profile_id) == loadpoint_id
@@ -917,6 +946,7 @@ async def reconcile_selected_shared_loadpoint_cycle(
                 entry_data.get("session_manager") is manager
                 and resolve_active_shared_profile(hass, config_entry) == active_profile_id
                 and canonical_shared_loadpoint_id(config_entry, active_profile_id) == loadpoint_id
+                and not (runtime and runtime.get("_idle_solar_monitor") and not managed_active)
                 and (not managed_active or current_receipt(
                     hass, config_entry, entry_data, loadpoint_id, active_profile_id,
                 ) is receipt)
@@ -1073,6 +1103,13 @@ async def reconcile_selected_shared_loadpoint_cycle(
         "observed_at": state.observed_at,
         "evidence": state.evidence,
     }
+    if state.physical_active is False or (runtime and runtime.get("_idle_solar_monitor")):
+        context["selection_changed"] = selection_changed
+    if runtime and runtime.get("_idle_solar_monitor"):
+        context["measured_active"] = (
+            fresh_start_power if loadpoint_id == "sigenergy_charger"
+            else bool(cycle_observation and cycle_observation.fresh_power and cycle_observation.charging is True)
+        )
     if isinstance(entry_data, dict):
         entry_data["_shared_loadpoint_cycle_context"] = context
         try:

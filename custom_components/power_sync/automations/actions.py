@@ -4011,6 +4011,16 @@ async def _start_sigenergy_charger(
     controller = _new_sigenergy_charger(config)
     _attach_evac_write_diagnostics(controller, hass, config_entry, params)
     dispatched = False
+    shared_runtime = (_dynamic_ev_state.get(config_entry.entry_id, {}).get("sigenergy_charger")
+                      if params.get("shared_loadpoint_binding") else None)
+
+    def authorize_start_write():
+        if not shared_guard():
+            return False
+        if shared_runtime is not None:
+            shared_runtime.pop("_idle_solar_monitor", None)
+        return True
+
     if (hass is not None and params.get("shared_loadpoint_binding")
             and config["charger_type"] == "evac" and start_amps is None):
         from .shared_start_receipt import record_dispatch
@@ -4022,7 +4032,7 @@ async def _start_sigenergy_charger(
         # write: START. The guard runs after connection at the write seam.
         def authorize_observed_start():
             nonlocal dispatched
-            if not shared_guard():
+            if not authorize_start_write():
                 return False
             dispatched = True
             record_dispatch(hass, config_entry, physical, params, runtime, physical_config=config)
@@ -4032,7 +4042,7 @@ async def _start_sigenergy_charger(
 
         start_guard = authorize_observed_start
     else:
-        start_guard = shared_guard
+        start_guard = authorize_start_write
     if (params.get("shared_loadpoint_binding") or _smart_sigenergy_command(params)
             or "_price_preserve_ready" in params or "_unmodeled_solar_write_ready" in params):
         controller._shared_write_authorized = start_guard
@@ -4202,7 +4212,17 @@ async def _set_sigenergy_charger_amps(
             return False
     controller = _new_sigenergy_charger(config)
     if guard is not None:
-        setattr(controller, '_shared_write_authorized', guard)
+        runtime = (_dynamic_ev_state.get(config_entry.entry_id, {}).get("sigenergy_charger")
+                   if params.get("shared_loadpoint_binding") and amps > 0 else None)
+
+        def authorize_limit_write():
+            if not guard():
+                return False
+            if runtime is not None:
+                runtime.pop("_idle_solar_monitor", None)
+            return True
+
+        setattr(controller, '_shared_write_authorized', authorize_limit_write)
     _attach_evac_write_diagnostics(controller, hass, config_entry, params)
     try:
         return await controller.set_charging_amps(amps)
@@ -7408,6 +7428,7 @@ def _begin_automated_shared_loadpoint_cycle(
             "reservations": {},
         }
         entry_data[_AUTOMATED_SHARED_DECISION_LEDGER_KEY] = {}
+        entry_data["_shared_idle_monitor_policy_votes"] = {}
 
 
 def _clear_automated_shared_loadpoint_cycle(
@@ -7418,6 +7439,7 @@ def _clear_automated_shared_loadpoint_cycle(
     if entry_data is not None:
         entry_data.pop(_AUTOMATED_SHARED_SEQUENCE_BUDGET_KEY, None)
         entry_data.pop(_AUTOMATED_SHARED_DECISION_LEDGER_KEY, None)
+        entry_data.pop("_shared_idle_monitor_policy_votes", None)
 
 
 def _expire_unconfirmed_shared_handover(hass, config_entry):
@@ -7688,6 +7710,11 @@ def _record_automated_shared_loadpoint_decision(
         "reason": reason,
         "source": source,
     }
+    # Keep each mode's latest vote too. A later denial by another mode cannot
+    # justify opening the external-Stop path behind a provisional Solar lease.
+    entry_data.setdefault("_shared_idle_monitor_policy_votes", {}).setdefault(
+        (loadpoint_id, active_profile_id), {}
+    )[responsible_mode] = bool(allowed)
     try:
         observer = entry_data.get('decision_diagnostics')
         if observer is not None:
@@ -7714,6 +7741,97 @@ def _record_automated_shared_loadpoint_decision(
                                  'allowed': bool(allowed), 'trace_id': _current_decision_trace()})
     except Exception:
         pass
+
+
+async def _prepare_idle_solar_monitor_for_external_policy(hass, config_entry, *, params):
+    """Return False to defer resolution; retire only a proven unstarted monitor."""
+    from .ev_ownership import get_external_control_policy
+
+    data = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {})
+    context = data.get("_shared_loadpoint_cycle_context") or {}
+    physical, profile = context.get("binding_id"), context.get("active_profile_id")
+    runtime = _dynamic_ev_state.get(config_entry.entry_id, {}).get(physical, {})
+    monitor = runtime.get("_idle_solar_monitor")
+    if monitor is None or context.get("origin") != "external":
+        return True  # Existing owners, including verified handovers, are unchanged.
+    if not context.get("measured_active") or not params or not profile:
+        return False
+    # Evaluate the real Solar gate before making a previously protected external
+    # session stoppable. Eligibility alone is not a new adoption or Start grant.
+    policy = get_external_control_policy(hass, config_entry, profile)
+    votes = data.get("_shared_idle_monitor_policy_votes", {}).get((physical, profile), {})
+    selected = data.get(_AUTOMATED_SHARED_DECISION_LEDGER_KEY, {}).get(physical, {}).get(profile, {})
+    store = data.get("automation_store")
+    solar_config = dict((getattr(store, "_data", None) or {}).get("solar_surplus_config") or {})
+    if policy != "yield" and not selected.get("allowed"):
+        if any(votes.values()) or _shared_smart_intent(hass, config_entry, physical, runtime["params"]) is True:
+            return False
+        solar = await _evaluate_shared_solar_candidate(hass, config_entry, {
+            **runtime["params"], "vehicle_id": physical, "active_logical_vehicle_id": profile,
+        })
+        if solar is None or solar.get("eligible") is not False:
+            return False
+    async with _start_dynamic_lock:
+        return await _retire_idle_solar_monitor_locked(hass, config_entry, params={
+            **params, "charger_type": "generic" if physical == "generic_ev" else "sigenergy",
+        }, context=context, runtime=runtime, monitor=monitor, policy=policy, solar_config=solar_config)
+
+
+@_shared_physical_io
+async def _retire_idle_solar_monitor_locked(hass, config_entry, *, params, context, runtime, monitor, policy, solar_config):
+    from .ev_ownership import get_ev_ownership, get_external_control_policy, release_ev_ownership
+    from .shared_loadpoint import binding_for_entry, canonical_shared_loadpoint_id, resolve_active_shared_profile
+
+    entry_id = config_entry.entry_id
+    data = hass.data.get(DOMAIN, {}).get(entry_id, {})
+    vehicles = _dynamic_ev_state.get(entry_id, {})
+    physical, profile = context["binding_id"], context["active_profile_id"]
+    original_lease, original_binding, selection, idle_at = monitor
+    session_id = runtime.get("session_id")
+
+    def still_current():
+        binding = binding_for_entry(config_entry)
+        stored = getattr(data.get("automation_store"), "_data", None) or {}
+        return (data.get("_shared_loadpoint_cycle_context") is context
+                and binding is not None and _shared_stop_binding_snapshot(config_entry) == original_binding
+                and canonical_shared_loadpoint_id(config_entry, profile) == physical
+                and resolve_active_shared_profile(hass, config_entry) == profile
+                and selection is not None and idle_at is not None
+                and getattr(hass.states.get(binding.connected_vehicle_entity), "last_changed", None)
+                == context.get("selection_changed") == selection
+                and is_current_ev_power_observation(context.get("observed_at"), max_age=timedelta(seconds=30))
+                and context["observed_at"] > idle_at
+                and (stored.get("solar_surplus_config") or {}) == solar_config
+                and get_external_control_policy(hass, config_entry, profile) == policy
+                and vehicles.get(physical) is runtime and runtime.get("_idle_solar_monitor") is monitor
+                and runtime.get("active") and runtime.get("active_profile_id") == profile
+                and runtime.get("session_id") == session_id == original_lease.get("session_id")
+                and runtime.get("params", {}).get("owner_mode") == "solar_surplus"
+                and runtime.get("charging_started") is False
+                and runtime.get("current_amps") == runtime.get("target_amps") == 0
+                and not runtime.get("_shared_start_waiting") and not runtime.get("pending_stop")
+                and not runtime.get("transport_recovery_pending") and not runtime.get("_evac_solar_recovered")
+                and not runtime.get("_managed_shared_handover")
+                and not is_shared_stop_fenced(hass, config_entry, physical)
+                and get_ev_ownership(hass, config_entry, physical)[1] is original_lease)
+
+    if not still_current():
+        return False
+    manager = data.get("session_manager")
+    if session_id is not None:
+        discard = getattr(manager, "discard_unstarted_monitor", None)
+        if discard is None or not await discard(physical, session_id, still_current=still_current):
+            return False
+    if not still_current():
+        return False
+    runtime["active"] = False  # Invalidate callbacks before releasing the exact lease.
+    for key in ("cancel_timer", "quick_stop_timer"):
+        if cancel := runtime.pop(key, None):
+            cancel()
+    del vehicles[physical]
+    release_ev_ownership(hass, config_entry, physical, command=None,
+                         reason="Unstarted Solar monitor yielded to measured external charging")
+    return True
 
 
 async def _try_recover_shared_evac_solar(hass, config_entry, *, params) -> bool:
@@ -11104,6 +11222,8 @@ async def _set_vehicle_amps_unchecked(
                     def mark_initial_current_dispatch():
                         nonlocal start_dispatched, confirmation_started_at, start_receipt
                         start_dispatched = True
+                        if start_runtime is not None:
+                            start_runtime.pop("_idle_solar_monitor", None)
                         if not switch_entity:  # Here the current write itself is Start.
                             confirmation_started_at = datetime.now(dt_timezone.utc)
                             from .shared_start_receipt import record_dispatch
@@ -21096,6 +21216,13 @@ async def _try_active_shared_opportunity_handover(
         hass, entry, physical, owner_mode=incoming_mode, session_id=sid, command=f"update_{incoming_mode}",
         extra={"active_profile_id": profile, "charger_type": incoming.get("charger_type"), "last_commanded_amps": amps},
     )
+    from .shared_loadpoint import binding_for_entry
+    binding = binding_for_entry(entry)
+    selector = hass.states.get(binding.connected_vehicle_entity) if binding else None
+    runtime.pop("_idle_solar_monitor", None)
+    runtime["_managed_shared_handover"] = (
+        sid, _shared_stop_binding_snapshot(entry), getattr(selector, "last_changed", None),
+    )
     if incoming_mode == "solar_surplus" or to_smart:
         runtime["high_surplus_start"] = None
         runtime["low_surplus_start"] = None
@@ -23194,6 +23321,16 @@ async def _action_start_ev_charging_dynamic_locked(
         _LOGGER.debug(f"Could not start session tracking: {e}")
 
     session_runtime = _dynamic_ev_state[entry_id][vehicle_id]
+    idle_observation = params.get("_idle_solar_bootstrap_observation")
+    idle_monitor = (
+        idle_observation is not None and shared_binding is not None
+        and owner_mode == dynamic_mode == "solar_surplus"
+        and initial_current_amps == 0 and not session_runtime["charging_started"]
+        and idle_observation is hass.data.get(DOMAIN, {}).get(entry_id, {}).get("_shared_loadpoint_cycle_context")
+        and idle_observation.get("physical_active") is False
+        and idle_observation.get("binding_id") == vehicle_id
+        and idle_observation.get("active_profile_id") == session_runtime.get("active_profile_id")
+    )
     if (dynamic_mode == 'battery_target' and owner_mode in ('price_level_recovery', 'price_level_opportunity')
             and not defer_battery_target_start and charger_type in ('generic', 'sigenergy')
             and (start_trial := start_params.get('_price_solar_start_sample'))):
@@ -23211,11 +23348,7 @@ async def _action_start_ev_charging_dynamic_locked(
         owner_mode=owner_mode,
         session_id=session_id,
         reason=_dynamic_ev_state[entry_id][vehicle_id].get("reason") or None,
-        command=(
-            f"resume_{owner_mode}"
-            if recovered_continuation
-            else f"start_{owner_mode}"
-        ),
+        command=None if idle_monitor else f"{'resume' if recovered_continuation else 'start'}_{owner_mode}",
         extra={
             "active_profile_id": params.get("active_logical_vehicle_id"),
             "charger_type": charger_type,
@@ -23231,6 +23364,12 @@ async def _action_start_ev_charging_dynamic_locked(
         },
     )
 
+    if idle_monitor:
+        session_runtime["_idle_solar_monitor"] = (
+            session_runtime["ownership"], _shared_stop_binding_snapshot(config_entry),
+            idle_observation.get("selection_changed"),
+            idle_observation.get("observed_at"),
+        )
     if shared_binding is not None:
         from .shared_start_receipt import bind_session
 

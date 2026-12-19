@@ -3582,6 +3582,8 @@ def test_shared_price_or_smart_to_solar_uses_adopted_solve(monkeypatch, tmp_path
             assert runtime['params']['owner_mode'] == 'solar_surplus'
             assert not outgoing_state.is_charging, (outgoing_state.last_decision, outgoing_state.last_decision_reason,
                                                      runtime.get('executor_stop_snapshot'))
+            if scenario_kind == 'smart_yields':
+                await _assert_observer_keeps_handed_over_session(hass, entry, physical, session, controller, backend)
             return
         assert runtime.get('pending_stop')
         controller.stop_charging.assert_awaited_once()
@@ -4974,11 +4976,42 @@ def test_solar_to_smart_solar_requires_current_grant_for_no_stop_transfer(monkey
         assert ownership.get_ev_ownership(hass, entry, physical)[1]['owner_mode'] == expected_owner
         assert manager.active_sessions[physical] is session and runtime['current_amps'] == 6
 
+        if grant == 'valid':
+            store._data['vehicle_charging_configs'] = [{'vehicle_id': profile, **{
+                'charger_type': 'sigenergy' if backend == 'sigenergy' else 'generic',
+                'charger_power_entity': 'sensor.shared_ev_power',
+            }}]
+            await _assert_observer_keeps_handed_over_session(hass, entry, physical, session, controller, backend)
+
     try:
         asyncio.run(scenario())
     finally:
         actions._dynamic_ev_state.clear()
         actions._smart_schedule_effective_authorizations.clear()
+
+
+async def _assert_observer_keeps_handed_over_session(hass, entry, physical, session, controller, backend):
+    from test_external_override_cycle_lifecycle import cycle_callback
+    from power_sync.automations import external_session_reconciler as reconciler
+
+    # The successor never sent Start. Forget the transient command marker
+    # while retaining the exact physically verified session.
+    ownership.get_ev_last_commands(hass, entry).pop(physical, None)
+
+    async def observe(now):
+        await reconciler.reconcile_selected_shared_loadpoint_cycle(
+            hass, entry, now=now,
+            read_evac_state=getattr(controller, 'read_state') if backend == 'sigenergy' else None,
+        )
+
+    await cycle_callback(hass, entry, observe)(datetime.now(timezone.utc))
+    state = reconciler.load_reconciliation_state(hass, entry, physical)
+    assert state.physical_active is True and state.origin == 'powersync'
+    assert state.stop_outcome is None
+    manager = hass.data['power_sync'][entry.entry_id]['session_manager']
+    assert manager.active_sessions[physical] is session
+    controller.stop_charging.assert_not_awaited()
+    hass.services.async_call.assert_not_awaited()
 
 
 @pytest.mark.parametrize('backend,cutoff,soc,preserve,grid_w,price,post_start', [

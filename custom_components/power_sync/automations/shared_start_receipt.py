@@ -24,6 +24,8 @@ def record_dispatch(hass, entry, physical, params, runtime, *, physical_config=N
     _, lease = get_ev_ownership(hass, entry, physical)
     if not lease or lease.get("owner") != "powersync" or lease.get("active_profile_id") != profile:
         return
+    if runtime is not None:
+        runtime.pop("_idle_solar_monitor", None)
     data = hass.data["power_sync"][entry.entry_id]
     states = data.setdefault(_RECEIPTS, {})
     session_id = runtime.get("session_id") if runtime else None
