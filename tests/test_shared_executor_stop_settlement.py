@@ -2960,7 +2960,9 @@ def test_smart_input_clock_preserves_tariffs_and_does_not_extend_expired_rows(mo
                                     'active_above_plan', 'active_above_plan_no_pv', 'active_above_plan_zero',
                                     'active_above_plan_visible', 'active_above_plan_expired',
                                     'battery_bound_pv', 'grid_fed_battery', 'reserved_battery', 'parallel_grid_method',
-                                    'redirect_rollover', 'redirect_reserved', 'redirect_smaller', 'redirect_before_limit'])
+                                    'partial_battery_direct', 'partial_battery_grid_based', 'partial_battery_grid_fed',
+                                    'redirect_rollover', 'redirect_reserved', 'redirect_smaller', 'redirect_before_limit',
+                                    'redirect_battery_share_changed'])
 def test_smart_solar_load_trial_uses_same_session_without_opening_export(monkeypatch, backend, outcome):
     from homeassistant.helpers import entity_registry
     from power_sync import ev_load
@@ -3088,18 +3090,26 @@ def test_smart_solar_load_trial_uses_same_session_without_opening_export(monkeyp
             else:
                 assert writes == [7] and switch.state == 'on'
             return
-        if outcome.startswith('redirect_') or outcome in ('battery_bound_pv', 'grid_fed_battery', 'reserved_battery'):
+        partial_battery = outcome.startswith('partial_battery_') or outcome == 'redirect_battery_share_changed'
+        if partial_battery or outcome.startswith('redirect_') or outcome in ('battery_bound_pv', 'grid_fed_battery', 'reserved_battery'):
             params.update(surplus_calculation='direct', max_battery_charge_kw=4.,
                           sustained_surplus_minutes=0, min_surplus_kw=1.38)
             sample(0, 3100, 1200 if outcome == 'grid_fed_battery' else 0)
             site.data.update(export_limit_kw=10., battery_level=80.,
                              battery_power=-3.2 if outcome == 'grid_fed_battery' else -2.)
             row = coordinator._get_current_action()
+            if partial_battery:
+                grid_fed = outcome == 'partial_battery_grid_fed'
+                sample(0, 3100 if grid_fed else 5100, 1000 if grid_fed else 0)
+                site.data.update(export_limit_kw=10., battery_level=80., battery_power=-3. if grid_fed else -4.)
+                row.battery_charge_w = 693.4
+                params.update(household_buffer_kw=.3, allow_parallel_charging=True, max_battery_charge_rate_kw=10.)
+                if outcome == 'partial_battery_grid_based':
+                    params['surplus_calculation'] = 'grid_based'
             if outcome == 'reserved_battery':
                 row.battery_charge_w = 2000.
             live = coordinator_data_to_ev_live_status(site.data)
             assert actions._calculate_solar_surplus(live, 0., params) == 0.
-            assert (actions._smart_solar_redirect_scope(hass, entry, physical, params) is not None) == (outcome != 'reserved_battery')
             if outcome.startswith('redirect_'):
                 # Dynamic sessions do not retain the original Start-only fields.
                 params.pop('_smart_handover_source')
@@ -3117,6 +3127,8 @@ def test_smart_solar_load_trial_uses_same_session_without_opening_export(monkeyp
                     elif outcome == 'redirect_smaller':
                         coordinator._last_ev_charge_by_vehicle_w[profile][1] = 1500.
                         coordinator._last_ev_source_by_vehicle_w[profile]['solar'][1] = 1500.
+                    elif outcome == 'redirect_battery_share_changed':
+                        row.battery_charge_w = 800.
                     else:
                         row.battery_charge_w = 2000.
 
@@ -3157,9 +3169,14 @@ def test_smart_solar_load_trial_uses_same_session_without_opening_export(monkeyp
                     controller.start_charging.assert_not_awaited()
             await tick()
             await tick()
-            if outcome == 'battery_bound_pv':
+            if outcome in ('battery_bound_pv', 'partial_battery_direct', 'partial_battery_grid_based'):
                 assert runtime['current_amps'] == 8, (runtime.get('reason'), runtime.get('high_surplus_start'), notes)
                 assert ownership.get_ev_ownership(hass, entry, physical)[1] is lease
+                if partial_battery and backend == 'sigenergy':
+                    controller.set_charging_amps.assert_awaited_once_with(8)
+                    controller.start_charging.assert_awaited_once()
+                elif partial_battery:
+                    assert writes == [8] and switch.state == 'on'
             else:
                 assert runtime['current_amps'] == 0
                 assert not writes

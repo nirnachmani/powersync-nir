@@ -296,6 +296,20 @@ def test_adopted_direct_solar_budget_can_reassign_battery_uptake_above_the_plan(
     ) == pytest.approx(4.4)
 
 
+@pytest.mark.parametrize(
+    "method,battery_w,grid_w,expected_kw",
+    [("direct", -4000, 1000, 1.3), ("grid_based", -4000, 1000, 2.3),
+     ("direct", 0, -3000, 2.3), ("grid_based", 0, -3000, 2.3)],
+)
+def test_smart_solar_keeps_grid_fed_uptake_and_full_adopted_battery_share(method, battery_w, grid_w, expected_kw):
+    assert actions._calculate_solar_surplus(
+        {"solar_power": 5000, "load_power": 2000,
+         "battery_soc": 80, "battery_power": battery_w, "grid_power": grid_w},
+        0., {"surplus_calculation": method, "household_buffer_kw": 0.},
+        planned_battery_charge_kw=0.7, redirect_incidental_charge=True,
+    ) == pytest.approx(expected_kw)
+
+
 # ---------------------------------------------------------------------------
 # Composition with the live acceptance learner
 # ---------------------------------------------------------------------------

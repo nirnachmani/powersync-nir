@@ -726,6 +726,7 @@ _SOLAR_RETEST_ROLLBACK_ACTIONS = OPTIMIZATION.parent / 'automations/actions.py'
 _EXTERNAL_SOLAR_ADOPTION_REVIEWED = 'cde8c716e487c48b85007fbbe53dc728ee9f50a0'
 _EVAC_SOLAR_REATTACH_REVIEWED = '798ff29ff990ab461dd98235fb0c6bee25b37b99'
 _NATIVE_AC_INPUT_REVIEWED = 'ea0605b72381758e5579d837d3932b4b2e7c8734'
+_SMART_SOLAR_PARTIAL_RESERVE_SHA256 = '9e7dc1d3e9f9a8be165c7e729670a1307331194d6212aa56802e264fe43ce64a'
 
 
 def _before_native_ac_input(actual: str, path: Path) -> str:
@@ -734,7 +735,29 @@ def _before_native_ac_input(actual: str, path: Path) -> str:
     return actual
 
 
+def _before_smart_solar_partial_reserve(actual: str, path: Path) -> str:
+    if (path == _SOLAR_RETEST_ROLLBACK_ACTIONS
+            and hashlib.sha256(actual.encode('utf-8')).hexdigest() == _SMART_SOLAR_PARTIAL_RESERVE_SHA256):
+        return _git_show(_EVAC_SOLAR_REATTACH_REVIEWED, path)
+    return actual
+
+
+@pytest.mark.parametrize('guard', [
+    'protected_charge_kw = min(battery_charge_kw, max(0.0, grid_kw))',
+    'profile, index, start, power_kw, charge_kw',
+    'and _smart_solar_redirect_scope(hass, config_entry, vehicle_id, params) == redirect_scope',
+])
+def test_smart_solar_partial_reserve_lineage_rejects_guard_mutations(guard):
+    path = _SOLAR_RETEST_ROLLBACK_ACTIONS
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_smart_solar_partial_reserve(actual, path) == _git_show(_EVAC_SOLAR_REATTACH_REVIEWED, path)
+    assert guard in actual
+    changed = actual.replace(guard, 'unreviewed', 1)
+    assert _before_smart_solar_partial_reserve(changed, path) == changed
+
+
 def _before_evac_solar_reattach(actual: str, path: Path) -> str:
+    actual = _before_smart_solar_partial_reserve(actual, path)
     if path == _SOLAR_RETEST_ROLLBACK_ACTIONS and actual == _git_show(_EVAC_SOLAR_REATTACH_REVIEWED, path):
         return _git_show(_EVAC_SOLAR_REATTACH_REVIEWED + '^', path)
     return actual

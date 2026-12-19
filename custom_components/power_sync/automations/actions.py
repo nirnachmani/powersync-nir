@@ -9431,18 +9431,16 @@ def _calculate_solar_surplus(
             if live_status.get("home_load_basis") == "excludes_ev"
             else load_kw - current_ev_power_kw
         ))
-        # In a joint slot the plan, not incidental uptake, allocates PV to
-        # the battery. Protect only the planned part of present uptake here;
-        # the reserve above protects any remaining unfilled portion.
-        protected_charge_kw = (
-            min(battery_charge_kw, planned_battery_charge_kw)
-            if _valid_solar_battery_reservation(planned_battery_charge_kw)
-            else battery_charge_kw
-        )
-        # Redirect only PV-fed uptake; a simultaneous grid import cannot
-        # become Solar Surplus just because the plan reserved less battery power.
-        if redirect_incidental_charge:
-            protected_charge_kw = max(protected_charge_kw, min(battery_charge_kw, max(0.0, grid_kw)))
+        protected_charge_kw = battery_charge_kw
+        if planned_battery_charge_kw is not None and _valid_solar_battery_reservation(planned_battery_charge_kw):
+            # Protect the adopted PV share even when the battery is not yet
+            # taking it. With Smart redirection, grid-fed uptake is separate
+            # from that share: only excess PV-fed uptake can go to the EV.
+            if redirect_incidental_charge:
+                protected_charge_kw = min(battery_charge_kw, max(0.0, grid_kw))
+                battery_reserve_kw = planned_battery_charge_kw
+            else:
+                protected_charge_kw = min(battery_charge_kw, planned_battery_charge_kw)
         surplus = solar_kw - real_household_load_kw - protected_charge_kw
         available_kw = max(0, surplus - buffer_kw - battery_reserve_kw)
         _LOGGER.debug(
@@ -12619,9 +12617,10 @@ def _smart_solar_redirect_scope(hass, entry, vehicle_id, params):
     except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError):
         return None
     charge_kw = _optimizer_planned_battery_charge_kw(hass, entry)
-    if charge_kw is None or not 0 <= charge_kw <= 0.001:  # Allow solver rounding only.
+    if not _valid_solar_battery_reservation(charge_kw):
         return None
-    return id(coordinator._current_schedule), id(adopted.get("plan")), profile, index, start, power_kw
+    # The same EV allocation with a changed ESS reservation is a new budget.
+    return id(coordinator._current_schedule), id(adopted.get("plan")), profile, index, start, power_kw, charge_kw
 
 
 def _shared_economic_opportunity_mode(entry, request):
@@ -15812,7 +15811,7 @@ async def _dynamic_ev_update_surplus_impl(
             and all(type(value) in (int, float) and math.isfinite(value) for value in powers)):
         redirect_scope = _smart_solar_redirect_scope(hass, config_entry, vehicle_id, params)
     if redirect_scope is not None:
-        reservation_for_budget = 0.0
+        *_, reservation_for_budget = redirect_scope
 
     def guard_redirect(command):
         # Keep the proof local to this command. Ownership alone can survive
