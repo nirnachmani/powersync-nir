@@ -6225,6 +6225,14 @@ class SigenergyEnergyCoordinator(DataUpdateCoordinator):
         async with self._controller:
             return await self._controller.restore_from_standby()
 
+    async def apply_grid_only_ev_hold(self, *, authorized: Callable[[], bool]) -> bool:
+        async with self._controller:
+            return await self._controller.apply_grid_only_ev_hold(authorized=authorized)
+
+    async def release_grid_only_ev_hold(self, *, authorized: Callable[[], bool]) -> bool:
+        async with self._controller:
+            return await self._controller.release_grid_only_ev_hold(authorized=authorized)
+
     def solar_export_hold_capability(self) -> dict[str, Any]:
         """Describe whether direct-solar export can be enforced safely."""
         raw_limit = (self.data or {}).get("export_limit_kw")

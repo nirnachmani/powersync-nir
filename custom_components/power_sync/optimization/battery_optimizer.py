@@ -5484,6 +5484,15 @@ class BatteryOptimizer:
         p_ev_solar_battery_reserve_kw = [
             p_ev_solar_battery_reserve_kw[index] for index in usable
         ]
+
+        def grid_only_needs_hold(vehicle: int, t: int) -> bool:
+            period = periods[t]
+            plan = ev_plans_lp[vehicle]
+            return (cost_neutral_active and not period.manual_control
+                    and plan.vehicle_id in {"shared_ev_profile_a", "shared_ev_profile_b"}
+                    and plan.window_source[period.start].startswith("grid_")
+                    and p_ev_allow_grid[vehicle][t] and not p_ev_allow_battery[vehicle][t])
+
         # One delivery stage per (vehicle, deadline). Modeling vehicles
         # separately is the point: an aggregate block summed both chargers'
         # capability into every overlapping slot, so the solver could plan
@@ -7185,6 +7194,7 @@ class BatteryOptimizer:
                         p_ev_limit_grid_import[vehicle][t]
                         and p_ev_allow_battery[vehicle][t]
                     )
+
                     A_ub[
                         len(b_ub), ev_grid_source_var(vehicle, t)
                     ] = 1.0
@@ -7192,7 +7202,8 @@ class BatteryOptimizer:
                         A_ub[
                             len(b_ub), ev_battery_available_var(vehicle, t)
                         ] = capability
-                    b_ub.append(capability)
+                    # Disable Idle forbids the hold, not the household schedule.
+                    b_ub.append(0.0 if disable_idle and grid_only_needs_hold(vehicle, t) else capability)
 
                     A_ub[
                         len(b_ub), ev_solar_exception_var(vehicle, t)
@@ -7239,12 +7250,7 @@ class BatteryOptimizer:
                     # A held inverter stops supplying both the car and the
                     # house. Charge that household import to this LP decision.
                     A_ub[len(b_ub), discharge_var(t)] = 1.0
-                    if p_ev_preserve_battery[vehicle][t] or (
-                        cost_neutral_active and not disable_idle and not periods[t].manual_control
-                        and plan.vehicle_id in {"shared_ev_profile_a", "shared_ev_profile_b"}
-                        and plan.window_source[periods[t].start].startswith("grid_")
-                        and p_ev_allow_grid[vehicle][t] and not p_ev_allow_battery[vehicle][t]
-                    ):
+                    if p_ev_preserve_battery[vehicle][t] or (not disable_idle and grid_only_needs_hold(vehicle, t)):
                         A_ub[len(b_ub), ev_on_var(vehicle, t)] = (
                             self.max_discharge_kw
                         )
@@ -9355,7 +9361,6 @@ class BatteryOptimizer:
                     limits[slot] = (floor_kwh / cap, budget_kw * 1000., house_grid_kw * 1000.)
         if ev_charge_active:
             for vehicle in range(n_ev_vehicles):
-                plan = ev_plans_lp[vehicle]
                 # HiGHS can leave trace power in an inactive period within
                 # its mixed-integer tolerance. The Cost Neutral source ledger
                 # must reconcile the draw of the emitted charging schedule.
@@ -9374,11 +9379,7 @@ class BatteryOptimizer:
                         for t in range(period.start, period.end):
                             preserve_ev_slots[t] = True
                     if (grid_only_ev_slots is not None and power > 1e-6
-                            and not period.manual_control
-                            and plan.vehicle_id in {"shared_ev_profile_a", "shared_ev_profile_b"}
-                            and plan.window_source[period.start].startswith("grid_")
-                            and p_ev_allow_grid[vehicle][period_index]
-                            and not p_ev_allow_battery[vehicle][period_index]
+                            and grid_only_needs_hold(vehicle, period_index)
                             and x[ev_grid_source_var(vehicle, period_index)] > 1e-6):
                         grid_only_ev_slots[period.start:period.end] = [True] * period.slot_count
                     if (grid_ev_hold_slots is not None
@@ -9447,6 +9448,7 @@ class BatteryOptimizer:
                         allowed = (
                             p_ev_allow_grid[vehicle][t]
                             and not p_ev_limit_grid_import[vehicle][t]
+                            and not (disable_idle and grid_only_needs_hold(vehicle, t))
                             and x[ev_solar_exception_var(vehicle, t)] < 0.5
                             and ((vehicle, t) not in ev_solar_fallback_columns
                                  or x[ev_solar_fallback_columns[vehicle, t]] < .5)

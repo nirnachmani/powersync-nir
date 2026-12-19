@@ -634,9 +634,12 @@ caller and port only the missing outcome; don't copy a second planning path.
   stays in self-consumption with a zero-discharge limit. The shared Start
   needs that limit confirmed by readback, not merely a forecast or mode
   label. Both Generic and EVAC reduced 16 A to 10 A on lost mains headroom and
-  sent Stop on lost hold or unexpected discharge. Disable Idle and manual
-  controls are not overridden; the native forecast outside the hold case is
-  not a guarantee that live EV demand is isolated from the ESS.
+  sent Stop on lost hold or unexpected discharge only for the original lease.
+  A replacement lease receives no stale Stop. At slot exit PowerSync waits
+  for that session's idle evidence before restoring only its borrowed
+  discharge cap; a newer manual battery command wins. Disable Idle leaves
+  household self-consumption intact and withholds this grid-only allocation
+  rather than letting the EV draw on the home battery.
 
 - Upstream `c31f50a3`: the Home Assistant Smart Schedule card can suggest
   weekday departures and charge targets from the exact EV's opted-in local

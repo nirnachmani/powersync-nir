@@ -1216,6 +1216,46 @@ class SigenergyController(InverterController):
             _LOGGER.error(f"Error setting discharge rate limit: {e}")
             return False
 
+    async def apply_grid_only_ev_hold(self, *, authorized: Callable[[], bool]) -> bool:
+        """Set and remember only the temporary ESS cap owned by this hold."""
+        async with self._modbus_transaction():
+            if not authorized() or not await self.connect():
+                return False
+            address = self.REG_ESS_MAX_DISCHARGE_LIMIT
+            previous = await self._read_holding_registers(address, 2)
+            if previous is None or len(previous) != 2 or self._to_unsigned32(*previous) == 0xFFFFFFFF:
+                return False
+            if not authorized() or not await self.set_self_consumption_mode(authorized=authorized):
+                return False
+            if previous != [0, 0]:
+                # Keep the restore target even if the zero write's reply is lost.
+                self._grid_only_ev_previous_discharge_limit = previous
+                if not await self._write_holding_registers(address, [0, 0], authorized=authorized):
+                    return False
+            return await self._read_holding_registers(address, 2) == [0, 0] and authorized()
+
+    async def release_grid_only_ev_hold(self, *, authorized: Callable[[], bool]) -> bool:
+        """Restore the borrowed cap only while the inverter still holds it."""
+        async with self._modbus_transaction():
+            previous = getattr(self, "_grid_only_ev_previous_discharge_limit", None)
+            if previous is None:
+                return True  # Includes a pre-existing zero we did not write.
+            enabled = await self._read_holding_registers(self.REG_REMOTE_EMS_ENABLE, 1)
+            mode = await self._read_holding_registers(self.REG_REMOTE_EMS_CONTROL_MODE, 1)
+            if enabled not in ([0], [1]) or not mode or not authorized():
+                return False
+            if enabled == [1] and mode == [self.REMOTE_EMS_MODE_SELF_CONSUMPTION]:
+                address = self.REG_ESS_MAX_DISCHARGE_LIMIT
+                live = await self._read_holding_registers(address, 2)
+                if live is None or len(live) != 2 or self._to_unsigned32(*live) == 0xFFFFFFFF:
+                    return False
+                if live == [0, 0] and (
+                        not await self._write_holding_registers(address, previous, authorized=authorized)
+                        or await self._read_holding_registers(address, 2) != previous):
+                    return False
+            self._grid_only_ev_previous_discharge_limit = None
+            return True
+
     async def apply_configured_charge_rate_limit(self, limit_kw: float) -> bool:
         """Apply and remember the user's normal-operation charge cap."""
         success = await self.set_charge_rate_limit(limit_kw)

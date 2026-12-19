@@ -1410,6 +1410,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _set_idle_hold_mode(
         self, battery, preserve_charge: bool = False, *, ev_grid_hold: bool = False,
+        grid_only_ev: bool = False,
     ) -> bool:
         """Apply the existing optimiser hold semantics.
 
@@ -1515,6 +1516,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             and hasattr(self.energy_coordinator, "set_no_discharge_mode")
         ):
             if (getattr(self, "_idle_no_discharge_active", False)
+                    and bool(getattr(self, "_grid_only_ev_cap_active", False)) == grid_only_ev
                     and (not ev_grid_hold or getattr(self, "_idle_ev_grid_hold_applied", False))):
                 return True
             if ev_grid_hold and self.battery_system == "sigenergy":
@@ -1524,10 +1526,14 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 def authorized() -> bool:
                     return (optimizer_dispatch_is_current(self)
                             and getattr(self, "_enabled", False)
-                            and not self._monitoring_mode_active()
+                            and not self._battery_restore_blocked()
                             and not self._should_disable_idle_schedule())
 
-                if await self.energy_coordinator.set_no_discharge_mode(authorized=authorized) is not True:
+                apply_hold = self.energy_coordinator.set_no_discharge_mode
+                if grid_only_ev:
+                    apply_hold = self.energy_coordinator.apply_grid_only_ev_hold
+                    self._grid_only_ev_cap_active = True
+                if await apply_hold(authorized=authorized) is not True:
                     return False
             elif await self.energy_coordinator.set_no_discharge_mode() is False:
                 return False
@@ -7037,7 +7043,21 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             return False
         try:
-            restored = await coordinator.restore_no_discharge_mode()
+            if getattr(self, "_grid_only_ev_cap_active", False):
+                from .planning_run import optimizer_dispatch_is_current
+                from ..automations.actions import grid_only_ev_hold_in_use
+
+                self._idle_ev_grid_hold_applied = False  # Fence further EV writes before release.
+
+                def authorized() -> bool:
+                    return (optimizer_dispatch_is_current(self) and not self._battery_restore_blocked()
+                            and not grid_only_ev_hold_in_use(self.hass, self._entry))
+
+                if not authorized():
+                    return False
+                restored = await coordinator.release_grid_only_ev_hold(authorized=authorized) and authorized()
+            else:
+                restored = await coordinator.restore_no_discharge_mode()
         except Exception as e:
             _LOGGER.warning(
                 "%s: failed to release IDLE no-discharge mode: %s",
@@ -7050,6 +7070,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return False
         self._idle_no_discharge_active = False
         self._idle_ev_grid_hold_applied = False
+        self._grid_only_ev_cap_active = False
         _LOGGER.info("%s: released IDLE no-discharge mode", context)
         return True
 
@@ -10419,9 +10440,19 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         wanted = (getattr(action, "reason", None) == EV_GRID_BATTERY_HOLD_REASON
                   or self._evac_hold_action(action) == "idle")
         applied = bool(getattr(self, "_idle_ev_grid_hold_applied", False))
-        return wanted != applied or (
-            not wanted and getattr(self, "_idle_no_discharge_active", False)
-        )
+        return (wanted != applied
+                or (wanted and self._is_grid_only_ev_hold(action)
+                    != bool(getattr(self, "_grid_only_ev_cap_active", False)))
+                or (not wanted and getattr(self, "_idle_no_discharge_active", False)))
+
+    def _is_grid_only_ev_hold(self, action: Any) -> bool:
+        if (getattr(self, "battery_system", None) != "sigenergy"
+                or getattr(action, "reason", None) != EV_GRID_BATTERY_HOLD_REASON):
+            return False
+        adopted = getattr(self, "_adopted_smart_handover", None) or {}
+        slots = {index for grant in adopted.values() for index in grant.get("grid_only_hold_slots", ())}
+        schedule = getattr(self, "_current_schedule", None)
+        return any(index in slots and row is action for index, row in enumerate(getattr(schedule, "actions", ())))
 
     async def _execute_cached_current_action_if_changed(self) -> None:
         """Apply the cached schedule action when coordinator refresh crosses a boundary."""
@@ -15720,15 +15751,21 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 effective_action == "idle"
                 and (evac_action == "idle" or getattr(action, "reason", None) == EV_GRID_BATTERY_HOLD_REASON)
             )
+            grid_only_ev = ev_grid_hold and self._is_grid_only_ev_hold(action)
             if (effective_action == "charge" and getattr(self, "_mains_limit_charge_hold", False)
                     and getattr(self, "_idle_no_discharge_active", False) and self._mains_limited_hold_allowed()):
                 return
             self._mains_limit_charge_hold = False
             released_idle_cap = False
-            if not ev_grid_hold and getattr(self, "_idle_no_discharge_active", False):
+            scoped_ev_cap = bool(getattr(self, "_grid_only_ev_cap_active", False))
+            if (getattr(self, "_idle_no_discharge_active", False)
+                    and (not ev_grid_hold or grid_only_ev != scoped_ev_cap)):
                 if not await self._restore_idle_no_discharge_mode("optimizer action transition"):
                     return
                 released_idle_cap = True
+                require_current_dispatch(self)
+                if self._battery_restore_blocked():
+                    return
 
             # When transitioning from IDLE to another action, immediately undo
             # what IDLE did (restore work mode and backup_reserve) before
@@ -16319,6 +16356,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     battery,
                     preserve_charge=ev_grid_hold or self._should_disable_idle_schedule(),
                     ev_grid_hold=ev_grid_hold,
+                    grid_only_ev=grid_only_ev,
                 ) is False:
                     _LOGGER.warning(
                         "Optimizer: IDLE command failed — keeping previous action "
@@ -16388,7 +16426,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # needed since the overlay already pre-validated run length.
 
                 if effective_action != "off_grid":
-                    apply_self_consumption = self._last_executed_action != "self_consumption"
+                    apply_self_consumption = (self._last_executed_action != "self_consumption"
+                                              and not (released_idle_cap and scoped_ev_cap))
                     reapply_backup_reserve = False
                     sungrow_reapply_reserve_pct: int | None = None
                     sungrow_inferred_restore = False

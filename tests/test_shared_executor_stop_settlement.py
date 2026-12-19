@@ -3447,9 +3447,14 @@ def _adopt_solved_smart_overlap(monkeypatch, hass, entry, *, battery_only=False,
 
 
 @pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
-@pytest.mark.parametrize('after_start', ['supply', 'mains_full', 'battery_masks_grid', 'cap_lost', 'plan_lost', 'replan_during_read'])
+@pytest.mark.parametrize('after_start', [
+    'supply', 'mains_full', 'battery_masks_grid', 'cap_lost', 'plan_lost',
+    'adoption_replaced_during_read', 'lease_replaced_during_read', 'slot_exit',
+    'manual_battery_during_release', 'disable_idle',
+])
 def test_cost_neutral_grid_only_shared_slot_does_not_use_battery(opt_module, sigenergy_module, monkeypatch, backend, after_start):
     import ast
+    from importlib import import_module
     from pathlib import Path
 
     from test_battery_export_allowed_slots import _FakeBattery, _FakeEnergyCoordinator, _execution_coordinator
@@ -3471,7 +3476,9 @@ def test_cost_neutral_grid_only_shared_slot_does_not_use_battery(opt_module, sig
     inverter_writes = []
 
     async def register_write(address, values, *, authorized=None):
-        assert authorized is not None and authorized()
+        assert authorized is not None
+        if not authorized():
+            return False
         inverter_writes.append((address, values))
         regs[address] = values
         return True
@@ -3485,7 +3492,8 @@ def test_cost_neutral_grid_only_shared_slot_does_not_use_battery(opt_module, sig
     path = Path(__file__).resolve().parents[1] / 'custom_components/power_sync/coordinator.py'
     tree = ast.parse(path.read_text())
     adapter = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'SigenergyEnergyCoordinator')
-    methods = {'set_no_discharge_mode', 'read_ev_no_discharge_mode'}
+    methods = {'set_no_discharge_mode', 'read_ev_no_discharge_mode',
+               'apply_grid_only_ev_hold', 'release_grid_only_ev_hold'}
     for node in adapter.body:
         if isinstance(node, ast.AsyncFunctionDef) and node.name in methods:
             namespace = {}
@@ -3499,6 +3507,7 @@ def test_cost_neutral_grid_only_shared_slot_does_not_use_battery(opt_module, sig
     coordinator._config.disable_idle_enabled = False
     coordinator.battery_system = 'sigenergy'
     coordinator.energy_coordinator = energy
+    coordinator._entry, coordinator.entry_id = entry, entry.entry_id
     coordinator._last_executed_action = None
     hass.data['power_sync'][entry.entry_id]['optimization_coordinator'] = coordinator
     row = coordinator._get_current_action()
@@ -3516,6 +3525,13 @@ def test_cost_neutral_grid_only_shared_slot_does_not_use_battery(opt_module, sig
     async def run():
         assert not await actions._action_start_ev_charging_dynamic(hass, entry, incoming)
         assert not hass.services.async_call.await_count and not charger.start_charging.await_count
+        if after_start == 'disable_idle':
+            coordinator._config.disable_idle_enabled = True
+            await coordinator._execute_optimizer_action(row)
+            assert not inverter_writes and coordinator._last_executed_action != 'idle'
+            assert not await actions._action_start_ev_charging_dynamic(hass, entry, incoming)
+            assert not hass.services.async_call.await_count and not charger.start_charging.await_count
+            return
         await coordinator._execute_optimizer_action(row)
         assert coordinator._last_executed_action == 'idle', row
         assert (ems_mode, [sigen.REMOTE_EMS_MODE_SELF_CONSUMPTION]) in inverter_writes
@@ -3526,6 +3542,7 @@ def test_cost_neutral_grid_only_shared_slot_does_not_use_battery(opt_module, sig
         regs[discharge_cap] = [0, 0]
         assert await actions._action_start_ev_charging_dynamic(hass, entry, incoming)
         state = actions._dynamic_ev_state[entry.entry_id][physical]
+        original_lease = ownership.get_ev_ownership(hass, entry, physical)[1]
         assert state['current_amps'] == 16
         assert coordinator._last_executed_action == 'idle'
         if backend == 'generic':
@@ -3551,12 +3568,28 @@ def test_cost_neutral_grid_only_shared_slot_does_not_use_battery(opt_module, sig
         if after_start == 'plan_lost':
             coordinator._adopted_smart_handover = {}
             coordinator._last_ev_charge_by_vehicle_w = None
-        if after_start == 'replan_during_read':
+        replacement = None
+        if after_start in ('adoption_replaced_during_read', 'lease_replaced_during_read'):
             async def replan_read(address, count):
+                nonlocal replacement
                 if address == discharge_cap:
-                    coordinator._adopted_smart_handover = {profile: dict(adopted)}
+                    if after_start == 'adoption_replaced_during_read':
+                        coordinator._adopted_smart_handover = {profile: dict(adopted)}
+                    else:
+                        replacement = ownership.claim_ev_ownership(
+                            hass, entry, physical, owner_mode='smart_schedule',
+                            session_id='new-session', extra={'active_profile_id': profile},
+                        )
                 return await register_read(address, count)
             sigen._read_holding_registers = replan_read
+        if after_start in ('slot_exit', 'manual_battery_during_release'):
+            following = coordinator._current_schedule.actions[2]
+            coordinator._get_current_action = lambda: following
+            monkeypatch.setattr(actions.dt_util, 'now', lambda: following.timestamp)
+            inverter_writes.clear()
+            # Cap release must wait for the old physical session to go idle.
+            await coordinator._execute_optimizer_action(following)
+            assert not inverter_writes and regs[discharge_cap] == [0, 0]
         live = dict(grid_power=grid, battery_power=battery, solar_power=0.,
                     load_power=grid + battery, battery_soc=70., ev_power=3680.)
         monkeypatch.setattr(actions, '_get_tesla_live_status', AsyncMock(return_value=live))
@@ -3571,10 +3604,73 @@ def test_cost_neutral_grid_only_shared_slot_does_not_use_battery(opt_module, sig
                 assert charger.set_charging_amps.await_args_list == [call(16), call(10)]
         elif after_start == 'supply':
             assert state['current_amps'] == 16 and not state.get('pending_stop')
+        elif after_start == 'lease_replaced_during_read':
+            assert replacement is not None and replacement is not original_lease
+            assert ownership.get_ev_ownership(hass, entry, physical)[1] is replacement
+            assert state['current_amps'] == 16 and not state.get('pending_stop')
+            assert not any(req.args[:2] == ('switch', 'turn_off') for req in hass.services.async_call.await_args_list)
+            charger.stop_charging.assert_not_awaited()
+            sigen._read_holding_registers = register_read
+            following = coordinator._current_schedule.actions[2]
+            coordinator._get_current_action = lambda: following
+            inverter_writes.clear()
+            await coordinator._execute_optimizer_action(following)
+            assert inverter_writes == [(discharge_cap, sigen._from_unsigned32(5000))]
+            assert ownership.get_ev_ownership(hass, entry, physical)[1] is replacement
         elif backend == 'generic':
             assert any(req.args[:2] == ('switch', 'turn_off') for req in hass.services.async_call.await_args_list)
         else:
             charger.stop_charging.assert_awaited_once()
+
+        if after_start in ('cap_lost', 'battery_masks_grid', 'plan_lost', 'adoption_replaced_during_read',
+                           'slot_exit', 'manual_battery_during_release'):
+            assert state['pending_stop']['lease'] is original_lease
+        if after_start in ('slot_exit', 'manual_battery_during_release'):
+            await coordinator._execute_optimizer_action(following)
+            assert not inverter_writes  # A Stop request is not proof of physical idle.
+            reconciler = import_module('power_sync.automations.external_session_reconciler')
+
+            idle_at = state['pending_stop']['dispatch_at'] + timedelta(seconds=1)
+
+            class ObservedClock(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return idle_at if tz else idle_at.replace(tzinfo=None)
+
+            monkeypatch.setattr(reconciler, 'datetime', ObservedClock)
+            # Keep the timestamp's type consistent with the clock shim used by
+            # the shared stop readback's isinstance checks.
+            pending = state['pending_stop']
+            pending['dispatch_at'] = ObservedClock.fromtimestamp(pending['dispatch_at'].timestamp(), timezone.utc)
+            idle_at = ObservedClock.fromtimestamp(idle_at.timestamp(), timezone.utc)
+            charger._read_input_registers.return_value = [2] + [0] * 11
+            if backend == 'generic':
+                hass.states.get('switch.shared_ev').state = 'off'
+                original_get = hass.states.get
+                observed = SimpleNamespace(state='0', attributes={'unit_of_measurement': 'W'},
+                                           last_reported=idle_at)
+                hass.states.get = lambda entity: observed if entity == 'sensor.shared_ev_power' else original_get(entity)
+            await actions.async_reconcile_pending_shared_stops(hass, entry)
+            assert not state.get('pending_stop') and state['current_amps'] == 0
+            if after_start == 'manual_battery_during_release':
+                manual = {}
+                coordinator._force_state_getter = lambda: manual
+
+                async def manual_read(address, count):
+                    value = await register_read(address, count)
+                    if address == discharge_cap:
+                        manual.update(active=True, type='charge', source='user')
+                        regs[ems_mode] = [sigen.REMOTE_EMS_MODE_CHARGE_GRID]
+                        regs[discharge_cap] = sigen._from_unsigned32(2300)
+                    return value
+                sigen._read_holding_registers = manual_read
+                await coordinator._execute_optimizer_action(following)
+                assert not inverter_writes and regs[discharge_cap] == sigen._from_unsigned32(2300)
+                assert regs[ems_mode] == [sigen.REMOTE_EMS_MODE_CHARGE_GRID]
+            else:
+                await coordinator._execute_optimizer_action(following)
+                assert inverter_writes == [(discharge_cap, sigen._from_unsigned32(5000))]
+                assert not coordinator._idle_no_discharge_active and not coordinator._grid_only_ev_cap_active
 
     try:
         asyncio.run(run())

@@ -1470,7 +1470,7 @@ def test_future_day_cost_neutral_keeps_ev_sources_with_varying_house_load(
             assert [action.battery_discharge_w for action in actions] == pytest.approx(
                 [1000 * kw for kw in house[first:last]],
             )
-    expected_energy = 3.27 if held and import_cap_w == 7200 else 3.68
+    expected_energy = 0. if disable_idle and not allow_battery else 3.27 if held and import_cap_w == 7200 else 3.68
     assert sum(action.ev_charge_w for action in actions) / 12000 == pytest.approx(expected_energy)
 
 

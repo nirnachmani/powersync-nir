@@ -12026,6 +12026,7 @@ def _shared_grid_only_hold_scope(hass, entry, physical, params):
             return False
         return None
     if (slot[3] <= 0 or getattr(coordinator, "_idle_ev_grid_hold_applied", False) is not True
+            or getattr(coordinator, "_grid_only_ev_cap_active", False) is not True
             or getattr(coordinator, "_last_executed_action", None) != "idle"
             or getattr(coordinator, "_idle_no_discharge_active", False) is not True
             or getattr(coordinator._config, "disable_idle_enabled", False)):
@@ -12048,6 +12049,23 @@ async def _read_shared_grid_only_hold(hass, entry):
     except Exception:
         _LOGGER.debug("Shared EV no-discharge readback failed", exc_info=True)
         return False
+
+
+def grid_only_ev_hold_in_use(hass, entry) -> bool:
+    """Retain the cap until its owned EV is paused, or no longer needs it."""
+    from .ev_ownership import get_ev_ownership
+
+    for physical, state in _dynamic_ev_state.get(entry.entry_id, {}).items():
+        params = state.get("params") or {}
+        if not params.get("_grid_only_hold_proof") or not (state.get("pending_stop")
+                or (state.get("active") and state.get("current_amps", 0) > 0)):
+            continue
+        _, lease = get_ev_ownership(hass, entry, physical)
+        if (lease and lease.get("owner") == "powersync" and lease.get("session_id") == state.get("session_id")
+                and lease.get("owner_mode") == "smart_schedule"
+                and lease.get("active_profile_id") == params.get("active_logical_vehicle_id")):
+            return True
+    return False
 
 
 def _unmodeled_solar_schedule(hass, entry, vehicle_id, params):
@@ -19825,13 +19843,22 @@ async def _dynamic_ev_update(
         f"{', prioritise_switch_only_ev=True' if prioritise_ev else ''}"
     )
 
+    from .ev_ownership import get_ev_ownership
+
     hold_scope = _shared_grid_only_hold_scope(hass, config_entry, vehicle_id, params)
+    hold_lease = None
+    if hold_scope is not None:
+        _, hold_lease = get_ev_ownership(hass, config_entry, vehicle_id)
+        if (hold_lease is None or hold_lease is not expected_ownership
+                or hold_lease.get("session_id") != state.get("session_id")):
+            return
     if hold_scope is False:
         new_amps = 0
     elif hold_scope is not None:
         confirmed = (not missing_site_status and _grid_only_battery_discharge_clear(live_status)
                      and await _read_shared_grid_only_hold(hass, config_entry))
-        if not _session_still_owns_vehicle():
+        if (not _session_still_owns_vehicle()
+                or get_ev_ownership(hass, config_entry, vehicle_id)[1] is not hold_lease):
             return
         if not confirmed or _shared_grid_only_hold_scope(hass, config_entry, vehicle_id, params) != hold_scope:
             new_amps = 0
@@ -19896,6 +19923,7 @@ async def _dynamic_ev_update(
             vehicle_id,
             new_amps,
             write_params,
+            **({"expected_pause_lease": hold_lease} if hold_lease is not None and new_amps == 0 else {}),
         )
         if not _session_is_current():
             return
