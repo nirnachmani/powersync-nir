@@ -63,6 +63,9 @@ def _install_ha_stubs() -> None:
         def __init__(self, *args, **kwargs) -> None:
             pass
 
+        def async_delay_save(self, callback, delay) -> None:
+            pass
+
     class _DataUpdateCoordinator:
         def __class_getitem__(cls, item):
             return cls
@@ -822,13 +825,14 @@ def _dynamic_price_entry(
     *,
     interval_type: str = "ForecastInterval",
     advanced_price: dict | float | None = None,
+    duration_minutes: int = 30,
 ) -> dict:
-    end = start + timedelta(minutes=30)
+    end = start + timedelta(minutes=duration_minutes)
     entry = {
         "valid_from": start.isoformat(),
         "valid_to": end.isoformat(),
         "nemTime": end.isoformat(),
-        "duration": 30,
+        "duration": duration_minutes,
         "perKwh": -import_cents if channel == "feedIn" else import_cents,
         "channelType": channel,
         "type": interval_type,
@@ -3926,6 +3930,13 @@ def test_confidence_weighted_boost_keeps_signed_settlement_eligibility(opt_modul
     assert weighted == [0.0, 0.12]
 
 
+def _live_constants():
+    spec = importlib.util.spec_from_file_location("power_sync._live_constants", COMPONENT_ROOT / "const.py")
+    constants = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(constants)
+    return constants
+
+
 def _restore_amber_confidence_from_entry(coordinator):
     """Use the shipped setup assignment and constants, without starting HA."""
     path = COMPONENT_ROOT / "optimization" / "coordinator.py"
@@ -3935,11 +3946,8 @@ def _restore_amber_confidence_from_entry(coordinator):
     restore = next(node for node in ast.walk(setup) if isinstance(node, ast.Assign)
                    and any(ast.unparse(t) == "self._config.amber_forecast_confidence_enabled"
                            for t in node.targets))
-    spec = importlib.util.spec_from_file_location("power_sync._live_constants", COMPONENT_ROOT / "const.py")
-    constants = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(constants)
     exec(compile(ast.Module(body=[restore], type_ignores=[]), str(path), "exec"),
-         {**vars(constants), "self": coordinator})
+         {**vars(_live_constants()), "self": coordinator})
 
 
 def test_amber_confidence_defaults_on_preserves_saved_off_and_other_providers(opt_module, monkeypatch):
@@ -3976,6 +3984,138 @@ def test_amber_confidence_defaults_on_preserves_saved_off_and_other_providers(op
     _restore_amber_confidence_from_entry(coordinator)
     assert asyncio.run(coordinator._get_price_forecast()) == other_off
     assert coordinator._pending_amber_forecast_confidence["reason"] == "provider_not_amber"
+
+
+@pytest.mark.parametrize("saved_off,guard", [(True, None), (False, None), (False, "price"),
+                                             (False, "export_block"), (False, "manual_owner"),
+                                             (False, "dc_owner")])
+def test_amber_confidence_changes_accepted_dispatch_without_bypassing_guards(
+    opt_module, monkeypatch, saved_off, guard,
+):
+    from unittest.mock import AsyncMock
+    from test_battery_export_allowed_slots import _FakeBattery
+
+    monkeypatch.setitem(sys.modules, "power_sync.const", _live_constants())
+    automations = types.ModuleType("power_sync.automations")
+    automations.__path__ = [str(COMPONENT_ROOT / "automations")]
+    monkeypatch.setitem(sys.modules, automations.__name__, automations)
+    actions = types.ModuleType("power_sync.automations.actions")
+    vars(actions).update(_dynamic_ev_state={}, _running_price_continuation=lambda *_: None,
+                         _shared_smart_intent=lambda *_: None, manual_ev_preserve_active=lambda *_: False)
+    monkeypatch.setitem(sys.modules, actions.__name__, actions)
+    planner = types.ModuleType("power_sync.automations.ev_charging_planner")
+    vars(planner).update(get_price_level_executor=lambda: None, get_auto_schedule_executor=lambda: None)
+    monkeypatch.setitem(sys.modules, planner.__name__, planner)
+    slot = datetime(2026, 5, 3, 8, 30, tzinfo=timezone.utc)
+    now = slot + timedelta(seconds=65)
+    monkeypatch.setattr(opt_module.dt_util, "now", lambda: now)
+    monkeypatch.setattr(opt_module.dt_util, "utcnow", lambda: now)
+    monkeypatch.setattr(opt_module.dt_util, "as_local", lambda value: value.astimezone(timezone.utc), raising=False)
+
+    def prices(start, cents, kind="ForecastInterval"):
+        return [_dynamic_price_entry(start, price, channel, interval_type=kind,
+                                     advanced_price={"predicted": signed}, duration_minutes=5)
+                for channel, price, signed in (("general", 30, 30), ("feedIn", cents, -cents))]
+
+    current = prices(slot, 1000, "CurrentInterval")
+    forecast = [row for index in range(1, 36)
+                for row in prices(slot + timedelta(minutes=5 * index), 2400 if 24 <= index < 30 else 5)]
+    price_coordinator = SimpleNamespace(data={"current": current, "forecast": forecast})
+
+    class Battery(_FakeBattery):
+        async def get_grid_export_limit_kw(self):
+            return 5.0
+
+        async def force_discharge(self, *args, battery_discharge_w=None, **kwargs):
+            assert battery_discharge_w is not None and battery_discharge_w > 0
+            return await super().force_discharge(*args, **kwargs)
+
+    battery = Battery(backup_reserve=20, force_discharge_result=True)
+    options = {"electricity_provider": "amber"}
+    if saved_off:
+        options["amber_forecast_confidence_enabled"] = False
+    entry = SimpleNamespace(entry_id="site", data={}, options=options)
+    state = {"sigenergy_export_limit_owner": "normal", "sigenergy_curtailment_state": "normal"}
+    force = {}
+
+    async def executor_job(func, *args):
+        return func(*args)
+
+    coordinator = opt_module.OptimizationCoordinator(
+        SimpleNamespace(data={"power_sync": {entry.entry_id: state}},
+                        config=SimpleNamespace(time_zone="UTC", currency="AUD"),
+                        states=SimpleNamespace(get=lambda _: None), async_add_executor_job=executor_job),
+        entry.entry_id, "sigenergy", battery, price_coordinator=price_coordinator,
+        energy_coordinator=SimpleNamespace(_controller=battery, data={"battery_level": 30}),
+        force_state_getter=lambda: force, entry=entry,
+    )
+    coordinator.config_entry = entry
+    _restore_amber_confidence_from_entry(coordinator)
+    coordinator._enabled = coordinator._is_dynamic_pricing = True
+    coordinator._battery_specs_source = "configured"
+    coordinator._config.horizon_hours = 3
+    coordinator._config.allow_grid_charge = False
+    coordinator._config.min_export_price = .10
+    coordinator._optimizer = opt_module.BatteryOptimizer(
+        capacity_wh=10000, max_charge_w=5000, max_discharge_w=5000,
+        max_grid_export_w=5000, efficiency=1.0, backup_reserve=.2,
+        hardware_reserve=.2, interval_minutes=5, horizon_hours=3,
+    )
+    coordinator._executor = SimpleNamespace(battery_controller=battery)
+    coordinator._get_battery_state = AsyncMock(return_value=(.30, 10000))
+    coordinator._get_solar_forecast = AsyncMock(return_value=[0.0] * 36)
+    coordinator._get_load_forecast = AsyncMock(return_value=[0.0] * 36)
+    coordinator._record_solar_forecast_monitor = lambda *_: None  # No filesystem or monitor thread.
+    coordinator._queue_amber_trade_shadow = lambda *_: None  # No detached followup after dispatch.
+
+    published = []
+    coordinator.async_set_updated_data = published.append
+    execute = coordinator._execute_current_action_and_publish
+
+    async def dispatch_accepted(action, **kwargs):
+        result = coordinator._last_optimizer_result
+        assert result.feasible and not result.degraded and result.solver_used == "highs"
+        assert coordinator._current_schedule is result.schedule
+        assert not battery.force_discharge_calls
+        first_export = next(action.timestamp for action in result.schedule.actions if action.action == "export")
+        if saved_off:
+            assert slot + timedelta(hours=2) <= first_export < slot + timedelta(hours=2, minutes=30)
+        else:
+            assert first_export == slot
+        assert min(result.schedule.soc) >= .20 - 1e-5
+        if guard == "price":
+            price_coordinator.data["current"] = prices(slot, 2, "CurrentInterval")
+        elif guard == "export_block":
+            coordinator._config.block_battery_export = True
+        elif guard == "manual_owner":
+            force.update(active=True, source="user", scope="user", type="discharge")
+        elif guard == "dc_owner":
+            state.update(sigenergy_export_limit_owner="dc_zero", sigenergy_curtailment_state="curtailed")
+        await execute(action, **kwargs)
+
+    coordinator._execute_current_action_and_publish = dispatch_accepted
+
+    async def run():
+        nonlocal now
+        assert await coordinator._run_optimization()
+        assert published
+        if saved_off or guard is not None:
+            assert not battery.force_discharge_calls
+        if saved_off:
+            late = next(action.timestamp for action in coordinator._current_schedule.actions
+                        if action.action == "export")
+            now = late + timedelta(seconds=65)
+            price_coordinator.data["current"] = prices(late, 2400, "CurrentInterval")
+            await coordinator._execute_cached_current_action_if_changed()
+        if guard is None:
+            assert len(battery.force_discharge_calls) == 1
+            assert 0 < battery.force_discharge_calls[0][1] <= 5000
+        if guard == "manual_owner":
+            assert force["active"] and force["source"] == "user" and not battery.restore_normal_calls
+        if guard == "dc_owner":
+            assert state["sigenergy_export_limit_owner"] == "dc_zero"
+
+    asyncio.run(run())
 
 
 def test_amber_confidence_missing_metadata_uses_legacy_decay(opt_module, monkeypatch):
