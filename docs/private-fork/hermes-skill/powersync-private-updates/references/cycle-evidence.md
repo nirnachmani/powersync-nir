@@ -2,7 +2,7 @@
 
 ## Example completion email
 
-Illustrative wording only. Use the actual cycle's verified facts, not this example. The email is plain text; the code fence is not part of it.
+Illustrative wording only. Use the actual cycle's verified facts, not this example. Each implemented entry names the specific change and compares the old and new outcomes under the same conditions. The email is plain text; the code fence is not part of it.
 
 ```text
 Subject: PowerSync [version]: Smart Solar charging and battery reserves
@@ -11,11 +11,13 @@ Published: [release link]. The maintainer has not installed it in Home Assistant
 
 What changed
 
-Smart Solar charging
-Previously, the car could stay idle when the home battery absorbed solar power that the plan had set aside for the car. The charger can now use that solar power, but only while the car still has an allocation and the plan reserves none of it for the battery. If the plan changes before charging starts, PowerSync checks again.
+Smart Solar: starting an idle car when both the car and battery have a solar allocation
+Before: The fork already used the planned battery share to adjust an ongoing charge. But the normal Smart Solar start could leave the car idle if the home battery was absorbing all the surplus and had a nonzero share of its own.
+Now: The charger calculation reserves the battery's full planned share and can count only the extra solar-fed power toward starting the car, within the car's allocation. PowerSync rechecks both shares before starting. The change was verified with simulated readings, not on the live system.
 
-Battery exports
-PowerSync used to round the required battery reserve up to a whole percentage point before deciding whether to sell power. It now uses the exact amount needed. The dashboard still rounds up, but a small export can go ahead when there is enough energy to cover household use and your minimum reserve.
+Battery exports: use the exact reserve for the export decision
+Before: PowerSync rounded the required reserve up to a whole percentage point before deciding whether to sell power. That could block a small export even when the exact reserve was covered.
+Now: PowerSync checks the exact reserve, so that small export can go ahead when there is enough energy for household use and the configured minimum. The dashboard still rounds up for display.
 
 What we did not implement
 
@@ -39,7 +41,7 @@ A supervised `record` can return `review_required` with a zero process exit; **t
 ### Calibration examples
 
 - A refill optimization and per-slot spreading can touch the same reserve code. Check the fork’s existing demand and replenishment calculation first. Test a missed early refill followed by a successful later one and a lower live state of charge. Keep a separate spreading improvement if it respects each interval’s floor. More planned export alone is not success.
-- A standalone charging gap does not demonstrate a unified-planner gap. Verify whether an actual supported fallback benefits. Conversely, ordinary Solar, Smart paid and Smart Solar can have different callers despite sharing surplus math. Trace allocation and battery reservations through the last awaited write guard, including a change in vehicle or interval. Do not count solar twice or reject a distinct improvement as a duplicate.
+- A standalone charging gap does not demonstrate a unified-planner gap. Verify whether an actual supported fallback benefits. For overlap between charging modes or stages, use the trace in [Behavior overlap audit](#behavior-overlap-audit); verify allocation changes at the last awaited write guard and do not count solar twice.
 
 ### Safe rollout and recovery
 
@@ -55,6 +57,12 @@ Use the installed `$HOME/.hermes/profiles/powersync-maintainer/scripts/maintaine
 2. Compare clean fork baseline, saved candidate and dirty work in registered worktrees. Run the same focused check at the affected boundary before adjusting protected-source expectations. Adapt probes to the real fork callers and provider inputs. Never discard unrelated dirty work to get a clean test revision.
 3. Record verified behavior with `verify --slice <id> --baseline '<baseline SHA and observed result or equivalence evidence>' --next '<next concrete action>' tests/test_example.py::test_behavior`. The helper records tracked pytest results, output digest and exact tested candidate SHA. Use `--candidate <registered-clean-worktree>` to test a committed slice without touching the dirty candidate. A missing baseline, unrelated passing check, skipped test or different SHA does not verify the slice. Record review-only exclusions without claiming test-backed progress. Retest if the behavior changes before disposition; don't count the same slice twice for continuation.
 4. Use `handoff --next '<exact unfinished action>'` to preserve a resume point, ideally with a test selector and expected result. Only verified progress or a new ledger checkpoint replenishes the continuation allowance; don't schedule retries from the worker. On ledger exhaustion, proceed to the final gates and authorized delivery. A slice receipt is not release completion.
+
+## Behavior overlap audit
+
+1. Match the reported change to `reports/latest.json`, the audit and the ledger assessment. Resolve the reported release and its actual predecessor (peel annotated tags; use `git ls-remote --tags origin` if local tags are incomplete). Read the prior notes with `git show <baseline>:RELEASE_NOTES.md` to find existing fixes, then use `git show` and `git grep -n <symbol> <baseline> -- <path>` to verify which callers actually use them. Treat report and release-note wording as leads, not proof.
+2. Compare the inputs and the final action on the affected caller and its closest alternatives. For EV solar, check ordinary Solar Surplus versus Smart Schedule, idle start versus an already-running rate change, and any separate discovery route. Trace both the inverter and charger commands: a planned battery share, a reserve in the charger's surplus calculation, and a hard inverter charge cap are different. In self-consumption mode, check whether the optimiser sends the slot's charge limit at all; a nonzero plan row does not prove the inverter was capped. Don't generalize a gate in one path to the other callers.
+3. Read the comparison fixture as well as the result. Note any injected plan row or meter reading and what the fixture actually observes. A simulated charger Start proves dispatch under those inputs, not that the complete optimiser would produce them, that the physical battery settled at its share, or that the site hit the case. If a prior safeguard would eliminate the trigger, say so. Explain the existing behavior first, then the remaining case, the reason for adopting it, and the evidence limit. Do not modify code, settings, or run state to answer an explanation-only request.
 
 ## Overlapping publication audit
 

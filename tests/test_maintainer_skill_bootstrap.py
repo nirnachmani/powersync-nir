@@ -83,7 +83,6 @@ def test_completion_email_is_separate_from_the_local_audit():
     assert "Never paste or attach the audit" in report
     assert "Never schedule a separate sender" in report
     assert "unrelated hardware or unused services" in report
-    assert "what happened before, what happens now" in report
     assert "attach the verified per-commit table" not in report
     reference = (SOURCE_SKILL.parent / "references/cycle-evidence.md").read_text(encoding="utf-8")
     example = reference.split("```text\n")[1].split("```")[0]
@@ -91,6 +90,25 @@ def test_completion_email_is_separate_from_the_local_audit():
     assert all(h in report and example.count(h) == 1 for h in headings)
     assert example.index(headings[0]) < example.index(headings[1])
     assert not any(label in example for label in ("admin/no-port", "rejected", "amended", "|"))
+
+
+def test_completion_email_models_each_specific_fork_delta():
+    skill = SOURCE_SKILL.read_text(encoding="utf-8")
+    report = skill.split("## Report\n")[1].split("## Skill synchronisation")[0]
+    assert "exact prior published fork release" in report
+    assert "each distinct user-visible implemented behavior" in report
+    assert "**Before:**" in report and "**Now:**" in report
+    assert "what already worked and what remains unchanged" in report
+
+    reference = (SOURCE_SKILL.parent / "references/cycle-evidence.md").read_text(encoding="utf-8")
+    example = reference.split("```text\n")[1].split("```")[0]
+    changes = example.split("What changed\n", 1)[1].split("What we did not implement", 1)[0]
+    entries = changes.strip().split("\n\n")
+    assert len(entries) >= 2
+    for entry in entries:
+        title, before, now = entry.splitlines()
+        assert title.strip()
+        assert before.startswith("Before: ") and now.startswith("Now: ")
 
 
 def test_skill_requires_separate_authorisation_before_deployment():
