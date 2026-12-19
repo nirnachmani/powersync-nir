@@ -17030,11 +17030,12 @@ class EVVehicleCommandView(HomeAssistantView):
         policy: str | None,
         vehicle_vin: str | None,
         duration_minutes: int | None,
+        preserve_home_battery: Any = None,
     ) -> tuple[bool, str]:
         """Start dashboard EV charging through a source policy."""
         from .ev_policy import build_ev_policy_action
 
-        action = build_ev_policy_action(policy, duration_minutes)
+        action = build_ev_policy_action(policy, duration_minutes, preserve_home_battery)
         duration = action.params["duration_minutes"]
 
         if action.action_type == "start_ev_charging":
@@ -17042,6 +17043,7 @@ class EVVehicleCommandView(HomeAssistantView):
                 vehicle_vin,
                 duration,
                 action.params.get("source_mode"),
+                manual_preserve_home_battery=action.params["manual_preserve_home_battery"],
             )
 
         owner_message = self._active_non_manual_owner_message(vehicle_vin)
@@ -17080,6 +17082,8 @@ class EVVehicleCommandView(HomeAssistantView):
         vehicle_vin: str | None = None,
         duration_minutes: int | None = None,
         source_mode: str | None = None,
+        *,
+        manual_preserve_home_battery: bool | None = None,
     ) -> tuple[bool, str]:
         """Start charging. Returns (success, message)."""
         params = self._manual_action_params(vehicle_vin)
@@ -17092,14 +17096,17 @@ class EVVehicleCommandView(HomeAssistantView):
         if not ready:
             return False, message
 
+        action_params = {
+            "duration_minutes": duration_minutes,
+            "source_mode": source_mode or "standard",
+            "quick_control": True,
+        }
+        if manual_preserve_home_battery is not None:
+            action_params["manual_preserve_home_battery"] = manual_preserve_home_battery
         success, failure_message = await self._execute_manual_ev_action(
             "start_ev_charging",
             vehicle_vin,
-            {
-                "duration_minutes": duration_minutes,
-                "source_mode": source_mode or "standard",
-                "quick_control": True,
-            },
+            action_params,
             "Manual start from mobile",
         )
         if success:
@@ -17285,6 +17292,7 @@ class EVVehicleCommandView(HomeAssistantView):
                         data.get("policy"),
                         vehicle_vin,
                         data.get("duration_minutes"),
+                        data.get("preserve_home_battery"),
                     )
                 except ValueError as err:
                     return web.json_response({

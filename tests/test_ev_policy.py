@@ -6,6 +6,8 @@ import sys
 import types
 from pathlib import Path
 
+import pytest
+
 
 ROOT = Path(__file__).resolve().parent.parent / "custom_components" / "power_sync"
 _ps = types.ModuleType("power_sync")
@@ -58,6 +60,19 @@ def test_policy_validation_rejects_unknown_policy():
         assert "policy must be one of" in str(err)
     else:
         raise AssertionError("expected policy validation error")
+
+
+@pytest.mark.parametrize('policy', [EV_POLICY_LIMITED_GRID_SOLAR, EV_POLICY_FULL_GRID_SOLAR, EV_POLICY_SOLAR_ONLY])
+def test_manual_hold_is_opt_in_for_grid_policies(policy):
+    for requested in (None, False, True):
+        params = build_ev_policy_action(policy, 30, requested).params
+        if policy == EV_POLICY_SOLAR_ONLY:
+            assert 'manual_preserve_home_battery' not in params
+        else:
+            assert params['manual_preserve_home_battery'] is (requested is True)
+    for invalid in (1, 'true', {}, []):
+        with pytest.raises(ValueError, match='preserve_home_battery'):
+            build_ev_policy_action(policy, 30, invalid)
 
 
 def test_policy_duration_validation_rejects_out_of_range_values():

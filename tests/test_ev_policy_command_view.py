@@ -49,7 +49,7 @@ def test_start_policy_charging_uses_mapping_and_owner_guard():
     method_source = source[method_start:source.index("    async def _start_charging(", method_start)]
 
     assert "from .ev_policy import build_ev_policy_action" in method_source
-    assert "build_ev_policy_action(policy, duration_minutes)" in method_source
+    assert "build_ev_policy_action(policy, duration_minutes, preserve_home_battery)" in method_source
     assert "if action.action_type == \"start_ev_charging\":" in method_source
     assert "self._active_non_manual_owner_message(vehicle_vin)" in method_source
     assert "\"start_ev_charging_dynamic\"" not in method_source
@@ -77,6 +77,7 @@ def _command_view_method(name: str, namespace: dict):
     ]
     compiled = ast.Module(body=[method], type_ignores=[])
     ast.fix_missing_locations(compiled)
+
     exec(compile(compiled, str(INIT_PATH), "exec"), namespace)
     return namespace[name]
 
@@ -110,6 +111,8 @@ def test_manual_generic_service_failure_reaches_command_response_safely():
 
 
 def test_manual_generic_options_override_a_stale_app_profile():
+    from test_ev_vehicle_status import _power_sync_module
+
     manual_params = {
         "charger_type": "generic",
         "charger_switch_entity": "switch.replacement",
@@ -117,9 +120,14 @@ def test_manual_generic_options_override_a_stale_app_profile():
         "charger_status_entity": "sensor.replacement_status",
         "charger_power_entity": "sensor.replacement_power",
     }
-    method = _command_view_method("_manual_action_params", {})
+    module = _power_sync_module()
 
-    class _View:
+    class _View(module.EVVehicleCommandView):
+
+        @staticmethod
+        def _get_powersync_entry():
+            return SimpleNamespace(entry_id="test", data={}, options={})
+
         @staticmethod
         def _manual_session_identity(_vehicle):
             return "generic_ev", manual_params
@@ -133,7 +141,7 @@ def test_manual_generic_options_override_a_stale_app_profile():
                 "charger_amps_entity": "number.old_amps",
             }
 
-    params = method(_View(), "generic_ev")
+    params = _View(SimpleNamespace())._manual_action_params("generic_ev")
 
     assert params["charger_switch_entity"] == "switch.replacement"
     assert params["charger_amps_entity"] == "number.replacement_amps"
@@ -230,16 +238,11 @@ def test_dynamic_policy_response_distinguishes_acceptance_from_charging(policy, 
         assert deadlines == []
 
 
-def test_known_manual_command_rejection_is_a_resolved_application_response():
+def test_known_manual_command_rejection_is_a_resolved_application_response(monkeypatch):
     """Keep a safe action failure visible to the dashboard's response branch."""
-    class _Logger:
-        @staticmethod
-        def info(*_args, **_kwargs):
-            pass
+    from test_ev_vehicle_status import _power_sync_module
 
-    post = _command_view_method(
-        "post", {"web": type("Web", (), {}), "_LOGGER": _Logger()}
-    )
+    module = _power_sync_module()
 
     class _Request:
         async def json(self):
@@ -247,6 +250,7 @@ def test_known_manual_command_rejection_is_a_resolved_application_response():
                 "command": "start_policy_charging",
                 "policy": "full_grid_solar",
                 "duration_minutes": 60,
+                "preserve_home_battery": True,
             }
 
     class _Web:
@@ -254,17 +258,22 @@ def test_known_manual_command_rejection_is_a_resolved_application_response():
         def json_response(payload, **kwargs):
             return {"payload": payload, "status": kwargs.get("status", 200)}
 
-    post.__globals__["web"] = _Web
+    monkeypatch.setattr(module, "web", _Web)
 
-    class _View:
+    class _View(module.EVVehicleCommandView):
+        @staticmethod
+        def _get_powersync_entry():
+            return None
+
         @staticmethod
         def _get_vin_from_vehicle_id(_vehicle_id):
             return "generic_ev"
 
-        async def _start_policy_charging(self, _policy, _vehicle, _duration):
+        async def _start_policy_charging(self, policy, vehicle, duration, preserve):
+            assert (policy, vehicle, duration, preserve) == ("full_grid_solar", "generic_ev", 60, True)
             return False, "Generic Charger switch service for switch.garage_ev failed"
 
-    response = asyncio.run(post(_View(), _Request(), "generic_ev"))
+    response = asyncio.run(_View(SimpleNamespace()).post(_Request(), "generic_ev"))
 
     assert response == {
         "payload": {

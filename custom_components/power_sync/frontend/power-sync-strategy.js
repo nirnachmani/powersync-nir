@@ -5302,6 +5302,7 @@ class PowerSyncEVPanel extends HTMLElement {
     this._selectedLoadpointId = null;
     this._durationMinutes = 60;
     this._policy = 'solar_only';
+    this._preserveHomeBattery = false;
     this._modesExpanded = true;
     this._settingDrafts = new Map();
     this._openChargingRules = new Set();
@@ -5549,6 +5550,7 @@ class PowerSyncEVPanel extends HTMLElement {
       selected: this._selectedLoadpointId,
       duration: this._durationMinutes,
       policy: this._policy,
+      preserveHomeBattery: this._preserveHomeBattery,
       modesExpanded: this._modesExpanded,
       fetched: this._lastFetch,
     });
@@ -6471,6 +6473,13 @@ class PowerSyncEVPanel extends HTMLElement {
           ${this._policyButton('full_grid_solar', 'Full Grid + Solar')}
         </div>
         <div class="smart-meta" id="ev-source-help">${this._escHtml(EV_MANUAL_SOURCE_HELP[this._policy] || '')}</div>
+        ${this._policy === 'solar_only' ? '' : `
+          <label for="ev-keep-battery">
+            <input id="ev-keep-battery" type="checkbox" data-control="keep-battery" aria-describedby="ev-keep-battery-help" ${this._preserveHomeBattery ? 'checked' : ''} ${this._savingKey ? 'disabled' : ''}>
+            Keep home battery for the house
+          </label>
+          <div class="smart-meta" id="ev-keep-battery-help">While PowerSync controls the battery and the car is charging, it holds battery discharge. The battery can still charge.</div>
+        `}
         <div class="commands">
           <button class="command primary" data-action="start" ${canStart ? '' : 'disabled'}>
             <ha-icon icon="mdi:play"></ha-icon><span>Start</span>
@@ -7258,6 +7267,10 @@ class PowerSyncEVPanel extends HTMLElement {
         this._scheduleRender();
       });
     });
+    this.shadowRoot.querySelector('[data-control="keep-battery"]')?.addEventListener('change', (event) => {
+      this._preserveHomeBattery = event.target.checked;
+      this._scheduleRender();
+    });
     this.shadowRoot.querySelector('[data-action="configure-solar"]')?.addEventListener('click', event => this._openSolarSettings(event.currentTarget));
     this.shadowRoot.querySelector('[data-action="start"]')?.addEventListener('click', () => this._startPolicy());
     this.shadowRoot.querySelector('[data-action="stop"]')?.addEventListener('click', () => this._stopLoadpoint());
@@ -7352,6 +7365,7 @@ class PowerSyncEVPanel extends HTMLElement {
         command: 'start_policy_charging',
         policy: this._policy,
         duration_minutes: this._durationMinutes,
+        ...(this._policy !== 'solar_only' && this._preserveHomeBattery ? { preserve_home_battery: true } : {}),
       },
       'Start request accepted',
     );

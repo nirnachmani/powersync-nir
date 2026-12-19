@@ -48,10 +48,12 @@ def validate_ev_charging_policy(value: Any) -> str:
     return policy
 
 
-def build_ev_policy_action(policy_value: Any, duration_value: Any) -> EVPolicyAction:
+def build_ev_policy_action(policy_value: Any, duration_value: Any, preserve_value: Any = None) -> EVPolicyAction:
     """Map a dashboard source policy to the existing EV action layer."""
     policy = validate_ev_charging_policy(policy_value)
     duration_minutes = validate_ev_policy_duration(duration_value)
+    if preserve_value is not None and type(preserve_value) is not bool:
+        raise ValueError("preserve_home_battery must be true or false")
     common_params: dict[str, Any] = {
         "duration_minutes": duration_minutes,
         "quick_control": True,
@@ -70,6 +72,7 @@ def build_ev_policy_action(policy_value: Any, duration_value: Any) -> EVPolicyAc
             label="Solar-only EV charging request accepted",
         )
 
+    common_params["manual_preserve_home_battery"] = preserve_value is True
     if policy == EV_POLICY_LIMITED_GRID_SOLAR:
         return EVPolicyAction(
             action_type="start_ev_charging_dynamic",

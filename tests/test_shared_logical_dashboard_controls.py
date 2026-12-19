@@ -63,6 +63,22 @@ panel._runCommand = async (key, path, payload) => { calls.push({key, path, paylo
   panel._syncSelectedLoadpoint();
   const options = panel._loadpoints().map(lp => ({id: lp.vehicle_id, name: panel._loadpointLabel(lp)}));
   const canStart = panel._canStart(panel._selectedLoadpoint());
+  if (panel._data.manualPolicies) {
+    const selected = panel._selectedLoadpoint();
+    const html = [];
+    for (const policy of panel._data.manualPolicies) {
+      panel._policy = policy;
+      panel._preserveHomeBattery = true;
+      html.push(panel._controlsHtml(panel._loadpoints(), selected, canStart, true));
+      await panel._startPolicy();
+    }
+    panel._policy = 'full_grid_solar';
+    panel._preserveHomeBattery = false;
+    await panel._startPolicy();
+    await panel._boostLoadpoint();
+    console.log(JSON.stringify({html, calls}));
+    return;
+  }
   await panel._startPolicy();
   await panel._stopLoadpoint();
   await panel._boostLoadpoint();
@@ -89,6 +105,17 @@ def test_selected_tank_dashboard_commands_address_logical_ev():
         "power_sync/ev/vehicles/shared_ev_profile_a/command",
     ]
     assert result["calls"][2]["payload"]["vehicle_id"] == "shared_ev_profile_a"
+
+
+def test_manual_hold_checkbox_only_changes_selected_logical_ev_grid_policy_start():
+    result = _exercise({"manualPolicies": ["solar_only", "limited_grid_solar", "full_grid_solar"], "status": {
+        "shared_loadpoint_active": True, "selected_vehicle_id": "shared_ev_profile_a",
+        "loadpoints": [{"loadpoint_id": "generic_ev", "vehicle_id": "shared_ev_profile_a", "connected": True}],
+    }})
+    assert [('id="ev-keep-battery"' in html) for html in result['html']] == [False, True, True]
+    calls = result['calls']
+    assert [call['path'] for call in calls[:4]] == ['power_sync/ev/vehicles/shared_ev_profile_a/command'] * 4
+    assert [call['payload'].get('preserve_home_battery') for call in calls] == [None, True, True, None, None]
 
 
 def test_unknown_selector_has_no_dashboard_vehicle_commands():
