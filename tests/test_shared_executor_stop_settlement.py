@@ -1683,6 +1683,23 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
             with monkeypatch.context() as capture:
                 rate = AsyncMock(return_value=False)
                 capture.setattr(actions, '_set_vehicle_amps', rate)
+                if is_opportunity:
+                    # A retained lease is not fresh physical proof. An idle or
+                    # unobserved charger cannot continue on an expired grant.
+                    if backend == 'generic':
+                        observed_states['sensor.shared_ev_power'].last_reported = None
+                    else:
+                        data.pop('observed_sigenergy_charger_state_at', None)
+                    await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
+                    assert rate.await_args is not None and rate.await_args.args[3] == 0
+                    rate.reset_mock()
+                    observed_at = datetime.now(timezone.utc)
+                    if backend == 'generic':
+                        observed_states['sensor.shared_ev_power'].last_reported = observed_at
+                    else:
+                        data.update(observed_sigenergy_charger_state=SimpleNamespace(
+                            charger_type='evac', status='c2', is_connected=True, is_charging=True, power_kw=6.4),
+                            observed_sigenergy_charger_state_at=observed_at)
                 for forecast_w in (0, 7360):
                     series['shared_ev_profile_a'] = [old_series[0], forecast_w, *old_series[2:]]
                     await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)

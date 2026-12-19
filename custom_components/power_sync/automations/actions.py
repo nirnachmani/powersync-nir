@@ -18809,7 +18809,9 @@ async def _dynamic_ev_update(
             )
             if owner_mode == 'price_level_opportunity':
                 grid_ok = (grid_ok and isinstance(grid_w, (int, float)) and not isinstance(grid_w, bool)
-                           and math.isfinite(grid_w) and grid_w <= max_grid_import_kw * 1000)
+                           and math.isfinite(grid_w) and grid_w <= max_grid_import_kw * 1000
+                           and _running_charger_confirms_availability(
+                               hass, config_entry, vehicle_id, state['params'], state))
             if allowed and mode_now == owner_mode and grid_ok and min_amps <= current_amps <= max_amps:
                 label = 'recovery' if owner_mode == 'price_level_recovery' else 'opportunity'
                 state['reason'] = f'Holding confirmed EV rate while awaiting the next {label} plan'
