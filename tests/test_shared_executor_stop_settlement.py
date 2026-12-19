@@ -1980,6 +1980,17 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
                 await executor.evaluate_all_vehicles(import_price)
                 assert ownership.get_ev_ownership(hass, entry, physical)[1] is None
                 assert command_count('start') == 1
+                # Continue via the real standalone admission, not a Price
+                # restart powered by forecast-only hidden solar.
+                solar_configs = ev_planner.get_solar_surplus_vehicle_configs(hass, entry, store._data)
+                solar_configs = await ev_planner.get_solar_surplus_start_configs(
+                    hass, entry, solar_configs, set(), allow_parallel=False)
+                assert [item['vehicle_id'] for item in solar_configs] == ['shared_ev_profile_a']
+                solar_params = ev_planner._build_dynamic_charging_params(hass, 'power_sync', entry, entry.options,
+                    owner_mode='solar_surplus', vehicle_vin='shared_ev_profile_a', dynamic_mode='solar_surplus')
+                assert await actions._action_start_ev_charging_dynamic(hass, entry, solar_params)
+                assert actions._dynamic_ev_state[entry.entry_id][physical]['params']['owner_mode'] == 'solar_surplus'
+                assert command_count('start') == 1  # the verified idle Solar controller can now measure
                 assert trace_writer is not None
                 await trace_writer.close()
                 return
