@@ -1390,12 +1390,15 @@ class BatteryOptimizer:
         terminal_weight: float = 1.0,
         target_charge_power_supported: bool = True,
         allow_greedy_fallback: bool = True,
+        strict_grid_import_limit: bool = False,
     ):
         self.allow_greedy_fallback = allow_greedy_fallback
         self.capacity_wh = capacity_wh
         self.max_charge_w = max_charge_w
         self.max_discharge_w = max_discharge_w
-        self.max_grid_import_w = self._normalize_optional_power_w(max_grid_import_w)
+        self.max_grid_import_w = self._normalize_import_limit_w(
+            max_grid_import_w, strict=strict_grid_import_limit,
+        )
         self.max_grid_export_w = self._normalize_optional_export_power_w(max_grid_export_w)
         self.max_battery_export_w = self._normalize_optional_export_power_w(
             max_battery_export_w
@@ -1509,6 +1512,7 @@ class BatteryOptimizer:
         backup_reserve: float | None = None,
         grid_charge_soc_cap: float | None = None,
         horizon_hours: int | None = None,
+        strict_grid_import_limit: bool = False,
     ) -> None:
         """Update optimizer configuration."""
         if capacity_wh is not None:
@@ -1521,7 +1525,9 @@ class BatteryOptimizer:
             self.max_discharge_w = max_discharge_w
             self.max_discharge_kw = max_discharge_w / 1000.0
         if max_grid_import_w is not _UNSET:
-            self.max_grid_import_w = self._normalize_optional_power_w(max_grid_import_w)
+            self.max_grid_import_w = self._normalize_import_limit_w(
+                max_grid_import_w, strict=strict_grid_import_limit,
+            )
             self.max_grid_import_kw = (
                 self.max_grid_import_w / 1000.0
                 if self.max_grid_import_w is not None
@@ -1596,6 +1602,15 @@ class BatteryOptimizer:
         except (TypeError, ValueError):
             return None
         return parsed if parsed >= 0 else None
+
+    def _normalize_import_limit_w(self, value: float | None | object, *, strict: bool) -> float | None:
+        if strict and value == 0 and not isinstance(value, bool):
+            return 0.0
+        return self._normalize_optional_power_w(value)
+
+    def _greedy_fallback_allowed(self) -> bool:
+        # Greedy is not a proof of zero site import or eligible joint EV draw.
+        return self.allow_greedy_fallback and self.max_grid_import_w != 0
 
     def _charge_limit_kw(
         self,
@@ -1769,6 +1784,10 @@ class BatteryOptimizer:
             OptimizerResult with schedule and metadata
         """
         start_time = time.monotonic()
+        if self.max_grid_import_w == 0:
+            # Avoid the ordinary free-window force-charge action: even a zero
+            # battery target can stop native discharge and import house load.
+            allow_grid_charge = False
         self._acquisition_cost_known_zero = bool(
             acquisition_cost_known_zero and acquisition_cost_kwh <= 0
         )
@@ -2229,7 +2248,7 @@ class BatteryOptimizer:
                                     return _native_fallback(result.lp_stats)
                             if guard_smart_solar:
                                 result.lp_stats["smart_solar_grid_reference_proven"] = proven
-                            if not self.allow_greedy_fallback and not result.feasible:
+                            if not self._greedy_fallback_allowed() and not result.feasible:
                                 return result
                             small_slots = _micro_export_slots(result)
                             if not small_slots or micro_pass == 3:
@@ -2237,7 +2256,18 @@ class BatteryOptimizer:
                             suppressed_export_slots.update(small_slots)
                             for idx in small_slots:
                                 allow_battery_export[idx] = False
-                        return _finish_micro_exports(result, plan)
+                        result = _finish_micro_exports(result, plan)
+                        # Check the rendered base-slot flow, not just the LP
+                        # bounds: a native mode can reintroduce house import.
+                        if self.max_grid_import_w == 0 and result.feasible and (
+                            len(result.grid_import_w) != n_steps
+                            or any(not math.isfinite(w) or w > 1e-3 for w in result.grid_import_w)
+                        ):
+                            return _native_fallback({
+                                **result.lp_stats,
+                                "fallback_reason": "projected_zero_import_limit_exceeded",
+                            })
+                        return result
 
                     seeded_plan = cost_neutral_plan
                     account_for_planned_imports: bool | dict[str, bool]
@@ -2285,7 +2315,7 @@ class BatteryOptimizer:
                     if (
                         seeded_plan is not None
                         and not all_days_account_for_imports
-                        and (self.allow_greedy_fallback or result.feasible)
+                        and (self._greedy_fallback_allowed() or result.feasible)
                     ):
                         # A clipped zero cap or negative fixed balance must
                         # first produce a safe static-cap plan. Required imports
@@ -2366,7 +2396,7 @@ class BatteryOptimizer:
                                 account_for_planned_imports,
                             )
                             reconciliation_iterations += 1
-                            if not self.allow_greedy_fallback and (
+                            if not self._greedy_fallback_allowed() and (
                                 not reconciled.feasible or reconciled.degraded or reconciled.solver_used != "highs"
                             ):
                                 failure = reconciled.lp_stats
@@ -2399,7 +2429,7 @@ class BatteryOptimizer:
                             "cost_neutral_reconciliation_iterations"
                         ] = reconciliation_iterations
                     if (
-                        not self.allow_greedy_fallback
+                        not self._greedy_fallback_allowed()
                         and (not result.feasible or result.solver_used != "highs")
                         and not result.degraded
                     ):
@@ -2415,7 +2445,7 @@ class BatteryOptimizer:
                         "message": str(e),
                     }
 
-            if (not self.allow_greedy_fallback or native_ac_output_limit_kw is not None
+            if (not self._greedy_fallback_allowed() or native_ac_output_limit_kw is not None
                 or native_ac_input_limit_kw is not None):
                 return _finish(_native_fallback(fallback_details))
 
@@ -4128,7 +4158,7 @@ class BatteryOptimizer:
                         return result
                     if last_result is not None:
                         if (
-                            not self.allow_greedy_fallback
+                            not self._greedy_fallback_allowed()
                             and result.lp_stats.get("status") == int(highspy.HighsModelStatus.kInfeasible)
                             and iteration + 1 < MODE_PROJECTION_MAX_ITERATIONS
                             and deadline_slot is not None
@@ -9143,7 +9173,7 @@ class BatteryOptimizer:
             else:
                 _LOGGER.warning("LP solver status: %s", result.message)
             infeasible = "infeasible" in result.message.lower()
-            if not self.allow_greedy_fallback or (
+            if not self._greedy_fallback_allowed() or (
                 infeasible and not any(mode is not None for mode in manual_control_slots)
             ):
                 # The LP could not be satisfied with the real backup-reserve
@@ -9947,7 +9977,7 @@ class BatteryOptimizer:
         eff = self.efficiency
         cap = self.capacity_kwh
         dt = self.dt_hours
-        degraded = not self.allow_greedy_fallback
+        degraded = not self._greedy_fallback_allowed()
         if degraded:
             # Native operation authorizes no economic battery command or
             # planned EV dispatch. Dedicated EV modes keep their own control.

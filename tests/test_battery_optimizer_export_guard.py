@@ -1554,6 +1554,90 @@ def test_zero_grid_import_limit_is_treated_as_unset_cap(
     assert any(action.action == "charge" for action in result.schedule.actions)
 
 
+@pytest.mark.parametrize("case", ["legacy", "strict", "render_exceeds_cap"])
+def test_explicit_zero_preserves_solar_but_never_buys_grid_energy(
+    battery_optimizer_module, monkeypatch, case,
+):
+    module = battery_optimizer_module
+    optimizer = module.BatteryOptimizer(
+        capacity_wh=13_500, max_charge_w=5000, max_discharge_w=5000,
+        efficiency=1.0, backup_reserve=0.20, hardware_reserve=0.10,
+        interval_minutes=60, horizon_hours=4, terminal_weight=0.0,
+    )
+    if case != "legacy":
+        optimizer.update_config(max_grid_import_w=0, strict_grid_import_limit=True)
+    else:
+        optimizer.update_config(max_grid_import_w=0)
+    if case == "render_exceeds_cap":
+        solve = optimizer._solve_lp
+
+        def render(*args, **kwargs):
+            result = solve(*args, **kwargs)
+            assert result.feasible and result.solver_used == "highs"
+            result.grid_import_w[0] = 500.0
+            return result
+
+        monkeypatch.setattr(optimizer, "_solve_lp", render)
+    profile = "shared_ev_profile_a"
+    ev = module.EVChargePlan(
+        vehicle_id=profile, max_power_kw=(2.0, 2.0, 0.0, 0.0),
+        energy_needed_kwh=2.0, charge_efficiency=1.0, min_power_kw=1.0,
+        allow_grid=(True, True, False, False), allow_solar=(True, True, False, False),
+        allow_battery=(False,) * 4,
+    )
+    result = optimizer.optimize(
+        import_prices=[-0.10, 0.12, 0.60, 0.60], export_prices=[0.0] * 4,
+        solar_forecast=[0.0, 4.0, 0.0, 0.0], load_forecast=[0.5] * 4,
+        current_soc=0.55, allow_grid_charge=True, allow_battery_export=False,
+        ev_plan=ev,
+    )
+    if case == "render_exceeds_cap":
+        assert result.solver_used == "self_consumption_hold"
+        assert result.degraded and not result.feasible
+        assert result.lp_stats["fallback_reason"] == "projected_zero_import_limit_exceeded"
+        assert not result.ev_charge_by_vehicle_w
+        return
+
+    assert result.feasible and result.solver_used == "highs"
+    draw = result.ev_charge_by_vehicle_w[profile]
+    if case == "strict":
+        assert result.grid_import_w == pytest.approx([0.0] * 4, abs=0.01)
+        assert draw == pytest.approx([0.0, 2000.0, 0.0, 0.0], abs=0.01)
+        assert result.ev_source_by_vehicle_w[profile]["solar"][1] == pytest.approx(2000.0)
+        assert result.schedule.actions[1].battery_charge_w > 0
+    else:
+        assert result.grid_import_w[0] > 2000.0
+        assert sum(draw) == pytest.approx(2000.0)
+
+
+def test_explicit_zero_degrades_to_native_hold_without_an_unproven_ev_grant(
+    battery_optimizer_module,
+):
+    module = battery_optimizer_module
+    optimizer = module.BatteryOptimizer(
+        capacity_wh=13_500, max_discharge_w=2000,
+        backup_reserve=0.20, hardware_reserve=0.10,
+        max_grid_import_w=0, strict_grid_import_limit=True,
+        interval_minutes=60, horizon_hours=2,
+    )
+    ev = module.EVChargePlan(
+        vehicle_id="shared_ev_profile_a", max_power_kw=(2.0, 2.0),
+        energy_needed_kwh=2.0, charge_efficiency=1.0, allow_grid=(True, True),
+    )
+    result = optimizer.optimize(
+        import_prices=[0.10, 0.15], export_prices=[0.0] * 2,
+        solar_forecast=[0.0] * 2, load_forecast=[3.0] * 2,
+        current_soc=0.10, allow_grid_charge=True, allow_battery_export=False,
+        ev_plan=ev,
+    )
+    assert result.solver_used == "self_consumption_hold"
+    assert result.degraded and not result.feasible
+    assert not result.ev_charge_by_vehicle_w
+    assert all(action.action == "self_consumption" for action in result.schedule.actions)
+    # The setting cannot disconnect unavoidable household demand.
+    assert result.grid_import_w == pytest.approx([3000.0, 3000.0])
+
+
 def test_self_consumption_schedule_soc_uses_hardware_floor_above_optimizer_reserve(
     battery_optimizer_module,
 ):
