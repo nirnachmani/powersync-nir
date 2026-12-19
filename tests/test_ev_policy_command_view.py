@@ -501,6 +501,146 @@ def test_timed_manual_hold_recovery_and_expiry_are_scoped_to_original_session(mo
         actions._dynamic_ev_state.clear()
 
 
+@pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
+@pytest.mark.parametrize('case', ['timer', 'already_expired', 'replacement', 'superseded', 'limited'])
+def test_manual_hold_restart_uses_real_charger_action_path(monkeypatch, backend, case):
+    import sys
+    from datetime import datetime, timedelta, timezone
+
+    from test_ev_vehicle_status import _power_sync_module
+    from test_shared_loadpoint_action_guard import actions, ownership
+    from test_shared_pause_evac_behavior import FakeEvac, setup
+
+    module = _power_sync_module()
+    monkeypatch.setitem(sys.modules, 'power_sync.automations.actions', actions)
+    monkeypatch.setitem(sys.modules, 'power_sync.automations.ev_ownership', ownership)
+    monkeypatch.setattr(module.dt_util, 'UTC', timezone.utc, raising=False)
+    monkeypatch.setattr(actions, 'async_track_time_interval', lambda *_: lambda: None)
+
+    async def run():
+        hass, entry, store, physical, params, _, lease = setup(backend)
+        profile = 'shared_ev_profile_a'
+        now = datetime.now(timezone.utc)
+        deadline = now + timedelta(minutes=-1 if case == 'already_expired' else 10)
+        selector = hass.states.get('sensor.connected_vehicle')
+        selector.last_changed = now - timedelta(minutes=30)
+        data = hass.data['power_sync'][entry.entry_id]
+        if backend == 'sigenergy':
+            params['sigenergy_charger_type'] = 'evac'
+            data.update(observed_sigenergy_charger_state_at=now, observed_sigenergy_charger_state=SimpleNamespace(
+                charger_type='evac', status='c1', is_connected=True, is_charging=True, power_kw=1.38))
+        else:
+            get = hass.states.get
+            meter = SimpleNamespace(state='1380', attributes={'unit_of_measurement': 'W'}, last_reported=now)
+            hass.states.get = lambda entity: meter if entity == 'sensor.shared_ev_power' else get(entity)
+        params.update(vehicle_id=physical, vehicle_vin=None, voltage=230, phases=1)
+        lease.update(owner_mode='manual_limited_grid_solar' if case == 'limited' else 'manual',
+                     source_mode='limited_grid_solar' if case == 'limited' else 'grid_allowed',
+                     started_at=(now - timedelta(minutes=15)).isoformat(), expires_at=deadline.isoformat(),
+                     duration_minutes=25, quick_control=True,
+                     resume_params={'manual_preserve_home_battery': True, 'fixed_charge_amps': 6})
+        await ownership.persist_ev_runtime_state(hass, entry, store)
+        actions._dynamic_ev_state.clear()
+        recovery = ownership.restore_ev_runtime_state(hass, entry, type(store)(copy.deepcopy(store.saved)))
+        controller = FakeEvac()
+        monkeypatch.setattr(actions, '_new_sigenergy_charger', lambda _: controller)
+        fenced_writes = []
+
+        def assert_write_ahead_fence():
+            pending = store.saved['_shared_pending_stops'][physical]
+            assert pending['profile_id'] == profile
+            assert actions.is_shared_stop_fenced(hass, entry, physical)
+            fenced_writes.append(physical)
+
+        async def generic_write(domain, service, *_args, **_kwargs):
+            assert (domain, service) == ('switch', 'turn_off')
+            assert_write_ahead_fence()
+
+        async def evac_stop():
+            assert_write_ahead_fence()
+            return await controller.stop()
+
+        hass.services.async_call.side_effect = generic_write
+        controller.stop_charging.side_effect = evac_stop
+        timers, cancelled = [], []
+
+        def track(_hass, callback, expires):
+            timers.append((callback, expires))
+            return lambda: cancelled.append(callback)
+
+        monkeypatch.setattr(module, 'async_track_point_in_utc_time', track)
+
+        class View(module.EVVehicleCommandView):
+            def _manual_action_params(self, vehicle):
+                assert vehicle == profile
+                return {key: value for key, value in params.items() if key not in ('dynamic_mode', 'owner_mode')}
+
+        def charger_writes():
+            return [(call.args[0], call.args[1]) for call in hass.services.async_call.await_args_list]
+
+        def assert_no_start():
+            assert not any(service == 'turn_on' for _, service in charger_writes())
+            controller.start_charging.assert_not_awaited()
+
+        view = View(hass)
+        await view.restore_manual_quick_sessions(entry, recovery['resumable_manual_sessions'],
+                                                recovery['expired_manual_sessions'])
+        assert_no_start()
+        if case == 'limited':
+            assert not recovery['resumable_manual_sessions'] and not recovery['expired_manual_sessions']
+            assert not timers and physical not in actions._dynamic_ev_state.get(entry.entry_id, {})
+            assert not charger_writes()
+            controller.stop_charging.assert_not_awaited()
+            return
+        if case != 'already_expired':
+            assert not charger_writes()
+            controller.stop_charging.assert_not_awaited()
+            recovered = actions._dynamic_ev_state[entry.entry_id][physical]
+            assert recovered['params']['manual_preserve_home_battery'] is True
+            assert len(timers) == 1 and timers[0][1] == deadline
+            callback = timers[0][0]
+            if case == 'replacement':
+                await actions.clear_tracked_ev_charging_session(hass, entry, physical)
+                assert callback in cancelled
+                await actions.record_manual_ev_charging_session(hass, entry, physical, params)
+                replacement = actions._dynamic_ev_state[entry.entry_id][physical]
+                assert replacement is not recovered
+                await callback(deadline)  # Deliver an already queued callback after cancellation.
+                assert actions._dynamic_ev_state[entry.entry_id][physical] is replacement
+                assert not charger_writes()
+                controller.stop_charging.assert_not_awaited()
+                assert not actions.is_shared_stop_fenced(hass, entry, physical)
+                return
+            if case == 'superseded':
+                deadline += timedelta(minutes=10)
+                assert view._arm_manual_quick_stop(entry, profile, deadline, 35, 'grid_allowed') == deadline.isoformat()
+                assert callback in cancelled
+                await callback(timers[0][1])
+                assert not charger_writes()
+                controller.stop_charging.assert_not_awaited()
+                assert not actions.is_shared_stop_fenced(hass, entry, physical)
+                callback = timers[-1][0]
+            await callback(deadline)
+            await callback(deadline)
+        else:
+            assert not timers
+        assert_no_start()
+        if backend == 'generic':
+            assert charger_writes() == [('switch', 'turn_off')]
+        else:
+            controller.stop_charging.assert_awaited_once()
+            controller.set_charging_amps.assert_not_awaited()
+        pending = store.saved['_shared_pending_stops'][physical]
+        assert pending['profile_id'] == profile and pending['dispatch_at']
+        assert actions.is_shared_stop_fenced(hass, entry, physical)
+        assert fenced_writes == [physical]
+
+    try:
+        asyncio.run(run())
+    finally:
+        actions._dynamic_ev_state.clear()
+
+
 def test_unload_does_not_drop_nonmanual_dynamic_ev_sessions():
     source = INIT_PATH.read_text()
     unload_start = source.index("async def async_unload_entry(")

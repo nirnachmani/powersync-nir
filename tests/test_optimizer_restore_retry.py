@@ -533,6 +533,7 @@ def test_sigenergy_ev_preserve_reapplies_after_charge_mode(opt_module, failed_re
 def test_manual_battery_hold_dispatch_follows_exact_running_session(opt_module, monkeypatch, backend):
     from datetime import datetime, timedelta, timezone
     import sys
+    from unittest.mock import AsyncMock
 
     from test_shared_executor_stop_settlement import _ACTION_CONST
     from test_shared_loadpoint_action_guard import actions
@@ -544,6 +545,7 @@ def test_manual_battery_hold_dispatch_follows_exact_running_session(opt_module, 
     async def run():
         coordinator, _, calls = _ev_preserve_refresh_coordinator(opt_module)
         del coordinator._scheduled_ev_preserve_active  # Exercise the production intent reader.
+        del coordinator._get_active_force_state
         coordinator.battery_system = 'sigenergy'
         hass, entry, _, physical, params, runtime, lease = setup(backend)
         coordinator.config_entry, coordinator.entry_id = entry, entry.entry_id
@@ -591,6 +593,21 @@ def test_manual_battery_hold_dispatch_follows_exact_running_session(opt_module, 
         selector.state = 'tesla'
         await refresh()
         assert calls == ['hold', 'restore', 'hold', 'restore']
+        selector.state = 'tank'
+        await refresh()
+        assert calls == ['hold', 'restore', 'hold', 'restore', 'hold']
+        manual_force = {'active': True, 'source': 'user', 'type': 'discharge'}
+        coordinator._force_state_getter = lambda: manual_force
+        battery = coordinator._executor.battery_controller
+        battery.set_self_consumption_mode = AsyncMock(return_value=True)
+        battery.restore_normal = AsyncMock(return_value=True)
+        runtime['params']['manual_preserve_home_battery'] = False
+        await refresh()
+        assert calls == ['hold', 'restore', 'hold', 'restore', 'hold']
+        battery.set_self_consumption_mode.assert_not_awaited()
+        battery.restore_normal.assert_not_awaited()
+        assert coordinator._get_active_force_state()['source'] == 'user'
+        assert manual_force == {'active': True, 'source': 'user', 'type': 'discharge'}
         hass.services.async_call.assert_not_awaited()
 
     try:
