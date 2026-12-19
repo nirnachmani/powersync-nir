@@ -625,12 +625,18 @@ caller and port only the missing outcome; don't copy a second planning path.
   widen the exact emitted source proof, import limit or hardware floor.
 
 - Upstream `8e53fed6`: split coarse Cost Neutral periods where a grid-eligible
-  EV has restricted battery access and the household deficit changes. A
-  future-day replay recovered 3.68 kWh of grid EV energy from a discarded
-  plan and retained household self-consumption; the EV got no battery
-  attribution. A 7.2 kW import limit reduced delivery to 3.60 kWh. This uses
-  a more accurate joint solve, not a new battery hold, so Disable Idle and
-  the existing manual, source reconciliation and dispatch guards still apply.
+  EV has restricted battery access and the household deficit changes. For a
+  shared Smart grid window that forbids ESS supply, native self-consumption
+  cannot guarantee that restriction. With Idle enabled the solver accounts
+  for a real no-discharge hold and the import cost and capacity of both loads.
+  The offline replay restored 3.68 kWh of EV grid energy from a discarded
+  plan; a 7.2 kW import cap left 3.27 kWh after house load. Sigenergy's EMS
+  stays in self-consumption with a zero-discharge limit. The shared Start
+  needs that limit confirmed by readback, not merely a forecast or mode
+  label. Both Generic and EVAC reduced 16 A to 10 A on lost mains headroom and
+  sent Stop on lost hold or unexpected discharge. Disable Idle and manual
+  controls are not overridden; the native forecast outside the hold case is
+  not a guarantee that live EV demand is isolated from the ESS.
 
 - Upstream `c31f50a3`: the Home Assistant Smart Schedule card can suggest
   weekday departures and charge targets from the exact EV's opted-in local

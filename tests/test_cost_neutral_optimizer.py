@@ -1452,20 +1452,26 @@ def test_future_day_cost_neutral_keeps_ev_sources_with_varying_house_load(
     assert result.lp_stats['ev_sources_reconciled_to_schedule']
     sources = result.ev_source_by_vehicle_w[ev.vehicle_id]
     actions = result.schedule.actions[first:last]
-    assert all(action.action == 'self_consumption' for action in actions)
+    held = not allow_battery and not disable_idle
+    assert all(action.action == ('idle' if held else 'self_consumption') for action in actions)
     assert max(result.grid_import_w) <= import_cap_w + .1
     assert not any(result.grid_export_w)
     if allow_battery:
         assert sum(sources['battery']) > 0.
     else:
         assert sum(sources['battery']) == 0.
-        assert result.grid_import_w[first:last] == pytest.approx([min(7360, import_cap_w)] * 6)
-        assert [action.battery_discharge_w for action in actions] == pytest.approx(
-            [1000 * kw for kw in house[first:last]],
-        )
-    assert sum(action.ev_charge_w for action in actions) / 12000 == pytest.approx(
-        min(3.68, import_cap_w / 2000),
-    )
+        if held:
+            assert all(action.reason == module.EV_GRID_BATTERY_HOLD_REASON
+                       and action.battery_discharge_w == 0. for action in actions)
+            assert result.grid_import_w[first:last] == pytest.approx([
+                min(7360 + 1000 * kw, import_cap_w) for kw in house[first:last]
+            ])
+        else:
+            assert [action.battery_discharge_w for action in actions] == pytest.approx(
+                [1000 * kw for kw in house[first:last]],
+            )
+    expected_energy = 3.27 if held and import_cap_w == 7200 else 3.68
+    assert sum(action.ev_charge_w for action in actions) / 12000 == pytest.approx(expected_energy)
 
 
 def test_cost_neutral_keeps_grid_enabled_ev_plan_during_free_battery_charge(

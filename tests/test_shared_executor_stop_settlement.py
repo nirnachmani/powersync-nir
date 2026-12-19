@@ -12,6 +12,7 @@ from test_ev_price_level_ownership import ev_planner
 from test_shared_loadpoint_action_guard import _Hass, _Entry, actions, ownership
 from test_shared_stop_storage import Store
 from test_battery_export_allowed_slots import opt_module
+from test_sigenergy_controller import sigenergy_module
 
 _ACTION_CONST = sys.modules['power_sync.const']
 
@@ -3384,7 +3385,8 @@ def test_time_critical_adopted_above_cap_still_obeys_live_limits(
 
 
 def _adopt_solved_smart_overlap(monkeypatch, hass, entry, *, battery_only=False, solar_only=False,
-                               slot_kw=2., draft_factory=None, input_offset=None, trial_pv_kw=0.):
+                               slot_kw=2., draft_factory=None, input_offset=None, trial_pv_kw=0.,
+                               grid_only=False):
     import importlib
     from test_ev_load_profile_bucketing import _extract_coordinator_method
 
@@ -3404,22 +3406,25 @@ def _adopt_solved_smart_overlap(monkeypatch, hass, entry, *, battery_only=False,
     smart = battery.EVChargePlan(profile, (0., slot_kw, 0.), slot_kw / 12, charge_efficiency=1.,
         min_power_kw=min(1.38, slot_kw), deadline_requirements=((1, slot_kw / 12),),
         allow_grid=(False,) * 3 if solar_only else (), allow_battery=(False, battery_only, False),
-        window_source=('', 'solar_surplus', '') if solar_only else (),
+        window_source=('', 'solar_surplus', '') if solar_only else ('', 'grid_cheapest', '') if grid_only else (),
+        allow_solar=(False,) * 3 if grid_only else (),
         smart_optimizer_only_slots=(False, True, False))
     opportunity = battery.EVChargePlan(profile, (0., 2., 0.), 0., charge_efficiency=1.,
         min_power_kw=1.38, optional_capacity_kwh=1., optional_value_per_ac_kwh=.05,
         allow_battery=(False,) * 3)
-    plan = smart if battery_only or solar_only else ev_load.merge_deadline_opportunity(smart, opportunity)
+    plan = smart if battery_only or solar_only or grid_only else ev_load.merge_deadline_opportunity(smart, opportunity)
     optimizer = battery.BatteryOptimizer(interval_minutes=5, horizon_hours=1,
-        max_charge_w=0, max_discharge_w=4000 if battery_only else 0)
-    imports = [.05, .25, .05] if battery_only else [.25, .16, .25]
+        max_charge_w=0, max_discharge_w=4000 if battery_only else 620 if grid_only else 0)
+    imports = [.16] * 3 if grid_only else [.05, .25, .05] if battery_only else [.25, .16, .25]
     result = optimizer.optimize(import_prices=imports, export_prices=[0.] * 3,
-        solar_forecast=[0., slot_kw if solar_only else trial_pv_kw if battery_only else .5, 0.], load_forecast=[0.] * 3,
+        solar_forecast=[0., slot_kw if solar_only else trial_pv_kw if battery_only or grid_only else .5, 0.],
+        load_forecast=[.62] * 3 if grid_only else [0.] * 3,
         current_soc=.7, ev_plan=plan,
         schedule_timestamps=stamps, allow_grid_charge=False, allow_battery_export=False,
-        disable_idle=battery_only)
+        disable_idle=battery_only, cost_neutral_earnings_cap=1. if grid_only else None,
+        cost_neutral_slots=[True] * 3 if grid_only else None)
     assert result.feasible and not result.degraded and result.solver_used == 'highs'
-    if not battery_only and not solar_only:
+    if not (battery_only or solar_only or grid_only):
         assert result.ev_smart_overlap_slots == {profile: [False, True, False]}
     result.schedule.last_updated = begin
     coordinator = SimpleNamespace(hass=hass, config_entry=entry, _enabled=True,
@@ -3439,6 +3444,143 @@ def _adopt_solved_smart_overlap(monkeypatch, hass, entry, *, battery_only=False,
     adopted = coordinator._adopted_smart_handover[profile]
     assert adopted['optimizer_only_starts'] == frozenset({now})
     return coordinator, adopted, now
+
+
+@pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
+@pytest.mark.parametrize('after_start', ['supply', 'mains_full', 'battery_masks_grid', 'cap_lost', 'plan_lost', 'replan_during_read'])
+def test_cost_neutral_grid_only_shared_slot_does_not_use_battery(opt_module, sigenergy_module, monkeypatch, backend, after_start):
+    import ast
+    from pathlib import Path
+
+    from test_battery_export_allowed_slots import _FakeBattery, _FakeEnergyCoordinator, _execution_coordinator
+
+    monkeypatch.setitem(sys.modules, 'power_sync.const', _ACTION_CONST)
+    monkeypatch.setitem(sys.modules, 'power_sync.automations.actions', actions)
+    monkeypatch.delitem(sys.modules, 'power_sync.optimization.battery_optimizer')
+    monkeypatch.delitem(sys.modules, 'power_sync.optimization.schedule_reader')
+    hass, entry, charger, incoming = _idle_shared_smart_site(monkeypatch, backend)
+    profile = incoming['vehicle_id']
+    physical = 'generic_ev' if backend == 'generic' else 'sigenergy_charger'
+    adopted_site, adopted, now = _adopt_solved_smart_overlap(monkeypatch, hass, entry, slot_kw=3.68, grid_only=True)
+    inverter = _FakeBattery(backup_reserve=20)
+    energy = _FakeEnergyCoordinator()
+    sigen = sigenergy_module.SigenergyController(host='inverter.invalid')
+    discharge_cap, ems_mode = sigen.REG_ESS_MAX_DISCHARGE_LIMIT, sigen.REG_REMOTE_EMS_CONTROL_MODE
+    regs = {sigen.REG_REMOTE_EMS_ENABLE: [1], ems_mode: [sigen.REMOTE_EMS_MODE_STANDBY],
+            discharge_cap: sigen._from_unsigned32(5000)}
+    inverter_writes = []
+
+    async def register_write(address, values, *, authorized=None):
+        assert authorized is not None and authorized()
+        inverter_writes.append((address, values))
+        regs[address] = values
+        return True
+
+    async def register_read(address, count):
+        return regs.get(address)
+
+    sigen.connect = AsyncMock(return_value=True)
+    sigen._write_holding_registers = register_write
+    sigen._read_holding_registers = register_read
+    path = Path(__file__).resolve().parents[1] / 'custom_components/power_sync/coordinator.py'
+    tree = ast.parse(path.read_text())
+    adapter = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'SigenergyEnergyCoordinator')
+    methods = {'set_no_discharge_mode', 'read_ev_no_discharge_mode'}
+    for node in adapter.body:
+        if isinstance(node, ast.AsyncFunctionDef) and node.name in methods:
+            namespace = {}
+            exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), 'exec',
+                         flags=__import__('__future__').annotations.compiler_flag), namespace)
+            setattr(energy, node.name, namespace[node.name].__get__(energy))
+    setattr(energy, '_controller', sigen)
+    coordinator = _execution_coordinator(opt_module, inverter, soc=.7)
+    coordinator.__dict__.update({key: val for key, val in vars(adopted_site).items() if key != '_config'})
+    coordinator._config.interval_minutes = 5
+    coordinator._config.disable_idle_enabled = False
+    coordinator.battery_system = 'sigenergy'
+    coordinator.energy_coordinator = energy
+    coordinator._last_executed_action = None
+    hass.data['power_sync'][entry.entry_id]['optimization_coordinator'] = coordinator
+    row = coordinator._get_current_action()
+    assert coordinator._last_ev_source_by_vehicle_w[profile]['grid'][1] == pytest.approx(3680.)
+    assert coordinator._last_ev_source_by_vehicle_w[profile]['battery'][1] == 0.
+    monkeypatch.setattr(actions.dt_util, 'utcnow', lambda: now + timedelta(seconds=1))
+    initial = dict(grid_power=620., battery_power=0., solar_power=0., load_power=620., battery_soc=70.)
+    monkeypatch.setattr(actions, '_get_initial_smart_schedule_live_status', AsyncMock(return_value=initial))
+    monkeypatch.setattr(actions, '_is_vehicle_charge_complete', AsyncMock(return_value=False))
+    incoming.update(_smart_handover_plan_id=id(adopted['plan']), _optimizer_smart_start=True,
+                    _smart_handover_source=adopted['sources_by_slot'][1], max_grid_import_kw=5.)
+    if backend == 'sigenergy':
+        charger._read_input_registers.return_value = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+    async def run():
+        assert not await actions._action_start_ev_charging_dynamic(hass, entry, incoming)
+        assert not hass.services.async_call.await_count and not charger.start_charging.await_count
+        await coordinator._execute_optimizer_action(row)
+        assert coordinator._last_executed_action == 'idle', row
+        assert (ems_mode, [sigen.REMOTE_EMS_MODE_SELF_CONSUMPTION]) in inverter_writes
+        assert inverter_writes[-1] == (discharge_cap, [0, 0])
+        regs[discharge_cap] = sigen._from_unsigned32(1000)
+        assert not await actions._action_start_ev_charging_dynamic(hass, entry, incoming)
+        assert not hass.services.async_call.await_count and not charger.start_charging.await_count
+        regs[discharge_cap] = [0, 0]
+        assert await actions._action_start_ev_charging_dynamic(hass, entry, incoming)
+        state = actions._dynamic_ev_state[entry.entry_id][physical]
+        assert state['current_amps'] == 16
+        assert coordinator._last_executed_action == 'idle'
+        if backend == 'generic':
+            assert [(request.args[1], request.args[2]) for request in hass.services.async_call.await_args_list
+                    if request.args[:2] in (('switch', 'turn_on'), ('number', 'set_value'))] == [
+                ('set_value', {'entity_id': 'number.shared_ev_amps', 'value': 16}),
+                ('turn_on', {'entity_id': 'switch.shared_ev'}),
+            ]
+            hass.states.get('switch.shared_ev').state = 'on'
+        else:
+            charger.set_charging_amps.assert_awaited_once_with(16)
+            charger.start_charging.assert_awaited_once()
+            # Test the established-session current controller separately from
+            # receipt promotion, which has its own matched meter tests.
+            state.pop('_shared_start_waiting', None)
+            state['charging_started'] = True
+
+        # Same EV draw, but unexpected battery output can mask the lack of grid
+        # capacity. The plan's zero battery allocation proves nothing here.
+        grid, battery = {'mains_full': (6200., 0.), 'battery_masks_grid': (500., 3800.)}.get(after_start, (4300., 0.))
+        if after_start == 'cap_lost':
+            regs[discharge_cap] = sigen._from_unsigned32(1000)
+        if after_start == 'plan_lost':
+            coordinator._adopted_smart_handover = {}
+            coordinator._last_ev_charge_by_vehicle_w = None
+        if after_start == 'replan_during_read':
+            async def replan_read(address, count):
+                if address == discharge_cap:
+                    coordinator._adopted_smart_handover = {profile: dict(adopted)}
+                return await register_read(address, count)
+            sigen._read_holding_registers = replan_read
+        live = dict(grid_power=grid, battery_power=battery, solar_power=0.,
+                    load_power=grid + battery, battery_soc=70., ev_power=3680.)
+        monkeypatch.setattr(actions, '_get_tesla_live_status', AsyncMock(return_value=live))
+        await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
+        if after_start == 'mains_full':
+            assert state['current_amps'] == 10
+            if backend == 'generic':
+                assert hass.services.async_call.await_args.args[:3] == (
+                    'number', 'set_value', {'entity_id': 'number.shared_ev_amps', 'value': 10},
+                )
+            else:
+                assert charger.set_charging_amps.await_args_list == [call(16), call(10)]
+        elif after_start == 'supply':
+            assert state['current_amps'] == 16 and not state.get('pending_stop')
+        elif backend == 'generic':
+            assert any(req.args[:2] == ('switch', 'turn_off') for req in hass.services.async_call.await_args_list)
+        else:
+            charger.stop_charging.assert_awaited_once()
+
+    try:
+        asyncio.run(run())
+    finally:
+        actions._dynamic_ev_state.clear()
+        actions._smart_schedule_effective_authorizations.clear()
 
 
 def test_smart_input_clock_preserves_tariffs_and_does_not_extend_expired_rows(monkeypatch):

@@ -3905,6 +3905,11 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None, start
         requested_rate = amps if amps is not None else params.get('_smart_start_requested_amps')
         if not _shared_zero_import_write_fits(hass, config_entry, physical, params, requested_rate):
             return denied('zero_import_headroom')
+        hold_scope = _shared_grid_only_hold_scope(hass, config_entry, physical, params)
+        if hold_scope is False or (hold_scope is not None and hold_scope != params.get('_grid_only_hold_proof')):
+            if starting:
+                _explain_start_refusal('smart_paid_source_shortfall')
+            return denied('grid_only_battery_hold_unconfirmed')
         if not (params.get('_shared_idle_free_grid') is not _SHARED_IDLE_FREE_GRID or _shared_free_grid_authorized(hass, config_entry, physical, params)):
             return denied('free_grid_authority_lost')
         smart_start = params
@@ -12000,6 +12005,51 @@ def _optimizer_ev_slot(hass, config_entry, vehicle_id, params):
         return missing('lookup_error')
 
 
+def _shared_grid_only_hold_scope(hass, entry, physical, params):
+    """Identify the current Smart hold, or refuse a lost/unapplied hold."""
+    if not params.get("shared_loadpoint_binding") or params.get("owner_mode") != "smart_schedule":
+        return None
+    site = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+    coordinator = site.get("optimization_coordinator")
+    profile = params.get("active_logical_vehicle_id")
+    adopted = (getattr(coordinator, "_adopted_smart_handover", None) or {}).get(profile) or {}
+    slots = adopted.get("grid_only_hold_slots", ())
+    previously_held = params.get("_grid_only_hold_proof") is not None
+    if not slots and not previously_held:
+        return None
+    slot = _optimizer_ev_slot(hass, entry, physical, params)
+    if (not adopted or slot is None
+            or adopted.get("schedule_updated") != coordinator._last_ev_charge_schedule_updated):
+        return False
+    if slot[2] not in slots:
+        if previously_held and slot[3] <= 0:
+            return False
+        return None
+    if (slot[3] <= 0 or getattr(coordinator, "_idle_ev_grid_hold_applied", False) is not True
+            or getattr(coordinator, "_last_executed_action", None) != "idle"
+            or getattr(coordinator, "_idle_no_discharge_active", False) is not True
+            or getattr(coordinator._config, "disable_idle_enabled", False)):
+        return False
+    return id(adopted), slot[2], adopted["schedule_updated"]
+
+
+def _grid_only_battery_discharge_clear(live_status):
+    # The readback establishes a zero limit; meter noise alone is not proof
+    # of a release. A material measured discharge still invalidates the hold.
+    watts = (live_status or {}).get("battery_power")
+    return isinstance(watts, (int, float)) and not isinstance(watts, bool) and math.isfinite(watts) and watts <= 100.
+
+
+async def _read_shared_grid_only_hold(hass, entry):
+    coordinator = hass.data.get(DOMAIN, {}).get(entry.entry_id, {}).get("optimization_coordinator")
+    read = getattr(getattr(coordinator, "energy_coordinator", None), "read_ev_no_discharge_mode", None)
+    try:
+        return callable(read) and await read() is True
+    except Exception:
+        _LOGGER.debug("Shared EV no-discharge readback failed", exc_info=True)
+        return False
+
+
 def _unmodeled_solar_schedule(hass, entry, vehicle_id, params):
     """Prove that a zero is absent Smart demand, not a site or shared pause."""
     from .shared_loadpoint import binding_for_entry
@@ -19775,6 +19825,20 @@ async def _dynamic_ev_update(
         f"{', prioritise_switch_only_ev=True' if prioritise_ev else ''}"
     )
 
+    hold_scope = _shared_grid_only_hold_scope(hass, config_entry, vehicle_id, params)
+    if hold_scope is False:
+        new_amps = 0
+    elif hold_scope is not None:
+        confirmed = (not missing_site_status and _grid_only_battery_discharge_clear(live_status)
+                     and await _read_shared_grid_only_hold(hass, config_entry))
+        if not _session_still_owns_vehicle():
+            return
+        if not confirmed or _shared_grid_only_hold_scope(hass, config_entry, vehicle_id, params) != hold_scope:
+            new_amps = 0
+        else:
+            params['_grid_only_hold_proof'] = hold_scope
+    else:
+        params.pop('_grid_only_hold_proof', None)
     # Only update if change is >= 1 amp (avoid constant micro-adjustments)
     if (abs(new_amps - current_amps) >= 1
             or (new_amps > 0 and _has_pending_sigen_limit(state))):
@@ -21663,6 +21727,15 @@ async def _action_start_ev_charging_dynamic_locked(
             hass,
             config_entry,
         )
+        hold_scope = _shared_grid_only_hold_scope(hass, config_entry, vehicle_id, params)
+        if (hold_scope is False or (hold_scope is not None and (
+                not _grid_only_battery_discharge_clear(live_status)
+                or not await _read_shared_grid_only_hold(hass, config_entry)
+                or _shared_grid_only_hold_scope(hass, config_entry, vehicle_id, params) != hold_scope))):
+            _explain_start_refusal("smart_paid_source_shortfall")
+            return False
+        if hold_scope is not None:
+            params['_grid_only_hold_proof'] = hold_scope
         if grid_after_floor and not _smart_grid_after_floor_current(params, live_status):
             _explain_start_refusal("grid_after_floor")
             return False
@@ -22231,6 +22304,7 @@ async def _action_start_ev_charging_dynamic_locked(
         "charger_type": charger_type,
         **mode_params,
         "_smart_paid_grid_share": params.get("_smart_paid_grid_share"),
+        "_grid_only_hold_proof": params.get("_grid_only_hold_proof"),
         "_smart_paid_runtime": bool(shared_binding and _coordinated_paid_smart_start(
             hass.data.get(DOMAIN, {}).get(entry_id, {}), params,
         )),

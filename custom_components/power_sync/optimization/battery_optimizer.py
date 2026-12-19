@@ -1353,6 +1353,7 @@ class OptimizerResult:
     ev_grid_reallocation_allowed: dict[str, list[bool]] = field(default_factory=dict)
     ev_solar_reallocation_allowed: dict[str, list[bool]] = field(default_factory=dict)
     ev_battery_reallocation_floor: dict[str, list[float | None]] = field(default_factory=dict)
+    _grid_only_ev_slots: list[bool] = field(default_factory=list, repr=False)
     battery_grid_charge_allowed: list[bool] = field(default_factory=list)
     ev_smart_overlap_slots: dict[str, list[bool]] = field(default_factory=dict)
     # Solver evidence for the local recorder; not an actuator directive or API stat.
@@ -7235,8 +7236,15 @@ class BatteryOptimizer:
                     )
                     b_ub.append(max(0.0, p_solar[t] - p_load[t] - solar_buffer_kw))
 
+                    # A held inverter stops supplying both the car and the
+                    # house. Charge that household import to this LP decision.
                     A_ub[len(b_ub), discharge_var(t)] = 1.0
-                    if p_ev_preserve_battery[vehicle][t]:
+                    if p_ev_preserve_battery[vehicle][t] or (
+                        cost_neutral_active and not disable_idle and not periods[t].manual_control
+                        and plan.vehicle_id in {"shared_ev_profile_a", "shared_ev_profile_b"}
+                        and plan.window_source[periods[t].start].startswith("grid_")
+                        and p_ev_allow_grid[vehicle][t] and not p_ev_allow_battery[vehicle][t]
+                    ):
                         A_ub[len(b_ub), ev_on_var(vehicle, t)] = (
                             self.max_discharge_kw
                         )
@@ -9332,6 +9340,7 @@ class BatteryOptimizer:
         ev_smart_overlap_slots: dict[str, list[bool]] = {}
         preserve_ev_slots = [False] * n
         grid_ev_hold_slots = [False] * n if ev_charge_active and not disable_idle else None
+        grid_only_ev_slots = [False] * n if grid_ev_hold_slots is not None and cost_neutral_active else None
         ev_hold_cutoffs: dict[int, float | None] = {}
         ev_hold_candidates: dict[float, float] = {}
         boost_source_limits: dict[str, dict[int, tuple[float, float, float]]] = {}
@@ -9346,6 +9355,7 @@ class BatteryOptimizer:
                     limits[slot] = (floor_kwh / cap, budget_kw * 1000., house_grid_kw * 1000.)
         if ev_charge_active:
             for vehicle in range(n_ev_vehicles):
+                plan = ev_plans_lp[vehicle]
                 # HiGHS can leave trace power in an inactive period within
                 # its mixed-integer tolerance. The Cost Neutral source ledger
                 # must reconcile the draw of the emitted charging schedule.
@@ -9363,6 +9373,14 @@ class BatteryOptimizer:
                             and (solar_col is None or x[solar_col] < .5)):
                         for t in range(period.start, period.end):
                             preserve_ev_slots[t] = True
+                    if (grid_only_ev_slots is not None and power > 1e-6
+                            and not period.manual_control
+                            and plan.vehicle_id in {"shared_ev_profile_a", "shared_ev_profile_b"}
+                            and plan.window_source[period.start].startswith("grid_")
+                            and p_ev_allow_grid[vehicle][period_index]
+                            and not p_ev_allow_battery[vehicle][period_index]
+                            and x[ev_grid_source_var(vehicle, period_index)] > 1e-6):
+                        grid_only_ev_slots[period.start:period.end] = [True] * period.slot_count
                     if (grid_ev_hold_slots is not None
                             and power > ACTION_THRESHOLD_W / 1000.0
                             and p_ev_allow_grid[vehicle][period_index]
@@ -9521,6 +9539,7 @@ class BatteryOptimizer:
             boost_slot_grid_kw=boost_slot_grid_kw,
             projection_discharge_w=projection_discharge_w,
             grid_ev_hold_slots=grid_ev_hold_slots,
+            grid_only_ev_slots=grid_only_ev_slots,
             ev_hold_cutoffs=ev_hold_cutoffs, ev_hold_candidates=ev_hold_candidates,
             ev_battery_kw=[sum(s["battery"][t] for s in ev_source_kw_by_vehicle.values())
                            for t in range(n)] if ev_source_kw_by_vehicle else None,
@@ -9778,6 +9797,7 @@ class BatteryOptimizer:
             ev_grid_reallocation_allowed=ev_grid_reallocation_allowed,
             ev_solar_reallocation_allowed=ev_solar_reallocation_allowed,
             ev_battery_reallocation_floor=ev_battery_reallocation_floor,
+            _grid_only_ev_slots=grid_only_ev_slots or [],
             battery_grid_charge_allowed=battery_grid_charge_allowed,
         )
 
@@ -12101,6 +12121,7 @@ class BatteryOptimizer:
         boost_slot_grid_kw: list[float] | None = None,
         projection_discharge_w: list[float] | None = None,
         grid_ev_hold_slots: list[bool] | None = None,
+        grid_only_ev_slots: list[bool] | None = None,
         ev_hold_cutoffs: dict[int, float | None] | None = None,
         ev_hold_candidates: dict[float, float] | None = None,
         battery_export_permission: list[bool] | None = None,
@@ -13008,6 +13029,15 @@ class BatteryOptimizer:
                 ):
                     action = "self_consumption"
                     power_w = reported_charge_w
+            if (grid_only_ev_slots and grid_only_ev_slots[t] and not disable_idle
+                    and manual_mode is None and action in ("self_consumption", "idle")):
+                # A forecast of household-only discharge does not isolate
+                # the EV on the AC bus. Use the existing EV no-discharge hold.
+                action = "idle"
+                action_reason = EV_GRID_BATTERY_HOLD_REASON
+                reported_discharge_w = 0.0
+                reported_charge_w = min(reported_charge_w, max(0.0, solar[t] - load[t]) * 1000)
+                power_w = 0.0
 
             protected_source_export_kw = 0.0
             if future_export_source_floor_slots:

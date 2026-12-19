@@ -11305,6 +11305,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             dict(getattr(result, "ev_source_by_vehicle_w", None) or {}) or None
         )
         actions = getattr(schedule, "actions", None) or []
+        grid_only_slots = getattr(result, "_grid_only_ev_slots", ())
         # Bind these buy rates to this accepted EV allocation, not the next
         # tariff refresh which may arrive before the replacement is solved.
         buy_prices = tuple(settlement_import_prices)
@@ -11362,6 +11363,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         ) if selector_changed is not None else frozenset()
                         self._adopted_smart_handover[vehicle_id] = {
                             "plan": executable, "input_plan": plan, "sources_by_slot": sources_by_slot,
+                            "grid_only_hold_slots": frozenset(
+                                i for i, action in enumerate(actions)
+                                if i < len(grid_only_slots) and grid_only_slots[i]
+                                and i < len(intent.allow_battery) and not intent.allow_battery[i]
+                                and i < len(grid_watts) and grid_watts[i] > 0
+                                and action.action == "idle"
+                            ),
                             "settlement_import_prices": buy_prices,
                             "schedule_updated": self._last_ev_charge_schedule_updated,
                             # This is the solve's input clock, not the first tariff row
