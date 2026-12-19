@@ -11924,6 +11924,7 @@ def _publish_price_only_shared_opportunity(executor, selected, should_charge, mo
     from .shared_loadpoint import binding_for_entry, resolve_active_shared_profile
     from .shared_opportunity import update_opportunity_request, withdraw_opportunity_request
     from ..solar_surplus_config import get_stored_solar_surplus_config
+    from .actions import _effective_min_charge_amps
 
     hass, config_entry = executor.hass, executor.config_entry
     entry = hass.data.get(executor._domain, {}).get(config_entry.entry_id, {})
@@ -11963,7 +11964,7 @@ def _publish_price_only_shared_opportunity(executor, selected, should_charge, mo
         voltage = float(params.get("voltage", 240))
         phases = float(params.get("phases", 1))
         maximum = float(params.get("max_charge_amps", 32))
-        minimum = float(params.get("min_charge_amps", 6))
+        minimum = float(_effective_min_charge_amps(params, hass))
         floor = float(settings.get("home_battery_minimum", 20)) / 100
         if not all(math.isfinite(x) for x in (voltage, phases, maximum, minimum, floor)):
             raise ValueError("invalid limits")

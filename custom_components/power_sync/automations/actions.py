@@ -11620,14 +11620,14 @@ def _running_price_continuation(hass, config_entry, physical, request):
 
 
 def _optimized_recovery_rate_scope(hass, config_entry, physical, state, params):
-    """A live first-slot rate, or a bounded hold that cannot authorize I/O."""
+    """Price-Level first-slot rate or bounded hold that cannot authorize I/O."""
     from .ev_pricing import get_automation_import_price
     from .shared_loadpoint import binding_for_entry, resolve_active_shared_profile
     from .shared_opportunity import opportunity_is_in_first_slot
 
-    mode = 'price_level_recovery'
+    mode = params.get('owner_mode')
     options = {**config_entry.data, **config_entry.options}
-    if (params.get('owner_mode') != mode or not params.get('shared_loadpoint_binding')
+    if (mode not in ('price_level_recovery', 'price_level_opportunity') or not params.get('shared_loadpoint_binding')
             or '_opportunity_generation' not in params or options.get('price_level_timing') != 'optimize_timing'):
         return None
     data = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {})
@@ -11685,6 +11685,8 @@ def _optimized_recovery_rate_scope(hass, config_entry, physical, state, params):
     request = grant.get('request') or {}
     if (not matching(request) or not matching(current) or current.get('mode') != mode
             or grant.get('winning_mode') != mode or request.get('allow_grid') != current.get('allow_grid')):
+        return 'pause', None
+    if mode == 'price_level_opportunity' and not request.get('price_cents') == current.get('price_cents') == price:
         return 'pause', None
     start, end = (stamp.timestamp() for stamp in grant['first_slot'])
     # Do not extend a hold using a later forecast row or a repeated poll.
@@ -18805,8 +18807,12 @@ async def _dynamic_ev_update(
                 isinstance(grid_w, (int, float)) and not isinstance(grid_w, bool)
                 and grid_w <= grid_import_tolerance_kw * 1000
             )
-            if allowed and mode_now == 'price_level_recovery' and grid_ok and min_amps <= current_amps <= max_amps:
-                state['reason'] = 'Holding confirmed EV rate while awaiting the next recovery plan'
+            if owner_mode == 'price_level_opportunity':
+                grid_ok = (grid_ok and isinstance(grid_w, (int, float)) and not isinstance(grid_w, bool)
+                           and math.isfinite(grid_w) and grid_w <= max_grid_import_kw * 1000)
+            if allowed and mode_now == owner_mode and grid_ok and min_amps <= current_amps <= max_amps:
+                label = 'recovery' if owner_mode == 'price_level_recovery' else 'opportunity'
+                state['reason'] = f'Holding confirmed EV rate while awaiting the next {label} plan'
                 return
         recovery = ('pause', None)
     params = state.get('params') or params
@@ -22208,8 +22214,8 @@ async def _action_start_ev_charging_dynamic_locked(
 
     # Bind continuation at the actual session boundary, even if no periodic
     # charger tick runs between this Start and the next tariff slot.
-    if owner_mode == 'price_level_recovery' and '_opportunity_generation' in full_params:
-        _optimized_recovery_rate_scope(hass, config_entry, vehicle_id, _dynamic_ev_state[entry_id][vehicle_id], full_params)
+    if owner_mode in ('price_level_recovery', 'price_level_opportunity') and '_opportunity_generation' in full_params:
+        _optimized_recovery_rate_scope(hass, config_entry, vehicle_id, session_runtime, full_params)
 
     # Also store in hass.data for access from other places (for API endpoints)
     if DOMAIN in hass.data and entry_id in hass.data[DOMAIN]:

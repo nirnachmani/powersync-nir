@@ -1135,6 +1135,8 @@ def test_evac_positive_write_guard_rechecks_opportunity(monkeypatch):
     pytest.param('generic', 12, True, 'price_continuation_fold', id='adelaide-fold-continuation-generic'),
     pytest.param('sigenergy', 12, True, 'price_continuation_fold', id='adelaide-fold-continuation-evac'),
     ('sigenergy', 12, True, 'both_economic_price'), ('generic', 12, True, 'both_economic_price'),
+    ('sigenergy', 8, True, 'both_economic_price_opportunity'),
+    ('generic', 8, True, 'both_economic_price_opportunity'),
     ('generic', 12, True, 'both_economic_solar'), ('generic', 12, True, 'both_economic_zero'),
     ('generic', 12, True, 'both_economic_roll_solar_only'),
     ('sigenergy', 12, True, 'both_economic_roll_price_only'),
@@ -1146,6 +1148,10 @@ def test_evac_positive_write_guard_rechecks_opportunity(monkeypatch):
 def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
     monkeypatch, tmp_path, backend, import_price, economic, rollover_winner,
 ):
+    is_opportunity = rollover_winner == 'both_economic_price_opportunity'
+    price_mode = 'price_level_opportunity' if is_opportunity else 'price_level_recovery'
+    if is_opportunity:
+        rollover_winner = 'both_economic_price'
     import importlib
     import json
     from test_decision_diagnostics_writer import load_writer
@@ -1200,7 +1206,7 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
                        for call in hass.services.async_call.await_args_list)
         executor = ev_planner.PriceLevelChargingExecutor(hass, entry)
         executor._get_home_battery_soc = AsyncMock(return_value=90)
-        executor._get_ev_soc = AsyncMock(return_value=14)
+        executor._get_ev_soc = AsyncMock(return_value=50 if is_opportunity else 14)
         executor.apply_preserve_home_battery = AsyncMock()
         monkeypatch.setattr(ev_planner, 'get_ev_location', AsyncMock(return_value='home'))
         monkeypatch.setattr(ev_planner, 'get_price_level_executor', lambda: executor)
@@ -1398,7 +1404,7 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
         await executor.evaluate_all_vehicles(import_price)
         if both_economic:
             paired = data['_shared_opportunity_request']
-            assert paired['mode'] == 'price_level_recovery' and paired['economic_solar']
+            assert paired['mode'] == price_mode and paired['economic_solar']
             assert command_count('stop') == command_count('start') == 0
             expected = {'both_economic_price': 'price', 'both_economic_solar': 'solar',
                         'both_economic_zero': None}[rollover_winner]
@@ -1555,7 +1561,7 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
             executor._get_ev_soc.return_value = 39
             begin(True)
             await executor.evaluate_all_vehicles(import_price)
-        assert data['_shared_opportunity_request']['mode'] == 'price_level_recovery'
+        assert data['_shared_opportunity_request']['mode'] == price_mode
         assert not runtime.get('pending_stop')
         trace_writer = None
         trace_id = 'd' * 32
@@ -1597,7 +1603,7 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
         begin(False)
         await executor.evaluate_all_vehicles(import_price)
         price_runtime = actions._dynamic_ev_state[entry.entry_id][physical]
-        assert price_runtime['params']['owner_mode'] == 'price_level_recovery'
+        assert price_runtime['params']['owner_mode'] == price_mode
         assert command_count('start') == 1
         if backend == 'sigenergy':
             # A Modbus acknowledgement does not make this a running session
@@ -1663,6 +1669,12 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
                 assert command_count('start') == 1
             now = timestamps[1]
             assert not gate(hass, entry, physical, price_runtime['params'])
+            if is_opportunity:
+                held = actions._optimized_recovery_rate_scope(hass, entry, physical, price_runtime, price_runtime['params'])
+                assert held is not None and held[0] == 'hold', (
+                    now, held, price_runtime.get('_optimized_recovery_hold'),
+                    data['_shared_opportunity_request']['price_cents'],
+                )
             # A future forecast row with zero EV power is not a live decision
             # to pause a still-eligible, already-running recovery session.
             series = coordinator._last_ev_charge_by_vehicle_w
@@ -1675,7 +1687,7 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
                     series['shared_ev_profile_a'] = [old_series[0], forecast_w, *old_series[2:]]
                     await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
                     rate.assert_not_awaited()  # Neither pause nor increase on a forecast.
-                assert 'awaiting the next recovery plan' in price_runtime['reason']
+                assert 'awaiting the next' in price_runtime['reason']
                 assert command_count('start') == command_count('stop') == 1
                 # A fresh request may already be staged while the optimizer is busy.
                 old_request = data['_shared_opportunity_request']
