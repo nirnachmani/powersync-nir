@@ -394,7 +394,7 @@ def _before_settled_price_queue(actual: str) -> str:
 
 
 def test_settled_price_queue_allowlist_rejects_parallel_or_untracked_dispatch():
-    actual = (ROOT / COORDINATOR).read_text(encoding="utf-8")
+    actual = _read_existing_surface(COORDINATOR)
     assert _before_settled_price_queue(actual) != actual
     for old, new in (
         ('await self._run_optimization(force=True, execution_trigger="price_update")',
@@ -420,7 +420,7 @@ def _before_amber_story_labels(actual: str) -> str:
 
 
 def test_amber_story_allowlist_rejects_unadopted_labels_and_tariff_changes():
-    actual = (ROOT / COORDINATOR).read_text(encoding="utf-8")
+    actual = _read_existing_surface(COORDINATOR)
     assert _before_amber_story_labels(actual) != actual
     for old, new in (("if timestamps != [ts.isoformat() for ts in adopted]:", "if False:"),
                      ("import_slots[pos] = price_dollar", "import_slots[pos] = 0")):
@@ -442,7 +442,7 @@ def _before_export_buyback_observation(actual: str) -> str:
 
 
 def test_export_buyback_allowlist_rejects_acceptance_gate_mutation():
-    actual = _before_amber_story_labels((ROOT / COORDINATOR).read_text(encoding="utf-8"))
+    actual = _before_amber_story_labels(_read_existing_surface(COORDINATOR))
     assert _before_export_buyback_observation(actual) != actual
     edited = actual.replace('if not result.feasible or result.degraded:\n            return\n        actions =',
                             'if False:\n            return\n        actions =', 1)
@@ -463,7 +463,7 @@ def _before_unshared_battery_grid_window(actual: str) -> str:
 
 
 def test_unshared_battery_grid_window_allowlist_rejects_ev_policy_bypasses():
-    actual = _before_export_buyback_observation((ROOT / COORDINATOR).read_text(encoding="utf-8"))
+    actual = _before_export_buyback_observation(_read_existing_surface(COORDINATOR))
     assert _before_unshared_battery_grid_window(actual) != actual
     for old, new in (("and not retry_without_battery", "and True"),
                      ("unshared_native_ev and source.startswith(\"grid\")", "unshared_native_ev")):
@@ -487,7 +487,7 @@ def _before_mains_charge_limit(actual: str) -> str:
 
 def test_mains_charge_allowlist_rejects_grid_headroom_and_restore_bypasses():
     actual = _before_unshared_battery_grid_window(_before_export_buyback_observation(
-        (ROOT / COORDINATOR).read_text(encoding="utf-8"),
+        _read_existing_surface(COORDINATOR),
     ))
     assert _before_mains_charge_limit(actual) != actual
     for old, new in (("return min(command_w, limit_w)", "return command_w"),
@@ -510,7 +510,7 @@ def _before_grid_charge_cap_units(actual: str) -> str:
 
 
 def test_grid_charge_cap_units_allowlist_rejects_scale_and_gate_mutations():
-    actual = _before_mains_charge_limit((ROOT / COORDINATOR).read_text(encoding="utf-8"))
+    actual = _before_mains_charge_limit(_read_existing_surface(COORDINATOR))
     assert _before_grid_charge_cap_units(actual) != actual
     for old, new in (("return round(parsed / 100.0, 8)", "return parsed"),
                      ("def _grid_charge_allowed_slots(", "def _unreviewed_grid_charge_allowed_slots(")):
@@ -575,7 +575,7 @@ _NATIVE_SMART_DEPARTURE_PATHS = {path for path, _ in _NATIVE_SMART_DEPARTURE_MUT
 
 
 def test_joint_ev_export_permission_admits_only_reviewed_optimizer():
-    source = (ROOT / BATTERY_OPTIMIZER).read_text(encoding="utf-8")
+    source = _read_existing_surface(BATTERY_OPTIMIZER)
     assert _before_native_smart_departure(source, BATTERY_OPTIMIZER) == _git_show(
         "ba2cb755779c6b7e7dfb8a9a53efea87578c7fb5", BATTERY_OPTIMIZER
     )
@@ -727,6 +727,38 @@ _EXTERNAL_SOLAR_ADOPTION_REVIEWED = 'cde8c716e487c48b85007fbbe53dc728ee9f50a0'
 _EVAC_SOLAR_REATTACH_REVIEWED = '798ff29ff990ab461dd98235fb0c6bee25b37b99'
 _NATIVE_AC_INPUT_REVIEWED = 'ea0605b72381758e5579d837d3932b4b2e7c8734'
 
+_PRICE_LOCAL_BASE = 'e9e796b382986ca4a6cd6635f5bdcf705dba9648'
+_PRICE_LOCAL_REVIEWED = 'e6bd36f0ede18a2b07e706b421aebe66672250c7'
+_PRICE_LOCAL_GUARDS = {
+    BATTERY_OPTIMIZER: 'and price_plan.allow_grid[0]',
+    COORDINATOR: 'price_battery_priority_now=plan.opportunity_power_kw > 0',
+    OPTIMIZATION / 'ev_load_plan.py': 'price_battery_priority_now=plan.price_battery_priority_now is True',
+    OPTIMIZATION.parent / 'automations/actions.py': 'and _running_charger_confirms_availability(',
+    OPTIMIZATION.parent / 'automations/ev_charging_planner.py': '"allow_battery": False, "battery_floor_soc": floor,',
+    OPTIMIZATION.parent / 'regression/contract.py': 'previous = expected - {"price_battery_priority_now"}',
+}
+
+
+def _before_price_local(actual: str, path: Path) -> str:
+    if path in _PRICE_LOCAL_GUARDS and actual == _git_show(_PRICE_LOCAL_REVIEWED, path):
+        return _git_show(_PRICE_LOCAL_BASE, path)
+    return actual
+
+
+def _read_existing_surface(path: Path) -> str:
+    """Walk older lineage checks from the exact reviewed Price delta only."""
+    return _before_price_local((ROOT / path).read_text(encoding='utf-8'), path)
+
+
+@pytest.mark.parametrize('path,guard', list(_PRICE_LOCAL_GUARDS.items()))
+def test_price_local_lineage_only_accepts_the_exact_reviewed_delta(path, guard):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert actual == _git_show(_PRICE_LOCAL_REVIEWED, path)
+    assert _before_price_local(actual, path) == _git_show(_PRICE_LOCAL_BASE, path)
+    assert guard in actual
+    changed = actual.replace(guard, 'unreviewed', 1)
+    assert _before_price_local(changed, path) == changed
+
 
 def _before_native_ac_input(actual: str, path: Path) -> str:
     if path in {BATTERY_OPTIMIZER, COORDINATOR, OPTIMIZATION.parent / 'native_ac_output.py'} and actual == _git_show(_NATIVE_AC_INPUT_REVIEWED, path):
@@ -751,7 +783,7 @@ def _before_evac_solar_reattach(actual: str, path: Path) -> str:
      'or not raw.is_connected or not raw.is_charging or limit != expected_amps'),
 ])
 def test_ac_input_and_reload_recovery_admit_only_the_reviewed_source(path, reverse, reviewed, guard):
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _read_existing_surface(path)
     assert reverse(actual, path) == _git_show(reviewed + '^', path)
     assert guard in actual
     edited = actual.replace(guard, 'unreviewed', 1)
@@ -779,7 +811,7 @@ def _before_solar_retest_rollback(actual: str, path: Path) -> str:
 ])
 def test_solar_retest_rollback_admits_only_reviewed_rate_reduction(guard):
     path = _SOLAR_RETEST_ROLLBACK_ACTIONS
-    actual = _before_external_solar_adoption((ROOT / path).read_text(encoding='utf-8'), path)
+    actual = _before_external_solar_adoption(_read_existing_surface(path), path)
     assert _before_solar_retest_rollback(actual, path) == _git_show(_SOLAR_RETEST_ROLLBACK_REVIEWED + '^', path)
     assert guard in actual
     changed = actual.replace(guard, 'unreviewed', 1)
@@ -793,7 +825,7 @@ def test_solar_retest_rollback_admits_only_reviewed_rate_reduction(guard):
 ])
 def test_external_solar_adoption_admits_only_reviewed_continuation(guard):
     path = _SOLAR_RETEST_ROLLBACK_ACTIONS
-    actual = _before_evac_solar_reattach((ROOT / path).read_text(encoding='utf-8'), path)
+    actual = _before_evac_solar_reattach(_read_existing_surface(path), path)
     assert _before_external_solar_adoption(actual, path) == _git_show(_EXTERNAL_SOLAR_ADOPTION_REVIEWED + '^', path)
     assert guard in actual
     changed = actual.replace(guard, 'unreviewed', 1)
@@ -815,7 +847,7 @@ def _before_paid_smart_rolling(actual: str, path: Path) -> str:
     (OPTIMIZATION.parent / 'automations/actions.py', 'and observation.binding_id == vehicle_id and observation.charging is False'),
 ])
 def test_paid_smart_rolling_only_admits_the_reviewed_guards(path, guard):
-    actual = _before_external_solar_adoption((ROOT / path).read_text(encoding='utf-8'), path)
+    actual = _before_external_solar_adoption(_read_existing_surface(path), path)
     actual = _before_native_ac_input(actual, path)
     assert _before_paid_smart_rolling(actual, path) == _git_show(_PAID_SMART_ROLLING_BASE, path)
     assert guard in actual
@@ -841,7 +873,7 @@ def _before_smart_start(actual: str, path: Path) -> str:
     (OPTIMIZATION.parent / 'automations/ev_start_refusals.py', '"smart_start_tariff_pending"'),
 ])
 def test_smart_start_period_authority_accepts_only_reviewed_sources(path, guard):
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _read_existing_surface(path)
     assert _before_smart_start(actual, path) == _git_show(_SMART_START_REVIEWED + '^', path)
     assert guard in actual
     mutation = actual.replace(guard, 'unreviewed', 1)
@@ -866,7 +898,7 @@ def _before_2118_ports(actual: str, path: Path) -> str:
     (OPTIMIZATION.parent / 'automations/ev_charging_planner.py', 'config.get("provider_only") is not True'),
 ])
 def test_2118_ports_reject_other_control_variants(path, guard):
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _read_existing_surface(path)
     assert _before_2118_ports(actual, path) == _git_show(_UPSTREAM_2118_PREVIOUS, path)
     assert guard in actual
     changed = actual.replace(guard, 'unreviewed', 1)
@@ -875,7 +907,7 @@ def test_2118_ports_reject_other_control_variants(path, guard):
 
 def test_2118_no_speculative_refill_or_standalone_bridge():
     assert not (ROOT / OPTIMIZATION / 'pre_refill_floor.py').exists()
-    assert '_try_pre_refill_reserve' not in (ROOT / COORDINATOR).read_text(encoding='utf-8')
+    assert '_try_pre_refill_reserve' not in _read_existing_surface(COORDINATOR)
     planner = ROOT / OPTIMIZATION.parent / 'automations/ev_charging_planner.py'
     assert '_planned_grid_bridge_window' not in planner.read_text(encoding='utf-8')
 
@@ -912,7 +944,7 @@ def _before_net_meter(actual: str, path: Path) -> str:
     (BATTERY_OPTIMIZER, 'if (vehicle, period_index) in boost_source_slots else None'),
 ])
 def test_net_meter_lineage_rejects_mutations(path, guard):
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _read_existing_surface(path)
     assert guard in actual
     assert _before_net_meter(actual, path) == _git_show(_NET_METER_BASE, path)
     changed = actual.replace(guard, 'unreviewed', 1)
@@ -933,7 +965,7 @@ def _before_archive(actual: str, path: Path) -> str:
     (OPTIMIZATION.parent / 'decision_diagnostics.py', "writer.offer('plan', event"),
 ])
 def test_passive_archive_lineage_rejects_mutations(path, guard):
-    source = (ROOT / path).read_text(encoding='utf-8')
+    source = _read_existing_surface(path)
     assert guard in source
     assert hashlib.sha256(_before_net_meter(source, path).encode()).hexdigest() == _ARCHIVE_PINS[path]
     assert _before_archive(source, path) == _git_show(_ARCHIVE_BASE, path)
@@ -962,7 +994,7 @@ def _before_slot_coordination(actual: str, path: Path) -> str:
     (OPTIMIZATION.parent / 'decision_diagnostics.py', 'amber_trade_price_changed_during_solve'),
 ])
 def test_slot_reserve_lineage_rejects_unreviewed_changes(path, guard):
-    source = (ROOT / path).read_text(encoding='utf-8')
+    source = _read_existing_surface(path)
     assert _before_archive(source, path) == _git_show(_SLOT_REVIEWED, path)
     if path in _SLOT_PATHS:
         assert _before_slot_coordination(source, path) == _git_show(_SLOT_BASE, path)
@@ -1002,7 +1034,7 @@ def _before_cooling(actual: str, path: Path) -> str:
     (_COOLING_MODULE, 'not all(math.isfinite(v) and v >= 0 for v in native)'),
 ])
 def test_cooling_lineage_rejects_unreviewed_changes(path, guard):
-    source = (ROOT / path).read_text(encoding='utf-8')
+    source = _read_existing_surface(path)
     if path == LOAD_ESTIMATOR:
         assert _before_archive(source, path) == _git_show(_COOLING_CUTOFF_REVIEWED, path)
     assert _before_cooling_cutoff(_before_slot_coordination(source, path), path) == _git_show(_COOLING_REVIEWED, path)
@@ -1032,7 +1064,7 @@ def _before_2096_ports(actual: str, path: Path) -> str:
 
 @pytest.mark.parametrize('path, old, new', _UPSTREAM_2096_MUTATIONS)
 def test_2096_ports_reject_unreviewed_source_or_guard_changes(path, old, new):
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _read_existing_surface(path)
     assert _is_reviewed_2096_source(actual, path)
     changed = actual.replace(old, new, 1)
     assert changed != actual
@@ -1104,7 +1136,7 @@ _EV_LATENCY_DIGESTS = {
     (COORDINATOR.parent.parent / 'decision_diagnostics.py', "type(event.get(key)) is int and event[key] >= 0"),
 ])
 def test_ev_latency_rejects_guard_changes(path, guard):
-    source = (ROOT / path).read_text(encoding='utf-8')
+    source = _read_existing_surface(path)
     assert _before_ev_latency(source, path) == _git_show(_EV_LATENCY_BASE, path)
     assert guard in source
     changed = source.replace(guard, 'bypassed_guard', 1)
@@ -1140,7 +1172,7 @@ def _before_overnight_weather(actual: str, path: Path) -> str:
     (LOAD_ESTIMATOR, 'candidates.append((secondary, "hourly", 2))'),
 ])
 def test_overnight_weather_lineage_rejects_unreviewed_variants(path, guard):
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _read_existing_surface(path)
     assert _before_overnight_weather(actual, path) == _git_show(_OVERNIGHT_WEATHER_BASE, path)
     assert guard in actual
     mutated = actual.replace(guard, 'bypassed_guard', 1)
@@ -1156,7 +1188,7 @@ def test_overnight_weather_lineage_rejects_unreviewed_variants(path, guard):
     (COORDINATOR.parent.parent / 'inverters/sigenergy.py', 'if live_rate == rate and authorized():'),
 ])
 def test_amber_tariff_shadow_lineage_rejects_control_guard_mutations(path, guard):
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _read_existing_surface(path)
     assert _before_amber_tariff_shadow(actual, path) == _git_show(_AMBER_TARIFF_SHADOW_BASE, path)
     mutated = actual.replace(guard, 'bypassed_guard', 1)
     assert mutated != actual
@@ -1176,7 +1208,7 @@ def _before_background_forecast(actual: str, path: Path) -> str:
     (_SOLAR_SITE_MODEL, 'model is None or not enabled', 'not enabled'),
 ])
 def test_background_forecast_lineage_rejects_unreviewed_variants(path, guard, mutation):
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _read_existing_surface(path)
     assert _before_background_forecast(actual, path) == _git_show(_BACKGROUND_FORECAST_BASE, path)
     mutated = actual.replace(guard, mutation, 1)
     assert mutated != actual
@@ -1189,7 +1221,7 @@ def test_background_forecast_lineage_rejects_unreviewed_variants(path, guard, mu
     (BATTERY_OPTIMIZER, 'native_ac_output_limit_kw is not None'),
 ])
 def test_native_ac_topology_and_ceiling_lineage_rejects_guard_mutations(path, guard):
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _read_existing_surface(path)
     assert _before_native_ac_limit(actual, path) == _git_show(_NATIVE_AC_PREDECESSORS[path], path)
     # The topology checks now live in native_ac_output.py, pinned and mutated
     # above. Also retain the original mutations on their coordinator ancestor.
@@ -1212,7 +1244,7 @@ def _before_native_ac_limit(actual: str, path: Path) -> str:
     'not self._amber_cached_export_rate_current(current_action)',
 ])
 def test_amber_active_export_lineage_rejects_guard_mutations(guard):
-    actual = _before_amber_tariff_shadow((ROOT / COORDINATOR).read_text(encoding='utf-8'), COORDINATOR)
+    actual = _before_amber_tariff_shadow(_read_existing_surface(COORDINATOR), COORDINATOR)
     assert _before_live_solar_authority(actual, COORDINATOR) == _git_show(_SHARED_SOLAR_RESERVATION_BASE, COORDINATOR)
     mutated = actual.replace(guard, 'False', 1)
     assert mutated != actual
@@ -1228,7 +1260,7 @@ def test_amber_active_export_lineage_rejects_guard_mutations(guard):
 ])
 def test_shared_solar_reservation_lineage_rejects_guard_mutations(old, new):
     path = _SHARED_SOLAR_RESERVATION_ACTIONS
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _read_existing_surface(path)
     predecessor = _git_show(_LIVE_SOLAR_AUTHORITY_BASE, path)
     assert _before_live_solar_authority(actual, path) == predecessor
     mutated = actual.replace(old, new, 1)
@@ -1256,7 +1288,7 @@ def _before_evac_solar_restart(actual: str, path: Path) -> str:
 ])
 def test_evac_solar_restart_lineage_rejects_guard_mutations(guard):
     path = _SHARED_SOLAR_RESERVATION_ACTIONS
-    source = (ROOT / path).read_text(encoding='utf-8')
+    source = _read_existing_surface(path)
     assert _before_evac_solar_restart(source, path) == _git_show(_EVAC_SOLAR_RESTART_BASE, path)
     mutated = source.replace(guard, 'bypassed_guard', 1)
     assert mutated != source
@@ -1282,7 +1314,7 @@ def _before_live_solar_authority(actual: str, path: Path) -> str:
      "existing_solar and candidate.get('measured_running_solar') is True", 'existing_solar'),
 ])
 def test_live_solar_authority_accepts_only_the_reviewed_source(path, old, new):
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _read_existing_surface(path)
     assert _before_live_solar_authority(actual, path) == _git_show(_LIVE_SOLAR_AUTHORITY_BASE, path)
     mutated = actual.replace(old, new, 1)
     assert mutated != actual
@@ -1333,7 +1365,7 @@ def _before_solar_discovery_independence(actual: str, path: Path) -> str:
     (COORDINATOR.parent.parent / 'decision_diagnostics.py', "'forecast_recheck'", "'unsafe_retry'"),
 ])
 def test_solar_discovery_independence_allows_only_reviewed_source(path, old, new):
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _read_existing_surface(path)
     assert _before_solar_discovery_independence(actual, path) == _git_show(_SOLAR_DISCOVERY_INDEPENDENCE_BASE, path)
     changed = actual.replace(old, new, 1)
     assert actual != changed
@@ -1349,7 +1381,7 @@ def _before_2061_ports(actual: str, path: Path) -> str:
 
 @pytest.mark.parametrize('path, old, new', _UPSTREAM_2061_MUTATIONS)
 def test_2061_ports_reject_unreviewed_source_or_guard_changes(path, old, new):
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _read_existing_surface(path)
     assert _before_2061_ports(actual, path) == _git_show(_UPSTREAM_2061_PREVIOUS, path)
     mutated = actual.replace(old, new, 1)
     assert mutated != actual
@@ -1367,7 +1399,7 @@ def _before_solar_retry_and_deadline(actual: str, path: Path) -> str:
 
 @pytest.mark.parametrize('path', _SOLAR_RETRY_AND_DEADLINE_SOURCES)
 def test_solar_retry_and_deadline_accepts_only_the_reviewed_sources(path):
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _read_existing_surface(path)
     assert _before_solar_retry_and_deadline(actual, path) == _git_show(_SOLAR_RETRY_AND_DEADLINE_BASE, path)
     edited = actual + '\n# additional runtime edit\n'
     assert _before_solar_retry_and_deadline(edited, path) == edited
@@ -1386,7 +1418,7 @@ def test_native_evac_smart_floor_rejects_unreviewed_planning_changes():
         'planning_min_amps * charging_power_step_kw',
         'return _effective_min_charge_amps',
     ), strict=True):
-        actual = (ROOT / path).read_text(encoding='utf-8')
+        actual = _read_existing_surface(path)
         assert _before_native_evac_smart_floor(actual, path) == _git_show(_NATIVE_EVAC_SMART_FLOOR_BASE, path)
         mutation = actual.replace(boundary, 'configured_min', 1)
         assert mutation != actual
@@ -1417,7 +1449,7 @@ def _before_decision_check_logging(actual: str, path: Path) -> str:
 
 def test_smart_solar_priority_does_not_admit_a_probe_above_paid_authority():
     path = COORDINATOR.parent.parent / 'automations/actions.py'
-    source = (ROOT / path).read_text(encoding='utf-8')
+    source = _read_existing_surface(path)
     assert _before_decision_check_logging(source, path) == _git_show(_DECISION_CHECK_LOGGING_BASE, path)
     mutated = source.replace('share[0] <= 1e-6 and share[1] > 0', 'share[1] > 0', 1)
     assert mutated != source
@@ -1438,7 +1470,7 @@ def _before_sigenergy_force_boundary(actual: str, path: Path) -> str:
     'dispatch_allowed is not None and not dispatch_allowed()',
 ])
 def test_sigenergy_force_boundary_lineage_rejects_guard_mutations(guard):
-    source = (ROOT / COORDINATOR).read_text(encoding='utf-8')
+    source = _read_existing_surface(COORDINATOR)
     assert _before_sigenergy_force_boundary(source, COORDINATOR) == _git_show(
         _SIGENERGY_FORCE_BOUNDARY_BASE, COORDINATOR,
     )
@@ -1467,7 +1499,7 @@ def _before_native_smart_departure(actual: str, path: Path) -> str:
 
 
 def test_publication_diagnostics_do_not_admit_a_bypassed_slot_guard():
-    source = (ROOT / COORDINATOR).read_text(encoding='utf-8')
+    source = _read_existing_surface(COORDINATOR)
     assert _before_native_smart_departure(source, COORDINATOR) == _git_show(
         _NATIVE_SMART_DEPARTURE_PREVIOUS, COORDINATOR,
     )
@@ -1478,7 +1510,7 @@ def test_publication_diagnostics_do_not_admit_a_bypassed_slot_guard():
 
 def test_mixed_evac_trial_lineage_does_not_admit_a_bypassed_floor():
     path = COORDINATOR.parent.parent / 'automations/actions.py'
-    source = (ROOT / path).read_text(encoding='utf-8')
+    source = _read_existing_surface(path)
     assert _before_native_smart_departure(source, path) == _git_show(_NATIVE_SMART_DEPARTURE_PREVIOUS, path)
     mutated = source.replace('floor < battery_soc <= 100', 'battery_soc <= 100', 1)
     assert mutated != source
@@ -1487,7 +1519,7 @@ def test_mixed_evac_trial_lineage_does_not_admit_a_bypassed_floor():
 
 @pytest.mark.parametrize("path, needle", _NATIVE_SMART_DEPARTURE_MUTATIONS)
 def test_native_smart_departure_admits_only_reviewed_sources(path, needle):
-    actual = (ROOT / path).read_text(encoding="utf-8")
+    actual = _read_existing_surface(path)
     assert _before_native_smart_departure(actual, path) == _git_show(_NATIVE_SMART_DEPARTURE_PREVIOUS, path)
     assert needle in actual
     mutation = actual.replace(needle, "True", 1)
@@ -1506,7 +1538,7 @@ def _before_owned_export_and_solar_handover(actual: str, path: Path) -> str:
 
 @pytest.mark.parametrize("path, needle", _OWNED_EXPORT_AND_SOLAR_MUTATIONS.items())
 def test_owned_export_and_solar_handover_does_not_admit_guard_mutations(path, needle):
-    actual = (ROOT / path).read_text(encoding="utf-8")
+    actual = _read_existing_surface(path)
     assert _before_owned_export_and_solar_handover(actual, path) == _git_show(_OWNED_EXPORT_AND_SOLAR_PREVIOUS, path)
     assert needle in actual
     mutation = actual.replace(needle, "True", 1)
@@ -1528,7 +1560,7 @@ def _before_shared_smart_solar_continuity(actual: str, path: Path) -> str:
      'smart_solar_continuity=True,'),
 ])
 def test_shared_smart_solar_continuity_admits_only_the_reviewed_sources(path, old, new):
-    actual = (ROOT / path).read_text(encoding="utf-8")
+    actual = _read_existing_surface(path)
     assert _before_shared_smart_solar_continuity(actual, path) == _git_show(_SHARED_SMART_SOLAR_BASE, path)
     edited = actual.replace(old, new, 1)
     assert edited != actual
@@ -1553,7 +1585,7 @@ def _before_december_upstream(actual: str, path: Path) -> str:
     (COORDINATOR, "return (optimizer_dispatch_is_current(self)", "return (True"),
 ])
 def test_december_upstream_lineage_rejects_changed_control_guards(path, old, new):
-    actual = (ROOT / path).read_text(encoding="utf-8")
+    actual = _read_existing_surface(path)
     assert _before_december_upstream(actual, path) == _git_show(_DECEMBER_UPSTREAM_BASE, path)
     edited = actual.replace(old, new, 1)
     assert edited != actual
@@ -1571,7 +1603,7 @@ def _before_amber_tariff_corrections(actual: str) -> str:
 
 
 def test_amber_tariff_correction_allowlist_rejects_tariff_or_dispatch_mutations():
-    actual = (ROOT / COORDINATOR).read_text(encoding='utf-8')
+    actual = _read_existing_surface(COORDINATOR)
     assert _before_amber_tariff_corrections(actual) != actual
     for needle in ("rates.add(f'{identity}:{channel}:{price or 0.0!r}:",
                    'row.get("estimate") is False',
@@ -1594,7 +1626,7 @@ def _before_ev_control_incident(actual: str) -> str:
 
 
 def test_ev_control_incident_coordinator_rejects_expiry_or_proof_mutations():
-    actual = (ROOT / COORDINATOR).read_text(encoding="utf-8")
+    actual = _read_existing_surface(COORDINATOR)
     assert _before_ev_control_incident(actual) == _git_show(_EV_CONTROL_INCIDENT_BASE, COORDINATOR)
     for before, after in (
         ("if dt_util.now().timestamp() >= end.timestamp():", "if False:"),
@@ -1627,7 +1659,7 @@ def test_narrow_admission_continuity_rejects_loosening_admission_or_export_guard
                          (COORDINATOR, 'earnings < exit_threshold_cents'),
                          (_PLANNING_RUN_MODULE, 'and all(plan.optional_only for plan in plans)'),
                          (_PLANNING_RUN_MODULE, 's.get("role") == "primary"')):
-        actual = (ROOT / path).read_text(encoding='utf-8')
+        actual = _read_existing_surface(path)
         assert _before_narrow_admission(actual, path) == _git_show(_NARROW_ADMISSION_BASE, path)
         assert needle in actual
         changed = actual.replace(needle, 'True', 1)
@@ -1657,7 +1689,7 @@ def _before_independent_opportunity(actual: str, path: Path) -> str:
 
 
 def test_sigenergy_export_handoff_allowlist_rejects_bypassing_release_price():
-    actual = (ROOT / COORDINATOR).read_text(encoding='utf-8')
+    actual = _read_existing_surface(COORDINATOR)
     assert _before_sigenergy_export_handoffs(actual, COORDINATOR) == _git_show(_SIGENERGY_EXPORT_HANDOFF_BASE, COORDINATOR)
     changed = actual.replace('earnings < exit_threshold_cents', 'False', 1)
     assert changed != actual
@@ -1667,7 +1699,7 @@ def test_sigenergy_export_handoff_allowlist_rejects_bypassing_release_price():
 
 def test_opportunity_admission_allowlist_rejects_unreviewed_edits():
     for path in _INDEPENDENT_OPPORTUNITY_DELTAS:
-        actual = (ROOT / path).read_text(encoding='utf-8')
+        actual = _read_existing_surface(path)
         assert _before_independent_opportunity(actual, path) != actual
         edited = actual + '\n# unrelated edit\n'
         assert _before_independent_opportunity(edited, path) == edited
@@ -1702,7 +1734,7 @@ def _before_solar_disposal_tie(actual: str, path: Path) -> str:
 
 
 def test_solar_disposal_tie_continuity_rejects_tariff_and_cap_mutations():
-    actual = (ROOT / BATTERY_OPTIMIZER).read_text(encoding="utf-8")
+    actual = _read_existing_surface(BATTERY_OPTIMIZER)
     assert _before_solar_disposal_tie(actual, BATTERY_OPTIMIZER) != actual
     for before, after in (
         ("if p_export[t] <= 0 and c[grid_export_var(t)] == c[curtail_var(t)]:", "if True:"),
@@ -1728,7 +1760,7 @@ def test_early_held_retry_continuity_keeps_serial_proofs_and_drain():
     for path, marker in ((BATTERY_OPTIMIZER, 'work.check_held_pass(trace["solves"], first_solve)'),
                          (COORDINATOR, "await parallel_solar.solve_held("),
                          (_PLANNING_RUN_MODULE, "await self.drain(discard=True)")):
-        actual = (ROOT / path).read_text(encoding="utf-8")
+        actual = _read_existing_surface(path)
         assert _before_early_held_retry(actual, path) == _git_show(_EARLY_HELD_RETRY_BASE, path)
         assert marker in actual
         edited = actual.replace(marker, "pass", 1)
@@ -1758,7 +1790,7 @@ def test_ev_native_proof_reuse_continuity_requires_exact_input_and_optimal_statu
     for path, marker in ((BATTERY_OPTIMIZER, "proof_key is not None and optimal"),
                          (_PLANNING_RUN_MODULE, 's.get("role") != "ev_solar_economic_tiebreak"'),
                          (COORDINATOR, "monotonic() - request_started")):
-        actual = (ROOT / path).read_text(encoding="utf-8")
+        actual = _read_existing_surface(path)
         assert _before_ev_native_reuse(actual, path) == _git_show(_EV_NATIVE_REUSE_BASE, path)
         assert marker in actual
         edited = actual.replace(marker, "True", 1)
@@ -1780,7 +1812,7 @@ def test_parallel_solar_continuity_rejects_unguarded_reuse():
         (COORDINATOR, "and rollover_prepared is None and cost_neutral_plan is None", "and True"),
         (_PLANNING_RUN_MODULE, "if not self.matches(optimizer, arguments):", "if False:"),
     ):
-        actual = (ROOT / path).read_text(encoding="utf-8")
+        actual = _read_existing_surface(path)
         assert _before_parallel_solar(actual, path) == _git_show(_PARALLEL_SOLAR_BASE, path)
         assert old in actual
         edited = actual.replace(old, changed, 1)
@@ -2976,19 +3008,19 @@ def _before_smart_boost_plan(actual: str, path: Path) -> str:
 
 def test_smart_boost_plan_continuity_rejects_additional_optimizer_edits():
     for path in _SMART_BOOST_PLAN_DELTAS:
-        actual = (ROOT / path).read_text(encoding="utf-8")
+        actual = _read_existing_surface(path)
         assert _smart_boost_plan_diff_is_allowlisted(actual, path)
         assert not _smart_boost_plan_diff_is_allowlisted(actual + "\n# additional change\n", path)
 
 
 def test_smart_solar_grid_unlock_continuity_rejects_other_optimizer_edits():
-    actual = (ROOT / BATTERY_OPTIMIZER).read_text(encoding="utf-8")
+    actual = _read_existing_surface(BATTERY_OPTIMIZER)
     assert _smart_solar_grid_unlock_diff_is_allowlisted(actual)
     assert not _smart_solar_grid_unlock_diff_is_allowlisted(actual + "\n# additional change\n")
 
 
 def test_smart_boost_independent_headroom_continuity_rejects_other_optimizer_edits():
-    actual = (ROOT / BATTERY_OPTIMIZER).read_text(encoding="utf-8")
+    actual = _read_existing_surface(BATTERY_OPTIMIZER)
     check = _smart_boost_independent_headroom_diff_is_allowlisted
     assert check(actual)
     assert not check(actual + "\n# unrelated change\n")
@@ -2999,7 +3031,7 @@ def test_smart_boost_independent_headroom_continuity_rejects_other_optimizer_edi
 
 
 def test_precise_projection_and_boost_source_accepts_only_reviewed_delta():
-    actual = (ROOT / BATTERY_OPTIMIZER).read_text(encoding="utf-8")
+    actual = _read_existing_surface(BATTERY_OPTIMIZER)
     assert _precise_projection_and_boost_source_is_allowlisted(actual)
     for before, after in (
         ("projection_discharge_w.append(reported_discharge_w)", "projection_discharge_w.append(round(reported_discharge_w, 1))"),
@@ -3013,7 +3045,7 @@ def test_precise_projection_and_boost_source_accepts_only_reviewed_delta():
 
 
 def test_smart_solar_accepted_energy_continuity_keeps_refill_and_capacity_checks():
-    actual = (ROOT / BATTERY_OPTIMIZER).read_text(encoding="utf-8")
+    actual = _read_existing_surface(BATTERY_OPTIMIZER)
     assert _smart_solar_accepted_energy_is_allowlisted(actual)
     for before, after in (
         ("(room + discharge) / (self.dt_hours * self.efficiency)", "1e6"),
@@ -3026,7 +3058,7 @@ def test_smart_solar_accepted_energy_continuity_keeps_refill_and_capacity_checks
 
 
 def test_smart_solar_projection_retry_continuity_rejects_bypassed_guards():
-    actual = (ROOT / BATTERY_OPTIMIZER).read_text(encoding="utf-8")
+    actual = _read_existing_surface(BATTERY_OPTIMIZER)
     assert _smart_solar_projection_retry_is_allowlisted(actual)
     for before, after in (
         ('lp_stats["smart_solar_projection_ineligible"] = True', 'pass'),
@@ -3101,7 +3133,7 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
     assert hashlib.sha256((ROOT / OPTIMIZATION / "solar_site_model_data.json").read_bytes()).hexdigest() == _SOLAR_SITE_MODEL_DATA_SHA256
     for relative_name in baseline_files:
         relative_path = Path(relative_name)
-        actual = (ROOT / relative_path).read_text(encoding="utf-8").replace(
+        actual = _read_existing_surface(relative_path).replace(
             "\r\n", "\n"
         )
         expected = (
@@ -3327,7 +3359,7 @@ def test_stepped_soc_allowlist_rejects_unreviewed_change():
     assert not _reviewed_cycle_diff_is_allowlisted(published_coordinator + "\n# unreviewed change\n", COORDINATOR)
     assert _reviewed_maintenance_diff_is_allowlisted(actual, COORDINATOR)
     assert not _reviewed_maintenance_diff_is_allowlisted(actual + "\n# unreviewed change\n", COORDINATOR)
-    optimizer = (ROOT / BATTERY_OPTIMIZER).read_text(encoding="utf-8")
+    optimizer = _read_existing_surface(BATTERY_OPTIMIZER)
     optimizer_base = _git_show(_MICRO_EXPORT_SOURCE, BATTERY_OPTIMIZER)
     assert _local_replay_diff_is_allowlisted(optimizer_base, BATTERY_OPTIMIZER)
     assert not _local_replay_diff_is_allowlisted(optimizer_base.replace(
@@ -3348,7 +3380,7 @@ def test_stepped_soc_allowlist_rejects_unreviewed_change():
         published = _git_show(_REVIEWED_MAINTENANCE_BASE, path)
         assert _reviewed_cycle_diff_is_allowlisted(published, path)
         assert not _reviewed_cycle_diff_is_allowlisted(published + "\n# unreviewed change\n", path)
-        source = _git_show(_UNIFIED_EV_BASE, path) if path in _UNIFIED_EV_DELTAS else (ROOT / path).read_text(encoding="utf-8")
+        source = _git_show(_UNIFIED_EV_BASE, path) if path in _UNIFIED_EV_DELTAS else _read_existing_surface(path)
         assert _reviewed_maintenance_diff_is_allowlisted(source, path)
         assert not _reviewed_maintenance_diff_is_allowlisted(source + "\n# unreviewed change\n", path)
     for path in (OPTIMIZATION / "ev_load_plan.py", OPTIMIZATION / "price_level_projection.py"):
@@ -3363,7 +3395,7 @@ def test_unified_ev_allowlist_rejects_unreviewed_changes():
                   else _git_show(_EV_SOLAR_SETTLEMENT_BASE, path) if path == BATTERY_OPTIMIZER
                   else _git_show(_EVSE_PLANNING_BASE, path) if path in _EVSE_PLANNING_PATHS
                   else _git_show(_EV_RETURN_BASE, path) if path == _EV_RETURN_PROJECTION
-                  else (ROOT / path).read_text(encoding="utf-8"))
+                  else _read_existing_surface(path))
         assert _unified_ev_diff_is_allowlisted(source, path)
         assert not _unified_ev_diff_is_allowlisted(source + "\n# unreviewed change\n", path)
 
@@ -3479,7 +3511,7 @@ def test_optional_replan_recovery_rejects_unreviewed_executability_changes():
         (COORDINATOR, "and result.modeled_backup_reserve == self._config.backup_reserve", "and True"),
         (BATTERY_OPTIMIZER, 'or reconciled.solver_used != "highs"', "or False"),
     ):
-        source = (ROOT / path).read_text(encoding="utf-8")
+        source = _read_existing_surface(path)
         if path == BATTERY_OPTIMIZER:
             continuity = _ev_grid_free_floor_diff_is_allowlisted
         else:
@@ -3517,7 +3549,7 @@ def test_ev_house_import_allowlist_rejects_double_counting():
 
 
 def test_ev_grid_free_floor_allowlist_rejects_refill_and_household_projection_mutations():
-    source = (ROOT / BATTERY_OPTIMIZER).read_text(encoding="utf-8")
+    source = _read_existing_surface(BATTERY_OPTIMIZER)
     assert _ev_grid_free_floor_diff_is_allowlisted(source)
     for old, new in (
         ("A_ub[row, grid_charge_var(earlier)] = grid_charge_hours[earlier]", "pass"),
@@ -3588,7 +3620,7 @@ def test_command_failure_allowlist_rejects_raw_error_and_out_of_slot_failure():
 
 
 def test_coordinator_followups_reject_mutated_smart_solar_or_tariff_authority():
-    source = (ROOT / COORDINATOR).read_text(encoding="utf-8")
+    source = _read_existing_surface(COORDINATOR)
     assert _coordinator_followups_are_allowlisted(source)
     for old, new in (
         ("not plan.forecast_only and plan.vehicle_id == selected_shared_profile", "True"),
@@ -3606,7 +3638,7 @@ def test_coordinator_followups_reject_mutated_smart_solar_or_tariff_authority():
 
 def test_battery_failure_allowlist_rejects_acceptance_and_raw_error_mutations():
     path = OPTIMIZATION / "battery_controller.py"
-    source, expected = (ROOT / path).read_text(encoding="utf-8"), _git_show(BASELINE_COMMIT, path)
+    source, expected = _read_existing_surface(path), _git_show(BASELINE_COMMIT, path)
     assert _battery_failure_diff_is_allowlisted(source, expected)
     for old, new in (
         ('self._record_force_result("force_charge", e)\n            return False',
@@ -3628,7 +3660,7 @@ def test_solar_hold_recovery_allowlist_rejects_ownership_mutation():
 def test_shutdown_allowlist_rejects_unreviewed_changes():
     for path in _SHUTDOWN_DELTAS:
         source = (_git_show(_PRICE_PROJECTION_BASE, path) if path == COORDINATOR
-                  else (ROOT / path).read_text(encoding="utf-8"))
+                  else _read_existing_surface(path))
         assert _shutdown_diff_is_allowlisted(source, path)
         assert not _shutdown_diff_is_allowlisted(source + "\n# unreviewed change\n", path)
 
@@ -3639,7 +3671,7 @@ def test_price_projection_allowlist_rejects_unreviewed_changes():
     assert not _price_projection_delta_is_allowlisted(source + "\n# unreviewed change\n")
     for path in _EVSE_PLANNING_PATHS:
         current = (_git_show(_COST_NEUTRAL_PREFERENCE_BASE, path) if path == COORDINATOR
-                   else (ROOT / path).read_text(encoding="utf-8"))
+                   else _read_existing_surface(path))
         assert _evse_planning_delta_is_allowlisted(current, path)
         assert not _evse_planning_delta_is_allowlisted(current + "\n# unreviewed change\n", path)
     coordinator = _git_show(_COST_NEUTRAL_PREFERENCE_BASE, COORDINATOR)
@@ -3649,7 +3681,7 @@ def test_price_projection_allowlist_rejects_unreviewed_changes():
         coordinator.replace('priority_getter(pricing_weekday)', 'priority_getter(local_weekday)', 1), COORDINATOR)
     assert not _evse_planning_delta_is_allowlisted(
         coordinator.replace('max_price_getter(pricing_weekday)', 'max_price_getter(local_weekday)', 1), COORDINATOR)
-    ev_plan = (ROOT / _EVSE_PLANNING_PATHS[1]).read_text(encoding="utf-8")
+    ev_plan = _read_existing_surface(_EVSE_PLANNING_PATHS[1])
     assert not _evse_planning_delta_is_allowlisted(
         ev_plan.replace('min(configured_kw, physical_kw)', 'configured_kw', 1), _EVSE_PLANNING_PATHS[1])
 
@@ -3672,7 +3704,7 @@ def test_amber_optimizer_allowlist_rejects_an_unreviewed_coordinator_change():
 
 def test_negative_import_solar_allowlist_rejects_a_nearby_policy_mutation():
     """The 24fcc7d/d54e87e6 allowance is exact and fails closed."""
-    actual = (ROOT / COORDINATOR).read_text(encoding="utf-8").replace(
+    actual = _read_existing_surface(COORDINATOR).replace(
         "\r\n", "\n"
     )
     prior = _git_show(_MANAGED_EV_HEADROOM_SOURCE, COORDINATOR)
