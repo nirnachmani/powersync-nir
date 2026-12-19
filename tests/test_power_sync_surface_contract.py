@@ -737,9 +737,31 @@ _SIGENERGY_INVERTER = COORDINATOR.parent.parent / 'inverters/sigenergy.py'
 _GRID_EV_HOLD_RELEASE_PATHS = _GRID_EV_HOLD_PATHS | {
     _SIGENERGY_INVERTER, COORDINATOR.parent.parent / 'coordinator.py',
 }
+_EV_HISTORY_SOURCE_SPLIT = 'fbc2a33ae1ce9b084350fdb3ccb5431072f1c307'
+_EV_HISTORY_MUTATIONS = {
+    _SOLAR_RETEST_ROLLBACK_ACTIONS: 'grid_share_kw = min(max(grid_kw, 0.0), ev_power_kw)',
+    OPTIMIZATION.parent / 'automations/ev_pricing.py': 'signed_amber_export and coordinator_key == "amber_coordinator"',
+    OPTIMIZATION.parent / 'automations/ev_charging_session.py': 'solar = min(max(solar, 0.0), 1.0 - grid)',
+}
+
+
+def _before_ev_history_source_split(actual: str, path: Path) -> str:
+    if path in _EV_HISTORY_MUTATIONS and actual == _git_show(_EV_HISTORY_SOURCE_SPLIT, path):
+        return _git_show(_EV_HISTORY_SOURCE_SPLIT + '^', path)
+    return actual
+
+
+@pytest.mark.parametrize('path, guard', _EV_HISTORY_MUTATIONS.items())
+def test_ev_history_only_admits_reviewed_cost_source_changes(path, guard):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_ev_history_source_split(actual, path) == _git_show(_EV_HISTORY_SOURCE_SPLIT + '^', path)
+    assert guard in actual
+    changed = actual.replace(guard, 'unreviewed', 1)
+    assert _before_ev_history_source_split(changed, path) == changed
 
 
 def _before_grid_ev_hold_release(actual: str, path: Path) -> str:
+    actual = _before_ev_history_source_split(actual, path)
     if path in _GRID_EV_HOLD_RELEASE_PATHS and actual == _git_show(_GRID_EV_HOLD_RELEASE, path):
         return _git_show(_GRID_EV_HOLD_RELEASE + '^', path)
     return actual
