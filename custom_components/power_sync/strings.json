@@ -1418,7 +1418,6 @@
       "invalid_tesla_ble_vehicle_mapping": "Enter comma-separated VIN=prefix pairs using configured lowercase BLE prefixes. VINs must be 17 characters and each prefix may be assigned only once.",
       "shared_profile_capacity_save_failed": "Could not save logical EV capacities in vehicle storage. Existing capacities were left unchanged; retry when the integration is loaded.",
       "shared_profile_settings_save_failed": "Could not save all logical EV settings. Some changes may have been saved; reopen Options to check before retrying.",
-      "sigenergy_evac_handback_required": "The Sigenergy EVAC is not confirmed unplugged and idle. Stop charging, unplug the car, and try again with the charger reachable. The current charger settings have not changed.",
       "network_export_invalid_mode": "Select a valid network export mode.",
       "powerwall_gateway_invalid": "Enter a bare Powerwall IP/hostname or an HTTP(S) URL without credentials, a path, query, or invalid port.",
       "network_export_active_release_pending": "Active mode is not available in this release. Complete the required SAPN monitoring soak before publishing active control.",

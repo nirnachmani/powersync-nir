@@ -3780,54 +3780,8 @@ def _sigenergy_ev_charger_enabled(config_entry):
     return bool(getattr(config_entry, "options", {}).get(key, data.get(key)))
 
 
-class EvacHandbackRequired(RuntimeError):
-    """The old EVAC has not been confirmed safe to retire."""
-
-
-async def save_after_evac_handback(hass, config_entry, save):
-    """Save a disable only after the original EVAC reports unplugged and idle."""
-    entry = hass.data.setdefault(DOMAIN, {}).setdefault(config_entry.entry_id, {})
-    async with _start_dynamic_lock:
-        if entry.get("_evac_handback"):
-            raise EvacHandbackRequired
-        entry["_evac_handback"] = True
-        try:
-            lock = entry.setdefault("_shared_physical_io_locks", {}).setdefault("sigenergy_charger", asyncio.Lock())
-            async with lock:
-                if is_shared_stop_fenced(hass, config_entry, "sigenergy_charger"):
-                    raise EvacHandbackRequired
-                config = _sigenergy_charger_config(config_entry, {})
-                if not config["host"] or config["charger_type"] != "evac":
-                    raise EvacHandbackRequired
-                try:
-                    controller = _new_sigenergy_charger(config)
-                    try:
-                        async with asyncio.timeout(10):
-                            state = await controller.read_state()
-                    finally:
-                        await controller.disconnect()
-                except Exception as err:
-                    raise EvacHandbackRequired from err
-                if (state is None or state.status != "a1_a2" or state.is_connected is not False
-                        or state.is_charging is not False or state.power_kw != 0
-                        or not _sigenergy_ev_charger_enabled(config_entry)
-                        or _sigenergy_charger_config(config_entry, {}) != config
-                        or is_shared_stop_fenced(hass, config_entry, "sigenergy_charger")):
-                    raise EvacHandbackRequired
-        except BaseException:
-            entry.pop("_evac_handback", None)
-            raise
-    try:
-        # Do not hold the transition lock while the form's store saves run.
-        # Reload drops this fence with the old runtime; until then Stop still works.
-        return await save()
-    except BaseException:
-        entry.pop("_evac_handback", None)
-        raise
-
-
 def _retired_evac_unresolved(hass, config_entry):
-    if _sigenergy_ev_charger_enabled(config_entry):
+    if config_entry is None or _sigenergy_ev_charger_enabled(config_entry):
         return False
     if is_shared_stop_fenced(hass, config_entry, "sigenergy_charger"):
         return True
@@ -3840,9 +3794,39 @@ def _retired_evac_unresolved(hass, config_entry):
 
 
 def evac_reload_requires_handback(hass, config_entry):
-    """Do not discard an unresolved old EVAC runtime without unplug evidence."""
+    """Keep the live stop owner while the saved charger change is unresolved."""
+    return _retired_evac_unresolved(hass, config_entry)
+
+
+async def async_retire_owned_shared_evac(hass, config_entry):
+    """Close only the old, owned session after disabling EVAC scheduling."""
+    from .ev_ownership import get_ev_ownership, owner_family
+
+    vid = "sigenergy_charger"
     entry = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {})
-    return not entry.get("_evac_handback") and _retired_evac_unresolved(hass, config_entry)
+    snapshot = entry.get("_evac_stop_binding_at_setup")
+    async with _start_dynamic_lock:
+        if not _retired_evac_binding_matches(config_entry, snapshot):
+            return
+        runtime = _dynamic_ev_state.get(config_entry.entry_id, {}).get(vid)
+        if not runtime:
+            return
+        params = runtime.get("params", {})
+        if params.get("charger_type") != "sigenergy" or not params.get("shared_loadpoint_binding"):
+            return
+        lease_id, lease = get_ev_ownership(hass, config_entry, vid)
+        profile = runtime.get("active_profile_id")
+        mode = params.get("owner_mode") or params.get("dynamic_mode")
+        if (lease_id != vid or not lease or lease.get("owner") != "powersync" or not profile or not mode
+                or lease.get("session_id") != runtime.get("session_id")
+                or lease.get("active_profile_id") != profile
+                or owner_family(lease.get("owner_mode")) != owner_family(mode)
+                or _sigenergy_charger_config(config_entry, params) != _sigenergy_charger_config(config_entry, {})):
+            return
+        await _stop_dynamic_under_transition_lock(hass, config_entry, {
+            "vehicle_id": vid, "_expected_state": runtime, "_expected_evac_retirement_lease": lease,
+            "owner_mode": mode, "active_logical_vehicle_id": profile, "stop_reason": "evac_disabled",
+        })
 
 
 def _shared_positive_write_guard(hass, config_entry, params, *, amps=None, starting=False):
@@ -3855,9 +3839,6 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None, start
 
     def charger_enabled():
         if hass is not None and config_entry is not None:
-            if params.get("charger_type") == "sigenergy" and hass.data.get(DOMAIN, {}).get(
-                    config_entry.entry_id, {}).get("_evac_handback"):
-                return False
             if params.get("charger_type") == "generic" and _retired_evac_unresolved(hass, config_entry):
                 return False
         return not smart_sigenergy or _sigenergy_ev_charger_enabled(config_entry)
@@ -4031,7 +4012,7 @@ async def _start_sigenergy_charger(
         start_guard = authorize_observed_start
     else:
         start_guard = shared_guard
-    if (config["charger_type"] == "evac" or params.get("shared_loadpoint_binding") or _smart_sigenergy_command(params)
+    if (params.get("shared_loadpoint_binding") or _smart_sigenergy_command(params)
             or "_price_preserve_ready" in params or "_unmodeled_solar_write_ready" in params):
         controller._shared_write_authorized = start_guard
     try:
@@ -4134,8 +4115,11 @@ async def _stop_sigenergy_charger(
                 and lease is not None and lease_id == physical and current_lease is lease
                 and all(lease.get(k) == v for k, v in pending["lease_identity"].items())
                 and lease.get("active_profile_id") == profile
-                and canonical_shared_loadpoint_id(config_entry, profile, "sigenergy") == physical
-                and _shared_stop_binding_snapshot(config_entry) == pending.get("binding_snapshot")
+                and (canonical_shared_loadpoint_id(config_entry, profile, "sigenergy") == physical
+                     and _shared_stop_binding_snapshot(config_entry) == pending.get("binding_snapshot")
+                     or physical == "sigenergy_charger"
+                     and config == pending.get("evac_config") == _sigenergy_charger_config(config_entry, {})
+                     and _retired_evac_binding_matches(config_entry, pending.get("binding_snapshot")))
                 and (selected == profile or handoff)
             )
 
@@ -4190,7 +4174,7 @@ async def _set_sigenergy_charger_amps(
         return False
 
     guard = None
-    if (config["charger_type"] == "evac" or params.get("shared_loadpoint_binding") or _smart_sigenergy_command(params)
+    if (params.get("shared_loadpoint_binding") or _smart_sigenergy_command(params)
             or "_price_preserve_ready" in params or "_unmodeled_solar_write_ready" in params):
         guard = _shared_positive_write_guard(hass, config_entry, params, amps=amps)
         if not guard():
@@ -6096,6 +6080,9 @@ def _shared_physical_io(function):
         # A dynamic stop may name a physical ID or no ID at all. The binding
         # itself determines its one physical endpoint, independent of selection.
         physical = canonical_shared_loadpoint_id(config_entry, "shared_ev_profile_a")
+        if (function.__name__ == "_action_stop_ev_charging_dynamic_locked"
+                and "_expected_evac_retirement_lease" in params):
+            physical = "sigenergy_charger"
         if physical is None:
             return await function(hass, config_entry, *args, **kwargs)
         if function.__name__ == "_action_stop_ev_charging_dynamic_locked":
@@ -6298,6 +6285,9 @@ async def _action_start_ev_charging(
 
     # Generic charger: use configured switch entity
     if charger_type == "generic":
+        if _retired_evac_unresolved(hass, config_entry):
+            _explain_start_refusal("stop_unconfirmed")
+            return False
         ready, block_reason = _generic_charger_ready_for_start(hass, params)
         if not ready:
             _LOGGER.warning("Generic charger start blocked: %s", block_reason)
@@ -6318,6 +6308,9 @@ async def _action_start_ev_charging(
             from .ev_ownership import get_ev_ownership
             start_lease = get_ev_ownership(hass, config_entry, _physical_vehicle_id)[1]
         if not await _run_pre_charge_wake_sequence(hass, params, "generic"):
+            return False
+        if _retired_evac_unresolved(hass, config_entry):
+            _explain_start_refusal("stop_unconfirmed")
             return False
         if params.get("shared_loadpoint_binding"):
             if _physical_vehicle_id is None:
@@ -10856,6 +10849,9 @@ async def _set_vehicle_amps_unchecked(
         applied_amps = amps
         manual_failure = params.get("_manual_command_failure")
         boost_pilot = params.get("_generic_evac_boost_pilot") if amps > 0 else None
+        if amps > 0 and _retired_evac_unresolved(hass, config_entry):
+            _explain_start_refusal("stop_unconfirmed")
+            return False
         boost_stop_identity = None
         start_runtime = (_dynamic_ev_state.get(config_entry.entry_id, {}).get(vehicle_id)
                          if config_entry is not None else None)
@@ -20420,6 +20416,9 @@ async def _action_start_ev_charging_dynamic_locked(
     vehicle_id = params.get("vehicle_vin") or params.get("vehicle_id") or DEFAULT_VEHICLE_ID
 
     shared_binding = None
+    if params.get("charger_type") == "generic" and _retired_evac_unresolved(hass, config_entry):
+        _explain_start_refusal("stop_unconfirmed")
+        return False
     # A logical shared profile must be authorised and canonicalised before any
     # state, lease, timer, session, or hardware-command lookup is made.
     if params.get("charger_type") in ("generic", "sigenergy"):
@@ -20448,9 +20447,6 @@ async def _action_start_ev_charging_dynamic_locked(
                 return False
             params = resolved_params
             vehicle_id = params["vehicle_id"]
-            if params.get("charger_type") == "generic" and _retired_evac_unresolved(hass, config_entry):
-                _explain_start_refusal("stop_unconfirmed")
-                return False
             if _shared_generic_automatic_start(params) and not _generic_start_feedback_configured(params):
                 _explain_start_refusal("charger_feedback_not_configured")
                 _LOGGER.warning("Shared Generic charger Start blocked: configure charger power or charging status feedback")
@@ -22477,6 +22473,28 @@ def _shared_stop_binding_snapshot(config_entry):
     return json.dumps(relevant, sort_keys=True, separators=(",", ":"), default=str)
 
 
+def _retired_evac_binding_matches(config_entry, snapshot):
+    """Match the old EVAC endpoint and selectors, not the new Generic config."""
+    import json
+    from types import SimpleNamespace
+
+    from .shared_loadpoint import SharedLoadpointBinding, binding_for_entry
+
+    if not snapshot or _sigenergy_ev_charger_enabled(config_entry):
+        return False
+    try:
+        before = json.loads(snapshot)
+        if not isinstance(before, dict) or not before.get("sigenergy_charger_enabled"):
+            return False
+        old_binding = SharedLoadpointBinding.from_options(before)
+        old_config = _sigenergy_charger_config(SimpleNamespace(options=before), {})
+        return (old_binding is not None and old_binding == binding_for_entry(config_entry)
+                and old_config["charger_type"] == "evac" and bool(old_config["host"])
+                and old_config == _sigenergy_charger_config(config_entry, {}))
+    except (TypeError, ValueError):
+        return False
+
+
 async def async_load_pending_shared_stops(hass, config_entry):
     """Restore command fences, never ownership or authorization to redispatch."""
     from .shared_stop_storage import PHYSICAL_IDS, load_pending_stop
@@ -22544,6 +22562,9 @@ async def async_reconcile_pending_shared_stops(hass, config_entry):
                     await _retry_pending_evac_stop(hass, config_entry, vid, state, vehicles, pending, store)
                     record = pending.get("record") or pending.get("volatile_record") or record
             else:
+                retired_evac = vid == "sigenergy_charger" and _retired_evac_binding_matches(
+                    config_entry, record.get("binding_snapshot"))
+
                 def current():
                     from .ev_charging_session import get_session_manager
                     owners = get_ev_ownerships(hass, config_entry)
@@ -22555,8 +22576,9 @@ async def async_reconcile_pending_shared_stops(hass, config_entry):
                             and vid not in owners and "_default" not in owners
                             and record.get("binding_id") == vid
                             and record.get("binding_snapshot") is not None
-                            and record["binding_snapshot"] == _shared_stop_binding_snapshot(config_entry))
-                timestamp = record.get("dispatch_at")
+                            and (record["binding_snapshot"] == _shared_stop_binding_snapshot(config_entry)
+                                 or retired_evac and _retired_evac_binding_matches(config_entry, record["binding_snapshot"])))
+                timestamp = record.get("dispatch_at") or (record["first_attempt_at"] if retired_evac else None)
                 if current() and timestamp:
                     stop_at = datetime.fromisoformat(timestamp)
                     physical = record["parameters"]
@@ -22564,7 +22586,8 @@ async def async_reconcile_pending_shared_stops(hass, config_entry):
                         observation = generic_stop_observation_from_hass(hass, binding_id=vid, params=physical, stop_at=stop_at)
                     elif vid == "sigenergy_charger" and physical.get("charger_type") == "sigenergy":
                         config = _sigenergy_charger_config(config_entry, physical)
-                        if config.get("host") and config.get("charger_type") == "evac":
+                        if (config.get("host") and config.get("charger_type") == "evac"
+                                and (not retired_evac or config == _sigenergy_charger_config(config_entry, {}))):
                             try:
                                 controller = _new_sigenergy_charger(config)
                                 try:
@@ -22686,7 +22709,8 @@ async def _retry_pending_evac_stop(hass, config_entry, vid, state, vehicles, pen
                 or lease is None or live is not lease or lease_id != vid
                 or "_default" in get_ev_ownerships(hass, config_entry)
                 or any(lease.get(k) != v for k, v in pending["lease_identity"].items())
-                or pending.get("binding_snapshot") != _shared_stop_binding_snapshot(config_entry)
+                or (pending.get("binding_snapshot") != _shared_stop_binding_snapshot(config_entry)
+                    and (generic or not _retired_evac_binding_matches(config_entry, pending.get("binding_snapshot"))))
                 or not selected or resolve_active_shared_profile(hass, config_entry) != selected):
             return False
         if generic:
@@ -22833,6 +22857,8 @@ async def _settle_pending_shared_stop(hass, config_entry, vid, state, vehicles):
     pending = state["pending_stop"]
     lease = pending.get("lease")
     session_id = pending.get("session_id")
+    retired_evac = vid == "sigenergy_charger" and _retired_evac_binding_matches(
+        config_entry, pending.get("binding_snapshot"))
 
     def current():
         lease_id, live = get_ev_ownership(hass, config_entry, vid)
@@ -22844,18 +22870,20 @@ async def _settle_pending_shared_stop(hass, config_entry, vid, state, vehicles):
             # release_ev_ownership also removes the default alias.
             and "_default" not in get_ev_ownerships(hass, config_entry)
             and all(lease.get(k) == v for k, v in pending["lease_identity"].items())
+            and (not retired_evac or _retired_evac_binding_matches(config_entry, pending.get("binding_snapshot"))
+                 and pending.get("evac_config") == _sigenergy_charger_config(config_entry, {}))
         )
 
     pending["latest_observation"] = None
-    if (not current() or pending.get("status") == "pending"
-            or not pending.get("dispatch_at")):
+    observed_after = pending.get("dispatch_at") or (pending["requested_at"] if retired_evac else None)
+    if not current() or pending.get("status") == "pending" or not observed_after:
         return False
     physical_params = pending["physical_params"]
     if physical_params.get("charger_type") == "generic":
         observation = generic_stop_observation_from_hass(
             hass, binding_id=vid,
             params=physical_params,
-            stop_at=pending["dispatch_at"],
+            stop_at=observed_after,
         )
     else:
         config = pending["evac_config"]
@@ -22865,7 +22893,7 @@ async def _settle_pending_shared_stop(hass, config_entry, vid, state, vehicles):
             controller = _new_sigenergy_charger(config)
             try:
                 observation = await evac_stop_observation_from_reader(
-                    binding_id=vid, stop_at=pending["dispatch_at"],
+                    binding_id=vid, stop_at=observed_after,
                     read_input_registers=controller._read_input_registers,
                 )
             finally:
@@ -23176,6 +23204,16 @@ async def _action_stop_ev_charging_dynamic_locked(
             for candidate_id in vehicle_ids_to_stop
             if vehicles.get(candidate_id) is expected_state
         ]
+    retired_snapshot = None
+    if (retiring_lease := params.get("_expected_evac_retirement_lease")) is not None:
+        from .ev_ownership import get_ev_ownership
+
+        snapshot = hass.data.get(DOMAIN, {}).get(entry_id, {}).get("_evac_stop_binding_at_setup")
+        if (vehicle_ids_to_stop != ["sigenergy_charger"] or expected_state is None
+                or not _retired_evac_binding_matches(config_entry, snapshot)
+                or get_ev_ownership(hass, config_entry, "sigenergy_charger")[1] is not retiring_lease):
+            return False
+        retired_snapshot = snapshot
     if (expected_pause_lease := params.get("_expected_pause_lease")) is not None:
         from .ev_ownership import get_ev_ownership, owner_family
 
@@ -23337,7 +23375,7 @@ async def _action_stop_ev_charging_dynamic_locked(
             "session_id": state.get("session_id"),
             "warning_command": get_ev_last_commands(hass, config_entry).get(vid),
             "warning_episode": hass.data.get(DOMAIN, {}).get(entry_id, {}).get("ev_stop_alerts", {}).get(vid),
-            "binding_snapshot": _shared_stop_binding_snapshot(config_entry),
+            "binding_snapshot": retired_snapshot or _shared_stop_binding_snapshot(config_entry),
             "selected_profile": resolve_active_shared_profile(hass, config_entry),
             "direct_request": (dict(direct_request[3]) if direct_request
                                and direct_request[0] is asyncio.current_task()
@@ -23394,7 +23432,7 @@ async def _action_stop_ev_charging_dynamic_locked(
                   "owner_mode": owner, "session_id": durable_session,
                   "first_attempt_at": now, "last_attempt_at": now, "attempt_count": 1,
                   "last_status": "pending", "parameters": durable_params, "alerted": False,
-                  "binding_snapshot": _shared_stop_binding_snapshot(config_entry), "dispatch_at": None}
+                  "binding_snapshot": pending["binding_snapshot"], "dispatch_at": None}
         abort_id = params.get("_headroom_abort_id")
         if not abort_id and lease.get("owner") == "powersync":
             headroom = hass.data.get(DOMAIN, {}).get(entry_id, {}).get("solar_ev_headroom")
@@ -23442,7 +23480,7 @@ async def _action_stop_ev_charging_dynamic_locked(
             direct_token = _direct_shared_stop_owner.set((direct_owner[0], state, pending, direct_owner[3]))
         token = _shared_stop_dispatch.set(pending)
         try:
-            if state.get("direct_stop_only"):
+            if retired_snapshot or state.get("direct_stop_only"):
                 if state_params.get("charger_type") == "generic":
                     switch = (state_params.get("charger_switch_entity") or "").strip()
                     domain = _generic_charger_switch_domain(switch)

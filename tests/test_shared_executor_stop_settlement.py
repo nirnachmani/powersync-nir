@@ -1029,7 +1029,8 @@ def test_paid_smart_draft_cannot_start_an_idle_shared_charger(monkeypatch, backe
 
 @pytest.mark.parametrize('enabled,selected,starts,handoff', [
     (True, 'tank', True, False), (False, 'tank', True, False), (False, 'tesla', False, False),
-    (None, 'tank', True, False), (False, 'tank', True, True),
+    (None, 'tank', True, False), (False, 'tank', True, 'active'), (False, 'tank', True, 'pending'),
+    (False, 'tank', True, 'recovered'), (False, 'tank', True, 'retry'),
 ])
 def test_stored_sigenergy_smart_uses_only_the_current_selected_binding(monkeypatch, enabled, selected, starts, handoff):
     from importlib import import_module
@@ -1066,7 +1067,8 @@ def test_stored_sigenergy_smart_uses_only_the_current_selected_binding(monkeypat
 
             from test_config_flow_weather_options import CONFIG_FLOW_PATH, INIT_PATH, _options_flow_method
 
-            generic_options = entry.options
+            generic_options = {**entry.options, 'sigenergy_charger_type': 'evac',
+                               'sigenergy_charger_host': 'charger.invalid'}
             physical = 'sigenergy_charger'
             evac_options = {**generic_options, 'sigenergy_charger_enabled': True, 'generic_charger_enabled': False,
                             'sigenergy_charger_type': 'evac', 'sigenergy_charger_host': 'charger.invalid'}
@@ -1095,51 +1097,89 @@ def test_stored_sigenergy_smart_uses_only_the_current_selected_binding(monkeypat
             listener = next(node for node in ast.parse(INIT_PATH.read_text()).body
                             if isinstance(node, ast.AsyncFunctionDef) and node.name == '_async_options_update_listener')
             namespace.update(HomeAssistant=object, ConfigEntry=object, DOMAIN='power_sync', _LOGGER=logging.getLogger(__name__))
-            exec(compile(ast.Module(body=[listener], type_ignores=[]), str(INIT_PATH), 'exec'), namespace)
+            reload_nodes = [node for node in ast.parse(INIT_PATH.read_text()).body
+                            if isinstance(node, ast.AsyncFunctionDef)
+                            and node.name in {'async_reload_entry', 'async_unload_entry'}]
+            exec(compile(ast.Module(body=[listener, *reload_nodes], type_ignores=[]), str(INIT_PATH), 'exec'), namespace)
             reload_entry = AsyncMock()
+            setup_entry = AsyncMock()
+            namespace['async_setup_entry'] = setup_entry
             hass.config_entries = SimpleNamespace(async_reload=reload_entry)
-            # Even if an updated caller already sees the Generic binding, the
-            # old exact episode still bars a replacement Start.
+            entry.options = evac_options
+            site['_evac_stop_binding_at_setup'] = actions._shared_stop_binding_snapshot(entry)
+            controller._read_input_registers.return_value = None
+            controller.read_state = AsyncMock(return_value=None)
+            controller.connect.return_value = handoff == 'pending'
+            if handoff == 'pending':
+                # This stop was dispatched while EVAC was still enabled.
+                await actions._action_stop_ev_charging_dynamic(hass, entry, params)
+                controller.stop_charging.assert_awaited_once()
+                assert actions.is_shared_stop_fenced(hass, entry, physical)
+
+            submitted = {**generic_options, 'generic_charger_enabled': False}
+            assert await save_options(flow, submitted) == 'saved'
+            save.assert_called_once_with(submitted)
+            controller._read_input_registers.assert_not_awaited()
+            controller.read_state.assert_not_awaited()
+            # Apply the saved disable (also valid without any enabled backend),
+            # then supply a Generic binding via an out-of-band options update.
+            entry.options = submitted
+            if handoff == 'retry':
+                class Earlier(datetime):
+                    @classmethod
+                    def now(cls, tz=None):
+                        return datetime.now(tz) - timedelta(seconds=31)
+
+                with monkeypatch.context() as mp:
+                    mp.setattr(actions, 'datetime', Earlier)
+                    await namespace[listener.name](hass, entry)
+            else:
+                await namespace[listener.name](hass, entry)
+            entry.options = generic_options
             assert not await executor._start_charging(profile, settings, state, 'grid_offpeak')
             hass.services.async_call.assert_not_awaited()
             await namespace[listener.name](hass, entry)
             reload_entry.assert_not_awaited()
-            entry.options = evac_options
-            controller.read_state = AsyncMock(return_value=SimpleNamespace(
-                status='c2', is_connected=True, is_charging=True, power_kw=3.68,
-            ))
-            with pytest.raises(actions.EvacHandbackRequired):
-                await save_options(flow, generic_options)
-            for reading in (None, SimpleNamespace(status='b1', is_connected=True, is_charging=False, power_kw=0.)):
-                controller.read_state.return_value = reading
-                with pytest.raises(actions.EvacHandbackRequired):
-                    await save_options(flow, generic_options)
-            save.assert_not_called()
+            await namespace['async_reload_entry'](hass, entry)
+            setup_entry.assert_not_awaited()
             assert ownership.get_ev_ownership(hass, entry, physical)[1] is lease
-            assert entry.options['sigenergy_charger_enabled']
-
-            # The original owner can issue the real fenced stop; an accepted
-            # Modbus command without idle readback does not release it.
-            await actions._action_stop_ev_charging_dynamic(hass, entry, params)
-            controller.stop_charging.assert_awaited_once()
             assert actions.is_shared_stop_fenced(hass, entry, physical)
-            entry.options = generic_options
+            assert not actions._shared_positive_write_guard(hass, entry, params)()
+            if handoff == 'recovered':
+                # Model loss of the process: reuse only the durable fence,
+                # not the old lease or command authority.
+                actions._dynamic_ev_state.pop(entry.entry_id)
+                ownership.release_ev_ownership(hass, entry, physical)
+                site.pop('_shared_stop_fences')
+                await actions.async_load_pending_shared_stops(hass, entry)
+                assert actions._dynamic_ev_state[entry.entry_id][physical]['pending_stop']['recovered']
+            if handoff == 'retry':
+                controller.connect.return_value = True
+            await actions.async_reconcile_pending_shared_stops(hass, entry)
+            assert actions.is_shared_stop_fenced(hass, entry, physical)
             assert not await executor._start_charging(profile, settings, state, 'grid_offpeak')
             hass.services.async_call.assert_not_awaited()
+            if handoff == 'retry':
+                controller.stop_charging.assert_awaited_once()
+                assert ownership.get_ev_ownership(hass, entry, physical)[1] is lease
 
-            entry.options = evac_options
-            controller._read_input_registers.return_value = [1] + [0] * 11
-            await actions.async_reconcile_pending_shared_stops(hass, entry)
+            # Plugged in (B1) but physically idle: no unplug requirement.
+            controller._read_input_registers.return_value = [2] + [0] * 11
+            from test_automated_shared_sequence_cycle import _auto_evaluator
+
+            poll = _auto_evaluator()
+            queued = []
+            namespace.update(hass=hass, entry=entry, auto_evaluation_lock=asyncio.Lock())
+            exec(compile(ast.Module(body=[poll], type_ignores=[]), str(INIT_PATH), 'exec'), namespace)
+            with monkeypatch.context() as mp:
+                mp.setattr(hass, 'async_create_task', queued.append, raising=False)
+                try:
+                    await namespace[poll.name](now)
+                finally:
+                    await asyncio.gather(*queued)
             assert not actions.is_shared_stop_fenced(hass, entry, physical)
             assert ownership.get_ev_ownership(hass, entry, physical)[1] is None
-            controller.read_state.return_value = SimpleNamespace(
-                status='a1_a2', is_connected=False, is_charging=False, power_kw=0.,
-            )
-            assert await save_options(flow, generic_options) == 'saved'
-            save.assert_called_once_with(generic_options)
-            assert not actions._shared_positive_write_guard(hass, entry, {'charger_type': 'sigenergy'})()
-            entry.options = generic_options
-            await namespace[listener.name](hass, entry)
+            assert controller.stop_charging.await_count == (1 if handoff in ('pending', 'retry') else 0)
             reload_entry.assert_awaited_once_with(entry.entry_id)
 
         assert await executor._start_charging(profile, settings, state, 'grid_offpeak') is starts

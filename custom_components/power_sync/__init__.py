@@ -22107,9 +22107,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data.setdefault(DOMAIN, {}).setdefault(entry.entry_id, {})[
         "automation_store"
     ] = automation_store
-    from .automations.actions import async_load_pending_shared_stops
+    from .automations.actions import _shared_stop_binding_snapshot, async_load_pending_shared_stops
 
     await async_load_pending_shared_stops(hass, entry)
+    hass.data[DOMAIN][entry.entry_id]["_evac_stop_binding_at_setup"] = _shared_stop_binding_snapshot(entry)
     _bootstrap_static_tariff_schedule(
         hass,
         entry,
@@ -44963,6 +44964,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             from .automations.actions import async_reconcile_pending_shared_stops
 
             await async_reconcile_pending_shared_stops(hass, entry)
+            entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+            if entry_data.get("_evac_reload_deferred"):
+                from .automations.actions import evac_reload_requires_handback
+
+                if not evac_reload_requires_handback(hass, entry):
+                    entry_data.pop("_evac_reload_deferred", None)
+                    hass.async_create_task(hass.config_entries.async_reload(entry.entry_id))
+                    return
             try:
                 await _auto_evaluate_automations_unlocked(now)
             finally:
@@ -46330,11 +46339,13 @@ async def _async_options_update_listener(hass: HomeAssistant, entry: ConfigEntry
         entry_data.pop("_skip_reload", None)
         _LOGGER.info("Config entry options updated via API — skipping reload")
         return
-    from .automations.actions import evac_reload_requires_handback
+    from .automations.actions import async_retire_owned_shared_evac, evac_reload_requires_handback
 
     if evac_reload_requires_handback(hass, entry):
-        _LOGGER.warning("Reload deferred for an unresolved Sigenergy EVAC session. Restore the previous "
-                        "EVAC settings, stop and unplug the vehicle, then retry the charger change in Options.")
+        entry_data["_evac_reload_deferred"] = True
+        _LOGGER.warning("Sigenergy EVAC scheduling is disabled. Reload is deferred until the previous "
+                        "session is confirmed idle. If needed, stop the session at the charger and restore connectivity.")
+        await async_retire_owned_shared_evac(hass, entry)
         return
     _LOGGER.info("Config entry options updated — reloading PowerSync integration")
     await hass.config_entries.async_reload(entry.entry_id)
@@ -48180,6 +48191,11 @@ class OptimizationAISummaryView(HomeAssistantView):
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
+    from .automations.actions import evac_reload_requires_handback
+
+    if evac_reload_requires_handback(hass, entry):
+        _LOGGER.warning("Keeping the unresolved EVAC session and its Stop fence; unload deferred")
+        return False
     _LOGGER.info("Unloading PowerSync integration")
 
     # Tear down TOU sync hooks (AEMO dispatch subscriber + dispatch-trigger
@@ -48708,8 +48724,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Reload config entry."""
-    await async_unload_entry(hass, entry)
-    await async_setup_entry(hass, entry)
+    if await async_unload_entry(hass, entry):
+        await async_setup_entry(hass, entry)
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:

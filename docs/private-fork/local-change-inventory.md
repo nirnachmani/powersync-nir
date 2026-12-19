@@ -479,10 +479,13 @@ canonical identity and ownership checks; they are not API payload bypasses.
   If a logical profile maps to the selected, enabled shared Generic charger,
   it can use that configured charger instead. Old physical IDs and VIN rows
   do not grant authority over a different charger. A missing enable flag is
-  off unless inherited as enabled from entry data. To turn off an enabled
-  EVAC, stop and unplug the car before saving. The current EVAC owner keeps
-  stop authority until confirmed idle; read failure or an unsettled stop
-  blocks the change, rather than starting Generic alongside it.
+  off unless inherited as enabled from entry data. Disabling EVAC saves
+  without contacting it and blocks new Smart Schedule commands immediately.
+  The exact outgoing owner and durable Stop fence are retained; Generic cannot
+  start until the old episode is observed idle. A plugged-in but idle EVAC can
+  qualify; if unreachable, restore connectivity and stop charging at the
+  charger if needed. Recovery observes the old endpoint without taking over
+  its lease or replaying a Stop after restart.
 
 Review the affected behavior against the fork's adopted plan, not against the
 upstream planner's decomposition. A change in a shared optimizer or EV file

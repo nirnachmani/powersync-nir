@@ -126,7 +126,7 @@ class SharedProfileSocSample:
     timestamp: Any
 
 
-def validate_shared_loadpoint_options(options: Mapping[str, Any]) -> str | None:
+def validate_shared_loadpoint_options(options: Mapping[str, Any], *, allow_inactive: bool = False) -> str | None:
     """Return a form error for an attempted shared binding, otherwise ``None``."""
     binding_keys = (
         CONF_SHARED_LOADPOINT_CONNECTED_VEHICLE_ENTITY,
@@ -160,6 +160,8 @@ def validate_shared_loadpoint_options(options: Mapping[str, Any]) -> str | None:
     if generic_enabled and sigenergy_evac_enabled:
         return "shared_loadpoint_multiple_backends"
     if not generic_enabled and not sigenergy_evac_enabled:
+        if allow_inactive and not options.get(CONF_SIGENERGY_CHARGER_ENABLED):
+            return None  # Preserve the mappings while all supported chargers are off.
         return "shared_loadpoint_no_supported_backend"
     return None
 

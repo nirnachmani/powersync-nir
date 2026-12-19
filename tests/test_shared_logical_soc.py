@@ -137,6 +137,7 @@ def test_shared_binding_validation_requires_one_supported_backend_and_unique_soc
     assert validate is not None
 
     assert validate(_options(generic_charger_enabled=False)) == "shared_loadpoint_no_supported_backend"
+    assert validate(_options(generic_charger_enabled=False), allow_inactive=True) is None
     assert validate(
         _options(sigenergy_charger_enabled=True, sigenergy_charger_type="evac")
     ) == "shared_loadpoint_multiple_backends"
@@ -145,7 +146,8 @@ def test_shared_binding_validation_requires_one_supported_backend_and_unique_soc
             generic_charger_enabled=False,
             sigenergy_charger_enabled=True,
             sigenergy_charger_type="evdc",
-        )
+        ),
+        allow_inactive=True,
     ) == "shared_loadpoint_no_supported_backend"
     assert validate(
         _options(
