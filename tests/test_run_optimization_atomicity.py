@@ -305,7 +305,7 @@ def _publication_pipeline(*, rerun=True, rollover_prepared=None, rollover_result
     (True, "scoped_reserve"),
     (False, None), (False, "external"), (False, "smart_change"), (True, "smart_selector_changed"),
     (True, "rollover_stale"), (True, "rollover_unproven"), (True, "rollover_price"),
-    (True, "rollover_discovery_cloud"),
+    (True, "rollover_discovery_cloud"), (True, "rollover_paid_hold_unverified"),
     (True, "continuation_waiting"), (True, "economic_pair_replaced"),
     (True, "economic_pair_repriced"), (True, "economic_pair_selector_changed"),
     (True, "economic_pair_fresh"),
@@ -621,8 +621,10 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
         subject._commit_external_energy_plan = commit_external
         subject._schedule_settings_reoptimization = lambda: committed_prices.append('retry')
         rollover = ({}, {}) if (failure_stage or '').startswith('rollover_') else None
-        if failure_stage == 'rollover_discovery_cloud':
-            snapshot = {'price_solar_discovery': object()}
+        private_comparison_rejected = failure_stage in ('rollover_discovery_cloud', 'rollover_paid_hold_unverified')
+        if private_comparison_rejected:
+            evidence_key = 'price_solar_discovery' if failure_stage == 'rollover_discovery_cloud' else 'running_solar_topup'
+            snapshot = {evidence_key: object()}
             rollover = (snapshot, {})
             subject.config_entry = SimpleNamespace(entry_id='entry')
             site = {'_shared_solar_rollover': snapshot}
@@ -631,6 +633,7 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
                 assert_previous_plan()
                 return False
             subject._price_solar_comparison_live = frozen_measurement_no_longer_valid
+            subject._running_solar_topup_live = frozen_measurement_no_longer_valid
         commit_calls = []
         def commit_rollover(prepared, winner, result):
             assert_previous_plan()
@@ -661,7 +664,7 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
                           ),
                           'dt_util': SimpleNamespace(now=lambda: now, utcnow=lambda: now)},
             rollover_results={id(final): (final, None if failure_stage == 'rollover_unproven' else 'price')})
-        if failure_stage == 'rollover_discovery_cloud':
+        if private_comparison_rejected:
             assert await publish(subject, reference, solve_again, resolved_parameters) is False
             assert commit_calls == []
             assert_previous_plan()

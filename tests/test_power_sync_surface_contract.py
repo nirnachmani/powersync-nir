@@ -747,6 +747,7 @@ _AMBER_CONFIDENCE_DEFAULT = '1ec72f3d1c935190556913ff090e672b97a7b506'
 
 
 def _before_amber_confidence_default(actual: str, path: Path) -> str:
+    actual = _before_merged_price(actual, path)
     if path == COORDINATOR and actual == _git_show(_AMBER_CONFIDENCE_DEFAULT, path):
         return _git_show(_AMBER_CONFIDENCE_DEFAULT + '^', path)
     return actual
@@ -767,6 +768,7 @@ def test_amber_confidence_default_only_admits_reviewed_setting_restore():
 
 
 def _before_ev_history_source_split(actual: str, path: Path) -> str:
+    actual = _before_merged_price(actual, path)
     if path in _EV_HISTORY_MUTATIONS and actual == _git_show(_EV_HISTORY_SOURCE_SPLIT, path):
         return _git_show(_EV_HISTORY_SOURCE_SPLIT + '^', path)
     return actual
@@ -774,7 +776,7 @@ def _before_ev_history_source_split(actual: str, path: Path) -> str:
 
 @pytest.mark.parametrize('path, guard', _EV_HISTORY_MUTATIONS.items())
 def test_ev_history_only_admits_reviewed_cost_source_changes(path, guard):
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _before_merged_price((ROOT / path).read_text(encoding='utf-8'), path)
     assert _before_ev_history_source_split(actual, path) == _git_show(_EV_HISTORY_SOURCE_SPLIT + '^', path)
     assert guard in actual
     changed = actual.replace(guard, 'unreviewed', 1)
@@ -898,6 +900,37 @@ _PRICE_RUNTIME_LOCAL = 'e82f1f5862804d59642ed753a26c849f413a377e'
 _PRICE_ZERO_RELEASE_REVIEWED = '292bc4c9cbedf3bae42d1f6ee7d89caf5385153f'
 _PRICE_PAID_HOLD_REVIEWED = 'b3fa4bc0930c7982822d63b73dcce4661ca06089'
 _PRICE_SOLAR_DISCOVERY_REVIEWED = '79d303442023c3bb95724cdc6ae1938e093ee345'
+_MERGED_PRICE_REVIEWED = '7591677af7381c840c2e2a6d8dff40eca6f97f77'
+_MERGED_PRICE_UPSTREAM = '518afc93ccd403428db844d3029a0a2cfec9885b'
+_MERGED_PRICE_LOCAL = '04d7d4658fb8e920a303bb7ccc5403161e8d757a'
+_MERGED_PRICE_PATHS = {
+    COORDINATOR, BATTERY_OPTIMIZER, OPTIMIZATION / 'ev_load_plan.py',
+    OPTIMIZATION.parent / 'automations/actions.py', OPTIMIZATION.parent / 'automations/ev_charging_planner.py',
+    OPTIMIZATION.parent / 'regression/contract.py', OPTIMIZATION.parent / 'solar_ev_headroom.py',
+}
+
+
+def _before_merged_price(actual, path, *, base=_MERGED_PRICE_UPSTREAM):
+    """On exact equality, verify both independently reviewed parent lineages."""
+    if path in _MERGED_PRICE_PATHS and actual == _git_show(_MERGED_PRICE_REVIEWED, path):
+        return _git_show(base, path)
+    return actual
+
+
+def _read_price_history(path):
+    return _before_merged_price((ROOT / path).read_text(encoding='utf-8'), path, base=_MERGED_PRICE_LOCAL)
+
+
+@pytest.mark.parametrize('path', sorted(_MERGED_PRICE_PATHS))
+def test_merged_price_surface_requires_exact_reviewed_source(path):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert actual == _git_show(_MERGED_PRICE_REVIEWED, path)
+    assert _before_merged_price(actual, path) == _git_show(_MERGED_PRICE_UPSTREAM, path)
+    changed = actual + '\n# unreviewed control edit\n'
+    assert _before_merged_price(changed, path) == changed
+    assert _before_merged_price(changed, path, base=_MERGED_PRICE_LOCAL) == changed
+
+
 _PRICE_SOLAR_DISCOVERY_GUARDS = {
     COORDINATOR: 'return _discard_plan(\'price_discovery_no_longer_supported\')',
     OPTIMIZATION.parent / 'automations/actions.py': "and datetime.now(dt_timezone.utc) < probe['deadline'] and ready()",
@@ -967,12 +1000,12 @@ def _before_price_local(actual: str, path: Path) -> str:
 
 def _read_existing_surface(path: Path) -> str:
     """Walk older lineage checks from the exact reviewed Price delta only."""
-    return _before_price_local((ROOT / path).read_text(encoding='utf-8'), path)
+    return _before_price_local(_before_merged_price((ROOT / path).read_text(encoding='utf-8'), path), path)
 
 
 @pytest.mark.parametrize('path,guard', list(_PRICE_LOCAL_GUARDS.items()))
 def test_price_local_lineage_only_accepts_the_exact_reviewed_delta(path, guard):
-    actual = _before_price_runtime((ROOT / path).read_text(encoding='utf-8'), path)
+    actual = _before_price_runtime(_read_price_history(path), path)
     assert actual == _git_show(_PRICE_LOCAL_REVIEWED, path)
     assert _before_price_local(actual, path) == _git_show(_PRICE_LOCAL_BASE, path)
     assert guard in actual
@@ -982,7 +1015,7 @@ def test_price_local_lineage_only_accepts_the_exact_reviewed_delta(path, guard):
 
 @pytest.mark.parametrize('path,guard', list(_PRICE_RUNTIME_GUARDS.items()))
 def test_price_runtime_lineage_rejects_live_proof_bypasses(path, guard):
-    actual = _before_price_zero_release((ROOT / path).read_text(encoding='utf-8'), path)
+    actual = _before_price_zero_release(_read_price_history(path), path)
     assert actual == _git_show(_PRICE_RUNTIME_LOCAL, path)
     assert _before_price_runtime(actual, path) == _git_show(_PRICE_LOCAL_REVIEWED, path)
     assert guard in actual
@@ -992,7 +1025,7 @@ def test_price_runtime_lineage_rejects_live_proof_bypasses(path, guard):
 
 @pytest.mark.parametrize('path,guard', list(_PRICE_ZERO_RELEASE_GUARDS.items()))
 def test_price_zero_release_lineage_rejects_unreviewed_changes(path, guard):
-    actual = _before_price_paid_hold((ROOT / path).read_text(encoding='utf-8'), path)
+    actual = _before_price_paid_hold(_read_price_history(path), path)
     assert actual == _git_show(_PRICE_ZERO_RELEASE_REVIEWED, path)
     assert _before_price_zero_release(actual, path) == _git_show(_PRICE_ZERO_RELEASE_REVIEWED + '^', path)
     assert guard in actual
@@ -1002,7 +1035,7 @@ def test_price_zero_release_lineage_rejects_unreviewed_changes(path, guard):
 
 @pytest.mark.parametrize('path,guard', list(_PRICE_PAID_HOLD_GUARDS.items()))
 def test_price_paid_hold_lineage_rejects_unreviewed_changes(path, guard):
-    actual = _before_price_solar_discovery((ROOT / path).read_text(encoding='utf-8'), path)
+    actual = _before_price_solar_discovery(_read_price_history(path), path)
     assert actual == _git_show(_PRICE_PAID_HOLD_REVIEWED, path)
     assert _before_price_paid_hold(actual, path) == _git_show(_PRICE_PAID_HOLD_REVIEWED + '^', path)
     assert guard in actual
@@ -1012,7 +1045,7 @@ def test_price_paid_hold_lineage_rejects_unreviewed_changes(path, guard):
 
 @pytest.mark.parametrize('path,guard', list(_PRICE_SOLAR_DISCOVERY_GUARDS.items()))
 def test_price_solar_discovery_lineage_rejects_unreviewed_changes(path, guard):
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _read_price_history(path)
     assert actual == _git_show(_PRICE_SOLAR_DISCOVERY_REVIEWED, path)
     assert _before_price_solar_discovery(actual, path) == _git_show(_PRICE_SOLAR_DISCOVERY_REVIEWED + '^', path)
     assert guard in actual
