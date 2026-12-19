@@ -1,3 +1,13 @@
+<!-- release: v2.12.2152-nir.2 -->
+
+## Price Level uses measured solar before buying a top-up
+
+- With Solar Surplus enabled, Price Level can find additional solar under native zero export at an approved start or with a brief, guarded one-amp test while charging. This does not open export. PowerSync checks separate site and charger readings and protects household demand, the home battery's agreed charge and electrical limits.
+- Optimize Timing reconsiders a measured change once per optimizer slot instead of solving again for every cloud. A prior grid allowance cannot increase the approved total; a higher rate with paid import needs a fresh allocation. Charge Now recalculates the grid power needed for its current target.
+- A running Solar Surplus session keeps its plan while PowerSync compares a paid top-up. A verified, compatible transfer can keep the same charging session and current. A paid Sigenergy top-up needs confirmation of the existing battery no-discharge hold; the hold still permits charging the battery. A verified decision to buy no power releases an unneeded Price Level session.
+
+No settings migration is required.
+
 <!-- release: v2.12.2152-nir.1 -->
 
 ## Smarter EV charging and Amber export planning
