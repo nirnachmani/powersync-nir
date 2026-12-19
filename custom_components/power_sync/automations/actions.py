@@ -3721,6 +3721,8 @@ def _attach_evac_write_diagnostics(controller, hass, entry, params):
 def _shared_positive_write_guard(hass, config_entry, params, *, amps=None, starting=False):
     """Capture exact shared authority for rechecking at each write boundary."""
     preserve_ready = params.get("_price_preserve_ready", lambda: True)
+    price_source_ready = params.get("_price_source_ready", lambda: True)
+    price_reduce_ready = params.get('_price_rollover_reduce_ready')
     solar_ready = params.get("_unmodeled_solar_write_ready", lambda: True)
     boost_ready = params.get("_evac_smart_boost_start_ready", lambda: True)
     physical = str(params.get("vehicle_id") or "")
@@ -3754,6 +3756,14 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None, start
 
         if not preserve_ready():
             return denied('price_preserve_not_ready')
+        if not price_source_ready():
+            return denied('opportunity_not_adopted')
+        price_reduce = (callable(price_reduce_ready) and not starting and not nonpositive_price
+                        and params.get('_solar_rate_only') is True and current is not None
+                        and amps is not None and 0 < amps < current.get('current_amps', 0)
+                        and price_reduce_ready())
+        if price_reduce_ready is not None and not price_reduce:
+            return denied('opportunity_not_adopted')
         if not solar_ready():
             return denied('solar_trial_not_authorized')
         if not boost_ready():
@@ -3826,11 +3836,11 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None, start
             return denied('price_class_changed')
         if not (not (paired or nonpositive_price) or getattr(coordinator, '_adopted_shared_opportunity', None) is adopted_pair):
             return denied('opportunity_replaced')
-        if not (not (paired or nonpositive_price) or amps is None or amps <= (_shared_opportunity_ceiling_amps(hass, config_entry, physical, params) or 0)):
+        if not (price_reduce or not (paired or nonpositive_price) or amps is None or amps <= (_shared_opportunity_ceiling_amps(hass, config_entry, physical, params) or 0)):
             return denied('opportunity_rate_exceeded')
         if not (not nonpositive_price or (params.get('_opportunity_generation') and _shared_opportunity_handover_adopted(hass, config_entry, physical, params))):
             return denied('free_grid_grant_missing')
-        if not _shared_economic_write_allowed(hass, config_entry, physical, params):
+        if not price_reduce and not _shared_economic_write_allowed(hass, config_entry, physical, params):
             return denied('economic_write_blocked')
         if _shared_solar_target_reason(hass, config_entry, profile, _solar_surplus_target_soc(hass, config_entry, profile, params)):
             return denied('solar_target_reached')
@@ -11619,6 +11629,40 @@ def _running_price_continuation(hass, config_entry, physical, request):
     return None
 
 
+def _price_source_ceiling_kw(live, *, draw_kw, grid_budget_kw, reserve_kw, site_cap_kw):
+    """Price can spend its grid budget and PV left after household and ESS needs."""
+    readings = [live.get(key) for key in ('solar_power', 'grid_power', 'battery_power')]
+    if not all(type(value) in (int, float) and math.isfinite(value) for value in readings):
+        return None
+    solar, grid, battery = (value / 1000 for value in readings)
+    total = solar + grid + battery
+    if draw_kw > total + .1 or solar < 0:
+        return None
+    house = max(0.0, total - draw_kw)
+    need = max(reserve_kw, -battery, 0.0)
+    pv_after_house = max(0.0, solar - house)
+    surplus = max(0.0, pv_after_house - need)
+    household_grid = max(0.0, house - solar - max(0.0, battery))
+    battery_grid = max(0.0, need - pv_after_house)
+    allowed = surplus + min(grid_budget_kw, max(0.0, site_cap_kw - household_grid - battery_grid))
+    ev_battery = max(0.0, battery - max(0.0, house - solar))
+    if ev_battery > .05:
+        # Do not count planned grid as if it were flowing while telemetry
+        # shows the battery supplying the EV. Retain only proven other draw.
+        allowed = min(allowed, max(0.0, draw_kw - ev_battery))
+    return allowed
+
+
+def _price_source_meter(hass, entry, physical, params, live):
+    """Require exact EV and site observations from the same power balance."""
+    site_at = live.get('site_measured_at') or live.get('site_observed_at')
+    meter = _dynamic_ev_rate_meter(hass, entry, physical, params)
+    if (not meter or not is_current_ev_power_observation(site_at, max_age=timedelta(seconds=30))
+            or abs(site_at - meter[1]) > timedelta(seconds=5)):
+        return None
+    return meter[0]
+
+
 def _optimized_recovery_rate_scope(hass, config_entry, physical, state, params):
     """Price-Level first-slot rate or bounded hold that cannot authorize I/O."""
     from .ev_pricing import get_automation_import_price
@@ -11628,7 +11672,7 @@ def _optimized_recovery_rate_scope(hass, config_entry, physical, state, params):
     mode = params.get('owner_mode')
     options = {**config_entry.data, **config_entry.options}
     if (mode not in ('price_level_recovery', 'price_level_opportunity') or not params.get('shared_loadpoint_binding')
-            or '_opportunity_generation' not in params or options.get('price_level_timing') != 'optimize_timing'):
+            or options.get('price_level_timing') != 'optimize_timing'):
         return None
     data = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {})
     price = get_automation_import_price(data)
@@ -11639,6 +11683,11 @@ def _optimized_recovery_rate_scope(hass, config_entry, physical, state, params):
     opt = data.get('optimization_coordinator')
     if not getattr(opt, '_enabled', False):
         return 'pause', None
+    if '_opportunity_generation' not in params:
+        # A previously authorized Charge Now session can have no generation
+        # to hold. It may rebind to a fresh Optimize Timing result below, but
+        # must not spend against the current forecast while waiting for one.
+        state.pop('_optimized_recovery_hold', None)
 
     binding = binding_for_entry(config_entry)
     profile = resolve_active_shared_profile(hass, config_entry) if binding else None
@@ -11670,7 +11719,7 @@ def _optimized_recovery_rate_scope(hass, config_entry, physical, state, params):
             return 'pause', None
         updated = {**params, '_opportunity_generation': current['generation']}
         if _shared_opportunity_handover_adopted(hass, config_entry, physical, updated):
-            if params['_opportunity_generation'] != current['generation']:
+            if params.get('_opportunity_generation') != current['generation']:
                 state['params'] = updated
             if scope is not None:
                 state['_optimized_recovery_hold'] = (scope, adopted)
@@ -18793,7 +18842,7 @@ async def _dynamic_ev_update(
     if recovery is not None and recovery[0] == 'hold':
         from .ev_charging_planner import get_price_level_executor
 
-        _, price = recovery[1]
+        held_grant, price = recovery[1]
         executor = get_price_level_executor()
         if executor is not None and executor.config_entry is config_entry:
             allowed, _, mode_now = await executor.get_charging_decision(price)
@@ -18812,6 +18861,36 @@ async def _dynamic_ev_update(
                            and math.isfinite(grid_w) and grid_w <= max_grid_import_kw * 1000
                            and _running_charger_confirms_availability(
                                hass, config_entry, vehicle_id, state['params'], state))
+            source_budget = held_grant.get('price_source_budget_kw')
+            if source_budget is not None:
+                sample = live_status or {}
+                draw = _price_source_meter(hass, config_entry, vehicle_id, state['params'], sample)
+                allowed_kw = (None if draw is None else _price_source_ceiling_kw(sample, draw_kw=draw,
+                    grid_budget_kw=source_budget[0], reserve_kw=source_budget[1], site_cap_kw=max_grid_import_kw))
+                if (allowed and mode_now == owner_mode and grid_ok and allowed_kw is not None
+                        and draw is not None and draw > allowed_kw + .05):
+                    target = min(current_amps - 1, max_amps, math.floor(allowed_kw * 1000 / (voltage * phases) + 1e-9))
+                    runtime_params = state['params']
+                    if target >= min_amps:
+                        def reduction_ready():
+                            return (_session_is_current() and state['params'] is runtime_params
+                                    and state.get('current_amps') == current_amps
+                                    and _optimized_recovery_rate_scope(hass, config_entry, vehicle_id, state, runtime_params) == recovery
+                                    and _price_source_meter(hass, config_entry, vehicle_id, runtime_params, sample) == draw
+                                    and _running_charger_confirms_availability(hass, config_entry, vehicle_id, runtime_params, state))
+
+                        command = {**runtime_params, '_exact_runtime_rate_params': runtime_params,
+                                   '_solar_rate_only': True, '_price_rollover_reduce_ready': reduction_ready}
+                        command.pop('_opportunity_generation', None)
+                        limited = await _set_vehicle_amps(hass, config_entry, vehicle_id, target, command)
+                        if not reduction_ready():
+                            return  # A replacement now governs, not this callback.
+                        if limited:
+                            state['current_amps'] = state['target_amps'] = _phase_applied_amps(command, target)
+                            state['_ev_rate_changed_at'] = datetime.now(dt_timezone.utc)
+                            state['reason'] = 'Reduced Price Level rate while awaiting a replacement plan'
+                            return
+                grid_ok = grid_ok and allowed_kw is not None and draw is not None and draw <= allowed_kw + .05
             if allowed and mode_now == owner_mode and grid_ok and min_amps <= current_amps <= max_amps:
                 label = 'recovery' if owner_mode == 'price_level_recovery' else 'opportunity'
                 state['reason'] = f'Holding confirmed EV rate while awaiting the next {label} plan'
@@ -19206,6 +19285,28 @@ async def _dynamic_ev_update(
         )
         planned_ev_charge_kw = None
     raw_optimizer_ev_kw = planned_ev_charge_kw
+    active_price_budget = None
+    active_price_grant = getattr(optimizer, '_adopted_shared_opportunity', None) or {}
+    price_request = active_price_grant.get('request') or {}
+    if (params.get('shared_loadpoint_binding') and owner_mode in ('price_level_recovery', 'price_level_opportunity')
+            and active_price_grant.get('winning_mode') == owner_mode
+            and active_price_grant.get('price_source_budget_kw') is not None
+            and _shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, {
+                **params, '_opportunity_generation': price_request.get('generation'),
+            })):
+        active_price_budget = active_price_grant['price_source_budget_kw']
+        price_draw = _price_source_meter(hass, config_entry, vehicle_id, params, live_status)
+        price_cap = (None if price_draw is None else _price_source_ceiling_kw(live_status,
+            draw_kw=price_draw, grid_budget_kw=active_price_budget[0], reserve_kw=active_price_budget[1],
+            site_cap_kw=max_grid_import_kw))
+        if price_cap is None or _site_sample_predates_ev_rate_change(live_status, state):
+            # Missing or pre-command metering cannot prove a new increase.
+            price_cap = current_amps * voltage * phases / 1000
+        elif current_amps > 0 and price_draw is not None and price_draw <= price_cap + .05:
+            # Do not churn an existing verified pilot for a sub-amp difference
+            # between nominal and measured voltage. Never use it to ramp.
+            price_cap = max(price_cap, current_amps * voltage * phases / 1000)
+        planned_ev_charge_kw = price_cap if planned_ev_charge_kw is None else min(planned_ev_charge_kw, price_cap)
     live_solar_kw = live_battery_kw = share_kw = None
     extra_solar_kw = 0.
     solar_sample_at = live_status.get('evac_plant_observed_at')
@@ -19620,7 +19721,8 @@ async def _dynamic_ev_update(
             return
         if probe_rollback and amps_set:
             state.pop('_zero_export_active_retest', None)
-        if (amps_set is False and (share is not None or mixed) and 0 < new_amps < current_amps
+        if (amps_set is False and (share is not None or mixed or active_price_budget is not None)
+                and 0 < new_amps < current_amps
                 and _session_still_owns_vehicle()
                 and not _active_shared_sigen_limit(hass, params, state)):
             # If the charger rejected a mandatory reduction, pause via its
@@ -20182,7 +20284,13 @@ async def _try_active_shared_opportunity_handover(
             return False
         if (incoming.get("no_grid_import") or not request.get("allow_grid")) and grid > tolerance_w:
             return False
-        if not request.get("allow_battery") and battery > tolerance_w:
+        price_budget = (grant or {}).get('price_source_budget_kw')
+        if price_budget is not None:
+            source_ceiling = _price_source_ceiling_kw(live, draw_kw=charge_kw,
+                grid_budget_kw=price_budget[0], reserve_kw=price_budget[1], site_cap_kw=live_import_limit_kw)
+            if source_ceiling is None or charge_kw > source_ceiling + tolerance_w / 1000:
+                return False
+        elif not request.get("allow_battery") and battery > tolerance_w:
             return False
 
     # Commit both owners synchronously. Old callbacks cannot write under the
@@ -21693,11 +21801,37 @@ async def _action_start_ev_charging_dynamic_locked(
             if shared_binding is not None and (
                 _shared_economic_request_for(hass.data.get(DOMAIN, {}).get(entry_id, {}), config_entry, params)
                 or _nonpositive_shared_price_requires_grant(hass.data.get(DOMAIN, {}).get(entry_id, {}), params)
+                or ('_opportunity_generation' in params
+                    and owner_mode in ('price_level_recovery', 'price_level_opportunity'))
             ):
                 ceiling = _shared_opportunity_ceiling_amps(hass, config_entry, vehicle_id, params)
                 if ceiling in (None, 0) or (priority_switch and ceiling < start_amps):
                     return False  # No executable rate, not a stop request.
                 start_amps = min(start_amps, ceiling)
+            if shared_binding is not None and owner_mode in ('price_level_recovery', 'price_level_opportunity'):
+                site = hass.data.get(DOMAIN, {}).get(entry_id, {})
+                core = site.get('optimization_coordinator')
+                grant = getattr(core, '_adopted_shared_opportunity', None) or {}
+                budget = grant.get('price_source_budget_kw')
+                if budget is not None and grant.get('winning_mode') == owner_mode:
+                    sampled_at = time.monotonic()
+                    sample = await _get_initial_smart_schedule_live_status(hass, config_entry)
+                    def price_source_ready():
+                        return (site.get('optimization_coordinator') is core
+                                and getattr(core, '_adopted_shared_opportunity', None) is grant
+                                and time.monotonic() - sampled_at <= 30
+                                and _shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, params))
+
+                    source_cap = _price_source_ceiling_kw(sample or {}, draw_kw=0.0, grid_budget_kw=budget[0],
+                        reserve_kw=budget[1], site_cap_kw=max_grid_import_kw)
+                    source_amps = _optimizer_ev_ceiling_amps(source_cap, voltage=voltage, phases=resolved_phases,
+                        min_amps=min_charge_amps, max_amps=max_charge_amps)
+                    switch_only = charger_type == 'generic' and not params.get('charger_amps_entity')
+                    if (not source_amps or not price_source_ready() or (switch_only and source_amps < max_charge_amps)):
+                        _explain_start_refusal('plan_superseded')  # No physical command; normal retry.
+                        return False
+                    start_amps = min(start_amps, source_amps)
+                    start_params['_price_source_ready'] = price_source_ready
             if charger_type == "sigenergy":
                 start_params["_sigenergy_start_after_rate_limit"] = True
             start_entry = hass.data.get(DOMAIN, {}).get(entry_id, {})
@@ -22034,7 +22168,8 @@ async def _action_start_ev_charging_dynamic_locked(
         opportunity = opportunity_entry.get('_shared_opportunity_request') or {}
         nonpositive = _nonpositive_shared_price_requires_grant(opportunity_entry, params)
         if ((opportunity.get('economic_solar') is not None or nonpositive
-             or (owner_mode == 'price_level_recovery' and opportunity.get('price_level_timing') == 'optimize_timing'))
+             or (owner_mode in ('price_level_recovery', 'price_level_opportunity')
+                 and opportunity.get('price_level_timing') == 'optimize_timing'))
                 and opportunity.get('generation') == params['_opportunity_generation']):
             full_params['_opportunity_generation'] = params['_opportunity_generation']
             if nonpositive:

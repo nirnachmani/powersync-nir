@@ -11233,6 +11233,18 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 verified = (verified and getattr(admitted, 'current_economic_solar', None) is not None
                             and profile in decisions)
                 winning_mode = {'solar': 'solar_surplus', 'price': winning_mode}.get(decisions.get(profile))
+            price_budget = None
+            if (verified and series and series[0] > 0 and getattr(admitted, 'price_battery_priority_now', False)
+                    and str(winning_mode or '').startswith('price_level_')):
+                sources = (getattr(result, 'ev_source_by_vehicle_w', None) or {}).get(profile) or {}
+                action = (getattr(schedule, 'actions', ()) or [None])[0]
+                if action is not None and all(sources.get(source) for source in ('grid', 'solar', 'battery')):
+                    grid, solar, battery = (sources[source][0] for source in ('grid', 'solar', 'battery'))
+                    charge = action.battery_charge_w
+                    if (all(math.isfinite(w) and w >= 0 for w in (grid, solar, battery, charge))
+                            and abs(grid + solar + battery - series[0]) <= 1.0 and battery <= 1.0):
+                        price_budget = grid / 1000, charge / 1000
+                verified = price_budget is not None
             if (admitted and series and verified and getattr(result, "feasible", False)
                     and not getattr(result, "degraded", False)):
                 self._adopted_shared_opportunity = {
@@ -11241,6 +11253,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "economic_zero": profile in stats.get("ev_joint_economic_zero_vehicles", ()),
                     "winning_mode": winning_mode,
                 }
+                if price_budget is not None:
+                    self._adopted_shared_opportunity['price_source_budget_kw'] = price_budget
                 if request.get('price_level_timing') == 'optimize_timing':
                     # Retain the first-slot decision, not the forecast power
                     # at whichever row happens to be current later.
