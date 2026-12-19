@@ -529,6 +529,76 @@ def test_sigenergy_ev_preserve_reapplies_after_charge_mode(opt_module, failed_re
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
+def test_manual_battery_hold_dispatch_follows_exact_running_session(opt_module, monkeypatch, backend):
+    from datetime import datetime, timedelta, timezone
+    import sys
+
+    from test_shared_executor_stop_settlement import _ACTION_CONST
+    from test_shared_loadpoint_action_guard import actions
+    from test_shared_pause_evac_behavior import setup
+
+    monkeypatch.setitem(sys.modules, 'power_sync.automations.actions', actions)
+    monkeypatch.setitem(sys.modules, 'power_sync.const', _ACTION_CONST)
+
+    async def run():
+        coordinator, _, calls = _ev_preserve_refresh_coordinator(opt_module)
+        del coordinator._scheduled_ev_preserve_active  # Exercise the production intent reader.
+        coordinator.battery_system = 'sigenergy'
+        hass, entry, _, physical, params, runtime, lease = setup(backend)
+        coordinator.config_entry, coordinator.entry_id = entry, entry.entry_id
+        coordinator.hass.data = hass.data
+        data = hass.data['power_sync'][entry.entry_id]
+        data['optimization_coordinator'] = coordinator
+        now = datetime.now(timezone.utc)
+        selector = hass.states.get('sensor.connected_vehicle')
+        selector.last_changed = now - timedelta(seconds=1)
+        if backend == 'sigenergy':
+            params['sigenergy_charger_type'] = 'evac'
+            data.update(observed_sigenergy_charger_state_at=now, observed_sigenergy_charger_state=SimpleNamespace(
+                charger_type='evac', status='c1', is_connected=True, is_charging=True, power_kw=1.38))
+        else:
+            read = hass.states.get
+            meter = SimpleNamespace(state='1380', attributes={'unit_of_measurement': 'W'}, last_reported=now)
+            hass.states.get = lambda entity: meter if entity == 'sensor.shared_ev_power' else read(entity)
+        coordinator.hass.states = hass.states
+        params.update(owner_mode='manual', manual_preserve_home_battery=True)
+        runtime.update(ownership=lease, charging_started=True, session_id='manual')
+        lease.update(owner_mode='manual', session_id='manual')
+
+        async def refresh():
+            coordinator.request_ev_preservation_refresh()
+            await coordinator._ev_preserve_refresh_task
+
+        await refresh()
+        assert calls == ['hold']
+        runtime['paused'] = True
+        await refresh()
+        assert calls == ['hold', 'restore']
+        runtime['paused'] = False
+        await refresh()
+        assert calls == ['hold', 'restore', 'hold']
+        params['manual_preserve_home_battery'] = False
+        await refresh()
+        assert calls == ['hold', 'restore', 'hold', 'restore']
+        params['manual_preserve_home_battery'] = True
+        for invalid in ({'pending_stop': True}, {'ownership': dict(lease)}, {'session_id': 'replacement'}):
+            saved = {key: runtime.get(key) for key in invalid}
+            runtime.update(invalid)
+            await refresh()
+            assert calls == ['hold', 'restore', 'hold', 'restore']
+            runtime.update(saved)
+        selector.state = 'tesla'
+        await refresh()
+        assert calls == ['hold', 'restore', 'hold', 'restore']
+        hass.services.async_call.assert_not_awaited()
+
+    try:
+        asyncio.run(run())
+    finally:
+        actions._dynamic_ev_state.clear()
+
+
 def test_ev_preserve_refresh_handles_repeated_price_stop_restart(opt_module):
     """Each new accepted session holds the battery without a five-minute tick."""
     async def run():

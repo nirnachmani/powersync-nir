@@ -14385,6 +14385,31 @@ def _running_ev_gap_scope(hass, config_entry, physical, params, state, *, allow_
     return (id(state), state.get("session_id"), state.get("_shared_pause_generation"), id(lease), owner_mode, selection)
 
 
+def manual_ev_preserve_active(hass, entry) -> bool:
+    """Allow a manual preference to reach the inverter only for the exact live lease."""
+    from .ev_ownership import get_ev_ownership, owner_family
+
+    for physical, state in _dynamic_ev_state.get(entry.entry_id, {}).items():
+        params = state.get("params") or {}
+        if (params.get("manual_preserve_home_battery") is not True
+                or owner_family(params.get("owner_mode")) != "manual"):
+            continue
+        lease_id, lease = get_ev_ownership(hass, entry, physical)
+        if (lease_id != physical or not lease or state.get("ownership") is not lease
+                or state.get("session_id") != lease.get("session_id")):
+            continue
+        if _running_charger_confirms_availability(hass, entry, physical, params, state):
+            return True
+    return False
+
+
+def _request_manual_ev_preservation_refresh(hass, entry) -> None:
+    data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+    request = getattr(data.get("optimization_coordinator"), "request_ev_preservation_refresh", None)
+    if callable(request):
+        request()
+
+
 def _running_charger_confirms_availability(
     hass, config_entry, physical, params, state, *, plug_unreadable=False, after_pause=None,
 ) -> bool:
@@ -19971,6 +19996,8 @@ async def _action_start_ev_charging_dynamic(
                 result = await _action_start_ev_charging_dynamic_locked(
                     hass, config_entry, params, context
                 )
+                if result is True and "manual_preserve_home_battery" in params:
+                    _request_manual_ev_preservation_refresh(hass, config_entry)
                 if result is False and params.get("charger_type") in ("generic", "sigenergy"):
                     record_start_refusal(hass, config_entry, params, refusal[-1] if refusal else "unconfirmed")
                 return result
@@ -21220,6 +21247,17 @@ async def _action_start_ev_charging_dynamic_locked(
                 return True
 
             if vid == vehicle_id:
+                if (owner_family(owner_mode) == owner_family(existing_owner_mode) == "manual"
+                        and params.get("source_mode") in {"limited_grid_solar", "grid_allowed"}
+                        and type(params.get("manual_preserve_home_battery")) is bool):
+                    lease_id, lease = get_ev_ownership(hass, config_entry, vehicle_id)
+                    if (lease_id == vehicle_id and lease and v_state.get("ownership") is lease
+                            and v_state.get("session_id") == lease.get("session_id")
+                            and lease.get("owner") == "powersync"
+                            and (shared_binding is None or (
+                                lease.get("active_profile_id") == params.get("active_logical_vehicle_id")
+                                == v_state.get("active_profile_id")))):
+                        existing_params["manual_preserve_home_battery"] = params["manual_preserve_home_battery"]
                 if can_take_over_ev_ownership(
                     existing_owner_mode,
                     owner_mode,
@@ -22120,7 +22158,12 @@ async def _action_start_ev_charging_dynamic_locked(
     mixed_poll_lock = asyncio.Lock() if boost_start and "phase" in boost_start else None
     async def periodic_update(now) -> None:
         if mixed_poll_lock is None:
-            await _dynamic_ev_update(hass, config_entry, entry_id, vehicle_id)
+            try:
+                await _dynamic_ev_update(hass, config_entry, entry_id, vehicle_id)
+            finally:
+                current = _dynamic_ev_state.get(entry_id, {}).get(vehicle_id) or {}
+                if (current.get("params") or {}).get("manual_preserve_home_battery") is True:
+                    _request_manual_ev_preservation_refresh(hass, config_entry)
         elif not mixed_poll_lock.locked():
             async with mixed_poll_lock:
                 await _dynamic_ev_update(hass, config_entry, entry_id, vehicle_id)
@@ -22225,6 +22268,10 @@ async def _action_start_ev_charging_dynamic_locked(
             if nonpositive:
                 full_params['_shared_nonpositive_price_grant'] = True
     full_params = _with_sigenergy_charger_capabilities(config_entry, full_params, hass)
+    if (owner_family(owner_mode) == "manual" and charger_type in {"generic", "sigenergy"}
+            and params.get("source_mode") in {"limited_grid_solar", "grid_allowed"}
+            and params.get("manual_preserve_home_battery") is True):
+        full_params["manual_preserve_home_battery"] = True
     if boost_start is not None and "phase" in boost_start:
         full_params["preserve_home_battery"] = params.get("preserve_home_battery")
 
@@ -23063,6 +23110,10 @@ async def _action_stop_ev_charging_dynamic(
         observer = None
     result = None
     failed = False
+    had_manual_preserve = any(
+        (item.get("params") or {}).get("manual_preserve_home_battery") is True
+        for item in _dynamic_ev_state.get(config_entry.entry_id, {}).values()
+    )
     try:
         if _dynamic_stop_lock_owner.get() is asyncio.current_task():
             result = await _action_stop_ev_charging_dynamic_locked(hass, config_entry, params)
@@ -23078,6 +23129,8 @@ async def _action_stop_ev_charging_dynamic(
         failed = True
         raise
     finally:
+        if had_manual_preserve:
+            _request_manual_ev_preservation_refresh(hass, config_entry)
         try:
             if observer is not None:
                 observer.emit('ev', {'event': 'dynamic_stop_result', 'trace_id': _current_decision_trace(),

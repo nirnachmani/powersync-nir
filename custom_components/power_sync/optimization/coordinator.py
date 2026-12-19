@@ -1196,13 +1196,20 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._ev_preserve_refresh_task = None
 
     def _scheduled_ev_preserve_active(self) -> bool:
-        """Return True when scheduled EV charging requested no-discharge mode."""
+        """Return True when a scheduled mode or a running manual session requests a hold."""
         state = (
             self.hass.data.get("power_sync", {})
             .get(self.entry_id, {})
             .get("scheduled_ev_preserve_state", {})
         )
-        return bool(state.get("active"))
+        if state.get("active"):
+            return True
+        entry = getattr(self, "config_entry", None)
+        if entry is None or entry.entry_id != self.entry_id:
+            return False
+        from ..automations.actions import manual_ev_preserve_active
+
+        return manual_ev_preserve_active(self.hass, entry)
 
     def _price_ev_preserve_control_available(self) -> bool:
         """Check the existing execution and manual-ownership fences."""
