@@ -22525,7 +22525,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 charge_efficiency=CHARGING_EFFICIENCY,
                 allow_grid=tuple(bool(power and grid) for power in capability),
                 allow_solar=(True,) * n_intervals,
-                allow_battery=tuple(bool(power and not preserve) for power in capability),
+                allow_battery=(False,) * n_intervals,
                 min_start_soc=tuple(solar_floor if solar else floor / 100 for solar in solar_slots),
                 battery_floor_soc=tuple(max(0., solar_floor - .1) if solar else floor / 100 for solar in solar_slots),
                 stop_at_battery_floor=tuple(not (solar and solar_parallel) for solar in solar_slots),

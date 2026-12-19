@@ -3210,6 +3210,8 @@ def test_real_price_decision_publishes_fresh_shared_opportunity(monkeypatch, bac
     assert request['mode'] == 'price_level_opportunity'
     assert request['power_kw'] == pytest.approx(7.36)
     assert request['min_power_kw'] == pytest.approx(max(6, configured_min) * .23)
+    assert request['allow_grid'] is True
+    assert request['allow_battery'] is False  # Even without the optional whole-house hold.
     coordinator._schedule_settings_reoptimization.assert_called_once()
     same = ev_planner._publish_price_only_shared_opportunity(executor, 'shared_ev_profile_a', should, mode, 8)
     assert same is request

@@ -11989,7 +11989,9 @@ def _publish_price_only_shared_opportunity(executor, selected, should_charge, mo
              "power_kw": maximum * voltage * phases / 1000,
              "min_power_kw": minimum * voltage * phases / 1000,
              "allow_grid": not bool(settings.get("no_grid_import", False)),
-             "allow_battery": not preserve, "battery_floor_soc": floor,
+             # Price Level never budgets battery power for the EV. The
+             # optional preserve flag is a separate whole-house discharge hold.
+             "allow_battery": False, "battery_floor_soc": floor,
              "min_start_soc": floor, "preserve_home_battery": preserve}
     if solar_deferred_until is not None:
         facts['solar_deferred_until'] = solar_deferred_until
