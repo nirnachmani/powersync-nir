@@ -9476,6 +9476,7 @@ function _boardCards(ctx) {
       meta: 'Last 12 hours measured, then the next 24 hours planned',
       config: { entities: {
         soc: se('battery_level'), battery: se('battery_power'), grid: se('grid_power'),
+        solar: se('solar_power'),
         mode: se('battery_mode'), monitoring: reg('switch', 'monitoring_mode'),
         optimizer: reg('switch', 'optimization_enabled'), profitMax: reg('switch', 'profit_max_mode'),
         costNeutral: reg('switch', 'cost_neutral'),

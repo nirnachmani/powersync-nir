@@ -2291,6 +2291,38 @@ def test_classic_controls_keep_custom_charge_duration_and_finish_time_entry():
     assert out == {"duration": "77", "until": True, "editable": True}
 
 
+def test_generated_plan_uses_measured_solar_history():
+    entities = _run_strategy(board_missing=False)["plan"]
+    out = _run_board("const entities = " + json.dumps(entities) + r""";
+  (async () => {
+    const card = new T.PsPlanCard();
+    const base = Date.now() - 3600000;
+    const step = 300000;
+    const solarId = 'sensor.power_sync_solar_power';
+    const values = { [entities.battery]: [-2, -2, -2], [entities.grid]: [0, 1.5, 0],
+      [solarId]: [3, 3, 'unavailable'] };
+    let requested;
+    card._config = { entities };
+    card._hass = {
+      states: Object.fromEntries(Object.keys(values).map(id => [id, {attributes: {unit_of_measurement: 'kW'}}])),
+      callApi: async (_, path) => {
+        requested = new URLSearchParams(path.split('?')[1]).get('filter_entity_id').split(',');
+        return requested.filter(id => values[id]).map(id => values[id].map((state, i) => ({
+          entity_id: id, state: String(state), last_changed: new Date(base + step * i).toISOString(),
+        })));
+      },
+    };
+    await new Promise(resolve => { card._invalidate = resolve; card._loadHistory(); });
+    const model = card._buildModel({schedule: {}});
+    const now = new Date();
+    const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const actions = [0, 1, 2].map(i => model.act((base + step * i + 60000 - midnight) / 3600000));
+    console.log(JSON.stringify({requestedSolar: requested.includes(solarId), actions}));
+  })().catch(err => { console.error(err); process.exit(1); });
+""")
+    assert out == {"requestedSolar": True, "actions": ["solar", "charge", "charge"]}
+
+
 def test_plan_history_distinguishes_solar_and_keeps_unknown_sources_generic():
     out = _run_board(r"""
   const now = Date.now(), base = now - 2 * 3600000;
