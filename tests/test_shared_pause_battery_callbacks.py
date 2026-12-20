@@ -273,7 +273,8 @@ def test_economic_solar_arbiter_and_rate_keep_same_request(rig, monkeypatch):
                       'site_outage_with_grant', 'site_outage_replaced_lease',
                       'site_outage_replaced_while_stop_waits',
                       'above_plan_solar', 'above_plan_second_miss', 'above_plan_grid_deficit', 'above_plan_zero',
-                      'above_plan_no_grant', 'above_plan_protected_battery')),
+                      'above_plan_no_grant', 'above_plan_protected_battery', 'above_plan_full_battery',
+                      'above_plan_house_rise', 'above_plan_small_export', 'above_plan_export_baseline')),
     ('generic', 'unverified_actuator'),
 ])
 def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch, backend, outcome, method):
@@ -317,7 +318,8 @@ def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch
         request.update(decided_at=clock, selection_changed=clock,
                        allow_grid=False, allow_battery=False)
         action = SimpleNamespace(timestamp=clock - timedelta(seconds=15),
-                                 battery_charge_w=1500. if outcome == 'above_plan_protected_battery' else 0.)
+                                 battery_charge_w=1500. if outcome in {'above_plan_protected_battery',
+                                                                       'above_plan_full_battery'} else 0.)
         schedule = SimpleNamespace(last_updated=clock, actions=[action,
                                    SimpleNamespace(timestamp=action.timestamp + timedelta(minutes=5))])
 
@@ -355,6 +357,16 @@ def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch
     rig.live.update(battery_soc=85, battery_power=-1000, grid_power=0, solar_power=2940,
                     load_power=1940, native_zero_export=True, is_curtailed=True,
                     site_observed_at=clock, evac_plant_observed_at=clock)
+    if outcome == 'above_plan_export_baseline':
+        rig.live.update(grid_power=-110, solar_power=3050)
+    if outcome == 'above_plan_full_battery':
+        action.timestamp = clock - timedelta(seconds=60)
+        schedule.actions[1].timestamp = action.timestamp + timedelta(minutes=5)
+        schedule.last_updated = clock - timedelta(seconds=45)
+        data['optimization_coordinator']._last_ev_charge_schedule_updated = schedule.last_updated
+        data['optimization_coordinator']._adopted_shared_opportunity['schedule_updated'] = schedule.last_updated
+        request['decided_at'] = schedule.last_updated
+        rig.live.update(battery_soc=100, battery_power=0, solar_power=1940)
     if outcome == 'grid_deficit':
         monkeypatch.setattr(actions, '_dynamic_ev_rate_meter', lambda *_: (
             float(rig.power.state) / 1000, rig.live['site_observed_at']))
@@ -486,12 +498,19 @@ def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch
         if outcome != 'no_uptake':
             rig.power.state = '1680'
             rig.live.update(load_power=2180)
-        if outcome in {'solar', 'above_plan_solar', 'above_plan_second_miss', 'above_plan_zero'}:
-            rig.live['solar_power'] = 3180
+        if outcome in {'solar', 'above_plan_solar', 'above_plan_second_miss', 'above_plan_zero',
+                       'above_plan_export_baseline'}:
+            rig.live.update(solar_power=3180, grid_power=0)
         if outcome in {'grid_deficit', 'above_plan_grid_deficit'}:
             rig.live['grid_power'] = 240
         if outcome == 'battery_diverted':
             rig.live.update(battery_power=-930, solar_power=3110)
+        if outcome == 'above_plan_full_battery':
+            rig.live.update(solar_power=2180)
+        if outcome == 'above_plan_house_rise':
+            rig.live.update(load_power=2780, solar_power=3780)
+        if outcome == 'above_plan_small_export':
+            rig.live.update(grid_power=-110, solar_power=3290)
         refresh_site()
         if outcome == 'above_plan_zero':
             ev_plan[0] = 0.
@@ -504,7 +523,9 @@ def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch
             else:
                 assert [c.args[:2] for c in rig.hass.services.async_call.await_args_list].count(('switch', 'turn_off')) == 1
             return
-        supported = outcome in {'solar', 'above_plan_solar', 'above_plan_second_miss'}
+        supported = outcome in {'solar', 'above_plan_solar', 'above_plan_second_miss',
+                                'above_plan_full_battery', 'above_plan_house_rise', 'above_plan_small_export',
+                                'above_plan_export_baseline'}
         assert [call.args[3] for call in rate.await_args_list] == ([7] if supported else [7, 6])
         assert rig.runtime['current_amps'] == (7 if supported else 6)
         if outcome == 'grid_deficit':

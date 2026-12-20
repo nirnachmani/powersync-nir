@@ -16672,6 +16672,19 @@ async def _dynamic_ev_update_surplus_impl(
     if redirect_scope is not None:
         *_, reservation_for_budget = redirect_scope
 
+    full_solar_battery = (
+        params.get('owner_mode') == 'solar_surplus' and params.get('shared_loadpoint_binding')
+        and live_status.get('native_zero_export') is True
+        and battery_soc == 100 and type(live_status.get('battery_power')) in (int, float)
+        and abs(live_status['battery_power']) <= 50
+        and is_current_ev_power_observation(live_status.get('evac_plant_observed_at'),
+                                            max_age=timedelta(seconds=30))
+    )
+    if full_solar_battery and reservation_for_budget is not None:
+        # The adopted target still owns the plan, but the full ESS cannot
+        # consume its reserved power. Do not count the target as live demand.
+        reservation_for_budget = 0.0
+
     def guard_redirect(command):
         # Keep the proof local to this command. Ownership alone can survive
         # a slot boundary or replan between setting the limit and Start.
@@ -16980,7 +16993,7 @@ async def _dynamic_ev_update_surplus_impl(
             and not getattr(discovery, 'lease', None) and not site_data.get('solar_ev_load_probe')
             and all(isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
                     for value in powers)
-            and grid_power_kw >= -grid_import_tolerance_kw):
+            and (params.get('owner_mode') == 'solar_surplus' or grid_power_kw >= -grid_import_tolerance_kw)):
         # PV output beneath a zero-export cap follows the EV's actual draw.
         # Use the confirmed limit as the baseline, not draw divided by nominal
         # voltage (which would ratchet the limit down on every tick).
@@ -17009,7 +17022,11 @@ async def _dynamic_ev_update_surplus_impl(
             deficit_kw -= reserve_gap_kw
         if _site_sample_predates_ev_rate_change(live_status, state):
             deficit_kw = 0.0  # Do not spend the same transient error twice.
-        available_amps = max(0.0, current_amps - max(0.0, deficit_kw) * 1000 / (voltage * phases))
+        # When there is visible export, keep the ordinary surplus estimate.
+        # Still calculate a source deficit for a bounded trial: small export
+        # must not turn a safe post-step sample into missing evidence.
+        if grid_power_kw >= -grid_import_tolerance_kw:
+            available_amps = max(0.0, current_amps - max(0.0, deficit_kw) * 1000 / (voltage * phases))
 
     def external_sample_is_usable():
         # Do not use the read-back pilot with a mixed-vintage power balance.
@@ -17291,12 +17308,15 @@ async def _dynamic_ev_update_surplus_impl(
         sample = active_load_retest_sample(paired_status, site_at, now, paired_w,
                                             observed_current_power_kw if current_vehicle_power_available else None)
         battery_plan_kw = _optimizer_planned_battery_charge_kw(hass, config_entry)
-        planned_battery_kw = battery_plan_kw or 0
+        planned_battery_kw = 0.0 if full_solar_battery else battery_plan_kw or 0.0
         # Keep source proof independent of the selected ordinary PV estimate.
         # Apply separate deadbands so one meter cannot mask another source.
         protected_battery_kw = max(planned_battery_kw, retest.get("battery_charge_kw", 0) if retest else 0)
+        prior_grid_kw = (retest or {}).get('grid_kw', 0)
+        if active_native_test and not smart_retest:
+            prior_grid_kw = max(0.0, prior_grid_kw)  # Losing a little export is not extra import.
         sources_safe = (zero_export_deficit_kw is not None and zero_export_deficit_kw <= 0
-                        and grid_power_kw <= min(0.1, (retest or {}).get("grid_kw", 0) + 0.1)
+                        and grid_power_kw <= min(0.1, prior_grid_kw + 0.1)
                         and battery_discharge_kw <= 0.05
                         and battery_charge_kw + 0.05 >= protected_battery_kw)
         paired_balance = bool(sample is not None and
@@ -17388,8 +17408,12 @@ async def _dynamic_ev_update_surplus_impl(
             baseline = retest["amps"]
             expired = time.monotonic() >= retest["deadline"]
             settled = sample is not None and sample[0] >= retest["settled_after"]
+            adjust_household = bool(active_native_test and not smart_retest
+                                    and retest.get('balanced_baseline') and paired_balance)
+            redirected_export_w = 1000 * (min(0.0, grid_power_kw) - min(0.0, retest.get('grid_kw', 0)))
             supported = settled and sources_safe and active_load_retest_supported(
                 retest["sample"], sample, deficit_kw=zero_export_deficit_kw,
+                household_adjusted=adjust_household, redirected_export_w=redirected_export_w,
             )
             if retest.get('above_plan_id') is not None:
                 supported = (supported and above_plan_available and paired_balance
@@ -18035,7 +18059,7 @@ async def _dynamic_ev_update_surplus_impl(
                              and time.monotonic() < armed_retest['deadline']))
                         and get_ev_ownership(hass, config_entry, vehicle_id)[1] is probe_lease
                         and ((above_plan_key() == trial_key and active_trial_cap(probe_params) == ordinary_cap and new_amps <= cap
-                              and _optimizer_planned_battery_charge_kw(hass, config_entry) == planned_battery_kw
+                              and _optimizer_planned_battery_charge_kw(hass, config_entry) == battery_plan_kw
                               and _sigen_solar_sample_still_current(entry_data, probe_sample[0], zero_export=True)) if above_plan
                              else (active_trial_cap(probe_params) or 0) >= new_amps)
                         and not is_shared_stop_fenced(hass, config_entry, vehicle_id)
@@ -18047,6 +18071,7 @@ async def _dynamic_ev_update_surplus_impl(
                 return
             retest = _arm_active_solar_retest(entry_data, state, probe_lease, effective_current_amps,
                                              probe_sample, baseline_battery_kw, baseline_grid_kw)
+            retest['balanced_baseline'] = paired_balance
             armed_retest = retest
             if not smart_retest and active_native_test:
                 from ..solar_ev_headroom import price_solar_load_sample

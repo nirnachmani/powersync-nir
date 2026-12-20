@@ -9081,6 +9081,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             def solve_arguments(plan, export_reserve_floor=None, charge_blocked_slots=None,
                                 solar_export_slots=None, grid_charge_slots=None):
                 from ..native_ac_input import native_ac_input_limit
+                from ..native_ac_output import running_solar_first_slot_load_kw
 
                 native_ac_output_limit_w = _native_ac_output_limit_for_solve(
                     self._entry, plan, fixed_ev_load_w,
@@ -9091,8 +9092,16 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     if native_ac_input_limit_w is not None else
                     (native_ac_output_limit_w,) if native_ac_output_limit_w is not None else ()
                 )
+                solve_load_forecast = load_forecast
+                if native_ac_output_limit_w is not None and plan and load_forecast and not manual_control_payload:
+                    observed_house_kw = running_solar_first_slot_load_kw(
+                        self.hass, self._entry, plan, getattr(self, '_pending_shared_opportunity', None),
+                        schedule_timestamps, now=dt_util.utcnow(),
+                    )
+                    if observed_house_kw is not None:
+                        solve_load_forecast = [observed_house_kw, *load_forecast[1:]]
                 return (
-                    solver_import_prices, export_prices, solar_forecast, load_forecast, soc,
+                    solver_import_prices, export_prices, solar_forecast, solve_load_forecast, soc,
                     self._cost_function.value, acq_cost, battery_export_allowed,
                     charge_blocked_slots or battery_charge_blocked,
                     self._config.allow_grid_charge, grid_charge_slots or grid_charge_allowed,

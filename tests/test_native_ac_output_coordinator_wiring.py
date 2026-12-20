@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import ast
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, Callable, cast
+
+import pytest
 
 from test_shared_loadpoint_binding import shared_loadpoint
 
@@ -148,3 +152,83 @@ def test_both_native_ac_limits_reach_every_optimizer_solve_path():
     assert "parallel_solar = SolarComparison.start(" in source
     assert "arguments = solve_arguments(plan" in source
     assert "self._optimizer.optimize,\n                            *arguments" in source
+
+
+@pytest.mark.parametrize('fault', [None, 'stale', 'unpaired', 'unbalanced', 'import', 'not_full',
+                                   'open_export', 'wrong_lease', 'wrong_profile', 'paid', 'not_priority',
+                                   'outside_slot', 'different_candidate', 'third_party_pv'])
+def test_running_native_solar_uses_paired_house_load_for_current_solve_slot(fault):
+    from custom_components.power_sync import native_ac_output as ac
+
+    now = datetime(2026, 6, 8, 13, 6, 3, tzinfo=timezone.utc)
+    stamps = [now.replace(second=0), now.replace(minute=11, second=0)]
+    entry = _entry()
+    entry.entry_id = 'test'
+    profile = shared_loadpoint.PROFILE_A_ID
+    lease = dict(owner='powersync', owner_mode='solar_surplus', session_id='solar-run',
+                 active_profile_id=profile)
+    request = dict(mode='solar_surplus', solar_session='solar-run', profile=profile,
+                   decided_at=now, allow_grid=False, allow_battery=False)
+    plan = [SimpleNamespace(vehicle_id=profile, optional_only=True, solar_priority_now=True,
+                            opportunity_power_kw=7.68)]
+    site = dict(evac_plant_observed_at=now, evac_site_observed_at=now,
+                battery_level=100, battery_power=0., grid_power=0., export_limit_kw=0.,
+                solar_power=4.11, site_load_power=4.11, evac_power_at_site_sample=1.32,
+                telemetry_observed_at={'battery_level': now, 'battery_power': now})
+    entry_data = dict(sigenergy_coordinator=SimpleNamespace(data=site, last_update_success=True),
+                      ev_ownership={'sigenergy_charger': lease}, _shared_opportunity_request=request)
+    hass = SimpleNamespace(data={'power_sync': {'test': entry_data}})
+    if fault == 'stale':
+        site.update(evac_plant_observed_at=now-timedelta(seconds=31),
+                    evac_site_observed_at=now-timedelta(seconds=31))
+    elif fault == 'unpaired':
+        site['evac_site_observed_at'] = now-timedelta(seconds=2)
+    elif fault == 'unbalanced':
+        site['solar_power'] = 3.2
+    elif fault == 'import':
+        site.update(grid_power=0.3, solar_power=3.81)
+    elif fault == 'not_full':
+        site['battery_level'] = 99.7
+    elif fault == 'open_export':
+        site['export_limit_kw'] = 0.2
+    elif fault == 'wrong_lease':
+        lease['session_id'] = 'different'
+    elif fault == 'wrong_profile':
+        lease['active_profile_id'] = shared_loadpoint.PROFILE_B_ID
+    elif fault == 'paid':
+        request['allow_grid'] = True
+    elif fault == 'not_priority':
+        plan[0].solar_priority_now = False
+    elif fault == 'outside_slot':
+        request['decided_at'] = stamps[0]-timedelta(seconds=1)
+    elif fault == 'different_candidate':
+        entry_data['_shared_opportunity_request'] = dict(request)
+    elif fault == 'third_party_pv':
+        site['third_party_pv_power_kw'] = 0.5
+    forecast = [4.74, 3.9]
+    first = ac.running_solar_first_slot_load_kw(hass, entry, plan, request, stamps, now=now)
+    if fault is None:
+        assert first == pytest.approx(2.79)
+    else:
+        assert first is None
+
+    # Check the actual argument builder, not just a detached measurement helper.
+    tree = ast.parse(SOURCE.read_text())
+    solve_args = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == 'solve_arguments')
+    scope = {n.id: None for n in ast.walk(solve_args) if isinstance(n, ast.Name)}
+    scope.update(__package__='custom_components.power_sync.optimization',
+                 self=SimpleNamespace(hass=hass, _entry=entry, _pending_shared_opportunity=request,
+                     _cost_function=SimpleNamespace(value='cost'), _config=SimpleNamespace(allow_grid_charge=True),
+                     _last_zerohero_bonus_prices=None, _last_zerohero_bonus_cap_kwh=None,
+                     _last_zerocharge_bonus_prices=None, _last_zerocharge_bonus_cap_kwh=None,
+                     _last_import_bonus_group_ids=None, _last_export_bonus_group_ids=None,
+                     _last_optimizer_price_valid_slots=None, _should_disable_idle_schedule=lambda: False,
+                     _battery_provenance_is_usable=lambda: False),
+                 _native_ac_output_limit_for_solve=lambda *_: 10000,
+                 dt_util=SimpleNamespace(utcnow=lambda: now), priority_export_slots=[],
+                 load_forecast=forecast, schedule_timestamps=stamps, bool=bool, any=any, getattr=getattr)
+    exec(compile(ast.Module(body=[solve_args], type_ignores=[]), str(SOURCE), 'exec'), scope)
+    build_arguments = cast(Callable[..., tuple[Any, ...]], scope['solve_arguments'])
+    args = build_arguments(plan)
+    assert args[3] == pytest.approx([2.79, 3.9] if fault is None else forecast)
+    assert forecast == [4.74, 3.9] and args[-1] == 10000

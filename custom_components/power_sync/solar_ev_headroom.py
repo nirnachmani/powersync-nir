@@ -110,12 +110,22 @@ def active_load_retest_sample(status, at, now, paired_w, ev_kw):
     return at, paired_w, pv_w, load_w - paired_w
 
 
-def active_load_retest_supported(baseline, sample, *, deficit_kw):
+def active_load_retest_supported(baseline, sample, *, deficit_kw, household_adjusted=False,
+                                redirected_export_w=0.0):
     """A command or a fresh EV sample alone does not prove extra solar."""
     _, old_ev, old_pv, old_house = baseline
     _, ev, pv, house = sample
+    household_delta = house - old_house
+    if household_adjusted:
+        # Caller must establish a balanced power sample at both ends, no
+        # paid shortfall, and no loss of protected battery uptake.
+        pv_response = pv - old_pv - household_delta + redirected_export_w
+    elif abs(household_delta) <= 150:
+        pv_response = pv - old_pv
+    else:
+        return False
     return bool(deficit_kw is not None and deficit_kw <= 0 and ev - old_ev >= 60
-                and abs(house - old_house) <= 150 and pv - old_pv >= ev - old_ev - 80)
+                and pv_response >= ev - old_ev - 80)
 
 
 def price_solar_load_sample(status, meter, now, *, reserve_kw):
