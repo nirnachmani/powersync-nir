@@ -127,6 +127,71 @@ def test_live_soc_at_floor_is_reported_as_decision_time_soc(opt_module, clock):
     assert battery.force_discharge_calls == []
 
 
+@pytest.mark.parametrize("elapsed, remaining_allows", [(83.727370, True), (26, False)])
+@pytest.mark.parametrize("already_forcing", [False, True])
+def test_sigenergy_mid_slot_reserve_checks_remaining_time_and_releases_at_end(
+    opt_module, clock, monkeypatch, elapsed, remaining_allows, already_forcing,
+):
+    class Battery(_FakeBattery):
+        async def force_discharge(self, duration_minutes=60, power_w=5000, _extend_hardware=False,
+                                  _tariff_duration=None, *, battery_discharge_w=None):
+            assert battery_discharge_w == pytest.approx(3198.9)
+            return await super().force_discharge(duration_minutes, power_w, _extend_hardware, _tariff_duration)
+
+        async def update_owned_export_boundary(self, *, target_kw, previous_cap_kw, authorized, may_restore_cap):
+            assert target_kw is None and authorized()
+            return await self.restore_normal()
+
+    battery = Battery(force_discharge_result=True, restore_normal_result=True, self_consumption_result=True)
+    coordinator, _, actions, _ = _controller(opt_module, battery=battery, soc=.84, projected=.835, slots=2)
+    coordinator._execute_lock = asyncio.Lock()
+    coordinator.battery_system = "sigenergy"
+    coordinator._is_dynamic_pricing = False
+    coordinator._config.battery_capacity_wh = 40300
+    coordinator._optimizer.efficiency = .956
+    coordinator._committed_export_bridge_floor = lambda action: .8340806921671995
+    coordinator.energy_coordinator = SimpleNamespace(_controller=battery, data={'battery_level': 84.0})
+    actions[0].power_w = 748.9
+    actions[0].battery_discharge_w = 3198.9
+    actions[1].power_w = 748.9  # The next row also wants export, but hasn't had a live reserve check.
+    actions[1].battery_discharge_w = 3198.9
+    clock.now += timedelta(seconds=elapsed)
+    if already_forcing:
+        coordinator._set_optimizer_force_state('discharge', 10, 3198.9, grid_export_limit_w=748.9)
+    _run(coordinator, actions[0])
+    if not remaining_allows:
+        assert not battery.force_discharge_calls
+        assert _decision(coordinator)['reason'] == 'overnight_bridge_projected_below_floor'
+        assert not coordinator._optimizer_force_state['active']
+        return
+
+    assert coordinator._last_executed_action == 'export'
+    assert battery.restore_normal_calls == 0
+    if not already_forcing:
+        assert len(battery.force_discharge_calls) == 1
+    clock.now = actions[1].timestamp
+    if already_forcing:
+        coordinator._current_schedule = None  # Replacement solve not yet available.
+    coordinator._optimization_lock = asyncio.Lock()
+    coordinator._owned_amber_trade_denied = lambda: False
+    coordinator._uses_amber_battery_export_repricing = lambda: False
+    coordinator.get_api_data = lambda: {}
+    coordinator.async_set_updated_data = lambda _: setattr(coordinator, '_enabled', False)
+    sleep = asyncio.sleep
+    wakes = []
+
+    async def boundary_tick(delay):
+        wakes.append(delay)
+        assert len(wakes) == 1  # A stuck force must not silently get another slot.
+        await sleep(0)
+
+    # Use the actual loop when the solver is idle and no new price arrived.
+    monkeypatch.setattr(opt_module.asyncio, 'sleep', boundary_tick)
+    asyncio.run(coordinator._owned_export_boundary_loop())
+    assert battery.restore_normal_calls == 1
+    assert not coordinator._optimizer_force_state['active']
+
+
 def _targetless_controller(opt_module, *, active=False, soc=0.832, slots=6, battery=None):
     coordinator, battery, actions, reads = _controller(
         opt_module, soc=soc, projected=0.66, active=False, targetless=True, slots=slots, battery=battery,

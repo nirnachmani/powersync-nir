@@ -15710,6 +15710,55 @@ def _sigen_solar_sample_still_current(entry_data, at, *, zero_export):
             and (not zero_export or _native_zero_export(latest)))
 
 
+def _can_retain_open_export_solar_rate(hass, entry, vehicle_id, params, state, data, live, observed_kw):
+    """Retain an existing native Solar Priority pilot; grant no command or forecast change."""
+    if (vehicle_id != 'sigenergy_charger' or params.get('charger_type') != 'sigenergy'
+            or params.get('owner_mode') != 'solar_surplus' or live.get('native_zero_export') is not False
+            or live.get('is_curtailed') or live.get('ac_production_curtailed')
+            or data.get('sigenergy_export_limit_owner', 'normal') != 'normal'
+            or data.get('sigenergy_curtailment_state', 'normal') != 'normal'
+            or data.get('sigenergy_dc_zero_write_pending') or data.get('_sigenergy_curtailment_releasing')
+            or (data.get('solar_production_stop') or {}).get('restore_required')
+            or any((data.get(key) or {}).get('active') for key in ('force_charge_state', 'force_discharge_state'))
+            or _has_pending_sigen_limit(state) or _site_sample_predates_ev_rate_change(live, state)
+            or not _active_shared_sigen_limit(hass, params, state)
+            or _phase_load_management_applies(hass, entry, params)):
+        return False
+
+    from .ev_ownership import manual_stop_hold_reason
+
+    if manual_stop_hold_reason(hass, entry, vehicle_id) or is_shared_stop_fenced(hass, entry, vehicle_id):
+        return False
+    request = data.get('_shared_opportunity_request')
+    if (not isinstance(request, dict) or request.get('solar_opportunistic_policy') != 'surplus'
+            or request.get('economic_solar') is not None or request.get('solar_arbitrated')
+            or request.get('allow_grid') is not False or request.get('allow_battery') is not False):
+        return False
+    # Do not count a generic positive slot as permission: this also validates
+    # the exact current adoption, the running lease and any competing Smart intent.
+    reservation = _adopted_shared_solar_battery_reservation_kw(hass, entry, vehicle_id, params, state)
+    if reservation is None:
+        return False
+    coordinator = data['optimization_coordinator']
+    action = coordinator._get_current_action()
+    force = getattr(coordinator, '_optimizer_force_state', {})
+    if (getattr(action, 'action', None) != 'self_consumption' or getattr(action, 'control_action', None)
+            or force.get('active') or getattr(getattr(coordinator, '_solar_export_hold', None), 'active', False)):
+        return False
+
+    site = getattr(data.get('sigenergy_coordinator'), 'data', None) or {}
+    cap = site.get('export_limit_kw')
+    at = live.get('evac_site_observed_at')
+    draw = _evac_meter_kw_at_site_sample(live)
+    # _solar_ac_ceiling has already checked the paired site balance and the AC limit.
+    # Check sources separately: new grid/battery supply cannot masquerade as solar.
+    return bool(isinstance(cap, (int, float)) and not isinstance(cap, bool) and math.isfinite(cap) and cap > .10
+                and _sigen_solar_sample_still_current(data, at, zero_export=False)
+                and draw is not None and abs(draw - observed_kw) <= .25
+                and live['grid_power'] <= 0 and live['battery_power'] <= 50
+                and max(0., -live['battery_power'] / 1000.) + .05 >= reservation[0])
+
+
 def _arm_active_solar_retest(entry_data, state, lease, amps, sample, battery_kw, grid_kw, *, now=None):
     """One load-only step; shared cooldown, sample, and deadline for both Smart loops."""
     now = now if now is not None else datetime.now(dt_timezone.utc)
@@ -17654,6 +17703,19 @@ async def _dynamic_ev_update_surplus_impl(
             ac_evidence['ac_ceiling_amps'] = ceiling
             executable_available_amps = min(executable_available_amps, ceiling)
 
+    retained_open_export_rate = bool(
+        not trial_active and load_probe_amps is None and not live_plan_bridge and gap_reason is None
+        and not competing_fresh and battery_soc is not None and battery_soc >= min_soc
+        and current_vehicle_power_available and effective_current_amps == current_amps
+        and optimizer_ceiling_amps is not None and 0 < optimizer_ceiling_amps < current_amps
+        and min_amps <= current_amps <= min(max_amps, ac_evidence.get('ac_ceiling_amps', 0))
+        and 'ac_headroom_kw' in ac_evidence  # Not the unverified existing-rate fallback.
+        and _can_retain_open_export_solar_rate(
+            hass, config_entry, vehicle_id, params, state, entry_data, live_status, observed_current_power_kw,
+        )
+    )
+    if retained_open_export_rate:
+        executable_available_amps = current_amps  # No Start, retest or upward write.
     new_amps = int(round(max(0, min(max_amps, executable_available_amps))))
     if available_amps + 1e-9 >= min_amps:
         state.pop("smart_solar_stop_delay_elapsed", None)
@@ -17929,6 +17991,7 @@ async def _dynamic_ev_update_surplus_impl(
         if observer is not None:
             decision_reason = ('optimizer_zero' if optimizer_ceiling_amps == 0 else
                                'trial_ended' if load_probe_amps == 0 else
+                               'solar_live_rate_retained' if retained_open_export_rate else
                                'surplus_stop_delay_elapsed' if executable_available_amps + 1e-9 < min_amps and effective_current_amps > 0 and new_amps == 0 else
                                'surplus_stop_delay_wait' if executable_available_amps + 1e-9 < min_amps and effective_current_amps > 0 else
                                'insufficient_surplus' if executable_available_amps + 1e-9 < min_amps else
@@ -17963,6 +18026,8 @@ async def _dynamic_ev_update_surplus_impl(
         state["reason"] = "Bounded solar availability trial; " + state["reason"]
     if gap_reason is not None and new_amps > 0:
         state["reason"] = gap_reason
+    if retained_open_export_rate:
+        state["reason"] = "Holding the existing Solar rate on measured surplus; " + state["reason"]
 
     # Update charging session with current power reading
     if effective_current_amps > 0 and not _session_energy_tracked_by_charger_poll(params):
@@ -17983,8 +18048,8 @@ async def _dynamic_ev_update_surplus_impl(
             return
 
     # Only update if change is significant (>= 1 amp)
-    if (abs(new_amps - effective_current_amps) >= 1 or load_probe_amps == 0
-            or (new_amps > 0 and _has_pending_sigen_limit(state))):
+    if not retained_open_export_rate and (abs(new_amps - effective_current_amps) >= 1 or load_probe_amps == 0
+                                         or (new_amps > 0 and _has_pending_sigen_limit(state))):
         if not started_at_target and new_amps > 0 and headroom is not None and headroom.lease:
             trial = headroom.lease["candidate"]
             if trial[0] == vehicle_id and trial[1] is state:

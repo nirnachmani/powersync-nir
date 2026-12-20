@@ -39,6 +39,8 @@ def _isolated_planner_import(monkeypatch):
      for suffix in ('', '_lower', '_shortfall', '_adopted_zero', '_stale', '_changed_during_write')]
   + [(backend, 120, f'external_adoption_{case}') for backend in ('sigenergy', 'generic')
      for case in ('hold', 'hold_then_adopt', 'reduce', 'taper_reduce', 'unknown_limit', 'matching_zero', 'expired', 'bad_balance')]
+  + [('sigenergy', 120, f'open_export_{case}') for case in
+     ('hold_then_cloud', 'stale', 'unpaired', 'import', 'battery', 'protect_charge', 'planned_export', 'zero', 'ac_cap')]
   + [('sigenergy', 120, 'external_adoption_reselected')])
 def test_active_solar_respects_remaining_grant_window(rig, monkeypatch, backend, remaining, scenario):
     disagreement = scenario.startswith('meters_disagree')
@@ -203,6 +205,48 @@ def test_active_solar_respects_remaining_grant_window(rig, monkeypatch, backend,
         coordinator._adopted_shared_opportunity = {'request': request, 'schedule_updated': at}
         bound = {**rig.runtime['params'], '_opportunity_generation': request['generation']}
         assert actions._shared_opportunity_handover_adopted(rig.hass, rig.entry, physical, bound)
+        if scenario.startswith('open_export_'):
+            case = scenario.removeprefix('open_export_')
+            rig.entry.options.update(battery_system='sigenergy',
+                optimization_native_ac_output_single_hybrid_attested=True,
+                optimization_native_ac_output_limit_w=9000 if case == 'ac_cap' else 10000)
+            rig.runtime.update(current_amps=24, target_amps=24)
+            coordinator._last_ev_charge_by_vehicle_w = {profile: [0 if case == 'zero' else 1679.4, 0]}
+            rows[0].action = 'export' if case == 'planned_export' else 'self_consumption'
+            rows[0].battery_charge_w = 1200 if case == 'protect_charge' else 0
+            rows[0].battery_discharge_w = 2000 if case == 'planned_export' else 0
+            data['solar_ev_headroom'].observe_open_export = Mock()
+            data['solar_ev_headroom'].request = AsyncMock(return_value=False)
+
+            def live_open(*, grid=-300, battery=0):
+                ev, home = 5529, 4169
+                sample(ev, ev + home - grid - battery, grid, ev + home)
+                rig.live.update(native_zero_export=False, is_curtailed=False, battery_power=battery,
+                                site_load_power=ev + home, load_power=home, home_load_basis='excludes_ev')
+                data['sigenergy_coordinator'].data['export_limit_kw'] = 10.0
+
+            live_open(grid=250 if case == 'import' else -300, battery=250 if case == 'battery' else 0)
+            if case == 'stale':
+                for sensor in ('site_observed_at', 'evac_plant_observed_at', 'evac_site_observed_at'):
+                    rig.live[sensor] -= timedelta(minutes=2)
+            if case == 'unpaired':
+                rig.live['evac_site_observed_at'] -= timedelta(seconds=1)
+            await tick()
+            decision = next(e for e in reversed(events) if e['event']=='solar_rate_decision')
+            if case == 'hold_then_cloud':
+                assert decision['reason'] == 'solar_live_rate_retained'
+                assert decision['optimizer_ceiling_amps'] == 6
+                assert decision['requested_amps'] == 24
+                rate.assert_not_awaited()
+                assert replan.call_count == 1  # unchanged request; the live hold never demands a solve
+                live_open(grid=800)
+                await tick()
+                assert rate.await_args is not None and rate.await_args.args[3] < 24
+            else:
+                assert decision['reason'] != 'solar_live_rate_retained'
+                assert decision['requested_amps'] <= (0 if case == 'zero' else 6)
+            controller.start_charging.assert_not_awaited()
+            return
         if scenario.startswith('ac_'):
             # The site meter includes the physical EV once. A large DC surplus
             # does not give the hybrid another AC output path.

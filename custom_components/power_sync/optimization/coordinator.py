@@ -3228,7 +3228,28 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             capacity_wh = self._config.battery_capacity_wh
             efficiency = getattr(self._optimizer, "efficiency", 0.95) or 0.95
             discharge_w = max(action.power_w, getattr(action, "battery_discharge_w", 0.0))
-            live_projected = soc_now - discharge_w * self._config.interval_minutes / (60 * capacity_wh * efficiency)
+            interval = timedelta(minutes=self._config.interval_minutes)
+            full_projection = soc_now - discharge_w * interval.total_seconds() / (3600 * capacity_wh * efficiency)
+            live_projected = full_projection
+            if getattr(self, "battery_system", None) == "sigenergy":
+                start = self._as_utc_datetime(getattr(action, "timestamp", None))
+                now = dt_util.utcnow()
+                schedule = (decision_metadata or {}).get("_schedule") or getattr(self, "_current_schedule", None)
+                if start is not None and start <= now < start + interval:
+                    end = min((ts for row in getattr(schedule, "actions", ()) or ()
+                               if (ts := self._as_utc_datetime(getattr(row, "timestamp", None))) is not None
+                               and start < ts < start + interval), default=start + interval)
+                    if now < end:
+                        force = getattr(self, "_optimizer_force_state", {})
+                        # A deferred or failed refresh can leave a higher old limit in effect.
+                        old_w = (force.get("power_w", 0) if force.get("active")
+                                 and force.get("type") == "discharge" else 0)
+                        rate = max(discharge_w, old_w or 0) / (3600 * capacity_wh * efficiency)
+                        live_projected = soc_now - rate * (end - now).total_seconds()
+                        if (decision_metadata is not None
+                                and soc_now - rate * interval.total_seconds() < reserve - 0.0001 <= live_projected):
+                            # The native EMS command latches; this proof is valid only until end.
+                            decision_metadata["reserve_recheck_at"] = end
             if live_projected < reserve - 0.0001:
                 if decision_metadata is not None:
                     decision_metadata.update(reason="overnight_bridge_projected_below_floor",
@@ -10678,7 +10699,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 expired = (self._uses_amber_battery_export_repricing()
                            and getattr(self, "_current_schedule", None) is not None
                            and self._get_current_action() is None)
-                if (((solving or expired or self._owned_amber_trade_denied())
+                if (((solving or expired or self._owned_amber_trade_denied()
+                      or self._sigenergy_export_reserve_recheck_due(self._optimizer_force_state))
                      and await self._apply_owned_force_boundary())
                         or (solving and await self._start_committed_amber_export_pending_price())):
                     self.async_set_updated_data(self.get_api_data())
@@ -10773,7 +10795,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # queued behind hardware I/O. No timer carries an old stop action.
             force = getattr(self, "_optimizer_force_state", None) or {}
             schedule = self._current_schedule
-            if (not schedule or not schedule.actions or not force.get("active")
+            reserve_recheck_due = self._sigenergy_export_reserve_recheck_due(force)
+            if ((not reserve_recheck_due and (not schedule or not schedule.actions)) or not force.get("active")
                     or force.get("type") != "discharge" or force.get("scope") != "optimizer"):
                 return False
             revision = getattr(self, "_economic_mode_revision", 0)
@@ -10782,14 +10805,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if controller is None:
                 return False
             action = self._get_current_action()
-            if action is not None and action.timestamp.timestamp() > dt_util.utcnow().timestamp():
+            if (not reserve_recheck_due and action is not None
+                    and action.timestamp.timestamp() > dt_util.utcnow().timestamp()):
                 return False  # _get_current_action can return a future first slot.
 
             def current():
                 return (self._enabled
                         and self._current_schedule is schedule and self._get_current_action() is action
                         and getattr(self, "_economic_mode_revision", 0) == revision
-                        and getattr(self, "_committed_dispatch_revision", 0) == revision
+                        and (reserve_recheck_due or getattr(self, "_committed_dispatch_revision", 0) == revision)
                         and self._optimizer_force_state is force and not self._battery_restore_blocked()
                         and self._get_active_force_state().get("scope") == "optimizer"
                         and not self._scheduled_ev_preserve_active()
@@ -10823,7 +10847,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                           or self._sigenergy_zero_export_curtailment_active()
                           or entry.get("sigenergy_export_limit_owner") == "dc_zero")
             price_allowed = live_export_price_allows() if action is not None else None
-            price_only_stop = exporting and not live_block and price_allowed is False
+            price_only_stop = exporting and not reserve_recheck_due and not live_block and price_allowed is False
             prior_cap_w = force.get("grid_export_limit_w")
             degraded = getattr(getattr(self, "_last_optimizer_result", None), "degraded", False)
             target = None
@@ -10833,11 +10857,18 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if (type(level) not in (int, float) or not math.isfinite(level) or not 0 <= level <= 100
                         or not getattr(self.energy_coordinator, "last_update_success", True)):
                     return None
-                return not self._force_discharge_reaches_reserve(
+                metadata = {}
+                blocked, _ = self._force_discharge_reaches_reserve(
                     action, level / 100, self._force_discharge_reserve_floor(action),
-                )[0]
+                    decision_metadata=metadata,
+                )
+                if not blocked and (recheck_at := metadata.get("reserve_recheck_at")) is not None:
+                    # A retained hardware limit also needs a boundary when it
+                    # relies on a partial-slot reserve proof.
+                    force["reserve_recheck_at"] = min(force.get("reserve_recheck_at", recheck_at), recheck_at)
+                return not blocked
 
-            if not live_block and price_allowed is not False and exporting and not bridged:
+            if not reserve_recheck_due and not live_block and price_allowed is not False and exporting and not bridged:
                 if price_allowed is None or degraded or prior_cap_w is None:
                     return False
                 target = self._sigenergy_grid_export_limit_w(action)
@@ -10849,7 +10880,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     return False
                 if not reserve_allows:
                     target = None  # A known reserve violation ends force, not just the reduction.
-            elif (not live_block and not degraded and not projection_only
+            elif (not reserve_recheck_due and not live_block and not degraded and not projection_only
                     and price_allowed is not False and action is not None
                     and (bridged or action.action in SELF_USE_ACTIONS or action.action == "idle")):
                 remaining = self._optimizer_force_discharge_commitment_remaining(force, action)
@@ -10873,7 +10904,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 def authorized():
                     return (current() and (not price_only_stop or live_export_price_allows() is False)
                             and (target is None or (
-                        not self._user_blocks_battery_export() and not self._should_block_export_for_demand()
+                        not self._sigenergy_export_reserve_recheck_due(force)
+                        and not self._user_blocks_battery_export() and not self._should_block_export_for_demand()
                         and not self._sigenergy_zero_export_curtailment_active()
                         and entry.get("sigenergy_export_limit_owner", "normal") == "normal"
                         and live_export_price_allows() is True and live_reserve_allows())))
@@ -13419,6 +13451,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "grid_export_limit_w": None,
             }
             return
+        state.pop("reserve_recheck_at", None)
         state.update(
             {
                 "active": False,
@@ -13439,10 +13472,14 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         duration_minutes: int,
         power_w: float,
         grid_export_limit_w: float | None = None,
+        *,
+        reserve_recheck_at: datetime | None = None,
     ) -> None:
         """Record an optimizer-owned hardware force command."""
         now = dt_util.utcnow()
         expires_at = now + timedelta(minutes=max(1, int(duration_minutes)))
+        if reserve_recheck_at is not None:
+            expires_at = min(expires_at, reserve_recheck_at)
         existing_state = getattr(self, "_optimizer_force_state", None)
         started_at = None
         charge_target_changed_at = now
@@ -13469,6 +13506,14 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         }
         if force_type == "charge" and getattr(self, "battery_system", None) == "sigenergy":
             self._optimizer_force_state["charge_target_changed_at"] = charge_target_changed_at
+        if reserve_recheck_at is not None:
+            self._optimizer_force_state["reserve_recheck_at"] = reserve_recheck_at
+
+    def _sigenergy_export_reserve_recheck_due(self, force: dict[str, Any]) -> bool:
+        deadline = force.get("reserve_recheck_at")
+        return bool(force.get("active") and force.get("type") == "discharge"
+                    and force.get("scope") == "optimizer" and isinstance(deadline, datetime)
+                    and dt_util.utcnow() >= deadline)
 
     def _optimizer_force_charge_commitment_remaining(
         self,
@@ -13512,6 +13557,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if (
             force_state.get("scope") != "optimizer"
             or force_state.get("type") != "discharge"
+            or self._sigenergy_export_reserve_recheck_due(force_state)
         ):
             return None
 
@@ -13918,6 +13964,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         *,
         export_action: Any | None = None,
         dispatch_allowed: Callable[[], bool] | None = None,
+        reserve_recheck_at: datetime | None = None,
         **command_kwargs: Any,
     ) -> tuple[bool, float]:
         """Issue one export-increasing write through the centralized guard.
@@ -13966,6 +14013,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         async def _writer(power_w: float) -> bool:
             nonlocal applied_w
             require_current_dispatch(self)
+            if reserve_recheck_at is not None and dt_util.utcnow() >= reserve_recheck_at:
+                return False
             if dispatch_allowed is not None and not dispatch_allowed():
                 return False
             if self._amber_trade_denied(export_action, "discharge"):
@@ -15441,6 +15490,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         else None
                     )
                     new_expiry = dt_util.utcnow() + timedelta(minutes=extend_mins)
+                    reserve_recheck_at = (self._as_utc_datetime(reserve_decision_metadata.get("reserve_recheck_at"))
+                                          if force_type == "discharge" and force_scope == "optimizer" else None)
+                    if reserve_recheck_at is not None:
+                        # Arm the boundary even if no write is needed or a
+                        # refresh leaves the old command in place.
+                        self._optimizer_force_state["reserve_recheck_at"] = reserve_recheck_at
+                        new_expiry = min(new_expiry, reserve_recheck_at)
                     hardware_expiry = self._as_utc_datetime(_ext_state.get("hardware_expires_at"))
                     supports_force_power_refresh = (
                         (
@@ -15591,6 +15647,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                         duration_minutes=extend_mins,
                                         _extend_hardware=True,
                                         _tariff_duration=tariff_mins,
+                                        reserve_recheck_at=reserve_recheck_at,
                                     )
                                 )
                                 self._set_export_reserve_control_outcome(
@@ -15645,6 +15702,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                         )
                                         else None
                                     ),
+                                    reserve_recheck_at=reserve_recheck_at,
                                 )
                             else:
                                 _ext_state["power_w"] = force_power_w
@@ -15705,7 +15763,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             self.hass, _auto_restore_extended, effective_expiry,
                         )
                     elif not should_refresh_hardware and hardware_expiry is not None:
-                        _ext_state["expires_at"] = hardware_expiry
+                        _ext_state["expires_at"] = (min(hardware_expiry, reserve_recheck_at)
+                                                    if reserve_recheck_at is not None else hardware_expiry)
                     logged_expiry = self._as_utc_datetime(
                         _ext_state.get("expires_at")
                     ) or new_expiry
@@ -16562,6 +16621,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         dispatch_allowed = lambda: self._sigenergy_late_poll_force_allowed(action, effective_action)
                     elif execution_trigger == "cached_amber_export":
                         dispatch_allowed = lambda: self._get_current_action() is action and not self._amber_trade_denied(action, "discharge")
+                    reserve_recheck_at = self._as_utc_datetime(reserve_decision_metadata.get("reserve_recheck_at"))
                     force_result, discharge_power = (
                         await self._force_discharge_through_export_guard(
                             battery,
@@ -16578,7 +16638,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             ),
                             duration_minutes=discharge_duration,
                             _tariff_duration=tariff_duration,
-                            **({"dispatch_allowed": dispatch_allowed} if dispatch_allowed is not None else {}),
+                            dispatch_allowed=dispatch_allowed,
+                            reserve_recheck_at=reserve_recheck_at,
                         )
                     )
                     self._set_export_reserve_control_outcome(
@@ -16598,6 +16659,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 if self.battery_system == "sigenergy"
                                 else None
                             ),
+                            reserve_recheck_at=reserve_recheck_at,
                         )
                     if not force_result:
                         if self.battery_system == "solaredge":
