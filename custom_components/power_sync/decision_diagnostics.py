@@ -515,7 +515,7 @@ class AsyncDecisionWriter:
                                     'charge_by_time_target_protection', 'battery_below_pause_floor',
                                     'optimizer_zero', 'trial_ended', 'insufficient_surplus',
                                     'sustained_surplus_wait', 'surplus_available', 'surplus_stop_delay_elapsed',
-                                    'solar_live_pending_plan',
+                                    'solar_live_pending_plan', 'solar_live_rate_retained',
                                     'surplus_stop_delay_wait', 'cycle_unavailable',
                                     'selector_changed', 'telemetry_unknown', 'solar_disabled', 'profile_unconfigured',
                                     'profile_solar_disabled', 'backend_mismatch', 'unplugged', 'solar_only',

@@ -499,6 +499,22 @@ def test_smart_schedule_decision_persists_missing_values(tmp_path):
     assert row['price_cents'] is None and row['is_charging'] is False
 
 
+def test_live_solar_rate_retention_reason_is_persisted(tmp_path):
+    module = load_writer()
+
+    async def run():
+        writer = module.AsyncDecisionWriter(tmp_path)
+        writer.start()
+        assert writer.emit('ev', {'event': 'solar_rate_decision', 'reason': 'solar_live_rate_retained',
+                                  'current_amps': 24, 'requested_amps': 24, 'optimizer_ceiling_amps': 6})
+        await writer.close()
+
+    asyncio.run(run())
+    row = json.loads(next(tmp_path.glob('ev-*.jsonl')).read_text())
+    assert row['reason'] == 'solar_live_rate_retained'
+    assert row['current_amps'] == row['requested_amps'] == 24 and row['optimizer_ceiling_amps'] == 6
+
+
 def test_nonfinite_numbers_do_not_erase_entire_event(tmp_path):
     module = load_writer()
     async def run():
