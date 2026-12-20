@@ -954,7 +954,33 @@ def test_household_projection_lineage_preserves_refill_and_verification_guards()
         assert _before_merged_price(changed, path) == changed
 
 
+_LIVE_DISPATCH_REVIEWED = '97921a5b052a5f2251afe916a56d7fb2d51df9a9'
+_LIVE_DISPATCH_GUARDS = {
+    COORDINATOR: ('live_projected = soc_now - rate * (end - now).total_seconds()',
+                  'or self._sigenergy_export_reserve_recheck_due(self._optimizer_force_state)'),
+    _IDLE_MONITOR_ACTIONS: ('and 0 < optimizer_ceiling_amps < current_amps',
+                            'if not retained_open_export_rate and (abs(new_amps - effective_current_amps)'),
+}
+
+
+def _before_live_dispatch(actual, path):
+    if path in _LIVE_DISPATCH_GUARDS and actual == _git_show(_LIVE_DISPATCH_REVIEWED, path):
+        return _git_show(_LIVE_DISPATCH_REVIEWED + '^', path)
+    return actual
+
+
+@pytest.mark.parametrize('path,guards', _LIVE_DISPATCH_GUARDS.items())
+def test_live_dispatch_guards_are_bound_to_the_exact_reviewed_sources(path, guards):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_live_dispatch(actual, path) == _git_show(_LIVE_DISPATCH_REVIEWED + '^', path)
+    for guard in guards:
+        assert guard in actual
+        unreviewed = actual.replace(guard, '# unreviewed live dispatch edit', 1)
+        assert _before_merged_price(unreviewed, path) == unreviewed
+
+
 def _before_full_solar_recovery(actual, path):
+    actual = _before_live_dispatch(actual, path)
     if path in _FULL_SOLAR_GUARDS and actual == _git_show(_FULL_SOLAR_REVIEWED, path):
         return _git_show(_FULL_SOLAR_REVIEWED + '^', path)
     return actual

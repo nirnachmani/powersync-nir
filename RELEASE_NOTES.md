@@ -1,3 +1,12 @@
+<!-- release: v2.12.2152-nir.8 -->
+
+## Keep proven live Solar charging and check the battery reserve to the slot end
+
+- An already-running native EVAC in Solar Surplus priority can keep its current rate when a smaller positive forecast allowance arrives but fresh measurements still prove the rate fits. This does not start or raise charging or change the forecast. A real solar shortfall, protected battery charging or export, a stop or a site limit still takes precedence.
+- When Sigenergy starts or continues a planned export partway through an interval, the live reserve check uses the time remaining. If export is only safe for that shorter interval, the existing boundary controller ends the forced discharge unless a new live check grants further export. The reserve floor is unchanged.
+
+No settings migration is required.
+
 <!-- release: v2.12.2152-nir.7 -->
 
 ## Value surplus solar before choosing evening export and overnight holds

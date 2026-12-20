@@ -34,6 +34,7 @@ fi
 core_tests=(
     tests/test_auto_apply_reserve_relaxed.py
     tests/test_cost_neutral_optimizer.py
+    tests/test_current_export_reserve_decision.py
     tests/test_custom_optimizer_telemetry.py
     tests/test_ev_plan_clock.py
     tests/test_money_event_manager_optimizer_gate.py
