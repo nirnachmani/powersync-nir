@@ -1,3 +1,13 @@
+<!-- release: v2.12.2152-nir.6 -->
+
+## Keep Solar Surplus charging after the home battery fills
+
+- Stop counting planned battery watts as live demand when fresh Sigenergy readings show a full battery no longer accepting charge. The EV controller still responds to actual grid import and battery discharge.
+- Judge the one-amp recovery test on paired power readings that account for changes in household load and small export. Keep existing charging protections, session checks and rollback when an increase cannot be verified.
+- For running, solar-only charging on an attested native EVAC with a full home battery and zero export, the optimizer uses fresh measured house demand in the current interval when available. The inverter's AC rating and all later forecasts stay unchanged.
+
+No settings migration is required.
+
 <!-- release: v2.12.2152-nir.5 -->
 
 ## Coordinate Solar Surplus and Sigenergy battery charging under zero export

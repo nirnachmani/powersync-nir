@@ -924,9 +924,32 @@ _PS042_GUARDS = {
     COORDINATOR: 'self._optimizer_force_state["charge_target_changed_at"] = charge_target_changed_at',
     _IDLE_MONITOR_ACTIONS: 'and not competing_fresh and not own_arbitration_fresh and not discovery_only',
 }
+_FULL_SOLAR_REVIEWED = 'e3e7aed124bfc523abd3fe60fae092f2d8291630'
+_FULL_SOLAR_GUARDS = {
+    COORDINATOR: 'solve_load_forecast = [observed_house_kw, *load_forecast[1:]]',
+    _IDLE_MONITOR_ACTIONS: 'and abs(live_status[\'battery_power\']) <= 50',
+    _AC_PATH: "or lease.get('owner_mode') != 'solar_surplus' or lease.get('session_id') != request['solar_session']",
+    OPTIMIZATION.parent / 'solar_ev_headroom.py': 'pv_response = pv - old_pv - household_delta + redirected_export_w',
+}
+
+
+def _before_full_solar_recovery(actual, path):
+    if path in _FULL_SOLAR_GUARDS and actual == _git_show(_FULL_SOLAR_REVIEWED, path):
+        return _git_show(_FULL_SOLAR_REVIEWED + '^', path)
+    return actual
+
+
+@pytest.mark.parametrize('path,guard', _FULL_SOLAR_GUARDS.items())
+def test_full_battery_solar_recovery_accepts_only_the_reviewed_source(path, guard):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_full_solar_recovery(actual, path) == _git_show(_FULL_SOLAR_REVIEWED + '^', path)
+    assert guard in actual
+    changed = actual.replace(guard, '# unreviewed recovery edit', 1)
+    assert _before_merged_price(changed, path) == changed
 
 
 def _before_ps042(actual, path):
+    actual = _before_full_solar_recovery(actual, path)
     if path in _PS042_GUARDS and actual == _git_show(_PS042_REVIEWED, path):
         return _git_show(_PS042_REVIEWED + '^', path)
     return actual
