@@ -1,3 +1,13 @@
+<!-- release: v2.12.2152-nir.5 -->
+
+## Coordinate Solar Surplus and Sigenergy battery charging under zero export
+
+- A priority Solar Surplus opportunity fits inside the hybrid's AC capacity left after household demand, instead of preserving EV watts by shifting household demand to the grid. Native DC battery charging remains outside the AC output budget.
+- An idle zero-export Solar monitor uses bounded discovery without publishing its configured maximum as present demand. Above the configured battery floor, a load-only test can share solar being absorbed by the battery in ordinary self-consumption without opening export or treating a forecast as a sustained charging grant.
+- A running Solar controller separates an unsettled EV/battery transition from a measured shortfall. A fresh battery target cannot repeatedly manufacture a large EV cut from a sample taken before the transition. Charger, site and source checks still apply.
+
+No settings migration is required.
+
 <!-- release: v2.12.2152-nir.4 -->
 
 ## External EV charging no longer inherits idle Solar Surplus ownership

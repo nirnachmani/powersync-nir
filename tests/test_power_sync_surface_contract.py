@@ -918,11 +918,33 @@ _CHARGE_NOW_AUDIT_GUARDS = {
 _IDLE_MONITOR_REVIEWED = '8f95240cbd1ecb0017d4f86001ced8af07f7051d'
 _IDLE_MONITOR_ACTIONS = OPTIMIZATION.parent / 'automations/actions.py'
 _IDLE_MONITOR_PATHS = {_IDLE_MONITOR_ACTIONS, OPTIMIZATION.parent / 'automations/ev_charging_session.py'}
+_PS042_REVIEWED = '42261f67065701c06cea7c5d7bf20765954e8e77'
+_PS042_GUARDS = {
+    BATTERY_OPTIMIZER: 'p_ev_max_by_vehicle[vehicle][0], solar_ac_room_kw,',
+    COORDINATOR: 'self._optimizer_force_state["charge_target_changed_at"] = charge_target_changed_at',
+    _IDLE_MONITOR_ACTIONS: 'and not competing_fresh and not own_arbitration_fresh and not discovery_only',
+}
+
+
+def _before_ps042(actual, path):
+    if path in _PS042_GUARDS and actual == _git_show(_PS042_REVIEWED, path):
+        return _git_show(_PS042_REVIEWED + '^', path)
+    return actual
+
+
+@pytest.mark.parametrize('path,guard', _PS042_GUARDS.items())
+def test_zero_export_solar_review_does_not_accept_unreviewed_edits(path, guard):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_ps042(actual, path) == _git_show(_PS042_REVIEWED + '^', path)
+    assert guard in actual
+    changed = actual.replace(guard, '# removed coordination safeguard', 1)
+    assert _before_merged_price(changed, path) == changed
 
 
 def _before_idle_monitor_fix(actual, path):
     # Rejoin the previous Charge Now lineage only for the exact reviewed
     # ownership/observation edit. No optimizer or charger-policy exemption.
+    actual = _before_ps042(actual, path)
     if path in _IDLE_MONITOR_PATHS and actual == _git_show(_IDLE_MONITOR_REVIEWED, path):
         return _git_show(_IDLE_MONITOR_REVIEWED + '^', path)
     return actual
