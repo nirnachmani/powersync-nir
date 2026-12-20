@@ -26,7 +26,7 @@ from copy import deepcopy
 import time
 from array import array
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import partial, wraps
@@ -3802,7 +3802,7 @@ class BatteryOptimizer:
 
     @staticmethod
     def _mode_constraints_match(
-        left_modes: list[str],
+        left_modes: Sequence[str | None],
         left_required: list[float],
         right_modes: list[str],
         right_required: list[float],
@@ -3959,6 +3959,127 @@ class BatteryOptimizer:
             trial.lp_stats = {**result.lp_stats, **trial.lp_stats, "no_idle_charge_expanded": True}
             result = trial
         return result
+
+    def _reconsider_household_projection(
+        self,
+        result: OptimizerResult,
+        import_prices: list[float],
+        export_prices: list[float],
+        solar: list[float],
+        load: list[float],
+        allow_export: list[bool],
+        blocked: list[bool],
+        priced: list[bool],
+        solve: Callable[..., OptimizerResult],
+        retains_ev_energy: Callable[[OptimizerResult, OptimizerResult], bool],
+        native_ac_output_limit_kw: float | None,
+        native_ac_input_limit_kw: float | None,
+    ) -> OptimizerResult:
+        """Reopen near-term household holds and sales before adopting a plan."""
+        n = len(import_prices)
+        actions = result.schedule.actions or []
+        if (not result.feasible or result.degraded or result.solver_used != "highs"
+                or not result.lp_stats.get("mode_converged") or not actions or len(actions) != n
+                or (ending_soc := actions[-1].soc) is None):
+            return result
+
+        # Consider the first upcoming dark stretch, not every combination in
+        # the horizon. There must be forecast surplus later to replenish ESS.
+        dark = next((i for i in range(n) if solar[i] <= 0.10), n)
+        sun = next((i for i in range(dark + 1, n) if solar[i] - load[i] > 0.10), n)
+        end = min(sun, int(18 / self.dt_hours))
+        if dark >= end or sun == n:
+            return result
+
+        modes, required = self._schedule_mode_constraints(
+            result.schedule, n, result.ev_source_by_vehicle_w, result._projection_discharge_w,
+        )
+        eligible = [
+            i for i in range(dark, end) if priced[i] and not blocked[i]
+            and solar[i] <= 0.10 and load[i] - solar[i] > 0.10
+            and actions[i].ev_charge_w <= 1e-3 and actions[i].control_source is None
+            and import_prices[i] > 0.001
+        ]
+        holds = [
+            i for i in eligible if modes[i] == "idle" and actions[i].reason == FUTURE_HOME_USE_HOLD_REASON
+            and result.grid_import_w[i] > ACTION_THRESHOLD_W
+        ]
+        sales = [
+            i for i in eligible if modes[i] == "self_use" and allow_export[i]
+            and export_prices[i] > 0.001 and (actions[i].soc or 0.0) > self.backup_reserve
+            and (self._grid_export_limit_kw_for_range(i, i + 1, default_kw=1.0) or 0.0) > 0.10
+        ]
+        if not holds and (
+            not sales or any(modes[i] in ("export", "idle") for i in range(dark, end))
+            or math.fsum((result.solar_curtailment_w or [])[sun:]) * self.dt_hours < 500
+        ):
+            # With no hold, look only for a missed sale backed by clipped PV.
+            return result
+        trial_modes: list[str | None] = list(modes)
+        for i in holds:
+            trial_modes[i] = "self_use"
+            required[i] = min(self.max_discharge_kw, load[i] - solar[i])
+        for i in sales:
+            trial_modes[i] = None  # Restore the export option, never force a sale.
+
+        def improvement(trial: OptimizerResult) -> bool:
+            candidate_actions = trial.schedule.actions or []
+            if (not trial.feasible or trial.degraded or trial.solver_used != "highs"
+                    or trial.lp_stats.get("smart_solar_projection_ineligible")
+                    or len(candidate_actions) != n
+                    or candidate_actions[-1].soc is None
+                    or candidate_actions[-1].soc < ending_soc - 0.0001
+                    or not retains_ev_energy(trial, result)):
+                return False
+            saving = 0.0
+            for i, action in enumerate(candidate_actions):
+                buy = result.grid_import_w[i] - trial.grid_import_w[i]
+                sell = trial.grid_export_w[i] - result.grid_export_w[i]
+                if not priced[i] and (abs(buy) > 1 or abs(sell) > 1):
+                    return False  # Do not depend on any change at padded prices.
+                if priced[i]:
+                    saving += (buy * import_prices[i] + sell * export_prices[i]) * self.dt_hours / 1000
+                if action.action in ("export", "discharge") and (
+                    not allow_export[i] or action.soc is None or action.soc < self.backup_reserve - 0.0001
+                ):
+                    return False
+                limit = self._grid_export_limit_kw_for_range(i, i + 1)
+                if limit is not None and trial.grid_export_w[i] > limit * 1000 + 1:
+                    return False
+                native_ac_kw = load[i] + (action.ev_charge_w + trial.grid_export_w[i] - trial.grid_import_w[i]) / 1000
+                if ((native_ac_output_limit_kw is not None and native_ac_kw > native_ac_output_limit_kw + 0.001)
+                        or (native_ac_input_limit_kw is not None and native_ac_kw < -native_ac_input_limit_kw - 0.001)):
+                    return False
+            return saving > 0.005
+
+        def commands(trial: OptimizerResult) -> tuple[list[str], list[float]]:
+            return self._schedule_mode_constraints(
+                trial.schedule, n, trial.ev_source_by_vehicle_w, trial._projection_discharge_w,
+            )
+
+        # One exploratory solve and at most one confirmation with the
+        # rendered command constraints, sharing a small solver budget.
+        deadline = time.monotonic() + 3.0
+        trial = solve(mode_slots=trial_modes, required_self_use_kw=required, solve_time_limit=2.0,
+                      minimum_terminal_soc=ending_soc)
+        if not improvement(trial):
+            return result
+        projected, projected_required = commands(trial)
+        if not self._mode_constraints_match(trial_modes, required, projected, projected_required, self.dt_hours):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return result
+            trial = solve(mode_slots=projected, required_self_use_kw=projected_required,
+                          solve_time_limit=remaining, minimum_terminal_soc=ending_soc)
+            if (not improvement(trial) or not self._mode_constraints_match(
+                projected, projected_required, *commands(trial), self.dt_hours,
+            )):
+                return result
+        if (not self._verify_retained_deadline_plan(trial, solar, load)
+                or not self._smart_boost_sources_remain_eligible(trial, trial.schedule, trial.grid_import_w)):
+            return result
+        trial.lp_stats = {**result.lp_stats, **trial.lp_stats, "household_modes_reconsidered": True}
+        return trial
 
     @_record_lp_chain
     def _solve_lp(
@@ -4135,6 +4256,19 @@ class BatteryOptimizer:
                 return best
 
             def finish_projection(result: OptimizerResult) -> OptimizerResult:
+                if (not disable_idle and cost_function == "cost" and allow_grid_charge
+                        and deadline_slot is None
+                        and cost_neutral_earnings_cap is None and cost_neutral_plan is None
+                        and not any(cost_neutral_slots) and not any(priority_export_slots)
+                        and not any(profit_max_solar_export_slots or ())
+                        and not any(import_bonus_prices) and not any(export_bonus_prices or ())
+                        and not any(mode is not None for mode in fixed_manual_modes)):
+                    return self._reconsider_household_projection(
+                        result, import_prices, export_prices, solar, load,
+                        allow_battery_export, block_battery_charge or [False] * n,
+                        price_valid_slots if price_valid_slots is not None else [True] * n,
+                        solve, retains_ev_energy, native_ac_output_limit_kw, native_ac_input_limit_kw,
+                    )
                 if (
                     not disable_idle or not allow_grid_charge
                     or (ev_plan is not None and (projected_deadline_soc_limit is not None
@@ -4737,6 +4871,7 @@ class BatteryOptimizer:
         refine_smart_slots: bool = False,
         solve_time_limit: float | None = None,
         projected_deadline_soc_limit: float | None = None,
+        minimum_terminal_soc: float | None = None,
     ) -> OptimizerResult:
         """Inner LP solver (separated for SOC-below-reserve guard in _solve_lp)."""
         formulation_start = time.monotonic()
@@ -4960,18 +5095,28 @@ class BatteryOptimizer:
         def _solar_only_export_refill_slot(t: int) -> bool:
             """Return whether a low-FIT slot may refill from solar only.
 
-            Known-free or already-profitable stored energy can make a
-            lower-FIT export slot profitable without making
-            grid-import-to-export passthrough safe. Preserve that distinction
-            while allowing forecast solar to refill the battery for a later
-            premium export window.
+            The export guard prevents paid grid refill, not storage of PV
+            already available after the house load. Let the ordinary cost
+            solve value that PV before projecting any inverter commands.
             """
             return (
                 p_mode[t] in (None, "self_use")
                 and not p_block_charge[t]
                 and not _priority_export_slot(t)
+                and _profitable_export_slot(t)
+                and p_export[t] + p_export_bonus[t] < p_import[t] - 1e-9
+                and p_price_valid_slots[t]
+                and not future_self_consumption_values[t]
+                and p_solar[t] > p_load[t] + 1e-9
                 and (
-                    getattr(self, "_acquisition_cost_known_zero", False)
+                    (
+                        allow_grid_charge and not cost_neutral_active
+                        and self.pre_window_slot is None
+                        and not p_manual_control[t]
+                        and not p_export_bonus[t] and not p_import_bonus[t]
+                        and not any(profit_max_solar_export_slots[periods[t].start:periods[t].end])
+                    )
+                    or getattr(self, "_acquisition_cost_known_zero", False)
                     or (
                         acquisition_cost_kwh > 0
                         and any(
@@ -4985,11 +5130,6 @@ class BatteryOptimizer:
                         )
                     )
                 )
-                and _profitable_export_slot(t)
-                and p_export[t] + p_export_bonus[t] < p_import[t] - 1e-9
-                and p_price_valid_slots[t]
-                and not future_self_consumption_values[t]
-                and p_solar[t] > p_load[t] + 1e-9
             )
 
         def _cost_neutral_export_slot(t: int) -> bool:
@@ -5040,9 +5180,9 @@ class BatteryOptimizer:
 
         # Periods where the LP pins battery_charge to zero (see charge bounds
         # below): explicitly blocked windows, or export-profitable slots with
-        # no future self-consumption value and no solar surplus. Solar-only
-        # refill remains feasible in a lower-FIT slot so a later premium
-        # export can use forecast solar, while grid passthrough stays blocked.
+        # no future self-consumption value and no eligible solar surplus.
+        # In an eligible lower-FIT slot, the LP can store surplus PV for later
+        # home use or export, but cannot buy grid energy to refill there.
         charge_pinned_periods = []
         for t in range(p_n):
             export_profitable_slot = _profitable_export_slot(t)
@@ -8138,8 +8278,8 @@ class BatteryOptimizer:
             ):
                 # A generic positive FiT is not enough to permit
                 # grid-import-to-export passthrough. If forecast solar is
-                # available, admit only its surplus so it can be stored for a
-                # later premium window.
+                # available, admit only its surplus so it can be stored for
+                # later use.
                 bounds.append((
                     0,
                     self._charge_limit_kw(
@@ -8263,6 +8403,7 @@ class BatteryOptimizer:
                 not allow_grid_charge
                 or p_block_charge[t]
                 or not p_grid_charge_allowed[t]
+                or _solar_only_export_refill_slot(t)
             ):
                 bounds.append((0, 0.0))
             else:
@@ -8441,6 +8582,12 @@ class BatteryOptimizer:
             upper_soc = solar_prefill_ceilings[t]
             upper = cap if upper_soc is None else upper_soc * cap
             lower = reserve_floor[t] * cap
+            if t == p_n and minimum_terminal_soc is not None:
+                # Compare using the incumbent's ending energy, not an apparent
+                # saving from spending extra stored energy at the horizon edge.
+                lower = max(lower, (minimum_terminal_soc - 0.00005) * cap)
+                if lower > max(reserve_floor[t] * cap, upper):
+                    return self._empty_result()
             bounds.append((lower, max(lower, upper)))
 
         A_eq = A_eq.tocsr()

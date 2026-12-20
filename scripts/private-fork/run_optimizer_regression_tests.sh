@@ -61,3 +61,6 @@ printf 'Running optimizer continuity gate: %d core suites plus telemetry, baseli
     tests/test_home_load_telemetry.py \
     tests/test_power_sync_surface_contract.py \
     tests/test_optimizer_regression_runner.py
+
+"$PYTHON" -m pytest -q tests/test_battery_optimizer_export_guard.py \
+    -k 'first_pass_can_store_low_fit_surplus or reopens_earlier_command_choices or synthetic_price_tail_does_not_pin_solar_charge'

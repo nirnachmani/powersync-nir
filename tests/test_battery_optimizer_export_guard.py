@@ -656,6 +656,118 @@ def test_known_free_inventory_keeps_solar_refill_for_later_priority_export(
     ) == pytest.approx(900.0, abs=0.1)
 
 
+@pytest.mark.parametrize("blocked", [False, True])
+@pytest.mark.parametrize("grid_charge_cap", [0.5, 1.0])
+def test_first_pass_can_store_low_fit_surplus_without_priority_export(
+    battery_optimizer_module, monkeypatch, blocked, grid_charge_cap,
+):
+    """Price guard must not turn forecast PV into fictitious scarcity."""
+    optimizer = battery_optimizer_module.BatteryOptimizer(
+        capacity_wh=10_000, max_charge_w=10_000, max_discharge_w=10_000,
+        backup_reserve=0.05, hardware_reserve=0.05, efficiency=1.0,
+        interval_minutes=60, horizon_hours=4, terminal_weight=0.0,
+        grid_charge_soc_cap=grid_charge_cap,
+    )
+    completed = []
+    render = optimizer._build_schedule
+
+    def capture(n, grid_import, grid_export, battery_charge, *args, **kwargs):
+        completed.append((grid_import[1], battery_charge[1]))
+        return render(n, grid_import, grid_export, battery_charge, *args, **kwargs)
+
+    monkeypatch.setattr(optimizer, "_build_schedule", capture)
+    result = optimizer.optimize(
+        import_prices=[0.22] * 4, export_prices=[0.15, 0.04, 0.09, 0.19],
+        solar_forecast=[0.0, 12.0, 0.0, 0.0], load_forecast=[1.0] * 4,
+        current_soc=0.8, acquisition_cost_kwh=0.015,
+        allow_battery_export=True, allow_grid_charge=True,
+        block_battery_charge=[False, blocked, False, False],
+    )
+    assert result.feasible and result.solver_used == "highs"
+    imported, charge = completed[0]
+    assert imported == pytest.approx(0, abs=0.0001)
+    if blocked:
+        assert charge == pytest.approx(0, abs=0.0001)
+    else:
+        assert charge > 2
+
+
+@pytest.mark.parametrize("case", ["same_end", "unknown_price", "less_stored", "with_car"])
+def test_reopens_earlier_command_choices_before_returning_converged_plan(
+    battery_optimizer_module, monkeypatch, case,
+):
+    mod = battery_optimizer_module
+    optimizer = mod.BatteryOptimizer(
+        capacity_wh=10_000, max_charge_w=10_000, max_discharge_w=5_000,
+        max_grid_export_w=5000, backup_reserve=0.20, hardware_reserve=0.05,
+        efficiency=1.0, interval_minutes=60, horizon_hours=4, terminal_weight=0.0,
+    )
+    solve = optimizer._solve_lp_inner
+    render = optimizer._build_schedule
+    calls = []
+    baseline = []
+    retries = []
+
+    def render_prior_hold(*args, **kwargs):
+        if calls[-1] is not None:
+            return render(*args, **kwargs)
+        # Render the seeded hold as a real Standby command before the source
+        # and PCC projections, then attach the economic reason under test.
+        schedule = render(*args[:18], manual_control_slots=[None, "idle", None, None], **kwargs)
+        schedule.actions[1].control_source = schedule.actions[1].control_action = None
+        schedule.actions[1].reason = mod.FUTURE_HOME_USE_HOLD_REASON
+        return schedule
+
+    def seed_prior_projection(*args, **kwargs):
+        calls.append(kwargs.get("solve_time_limit"))
+        if len(calls) == 1 and kwargs.get("mode_slots") is None:
+            # Reproduce the lock-in at the solver boundary; all flows in the
+            # incumbent and retry still come from real HiGHS solves/rendering.
+            kwargs.update(mode_slots=["self_use", "idle", "self_use", "self_use"],
+                          required_self_use_kw=[1.0, 0.0, 0.0, 1.0])
+        result = solve(*args, **kwargs)
+        if calls[-1] is None:
+            baseline.append(result)
+        else:
+            retries.append(result)
+        return result
+
+    monkeypatch.setattr(optimizer, "_solve_lp_inner", seed_prior_projection)
+    monkeypatch.setattr(optimizer, "_build_schedule", render_prior_hold)
+    car = mod.EVChargePlan(
+        vehicle_id="selected", max_power_kw=(0.0, 0.0, 2.0, 0.0),
+        energy_needed_kwh=2.0, charge_efficiency=1.0,
+        allow_grid=(False,) * 4, allow_battery=(False,) * 4,
+        allow_solar=(True,) * 4,
+    ) if case == "with_car" else None
+    plan = optimizer._solve_lp(
+        4, [.24, .22, .24, .34], [.16, .005, .01, .005],
+        [0.0, 0.0, 3.0 if case == "less_stored" else 15.0, 0.0],
+        [1.0] * 4, .8, "cost", acquisition_cost_kwh=.015, ev_plan=car,
+        price_valid_slots=[True, case != "unknown_price", True, True],
+        native_ac_output_limit_kw=10.0,
+    )
+    assert plan.feasible and not plan.degraded
+    assert baseline and baseline[-1].grid_import_w[1] == pytest.approx(1000)
+    if case in ("same_end", "with_car"):
+        assert plan.schedule.actions[0].action == "export", [
+            (r.feasible, r.degraded, r.grid_import_w, r.grid_export_w,
+             [(a.action, a.soc, a.ev_charge_w) for a in r.schedule.actions])
+            for r in retries
+        ]
+        assert plan.schedule.actions[1].action == "self_consumption"
+        assert plan.grid_import_w[1] < 0.1
+        assert plan.grid_export_w[0] > 1000
+        assert plan.schedule.actions[-1].soc == pytest.approx(baseline[-1].schedule.actions[-1].soc)
+        assert 1 <= sum(call is not None for call in calls) <= 2
+        if car is not None:
+            assert plan.ev_charge_by_vehicle_w["selected"] == pytest.approx([0, 0, 2000, 0])
+            assert plan.ev_source_by_vehicle_w["selected"]["solar"] == pytest.approx([0, 0, 2000, 0])
+    else:
+        assert plan.schedule.actions[1].action == "idle"
+        assert plan.grid_export_w[0] <= 0.1
+
+
 def test_positive_acquisition_cost_keeps_solar_refill_before_deadline_export(
     battery_optimizer_module,
 ):
