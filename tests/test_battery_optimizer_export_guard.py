@@ -692,7 +692,7 @@ def test_first_pass_can_store_low_fit_surplus_without_priority_export(
         assert charge > 2
 
 
-@pytest.mark.parametrize("case", ["same_end", "unknown_price", "less_stored", "with_car"])
+@pytest.mark.parametrize("case", ["same_end", "unknown_price", "less_stored", "with_car", "limited"])
 def test_reopens_earlier_command_choices_before_returning_converged_plan(
     battery_optimizer_module, monkeypatch, case,
 ):
@@ -730,6 +730,10 @@ def test_reopens_earlier_command_choices_before_returning_converged_plan(
             baseline.append(result)
         else:
             retries.append(result)
+            if case == "limited":
+                # A real feasible vector from a limited optional solve must
+                # not replace the incumbent or trigger another required pass.
+                result.lp_stats["status"] = int(mod.highspy.HighsModelStatus.kTimeLimit)
         return result
 
     monkeypatch.setattr(optimizer, "_solve_lp_inner", seed_prior_projection)
@@ -766,6 +770,8 @@ def test_reopens_earlier_command_choices_before_returning_converged_plan(
     else:
         assert plan.schedule.actions[1].action == "idle"
         assert plan.grid_export_w[0] <= 0.1
+        if case == "limited":
+            assert len(retries) == 1 and retries[0].feasible and retries[0].grid_export_w[0] > 1000
 
 
 def test_positive_acquisition_cost_keeps_solar_refill_before_deadline_export(

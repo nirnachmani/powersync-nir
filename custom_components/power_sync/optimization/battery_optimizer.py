@@ -4025,6 +4025,8 @@ class BatteryOptimizer:
         def improvement(trial: OptimizerResult) -> bool:
             candidate_actions = trial.schedule.actions or []
             if (not trial.feasible or trial.degraded or trial.solver_used != "highs"
+                    or trial.lp_stats.get("status") != int(highspy.HighsModelStatus.kOptimal)
+                    or trial.lp_stats.get("ev_independent_opportunity") == "unproven"
                     or trial.lp_stats.get("smart_solar_projection_ineligible")
                     or len(candidate_actions) != n
                     or candidate_actions[-1].soc is None
@@ -4057,11 +4059,22 @@ class BatteryOptimizer:
                 trial.schedule, n, trial.ev_source_by_vehicle_w, trial._projection_discharge_w,
             )
 
+        def solve_optional(**kwargs) -> OptimizerResult:
+            # A timed-out comparison is not a failed required EV proof.
+            # Keep the run/supersession fence, but do not allow this trial to
+            # invalidate the incumbent's chain or trip the held-pass retry.
+            trace = _SOLVER_CYCLE.set(None)
+            checks = _EV_CHECKS.set(None)
+            try:
+                return solve(minimum_terminal_soc=ending_soc, **kwargs)
+            finally:
+                _EV_CHECKS.reset(checks)
+                _SOLVER_CYCLE.reset(trace)
+
         # One exploratory solve and at most one confirmation with the
         # rendered command constraints, sharing a small solver budget.
         deadline = time.monotonic() + 3.0
-        trial = solve(mode_slots=trial_modes, required_self_use_kw=required, solve_time_limit=2.0,
-                      minimum_terminal_soc=ending_soc)
+        trial = solve_optional(mode_slots=trial_modes, required_self_use_kw=required, solve_time_limit=2.0)
         if not improvement(trial):
             return result
         projected, projected_required = commands(trial)
@@ -4069,8 +4082,8 @@ class BatteryOptimizer:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return result
-            trial = solve(mode_slots=projected, required_self_use_kw=projected_required,
-                          solve_time_limit=remaining, minimum_terminal_soc=ending_soc)
+            trial = solve_optional(mode_slots=projected, required_self_use_kw=projected_required,
+                                   solve_time_limit=remaining)
             if (not improvement(trial) or not self._mode_constraints_match(
                 projected, projected_required, *commands(trial), self.dt_hours,
             )):
