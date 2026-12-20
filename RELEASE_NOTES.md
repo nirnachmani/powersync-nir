@@ -1,3 +1,12 @@
+<!-- release: v2.12.2152-nir.7 -->
+
+## Value surplus solar before choosing evening export and overnight holds
+
+- In ordinary grid-enabled cost optimization, forecast PV can refill the home battery in eligible low feed-in price intervals without authorizing paid grid refill or bypassing explicit charge blocks.
+- Before adopting a converged schedule, give near-term household holds and evening export eligibility a bounded second look. Keep the alternative only when the rendered commands are cheaper at known tariffs, preserve ending battery energy and EV delivery, and pass the source and physical limits.
+
+No settings migration is required.
+
 <!-- release: v2.12.2152-nir.6 -->
 
 ## Keep Solar Surplus charging after the home battery fills

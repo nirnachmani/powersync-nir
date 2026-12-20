@@ -933,6 +933,26 @@ _FULL_SOLAR_GUARDS = {
 }
 
 
+_HOUSEHOLD_PROJECTION_REVIEWED = '2bab388d20be67283024b027fe324c7e4956ff76'
+
+
+def _before_household_projection(actual, path):
+    if path == BATTERY_OPTIMIZER and actual == _git_show(_HOUSEHOLD_PROJECTION_REVIEWED, path):
+        return _git_show(_HOUSEHOLD_PROJECTION_REVIEWED + '^', path)
+    return actual
+
+
+def test_household_projection_lineage_preserves_refill_and_verification_guards():
+    path = BATTERY_OPTIMIZER
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_household_projection(actual, path) == _git_show(_HOUSEHOLD_PROJECTION_REVIEWED + '^', path)
+    for guard in ('or _solar_only_export_refill_slot(t)', 'minimum_terminal_soc=ending_soc',
+                  'not self._verify_retained_deadline_plan(trial, solar, load)'):
+        assert guard in actual
+        changed = actual.replace(guard, 'False', 1)
+        assert _before_merged_price(changed, path) == changed
+
+
 def _before_full_solar_recovery(actual, path):
     if path in _FULL_SOLAR_GUARDS and actual == _git_show(_FULL_SOLAR_REVIEWED, path):
         return _git_show(_FULL_SOLAR_REVIEWED + '^', path)
@@ -949,6 +969,7 @@ def test_full_battery_solar_recovery_accepts_only_the_reviewed_source(path, guar
 
 
 def _before_ps042(actual, path):
+    actual = _before_household_projection(actual, path)
     actual = _before_full_solar_recovery(actual, path)
     if path in _PS042_GUARDS and actual == _git_show(_PS042_REVIEWED, path):
         return _git_show(_PS042_REVIEWED + '^', path)
