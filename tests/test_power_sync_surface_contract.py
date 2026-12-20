@@ -954,25 +954,27 @@ def test_household_projection_lineage_preserves_refill_and_verification_guards()
         assert _before_merged_price(changed, path) == changed
 
 
-_LIVE_DISPATCH_REVIEWED = '97921a5b052a5f2251afe916a56d7fb2d51df9a9'
+_LIVE_DISPATCH_BASE = '3a8d865d6891a0289dbac05a0dd77f35b8f2607b'
+_LIVE_DISPATCH_REVIEWED = '657d4373724be2072e15edbb5a3969e1374ed745'
 _LIVE_DISPATCH_GUARDS = {
     COORDINATOR: ('live_projected = soc_now - rate * (end - now).total_seconds()',
                   'or self._sigenergy_export_reserve_recheck_due(self._optimizer_force_state)'),
     _IDLE_MONITOR_ACTIONS: ('and 0 < optimizer_ceiling_amps < current_amps',
                             'if not retained_open_export_rate and (abs(new_amps - effective_current_amps)'),
+    OPTIMIZATION.parent / 'decision_diagnostics.py': ("'solar_live_pending_plan', 'solar_live_rate_retained'",),
 }
 
 
 def _before_live_dispatch(actual, path):
     if path in _LIVE_DISPATCH_GUARDS and actual == _git_show(_LIVE_DISPATCH_REVIEWED, path):
-        return _git_show(_LIVE_DISPATCH_REVIEWED + '^', path)
+        return _git_show(_LIVE_DISPATCH_BASE, path)
     return actual
 
 
 @pytest.mark.parametrize('path,guards', _LIVE_DISPATCH_GUARDS.items())
 def test_live_dispatch_guards_are_bound_to_the_exact_reviewed_sources(path, guards):
     actual = (ROOT / path).read_text(encoding='utf-8')
-    assert _before_live_dispatch(actual, path) == _git_show(_LIVE_DISPATCH_REVIEWED + '^', path)
+    assert _before_live_dispatch(actual, path) == _git_show(_LIVE_DISPATCH_BASE, path)
     for guard in guards:
         assert guard in actual
         unreviewed = actual.replace(guard, '# unreviewed live dispatch edit', 1)
