@@ -9566,6 +9566,28 @@ def _site_sample_predates_ev_rate_change(live_status: dict, state: dict) -> bool
             and measured_at < changed_at + timedelta(seconds=15))
 
 
+def _solar_reserve_sample_settled(coordinator, state, target_kw, sample_at, *, at):
+    """Do not debit a new ESS target against the preceding power regime."""
+    published = getattr(getattr(coordinator, '_current_schedule', None), 'last_updated', None)
+    session = state.get('session_id')
+    if (not session or target_kw is None or not isinstance(published, datetime)
+            or not isinstance(sample_at, datetime) or published.utcoffset() is None
+            or sample_at.utcoffset() is None):
+        return True
+    previous = state.get('_solar_reserve_transition')
+    if not previous or previous[:2] != (session, target_kw):
+        previous = state['_solar_reserve_transition'] = (session, target_kw, published)
+    changed = previous[2]
+    force = getattr(coordinator, '_optimizer_force_state', None) or {}
+    sent = force.get('charge_target_changed_at')
+    power_w = force.get('power_w')
+    if (force.get('active') and force.get('type') == 'charge' and isinstance(sent, datetime)
+            and type(power_w) in (float, int) and abs(power_w - target_kw * 1000) < 1 and sent >= changed):
+        changed = sent
+    return not (timedelta(0) <= at - changed < timedelta(seconds=30)
+                and sample_at < changed + timedelta(seconds=15))
+
+
 def _dynamic_ev_rate_meter(hass, entry, physical, params):
     """Return positive draw from the exact physical meter, never the site sum."""
     if physical == "generic_ev" and params.get("charger_type") == "generic":
@@ -15599,6 +15621,30 @@ async def _shared_zero_export_idle_trial(
     home_w = live.get('site_load_power')
     if home_w is None and live.get('home_load_basis', 'includes_ev') == 'includes_ev':
         home_w = live.get('load_power')
+
+    def natural_pv_charge():
+        action = getattr(optimizer, '_get_current_action', lambda: None)()
+        return (getattr(optimizer, '_enabled', False)
+                and getattr(optimizer, '_last_executed_action', None) == 'self_consumption'
+                and getattr(action, 'action', None) == 'self_consumption'
+                and getattr(action, 'control_source', None) is None)
+
+    redirect = (not smart_trial and protected_battery_w > 0
+                and entry.options.get('solar_opportunistic_policy',
+                                      entry.data.get('solar_opportunistic_policy', 'surplus')) == 'surplus'
+                and live.get('battery_soc', 0) >= min_soc and natural_pv_charge()
+                and type(home_w) in (int, float) and math.isfinite(home_w) and home_w >= 0
+                and abs(live['solar_power'] + live['grid_power'] + live['battery_power'] - home_w) <= 150)
+    if redirect:
+        from ..native_ac_output import native_ac_output_limit
+        from types import SimpleNamespace
+        ac_w = native_ac_output_limit(entry, SimpleNamespace(vehicle_id='sigenergy_charger'), None)
+        if ac_w is not None:
+            amps = min(amps, math.floor(max(0., ac_w - home_w) / watts_per_amp))
+        # Above the battery floor, natural self-consumption isn't a forced ESS
+        # target. Consider at most the solar displaced by this bounded test;
+        # actual post-Start proof still has to show solar supporting the EV.
+        protected_battery_w = max(0., protected_battery_w - amps * watts_per_amp)
     retry = dict(sample_at=live.get('evac_plant_observed_at'), home_w=home_w,
                  reserve_w=protected_battery_w, buffer_w=1000 * get_household_buffer_kw(params),
                  minimum_w=minimum * watts_per_amp, forecast=forecast, standalone=not smart_trial)
@@ -15621,7 +15667,8 @@ async def _shared_zero_export_idle_trial(
         return
 
     def authorize():
-        return current_policy() and headroom.lease is probe and headroom.trial_is_current()
+        return (current_policy() and headroom.lease is probe and headroom.trial_is_current()
+                and (not redirect or natural_pv_charge()))
 
     experimental = {**params, "_exact_runtime_rate_params": params, "_unmodeled_solar_write_ready": authorize,
                     "_shared_solar_load_trial": True}
@@ -16948,9 +16995,18 @@ async def _dynamic_ev_update_surplus_impl(
             # operating point. Below 99%, a configured reserve must not
             # manufacture a power deficit that is absent from the meters.
             reserve_kw = battery_charge_kw
-        deficit_kw = (grid_power_kw + battery_discharge_kw
-                      + max(0.0, reserve_kw - battery_charge_kw) - grid_import_tolerance_kw)
+        reserve_gap_kw = max(0.0, reserve_kw - battery_charge_kw)
+        deficit_kw = grid_power_kw + battery_discharge_kw + reserve_gap_kw - grid_import_tolerance_kw
         zero_export_deficit_kw = deficit_kw
+        if (params.get('owner_mode') == 'solar_surplus'
+                and not _solar_reserve_sample_settled(
+                    coordinator, state, reservation_for_budget,
+                    live_status.get('evac_plant_observed_at') or live_sample_at,
+                    at=datetime.now(dt_timezone.utc))):
+            # Do not let this allowance increase the EV rate or dismiss a
+            # measured grid/battery deficit. Only defer the not-yet-measurable
+            # portion of the new reservation; retests still see the full gap.
+            deficit_kw -= reserve_gap_kw
         if _site_sample_predates_ev_rate_change(live_status, state):
             deficit_kw = 0.0  # Do not spend the same transient error twice.
         available_amps = max(0.0, current_amps - max(0.0, deficit_kw) * 1000 / (voltage * phases))
@@ -17022,8 +17078,18 @@ async def _dynamic_ev_update_surplus_impl(
             # request available for an in-flight solve and later adoption.
             entry_data['_solar_opportunity_state'] = state
             state.pop('_solar_opportunity_cycle', None)
+        policy = config_entry.options.get(
+            'solar_opportunistic_policy', config_entry.data.get('solar_opportunistic_policy', 'surplus'))
+        # A zero-export idle monitor may test for hidden solar, but it is not
+        # an operating load. Keep the battery's independent dispatch until
+        # there is positive draw from this controller's actual loadpoint.
+        discovery_only = (
+            policy == 'surplus' and live_status.get('native_zero_export') is True
+            and not (current_vehicle_power_available and effective_current_amps > 0
+                     and observed_current_power_kw > _ACTIVE_EV_POWER_EPSILON_KW)
+        )
         if (coordinator and getattr(coordinator, "_enabled", False)
-                and not competing_fresh and not own_arbitration_fresh
+                and not competing_fresh and not own_arbitration_fresh and not discovery_only
                 and selected and selected == params.get("active_logical_vehicle_id")
                 and changed_at is not None and voltage > 0 and phases > 0):
             # Use the actual pre-optimizer solar decision. The existing Solar

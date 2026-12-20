@@ -4162,6 +4162,33 @@ def test_native_ac_output_ceiling_counts_house_and_ac_ev_together(optimizer_modu
     assert _native_ac_output_w(result, [2.0]) <= 10_000.1
 
 
+@pytest.mark.parametrize('house_kw,expected_ev_kw', [(3.82, 6.18), (9.0, 0.0)])
+def test_priority_solar_does_not_divert_house_to_grid_at_native_ac_limit(
+    optimizer_module, house_kw, expected_ev_kw,
+):
+    plan = optimizer_module.EVChargePlan(
+        vehicle_id='ev', max_power_kw=(0.,) * 8, energy_needed_kwh=0.,
+        optional_capacity_kwh=12., opportunity_power_kw=7.68,
+        opportunity_min_power_kw=1.44, solar_priority_now=True,
+        allow_solar=(True,) * 8, allow_grid=(False,) * 8, allow_battery=(False,) * 8,
+    )
+    optimizer = optimizer_module.BatteryOptimizer(
+        capacity_wh=100_000, max_charge_w=20_000, max_discharge_w=10_000,
+        max_grid_import_w=20_000, backup_reserve=.05, interval_minutes=5, horizon_hours=8,
+    )
+    result = optimizer.optimize(
+        import_prices=[.103] + [.28] * 7, export_prices=[0.] * 8,
+        solar_forecast=[13.67] + [0.] * 7, load_forecast=[house_kw] + [4.] * 7,
+        current_soc=.83, native_ac_output_limit_w=10_000,
+        allow_grid_charge=False, allow_battery_export=False, ev_plan=plan,
+    )
+    assert result.feasible and not result.degraded
+    first = result.schedule.actions[0]
+    assert first.ev_charge_w == pytest.approx(expected_ev_kw * 1000, abs=1)
+    assert result.grid_import_w[0] == pytest.approx(0., abs=1)
+    assert first.battery_charge_w > 3_000
+
+
 def test_native_ac_output_ceiling_caps_battery_only_night_export(optimizer_module):
     result = _native_ac_output_optimizer(optimizer_module).optimize(
         import_prices=[.30], export_prices=[.50], solar_forecast=[0.0],

@@ -17,6 +17,31 @@ class _SolarHass(_Hass):
     device_registry = SimpleNamespace(devices={})
 
 
+def test_solar_reserve_change_does_not_charge_a_pre_transition_sample(rig):
+    published = datetime.now(timezone.utc)
+    state = {'session_id': 'running'}
+    coordinator = SimpleNamespace(_current_schedule=SimpleNamespace(last_updated=published))
+    settled = actions._solar_reserve_sample_settled
+    assert not settled(coordinator, state, 3.28, published - timedelta(seconds=6), at=published)
+    assert not settled(coordinator, state, 3.28, published + timedelta(seconds=10),
+                       at=published + timedelta(seconds=12))
+    # A same-target republication must not renew the transition.
+    coordinator._current_schedule.last_updated += timedelta(seconds=20)
+    assert settled(coordinator, state, 3.28, published + timedelta(seconds=20),
+                   at=published + timedelta(seconds=21))
+    # The transition expires even if all the readings are still old.
+    assert settled(coordinator, state, 3.28, published - timedelta(seconds=5),
+                   at=published + timedelta(seconds=31))
+    assert not settled(coordinator, state, 3.456, published + timedelta(seconds=12),
+                       at=published + timedelta(seconds=22))
+    coordinator._optimizer_force_state = dict(active=True, type='charge', power_w=3456,
+                                               charge_target_changed_at=published + timedelta(seconds=30))
+    assert not settled(coordinator, state, 3.456, published + timedelta(seconds=36),
+                       at=published + timedelta(seconds=38))
+    assert settled(coordinator, state, 3.456, published + timedelta(seconds=46),
+                   at=published + timedelta(seconds=48))
+
+
 @pytest.fixture
 def rig(monkeypatch):
     actions._dynamic_ev_state.clear()
@@ -516,7 +541,8 @@ def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch
                                      'production_curtails_during_trial', 'production_curtails_at_write',
                                      'eligible_at_floor', 'below_floor', 'battery_charge_diverted', 'battery_plan_reduced',
                                      'verified_without_plan', 'verified_then_import', 'verified_then_zero',
-                                     'fresh_zero_during_trial', 'stale_draw_after_reduction'])
+                                     'fresh_zero_during_trial', 'stale_draw_after_reduction',
+                                     'idle_no_speculative_award', 'idle_redirects_natural_charge'])
 @pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
 def test_idle_zero_export_discovery_applies_full_allowed_test_load_not_export_opening(rig, monkeypatch, outcome, backend):
     from test_solar_ev_headroom import Site
@@ -572,7 +598,8 @@ def test_idle_zero_export_discovery_applies_full_allowed_test_load_not_export_op
         'surplus_calculation': 'direct' if partly_full else 'grid_based',
     }
     verification_cases = {'verified_without_plan', 'verified_then_import', 'verified_then_zero',
-                          'fresh_zero_during_trial', 'stale_draw_after_reduction'}
+                          'fresh_zero_during_trial', 'stale_draw_after_reduction',
+                          'idle_no_speculative_award', 'idle_redirects_natural_charge'}
     if outcome in verification_cases:
         monkeypatch.setattr(actions.dt_util, 'utcnow', lambda: datetime.now(timezone.utc))
         rig.live.update(battery_soc=85, solar_power=1500, battery_power=-1000)
@@ -584,6 +611,17 @@ def test_idle_zero_export_discovery_applies_full_allowed_test_load_not_export_op
         data['optimization_coordinator'] = SimpleNamespace(_enabled=True, _schedule_settings_reoptimization=Mock(),
             _config=SimpleNamespace(interval_minutes=5), _solar_discovery_forecast=(
                 now, [now + timedelta(minutes=5*i) for i in range(5)], [10.] * 4))
+    if outcome == 'idle_no_speculative_award':
+        rig.live.update(solar_power=4500, battery_power=-4000)
+        data['sigenergy_coordinator'].data.update(solar_power=4.5, battery_power=-4.)
+        data['automation_store']._data['solar_surplus_config']['allow_parallel_charging'] = False
+    if outcome == 'idle_redirects_natural_charge':
+        rig.live.update(solar_power=14040, load_power=710, battery_power=-13330)
+        data['sigenergy_coordinator'].data.update(solar_power=14.04, load_power=.71, battery_power=-13.33)
+        opt = data['optimization_coordinator']
+        opt._get_current_action = lambda: SimpleNamespace(action='self_consumption')
+        opt._solar_discovery_forecast = (now, [now + timedelta(minutes=5*i) for i in range(5)], [13.586] * 4)
+        opt._last_executed_action = 'self_consumption'
     # No current Solar allocation: the EV is not consuming the hidden PV yet.
     monkeypatch.setattr(actions, '_optimizer_planned_ev_charge_kw', lambda *_: 0.)
     if outcome == 'battery_plan_reduced':
@@ -654,6 +692,10 @@ def test_idle_zero_export_discovery_applies_full_allowed_test_load_not_export_op
         await tick()
         assert not headroom.permits()
         assert 'release' not in site.calls
+        if outcome in {'idle_no_speculative_award', 'idle_redirects_natural_charge'}:
+            assert '_shared_opportunity_request' not in data
+            assert [call.args[3] for call in writes.await_args_list if call.args[3] > 0] == [32]
+            return
         if outcome in {'production_block', 'below_floor'}:
             writes.assert_not_awaited()
             assert headroom.lease is None

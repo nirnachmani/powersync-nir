@@ -13436,12 +13436,17 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         expires_at = now + timedelta(minutes=max(1, int(duration_minutes)))
         existing_state = getattr(self, "_optimizer_force_state", None)
         started_at = None
+        charge_target_changed_at = now
         if (
             isinstance(existing_state, dict)
             and existing_state.get("active")
             and existing_state.get("type") == force_type
         ):
             started_at = self._as_utc_datetime(existing_state.get("started_at"))
+            if force_type == "charge" and existing_state.get("power_w") == power_w:
+                charge_target_changed_at = (
+                    self._as_utc_datetime(existing_state.get("charge_target_changed_at")) or now
+                )
         self._optimizer_force_state = {
             "active": True,
             "type": force_type,
@@ -13453,6 +13458,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "source": "optimizer",
             "scope": "optimizer",
         }
+        if force_type == "charge" and getattr(self, "battery_system", None) == "sigenergy":
+            self._optimizer_force_state["charge_target_changed_at"] = charge_target_changed_at
 
     def _optimizer_force_charge_commitment_remaining(
         self,

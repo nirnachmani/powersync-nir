@@ -5463,6 +5463,18 @@ class BatteryOptimizer:
             [all(plan.allow_battery[period.start:period.end]) for period in periods]
             for plan in ev_plans_lp
         ]
+        # Do not use the AC balance's grid-import offset to shift house
+        # demand to the grid for a pure priority-Solar EV opportunity. Native
+        # battery charging is DC-side and does not consume this AC room.
+        if (native_ac_output_limit_active and p_import[0] > 0
+                and periods[0].start == 0 and periods[0].end == 1):
+            solar_ac_room_kw = max(0., native_ac_output_limit_kw - p_load[0])
+            for vehicle, plan in enumerate(ev_plans_lp):
+                if (plan.optional_only and plan.solar_priority_now
+                        and not p_ev_allow_grid[vehicle][0] and not p_ev_allow_battery[vehicle][0]):
+                    p_ev_max_by_vehicle[vehicle][0] = min(
+                        p_ev_max_by_vehicle[vehicle][0], solar_ac_room_kw,
+                    )
         p_ev_min_start_soc = [
             [max(plan.min_start_soc[period.start:period.end], default=0.0) for period in periods]
             for plan in ev_plans_lp
