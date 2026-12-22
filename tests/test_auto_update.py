@@ -9,6 +9,9 @@ import sys
 import types
 from datetime import date, datetime, timezone
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
+
+import pytest
 
 
 ROOT = Path(__file__).resolve().parent.parent / "custom_components" / "power_sync"
@@ -938,3 +941,83 @@ def test_auto_update_runner_persists_logical_scheduled_date():
         auto_update.async_install_power_sync_update = original_install
 
     assert store.saved == {"last_run_date": "2026-09-05"}
+
+
+@pytest.mark.parametrize("recovery", ["installed", "already_current", "registry_unavailable"])
+def test_scheduled_fork_install_failure_opens_repair_until_verified_recovery(
+    monkeypatch, recovery
+):
+    old_tag = "v2.12.2152-nir.8"
+    new_tag = "v2.12.2158-nir.1"
+    fork = _State(
+        "update.power_sync_update", "on",
+        {"supported_features": 3, "installed_version": old_tag, "latest_version": new_tag},
+    )
+    original = _State(
+        "update.original_powersync_update", "on",
+        {"supported_features": 3, "installed_version": "v2.12.2152",
+         "latest_version": "v2.12.2158"},
+    )
+    hass = _Hass([fork, original])
+    entry = types.SimpleNamespace(entry_id="nightly")
+    issue_registry = types.SimpleNamespace(
+        IssueSeverity=types.SimpleNamespace(WARNING="warning"),
+        async_create_issue=Mock(),
+        async_delete_issue=Mock(),
+    )
+    if recovery == "registry_unavailable":
+        issue_registry.async_create_issue.side_effect = RuntimeError("Repairs unavailable")
+    monkeypatch.setitem(sys.modules, "homeassistant.helpers", types.SimpleNamespace(
+        issue_registry=issue_registry,
+    ))
+    monkeypatch.setattr(auto_update.asyncio, "sleep", AsyncMock())
+    lookup = AsyncMock(return_value=None)
+    monkeypatch.setattr(auto_update, "async_get_latest_published_release", lookup)
+
+    async def refuse(domain, service, data=None, *, blocking=False):
+        await _Services.async_call(hass.services, domain, service, data, blocking=blocking)
+        if (domain, service) == ("update", "install"):
+            raise RuntimeError("Read the Marketplace warning first.\n" + "x" * 500)
+
+    def run():
+        asyncio.run(auto_update.async_run_power_sync_auto_update(hass, entry, _Store()))
+
+    with monkeypatch.context() as failed_install:
+        failed_install.setattr(hass.services, "async_call", refuse)
+        run()
+    assert hass.data["power_sync"]["nightly"]["auto_update_last_result"] == "error"
+    assert hass.services.calls == [
+        ("homeassistant", "update_entity", {"entity_id": [fork.entity_id]}, True),
+        ("update", "install", {"entity_id": fork.entity_id, "version": new_tag}, True),
+    ]
+    issue_registry.async_create_issue.assert_called_once()
+    assert issue_registry.async_create_issue.call_args.args == (hass, "power_sync", "auto_update_failed")
+    error = issue_registry.async_create_issue.call_args.kwargs["translation_placeholders"]["error"]
+    assert len(error) == 300 and error.endswith("…")
+    assert error.startswith("Read the Marketplace warning first. x")
+    if recovery == "registry_unavailable":
+        issue_registry.async_delete_issue.assert_not_called()
+        return
+
+    hass.services.calls.clear()
+    release_url = fork.attributes.pop("release_url")
+    run()  # The unverified original entity cannot cause install, restart or clear.
+    assert hass.services.calls == []
+    issue_registry.async_delete_issue.assert_not_called()
+    fork.attributes["release_url"] = release_url
+
+    if recovery == "already_current":
+        fork.attributes["installed_version"] = new_tag.lstrip("v")
+        run()  # Without a verified published-version readback, retain the issue.
+        issue_registry.async_delete_issue.assert_not_called()
+        lookup.return_value = auto_update.PublishedRelease(new_tag, new_tag.lstrip("v"))
+        hass.services.calls.clear()
+    run()
+    issue_registry.async_delete_issue.assert_called_once_with(hass, "power_sync", "auto_update_failed")
+    installs = [call for call in hass.services.calls if call[:2] == ("update", "install")]
+    restarts = [call for call in hass.services.calls if call[:2] == ("homeassistant", "restart")]
+    if recovery == "installed":
+        assert installs == [("update", "install", {"entity_id": fork.entity_id, "version": new_tag}, True)]
+        assert len(restarts) == 1
+    else:
+        assert installs == restarts == []

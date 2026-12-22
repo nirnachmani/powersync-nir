@@ -50,6 +50,8 @@ FORK_HACS_REPOSITORY_ID = "1377010839"  # nirnachmani/powersync-nir
 FORK_GITHUB_REPOSITORY = "nirnachmani/powersync-nir"
 AUTO_UPDATE_ACTION_INSTALLED = "installed"
 AUTO_UPDATE_ACTION_PENDING_RESTART = "pending_restart"
+AUTO_UPDATE_FAILED_ISSUE_ID = "auto_update_failed"
+AUTO_UPDATE_ERROR_MAX_CHARS = 300
 GITHUB_LATEST_RELEASE_URL = (
     "https://api.github.com/repos/nirnachmani/powersync-nir/releases/latest"
 )
@@ -366,10 +368,16 @@ async def async_install_power_sync_update(
                         not _supports_specific_version(state)
                         or _FORK_RELEASE_VERSION.fullmatch(published_release.tag) is None
                         or published_release.tag.lstrip("v") != published_release.version
-                        or not _version_is_newer(
-                            published_release.version, installed_version
-                        )
                     ):
+                        continue
+                    if not _version_is_newer(published_release.version, installed_version):
+                        # A missing or unverified entity also returns no update.
+                        # Clear only when the verified fork is actually current.
+                        if attempt == HACS_REFRESH_RETRIES and (
+                            str(installed_version).removeprefix("v") == published_release.version
+                            or _version_is_newer(installed_version, published_release.version)
+                        ):
+                            _clear_auto_update_failed_notice(hass)
                         continue
                     _LOGGER.info(
                         "PowerSync auto-update: installing published %s via %s "
@@ -410,6 +418,38 @@ async def async_install_power_sync_update(
     return None
 
 
+def _raise_auto_update_failed_notice(hass: HomeAssistant, err: Exception) -> None:
+    """Surface scheduled install failures in Home Assistant Repairs."""
+    try:
+        from homeassistant.helpers import issue_registry as ir
+
+        error = " ".join(str(err).split()) or type(err).__name__
+        if len(error) > AUTO_UPDATE_ERROR_MAX_CHARS:
+            error = error[: AUTO_UPDATE_ERROR_MAX_CHARS - 1] + "…"
+        ir.async_create_issue(
+            hass,
+            DOMAIN,
+            AUTO_UPDATE_FAILED_ISSUE_ID,
+            is_fixable=False,
+            is_persistent=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key=AUTO_UPDATE_FAILED_ISSUE_ID,
+            translation_placeholders={"error": error},
+        )
+    except Exception:
+        _LOGGER.warning("PowerSync auto-update: could not raise Repairs notice", exc_info=True)
+
+
+def _clear_auto_update_failed_notice(hass: HomeAssistant) -> None:
+    """Clear the warning after a successful install or verified current version."""
+    try:
+        from homeassistant.helpers import issue_registry as ir
+
+        ir.async_delete_issue(hass, DOMAIN, AUTO_UPDATE_FAILED_ISSUE_ID)
+    except Exception:
+        _LOGGER.debug("PowerSync auto-update: could not clear Repairs notice", exc_info=True)
+
+
 async def async_run_power_sync_auto_update(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -439,6 +479,7 @@ async def async_run_power_sync_auto_update(
     except Exception as err:
         _LOGGER.exception("PowerSync auto-update: install raised: %s", err)
         entry_data["auto_update_last_result"] = "error"
+        _raise_auto_update_failed_notice(hass, err)
         return
 
     if not result:
@@ -447,6 +488,8 @@ async def async_run_power_sync_auto_update(
 
     entry_data["auto_update_last_entity"] = result.entity_id
     entry_data["auto_update_last_result"] = result.action
+    if result.action == AUTO_UPDATE_ACTION_INSTALLED:
+        _clear_auto_update_failed_notice(hass)
     _LOGGER.info(
         "PowerSync auto-update: %s via %s; restarting Home Assistant in %d "
         "seconds",

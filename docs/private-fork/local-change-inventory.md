@@ -104,6 +104,10 @@ current repository only; it is not a deployment or upstream-update procedure.
 - When porting settings/dashboard UI for the scheduler, trace through the
   options API, scheduled install, version source, and final HA restart seam;
   ensure a new UI cannot expose an old upstream-only actuator unchanged.
+- Upstream `2d53c9c9`: a scheduled update exception raises a local Repairs
+  warning with a bounded error message. Clear it on a successful pinned
+  install or a fresh published-version check that verifies the installed fork
+  is current. A missing, ambiguous or unverified entity is not recovery.
 
 ## Shared EV stop, ownership and handoff lifecycle
 

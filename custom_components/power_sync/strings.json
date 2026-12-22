@@ -3230,6 +3230,10 @@
     }
   },
   "issues": {
+    "auto_update_failed": {
+      "title": "PowerSync couldn't update on schedule",
+      "description": "The scheduled PowerSync update failed. You may still be running an older version.\n\nUpdate error: {error}\n\nOpen HACS and check the PowerSync Nir repository for any warning or message that needs your attention. This warning clears after a successful scheduled install or when a scheduled check verifies that the fork is up to date."
+    },
     "home_assistant_orjson_update": {
       "title": "Update Home Assistant to 2026.12.2 or newer",
       "description": "This Home Assistant is version {version}. Update Core to 2026.12.2 or newer to get the JSON security fix. Create a backup first, then check for updates in Settings. This notice clears when Home Assistant starts on a fixed version."
