@@ -731,6 +731,7 @@ class OptimizationEnabledSwitch(SwitchEntity):
         self._attr_unique_id = f"{entry.entry_id}_{description.key}"
         self._attr_suggested_object_id = f"power_sync_{description.key}"
         self._attr_is_on = self._current_enabled_state()
+        self._toggle_lock = asyncio.Lock()
 
     def _current_enabled_state(self) -> bool:
         """Return whether Smart Optimization is configured and enabled."""
@@ -758,31 +759,49 @@ class OptimizationEnabledSwitch(SwitchEntity):
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Enable Smart Optimization and select the built-in LP provider."""
-        _LOGGER.info("Enabling Smart Optimization from HA switch")
-        self._attr_is_on = True
-        new_data = {**self._entry.data}
-        new_options = {**self._entry.options}
-        new_data[CONF_OPTIMIZATION_PROVIDER] = OPT_PROVIDER_POWERSYNC
-        new_options[CONF_OPTIMIZATION_PROVIDER] = OPT_PROVIDER_POWERSYNC
-        new_options[CONF_OPTIMIZATION_ENABLED] = True
-        self.hass.config_entries.async_update_entry(
-            self._entry,
-            data=new_data,
-            options=new_options,
-        )
-        self.async_write_ha_state()
+        async with self._toggle_lock:
+            _LOGGER.info("Enabling Smart Optimization from HA switch")
+            self._attr_is_on = True
+            new_data = {**self._entry.data}
+            new_options = {**self._entry.options}
+            new_data[CONF_OPTIMIZATION_PROVIDER] = OPT_PROVIDER_POWERSYNC
+            new_options[CONF_OPTIMIZATION_PROVIDER] = OPT_PROVIDER_POWERSYNC
+            new_options[CONF_OPTIMIZATION_ENABLED] = True
+            self.hass.config_entries.async_update_entry(
+                self._entry,
+                data=new_data,
+                options=new_options,
+            )
+            self.async_write_ha_state()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Disable Smart Optimization while preserving saved LP settings."""
-        _LOGGER.info("Disabling Smart Optimization from HA switch")
-        self._attr_is_on = False
-        new_options = {**self._entry.options}
-        new_options[CONF_OPTIMIZATION_ENABLED] = False
-        self.hass.config_entries.async_update_entry(
-            self._entry,
-            options=new_options,
-        )
-        self.async_write_ha_state()
+        async with self._toggle_lock:
+            _LOGGER.info("Disabling Smart Optimization from HA switch")
+            entry_data = self.hass.data.get(DOMAIN, {}).get(self._entry.entry_id, {})
+            coordinator = entry_data.get("optimization_coordinator")
+            if coordinator is not None and (
+                coordinator.enabled
+                or getattr(coordinator, "_optimizer_shutdown_pending", False)
+                or getattr(coordinator, "_scheduled_ev_no_discharge_active", False)
+                or getattr(coordinator, "_scheduled_ev_no_discharge_uncertain", False)
+                or getattr(getattr(coordinator, "_solar_export_hold", None), "active", False)
+            ):
+                # Use the existing restore and ownership checks while this setup
+                # is live, before the options listener can defer or start reload.
+                try:
+                    await coordinator.disable()
+                except Exception as err:
+                    _LOGGER.warning("Smart Optimization disable cleanup incomplete: %s", err)
+
+            self._attr_is_on = False
+            new_options = {**self._entry.options}
+            new_options[CONF_OPTIMIZATION_ENABLED] = False
+            self.hass.config_entries.async_update_entry(
+                self._entry,
+                options=new_options,
+            )
+            self.async_write_ha_state()
 
 
 class AutoApplyOptimizerReserveSwitch(SwitchEntity):

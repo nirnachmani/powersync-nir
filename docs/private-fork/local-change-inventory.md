@@ -31,6 +31,14 @@ current repository only; it is not a deployment or upstream-update procedure.
   relevant no-interaction port preserves its upstream regression without adding
   a private test.
 
+## Smart Optimization switch shutdown
+
+- Upstream `28f93ebf`: turning off the Home Assistant Smart Optimization
+  switch now stops the optimizer and attempts its existing battery restore
+  before requesting an options reload. This also covers pending optimizer
+  cleanup while the entry is still loaded. Monitoring mode, a manual battery
+  owner, Sigenergy DC export ownership, and EVAC reload fences are unchanged.
+
 ## Interval reserve and EVAC discharge protection
 
 - Derive the export floor profile from the frozen manual reference. Bind the

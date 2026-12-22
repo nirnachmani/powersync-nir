@@ -22,10 +22,13 @@ Both fixes live in ``custom_components/power_sync/optimization/coordinator.py``.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import importlib
+import logging
 import sys
 from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -452,6 +455,118 @@ def _disable_coordinator(opt_module):
     coordinator._cost_store = SimpleNamespace(async_save=_noop_async)
     coordinator._cost_data_to_save = lambda: {}
     return coordinator
+
+
+@pytest.mark.parametrize("case,restores", [
+    ("enabled", True), ("shutdown_pending", True), ("hold_pending", True), ("uncertain_hold", True),
+    ("monitoring", False), ("manual_force", False), ("disabled", False), ("absent", False),
+    ("failure", True), ("rapid_reenable", True),
+])
+def test_switch_off_cleans_up_sigenergy_before_options_reload(opt_module, case, restores):
+    root = Path(__file__).resolve().parents[1] / "custom_components" / "power_sync"
+
+    def load_method(filename, class_name, method_name, **globals_):
+        path = root / filename
+        cls = next(node for node in ast.parse(path.read_text()).body
+                   if isinstance(node, ast.ClassDef) and node.name == class_name)
+        method = next(node for node in cls.body
+                      if isinstance(node, ast.AsyncFunctionDef) and node.name == method_name)
+        exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), globals_)
+        return globals_[method_name]
+
+    turn_off = load_method("switch.py", "OptimizationEnabledSwitch", "async_turn_off",
+                           Any=object, DOMAIN="power_sync", CONF_OPTIMIZATION_ENABLED="optimization_enabled",
+                           _LOGGER=logging.getLogger(__name__))
+    turn_on = load_method("switch.py", "OptimizationEnabledSwitch", "async_turn_on",
+                          Any=object, CONF_OPTIMIZATION_ENABLED="optimization_enabled",
+                          CONF_OPTIMIZATION_PROVIDER="optimization_provider", OPT_PROVIDER_POWERSYNC="powersync",
+                          _LOGGER=logging.getLogger(__name__))
+    restore_no_discharge = load_method("coordinator.py", "SigenergyEnergyCoordinator",
+                                      "restore_no_discharge_mode", DOMAIN="power_sync")
+
+    async def run():
+        events = []
+        restoring, allow_restore = asyncio.Event(), asyncio.Event()
+        entry = SimpleNamespace(entry_id="entry", data={}, options={"optimization_enabled": True, "keep": 42})
+        coordinator = _disable_coordinator(opt_module)
+        coordinator.battery_system = "sigenergy"
+        coordinator._entry = entry
+        coordinator.entry_id = entry.entry_id
+        del coordinator._monitoring_mode_active  # Use the real monitoring and force-ownership checks.
+        coordinator._enabled = case not in {"shutdown_pending", "hold_pending", "uncertain_hold", "disabled"}
+        coordinator._optimizer_shutdown_pending = case == "shutdown_pending"
+        coordinator._scheduled_ev_no_discharge_active = case not in {"disabled", "uncertain_hold"}
+        coordinator._scheduled_ev_no_discharge_uncertain = case == "uncertain_hold"
+        coordinator._force_state_getter = lambda: {"active": case == "manual_force", "source": "user"}
+        if case == "monitoring":
+            entry.options["monitoring_mode"] = True
+
+        class Controller:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                pass
+
+            async def restore_normal(self, *, preserve_export_limit):
+                assert preserve_export_limit is True
+                assert entry.options["optimization_enabled"]  # The reload has not been requested yet.
+                events.append("restore")
+                if case == "rapid_reenable":
+                    restoring.set()
+                    await allow_restore.wait()
+                return case != "failure"
+
+        def update(_entry, *, options, data=None):
+            events.append(("options/reload", options["optimization_enabled"]))
+            assert options["keep"] == 42
+            _entry.options = options
+            if data is not None:
+                _entry.data = data
+
+        runtime = {"sigenergy_export_limit_owner": "dc_zero"}
+        if case != "absent":
+            runtime["optimization_coordinator"] = coordinator
+        hass = SimpleNamespace(data={"power_sync": {entry.entry_id: runtime}},
+                               config_entries=SimpleNamespace(async_update_entry=update))
+        coordinator.hass = hass
+        energy = SimpleNamespace(hass=hass, _entry_id=entry.entry_id, _controller=Controller())
+        energy.restore_no_discharge_mode = lambda: restore_no_discharge(energy)
+        coordinator.energy_coordinator = energy
+        if case == "failure":
+            # Surface an unconfirmed executor restore through the real disable exception path.
+            async def fail_stop(*, restore_normal):
+                assert restore_normal
+                return False
+            coordinator._executor = SimpleNamespace(battery_controller=None, stop=fail_stop)
+        switch = SimpleNamespace(hass=hass, _entry=entry, _attr_is_on=True, _toggle_lock=asyncio.Lock(),
+                                 async_write_ha_state=lambda: events.append("state"))
+        if case == "rapid_reenable":
+            async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(turn_off(switch))
+                await asyncio.wait_for(restoring.wait(), timeout=2)
+                yes = tasks.create_task(turn_on(switch))
+                await asyncio.sleep(0)
+                assert not yes.done()
+                assert events == ["restore"]
+                allow_restore.set()
+        else:
+            await turn_off(switch)
+
+        expected = (["restore"] if restores else []) + [("options/reload", False), "state"]
+        if case == "rapid_reenable":
+            expected += [("options/reload", True), "state"]
+        assert events == expected
+        assert switch._attr_is_on is (case == "rapid_reenable")
+        assert runtime["sigenergy_export_limit_owner"] == "dc_zero"
+        if case != "absent":
+            assert not coordinator.enabled
+            assert coordinator._scheduled_ev_no_discharge_active is (case in {"manual_force", "monitoring", "failure"})
+            assert not coordinator._scheduled_ev_no_discharge_uncertain
+        if case == "failure":
+            assert coordinator._optimizer_shutdown_pending and coordinator._executor_restore_pending
+
+    asyncio.run(run())
 
 
 def test_disable_cancels_untracked_price_reoptimize_task(opt_module):
