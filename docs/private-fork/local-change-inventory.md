@@ -855,6 +855,15 @@ caller and port only the missing outcome; don't copy a second planning path.
   Smart Schedule solar windows, disabled targets, and Tesla limits are not
   changed. No new planner or Android fields were introduced.
 
+- Upstream `f1506ed0`: running Generic and EVAC solar control records applied
+  rate changes and withholds ordinary raises when a timestamped site sample
+  is known to predate settling. In the offline dispatch replay the first
+  12 A write remained, but the second 16 A write based on the cached site
+  reading did not go out. A settled reading allowed 15 A; surplus and phase
+  cuts still reached the adapter at 7 A. Untimed inputs retain their existing
+  behavior. The adopted allocation and separately guarded solar trials stay
+  in charge of their own decisions.
+
 - Upstream `e5cc4f9a`: ordinary Profit Max export below the stored acquisition
   price can use an affordable later refill, bounded by the allocated solar or
   permitted grid/rebate charge after losses. The unified solve subtracts

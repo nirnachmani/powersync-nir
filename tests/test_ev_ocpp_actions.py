@@ -10914,6 +10914,62 @@ def test_manual_session_records_quick_control_metadata():
     assert ownership["quick_control"] is True
 
 
+@pytest.mark.parametrize("backend", ["generic", "sigenergy"])
+@pytest.mark.parametrize("next_sample, expected", [("settled", 15), ("cut", 7), ("phase_cut", 7), ("untimed", 16)])
+def test_solar_surplus_waits_for_site_sample_after_rate_change(monkeypatch, backend, next_sample, expected):
+    now = datetime.now(timezone.utc)
+    changed = now - timedelta(seconds=18)
+    clock = [changed]
+    monkeypatch.setattr(actions.dt_util, "utcnow", lambda: clock[0], raising=False)
+    entry = _Entry()
+    entry.options = {"sigenergy_charger_type": "evac", "sigenergy_charger_host": "charger.invalid"}
+    physical = "generic_ev" if backend == "generic" else "sigenergy_charger"
+    hass = _Hass([_State("number.ev_amps", "8", {"min": 6, "max": 32})])
+    state = _solar_surplus_state(current_amps=8)
+    state["params"].update(charger_type=backend, vehicle_id=physical, owner_mode="solar_surplus",
+                           min_charge_amps=6, charger_amps_entity="number.ev_amps")
+    monkeypatch.setattr(actions, "_dynamic_ev_state", {entry.entry_id: {physical: state}})
+    live = {"battery_soc": 95, "grid_power": -1460, "battery_power": 0, "solar_power": 5500,
+            "load_power": 4040, "site_measured_at": changed - timedelta(seconds=1)}
+    dispatch = actions._set_vehicle_amps
+    _install_solar_surplus_runtime_stubs(monkeypatch, live)
+    monkeypatch.setattr(actions, "_set_vehicle_amps", dispatch)
+    monkeypatch.setattr(actions, "_shared_smart_solar_rollover_hold", lambda *_: False)
+    meter = AsyncMock(return_value=(1.92, True))
+    monkeypatch.setattr(actions, "_get_observed_ev_power_reading_kw", meter)
+    monkeypatch.setattr(actions, "_read_sigenergy_charger_power_kw", AsyncMock(return_value=1.92))
+    controller = SimpleNamespace(set_charging_amps=AsyncMock(return_value=True), disconnect=AsyncMock())
+    monkeypatch.setattr(actions, "_new_sigenergy_charger", lambda _: controller)
+    monkeypatch.setattr(actions, "_start_sigenergy_charger", AsyncMock(return_value=True))
+
+    def tick():
+        asyncio.run(actions._dynamic_ev_update_surplus(hass, entry, entry.entry_id, physical))
+        if backend == "generic":
+            return [int(data["value"]) for domain, service, data in hass.services.calls
+                    if (domain, service) == ("number", "set_value")]
+        return [call.args[0] for call in controller.set_charging_amps.await_args_list]
+
+    assert tick() == [12]
+    meter.return_value = (2.88, True)
+    # The EV meter already sees 12 A, but the site still includes only 8 A.
+    assert tick() == [12]
+    assert state["_ev_rate_changed_at"] == changed
+    # A newer reading is not necessarily a settled one (15 s grace).
+    live["site_measured_at"] = changed + timedelta(seconds=10)
+    clock[0] = now
+    assert tick() == [12]
+    if next_sample == "settled":
+        live.update(site_measured_at=now, grid_power=-1220, load_power=4280)
+    elif next_sample == "cut":
+        live.update(grid_power=700, load_power=6200)
+    elif next_sample == "phase_cut":
+        monkeypatch.setattr(actions, "_phase_load_management_applies", lambda *_: True)
+        monkeypatch.setattr(actions, "_phase_load_managed_target_amps", AsyncMock(return_value=7))
+    else:
+        live.pop("site_measured_at")
+    assert tick() == [12, expected]
+
+
 def test_solar_surplus_stop_delay_reduces_to_minimum_on_first_low_sample(monkeypatch):
     hass = _Hass([])
     vehicle_id = "VIN123"

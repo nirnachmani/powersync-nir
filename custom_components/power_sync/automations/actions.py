@@ -18006,6 +18006,22 @@ async def _dynamic_ev_update_surplus_impl(
         # If the live/adopted budget requires shedding, use the normal Stop.
         new_amps = effective_current_amps if new_amps >= effective_current_amps else 0
 
+    tracks_solar_rate = (params.get("charger_type") == "generic"
+                         or (params.get("charger_type") == "sigenergy"
+                             and params.get("sigenergy_charger_type") == "evac"))
+    awaiting_rate_sample = (tracks_solar_rate and new_amps > effective_current_amps > 0
+                            and not trial_active and load_probe_amps is None
+                            and _site_sample_predates_ev_rate_change(live_status, state))
+    if awaiting_rate_sample:
+        # A faster EV meter can already include the new draw while the site
+        # meter still includes the old draw. Do not spend that surplus again.
+        new_amps = effective_current_amps
+        if _phase_load_management_applies(hass, config_entry, params):
+            # A phase limit can still require a cut while a solar raise waits.
+            new_amps = await _phase_load_managed_target_amps(hass, config_entry, vehicle_id, new_amps, params)
+            if _session_was_replaced("Solar rate settle phase check"):
+                return
+
     # Record the resolved inputs without changing the rate or stop policy.
     try:
         observer = hass.data.get('power_sync', {}).get(entry_id, {}).get('decision_diagnostics')
@@ -18047,6 +18063,8 @@ async def _dynamic_ev_update_surplus_impl(
         state["reason"] = "Bounded solar availability trial; " + state["reason"]
     if gap_reason is not None and new_amps > 0:
         state["reason"] = gap_reason
+    if awaiting_rate_sample and new_amps == effective_current_amps:
+        state["reason"] = "Holding Solar rate until the site meter catches up; " + state["reason"]
     if retained_open_export_rate:
         state["reason"] = "Holding the existing Solar rate on measured surplus; " + state["reason"]
 
@@ -18207,6 +18225,8 @@ async def _dynamic_ev_update_surplus_impl(
             max_after_set = _coerce_positive_int(params.get("max_charge_amps"))
             if max_after_set is not None and applied_amps > 0:
                 applied_amps = min(applied_amps, max_after_set)
+            if tracks_solar_rate and applied_amps != current_amps:
+                state["_ev_rate_changed_at"] = dt_util.utcnow()
             state["current_amps"] = applied_amps
             state["target_amps"] = applied_amps
             if retest_rollback and applied_amps <= retest["amps"]:
