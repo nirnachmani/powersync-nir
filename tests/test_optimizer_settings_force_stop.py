@@ -1,9 +1,12 @@
 """A permission edit must not wait for the next battery plan."""
 
+import ast
 import asyncio
 from datetime import datetime, timezone
 from importlib import import_module
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -151,3 +154,21 @@ def test_settings_supersede_only_unfinished_solve_with_old_config(opt_module, se
         assert tasks == {}
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(("changed", "enabled"), [(True, True), (False, True), (True, False)])
+def test_settings_switch_supersedes_before_replanning(changed, enabled):
+    path = Path(__file__).resolve().parents[1] / "custom_components/power_sync/switch.py"
+    function = next(node for node in ast.parse(path.read_text()).body
+                    if isinstance(node, ast.AsyncFunctionDef) and node.name == "_reoptimize_if_enabled")
+    namespace: dict[str, Any] = {"Any": Any}
+    exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), namespace)
+    order = []
+
+    async def replan():
+        order.append("replan")
+
+    coord = SimpleNamespace(enabled=enabled, force_reoptimize=replan,
+                            supersede_unfinished_solve=lambda: order.append("supersede"))
+    asyncio.run(namespace[function.name](coord, changed))
+    assert order == (["supersede", "replan"] if changed and enabled else [])

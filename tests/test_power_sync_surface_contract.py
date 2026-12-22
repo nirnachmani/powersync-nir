@@ -999,7 +999,31 @@ _MAINTAINER_EV_SOURCES = (
 )
 
 
+_SETTINGS_FORCE_STOP_REVIEWED = 'cd6cbf9fdf8e6568dec38bb81bd0bf383dffcba7'
+_SETTINGS_FORCE_STOP_GUARDS = {
+    COORDINATOR: 'self._battery_restore_blocked() or self._blocked_optimizer_force_type() != kind',
+    _PLANNING_RUN_MODULE: 'committed: bool = False',
+    OPTIMIZATION / 'battery_controller.py': 'if force_restore or confirm:',
+}
+
+
+def _before_settings_force_stop(actual, path):
+    if path in _SETTINGS_FORCE_STOP_GUARDS and actual == _git_show(_SETTINGS_FORCE_STOP_REVIEWED, path):
+        return _git_show(_SETTINGS_FORCE_STOP_REVIEWED + '^', path)
+    return actual
+
+
+@pytest.mark.parametrize('path,guard', _SETTINGS_FORCE_STOP_GUARDS.items())
+def test_settings_force_stop_only_accepts_the_reviewed_source(path, guard):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_settings_force_stop(actual, path) == _git_show(_SETTINGS_FORCE_STOP_REVIEWED + '^', path)
+    assert actual.count(guard) == 1
+    altered = actual.replace(guard, 'unreviewed', 1)
+    assert _before_settings_force_stop(altered, path) == altered
+
+
 def _before_maintainer_ev_sources(actual, path):
+    actual = _before_settings_force_stop(actual, path)
     for revision, paths in _MAINTAINER_EV_SOURCES:
         if path in paths and actual == _git_show(revision, path):
             actual = _git_show(revision + '^', path)
