@@ -252,6 +252,8 @@ class EVChargePlan:
     price_battery_priority_now: bool = False
     # The live paid Price lane can enforce a whole-site no-discharge hold.
     price_site_hold_now: bool = False
+    # Measured shortfall for this Smart EV at its physical minimum, slot zero only.
+    smart_minimum_grid_kw: float | None = None
 
     @property
     def optional_only(self) -> bool:
@@ -417,6 +419,8 @@ def normalize_ev_charge_plan(
         smart_solar_continuity=plan.smart_solar_continuity is True,
         price_battery_priority_now=plan.price_battery_priority_now is True,
         price_site_hold_now=plan.price_site_hold_now is True,
+        smart_minimum_grid_kw=(None if plan.smart_minimum_grid_kw is None
+                               else max(0.0, _finite(plan.smart_minimum_grid_kw))),
     )
     return normalized if normalized.active else None
 

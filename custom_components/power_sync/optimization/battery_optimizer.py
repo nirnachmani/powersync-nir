@@ -7433,12 +7433,16 @@ class BatteryOptimizer:
                     A_ub[
                         len(b_ub), ev_grid_source_var(vehicle, t)
                     ] = 1.0
+                    grid_capability = capability
+                    if (periods[t].start == 0 and plan.smart_minimum_grid_kw is not None
+                            and not is_opportunistic_period(vehicle, t)):
+                        grid_capability = min(grid_capability, plan.smart_minimum_grid_kw)
                     if limit_grid:
                         A_ub[
                             len(b_ub), ev_battery_available_var(vehicle, t)
                         ] = capability
                     # Disable Idle forbids the hold, not the household schedule.
-                    b_ub.append(0.0 if disable_idle and grid_only_needs_hold(vehicle, t) else capability)
+                    b_ub.append(0.0 if disable_idle and grid_only_needs_hold(vehicle, t) else grid_capability)
 
                     A_ub[
                         len(b_ub), ev_solar_exception_var(vehicle, t)

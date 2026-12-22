@@ -411,6 +411,51 @@ def test_smart_schedule_lowered_price_cap_blocks_stale_plan_grid_start(monkeypat
     assert ("max 20c" if live_price == 24.0 else "price unavailable") in state.last_decision_reason
 
 
+@pytest.mark.parametrize("positive_slot", [True, False])
+def test_running_paid_smart_rechecks_missing_price_even_without_a_planner_window(monkeypatch, positive_slot):
+    now = datetime(2026, 10, 5, 12, tzinfo=timezone.utc)
+    monkeypatch.setattr(ev_planner.dt_util, "now", lambda: now)
+    monkeypatch.setattr(ev_planner, "get_ev_location", AsyncMock(return_value="home"))
+    monkeypatch.setattr(ev_planner, "is_ev_plugged_in", AsyncMock(return_value=True))
+    actions = importlib.import_module("power_sync.automations.actions")
+    monkeypatch.setattr(actions, "_optimizer_ev_slot",
+                        lambda *_: (optimizer, VIN, 0, 7.36 if positive_slot else 0.))
+    monkeypatch.setattr(actions, "_running_charger_confirms_availability", lambda *_: True)
+    monkeypatch.setattr(ev_planner, "_running_policy_gap_scope", lambda *_: (runtime, ("same lease",)))
+    row = SimpleNamespace(timestamp=now)
+    optimizer = SimpleNamespace(_enabled=True, _current_schedule=SimpleNamespace(actions=[row]),
+                                _config=SimpleNamespace(interval_minutes=5))
+    runtime = {"params": {"owner_mode": "smart_schedule", "vehicle_id": VIN, "shared_loadpoint_binding": True}}
+    planner = SimpleNamespace(_is_grid_charging_blocked_at=lambda *_: False,
+                              should_charge_now=AsyncMock(return_value=(True, "window", "grid_offpeak")))
+    executor = ev_planner.AutoScheduleExecutor(_FakeHass(), _FakeConfigEntry(), planner)
+    executor._get_vehicle_soc = AsyncMock(return_value=45)
+    executor._get_current_price = AsyncMock(return_value=None)
+    executor._stop_charging = AsyncMock(return_value=True)
+    executor._restore_curtailment = AsyncMock()
+    executor._start_charging = AsyncMock(return_value=False)
+    settings = ev_planner.AutoScheduleSettings(enabled=True, vehicle_id=VIN, target_soc=80,
+                                               max_grid_price_cents=35.)
+    state = executor.get_state(VIN)
+    state.current_plan = ev_planner.ChargingPlan(VIN, 45, 80, None, 10.)
+    state.last_plan_update = now.replace(tzinfo=None)
+    live = {"battery_soc": 100, "solar_power": 0, "load_power": 1000, "grid_power": 1000}
+
+    async def run():
+        state.is_charging = True
+        await executor._evaluate_vehicle(VIN, settings, live, current_price_cents=26.)
+        state.current_plan = ev_planner.ChargingPlan(VIN, 45, 80, None, 10.)
+        planner.should_charge_now.return_value = (False, "Current retail price unavailable", "waiting")
+        await executor._evaluate_vehicle(VIN, settings, live, current_price_cents=None)
+    asyncio.run(run())
+    if positive_slot:
+        executor._stop_charging.assert_not_awaited()
+        assert state.last_decision == "charging"
+    else:
+        executor._stop_charging.assert_awaited_once()
+    executor._start_charging.assert_not_awaited()
+
+
 def test_price_log_value_formats_unknown_without_cents_suffix():
     assert ev_planner._format_price_log_value(None) == "unknown"
     assert ev_planner._format_price_log_value(12) == "12.0c"

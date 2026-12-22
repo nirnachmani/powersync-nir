@@ -8503,6 +8503,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             ev_return_previews = {}
             self._pending_smart_plan_refs = {}
             self._pending_smart_selector = None
+            self._pending_smart_minimum_topup = None
             self._pending_shared_opportunity = None
             self._pending_shared_price_continuation = None
             rollover_prepared = None
@@ -9870,6 +9871,18 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         or getattr(self.hass.states.get(entity), "last_changed", None) != changed):
                     self._schedule_settings_reoptimization()
                     return _discard_plan('selector_episode_changed')
+            minimum_topup = getattr(self, '_pending_smart_minimum_topup', None)
+            if minimum_topup is not None:
+                from ..automations.actions import _smart_minimum_topup_input
+                from ..automations.ev_charging_planner import get_auto_schedule_executor
+
+                profile, selector_changed, _, slot_at, _, _ = minimum_topup[0]
+                executor = get_auto_schedule_executor()
+                if (executor is None or executor.config_entry is not self.config_entry
+                        or _smart_minimum_topup_input(self.hass, self.config_entry, profile, selector_changed,
+                            executor.get_state(profile).settings_revision, slot_at, dt_util.now()) is not minimum_topup):
+                    self._schedule_settings_reoptimization()
+                    return _discard_plan('smart_availability_changed')
             request = getattr(self, '_pending_shared_opportunity', None)
             if rollover_prepared is None and isinstance(request, dict):
                 from ..automations.ev_pricing import get_automation_import_price
@@ -11410,6 +11423,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         settlement_import_prices=(),
     ) -> None:
         """Publish the accepted site EV total separately from executable directives."""
+        if getattr(self, '_pending_smart_selector', None) is not None:
+            # A new verified solve, even a deliberate zero, supersedes the
+            # quarantined allocation. It is never copied back into dispatch.
+            self._pending_unverified_smart_allocation = None
         speculative = {
             plan.vehicle_id for plan in (getattr(self, "_pending_ev_charge_plan", None) or ())
             if getattr(plan, "forecast_only", False)
@@ -11538,6 +11555,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     observer.emit('ev', event)
             except Exception:
                 _LOGGER.exception('Failed to record shared opportunity adoption')
+        previous_smart = getattr(self, '_adopted_smart_handover', {}) or {}
         self._adopted_smart_handover = {}
         self._last_ev_source_by_vehicle_w = (
             dict(getattr(result, "ev_source_by_vehicle_w", None) or {}) or None
@@ -11599,6 +11617,40 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             for action, source, grid_w in zip(actions, sources_by_slot, grid_watts)
                             if source and source.startswith("grid_") and grid_w > 1e-6
                         ) if selector_changed is not None else frozenset()
+                        paid_budgets = {}
+                        previous_paid = previous_smart.get(vehicle_id) or {}
+                        paid_reprice_session = None
+                        if selector_changed is not None and entry is not None:
+                            from ..automations.actions import _dynamic_ev_state, _running_ev_gap_scope
+                            from ..automations.shared_loadpoint import canonical_shared_loadpoint_id
+
+                            physical = canonical_shared_loadpoint_id(entry, vehicle_id)
+                            runtime = _dynamic_ev_state.get(entry.entry_id, {}).get(physical)
+                            if runtime is not None and runtime.get('session_id'):
+                                runtime_params = runtime.get('params') or {}
+                                if runtime_params.get('owner_mode') == 'smart_schedule':
+                                    paid_reprice_session = _running_ev_gap_scope(hass, entry, physical, runtime_params, runtime)
+                            split = (self._last_ev_source_by_vehicle_w or {}).get(vehicle_id, {})
+                            for i, (row, grid, solar, battery) in enumerate(zip(
+                                actions, split.get('grid', ()), split.get('solar', ()), split.get('battery', ()),
+                            )):
+                                stamp = row.timestamp.timestamp()
+                                if row.timestamp.astimezone(dt_util.UTC) in paid_grid_starts:
+                                    paid_budgets[stamp] = (grid / 1000, solar / 1000, battery / 1000)
+                                elif (not solved_by_vehicle[vehicle_id][i] and i < len(intent.allow_grid)
+                                        and intent.allow_grid[i] and selector_changed == previous_paid.get('selector_changed')
+                                        and getattr(plan, 'settings_revision', None)
+                                            == getattr(previous_paid.get('input_plan'), 'settings_revision', None)
+                                        and paid_reprice_session is not None
+                                        and (paid_reprice_session == previous_paid.get('paid_reprice_session')
+                                             or (previous_paid.get('paid_reprice_session') is None
+                                                 and row.timestamp.astimezone(dt_util.UTC) in previous_paid.get('paid_grid_starts', ())))
+                                        and stamp in previous_paid.get('running_paid_budgets', {})):
+                                    # This does not authorize a command. A live,
+                                    # cheaper covering quote and paired supply
+                                    # are still required to defer a running Stop.
+                                    paid_budgets[stamp] = previous_paid['running_paid_budgets'][stamp]
+
                         self._adopted_smart_handover[vehicle_id] = {
                             "plan": executable, "input_plan": plan, "sources_by_slot": sources_by_slot,
                             "grid_only_hold_slots": frozenset(
@@ -11616,6 +11668,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             "selector_changed": selector_changed,
                             "optimizer_only_starts": extra_starts,
                             "paid_grid_starts": paid_grid_starts,
+                            "running_paid_budgets": paid_budgets,
+                            "paid_reprice_session": paid_reprice_session,
                         }
                 if intent is not None:
                     # An ineligible solve or incomplete projection cannot
@@ -12188,6 +12242,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         assuming an import envelope the car will take anyway.
         """
         self._pending_smart_selector = None
+        self._pending_smart_minimum_topup = None
         # This setting controls Smart Schedule demand in the battery plan as
         # well as its fixed overlay. Cached vehicle plans can outlive a toggle.
         if not getattr(self, "_ev_integration_enabled", False):
@@ -12195,6 +12250,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not schedule_timestamps:
             return None
         try:
+            from dataclasses import replace
+
             from ..automations.ev_charging_planner import (
                 FREE_GRID_PRICE_EPSILON_CENTS,
                 _effective_auto_schedule_charger_type,
@@ -12206,7 +12263,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 PROFILE_B_ID,
                 binding_for_entry,
                 canonical_shared_loadpoint_id,
-                resolve_active_shared_profile,
+                shared_planning_profile,
             )
             from ..const import DOMAIN
             from ..solar_surplus_config import (
@@ -12259,13 +12316,19 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             pending_plan_refs = {}
             policy_diagnostics: dict[str, dict[str, Any]] = {}
             shared_binding = binding_for_entry(executor.config_entry)
-            selected_shared_profile = (
-                resolve_active_shared_profile(
-                    getattr(self, "hass", None), executor.config_entry
-                )
-                if shared_binding is not None
-                else None
+            selected_shared_profile, pending_profile = shared_planning_profile(
+                getattr(self, 'hass', None), executor.config_entry, now,
             )
+            if pending_profile is not None:
+                old_series = (getattr(self, '_last_ev_charge_by_vehicle_w', None) or {}).get(pending_profile)
+                old_adoption = (getattr(self, '_adopted_smart_handover', None) or {}).get(pending_profile)
+                if old_series is not None and old_adoption is not None:
+                    self._pending_unverified_smart_allocation = (
+                        pending_profile, tuple(old_series), old_adoption,
+                    )
+            elif selected_shared_profile is None or (getattr(self, '_pending_unverified_smart_allocation', None)
+                    and self._pending_unverified_smart_allocation[0] != selected_shared_profile):
+                self._pending_unverified_smart_allocation = None
             shared_physical_loadpoint = (
                 canonical_shared_loadpoint_id(
                     executor.config_entry, PROFILE_A_ID
@@ -12287,7 +12350,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         vehicle_id == shared_physical_loadpoint
                         or (
                             vehicle_id in (PROFILE_A_ID, PROFILE_B_ID)
-                            and vehicle_id != selected_shared_profile
+                            and vehicle_id not in (selected_shared_profile, pending_profile)
                         )
                     )
                 ):
@@ -12301,6 +12364,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 charging_plan, forecast_only = select_home_demand_plan(
                     vehicle_id, getattr(state, "current_plan", None), historical_plan, away_demand,
                 )
+                pending_selection = pending_profile == vehicle_id
+                if pending_selection:
+                    forecast_only = True
                 preview_only = (charging_plan is None and ev_return_previews is not None
                                 and getattr(self, "_ev_return_status", {}).get(vehicle_id, {}).get("source")
                                 == "no_return_evidence")
@@ -12322,7 +12388,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if not forecast_only:
                     pending_plan_refs[str(vehicle_id)] = charging_plan
 
-                initially_charging = bool(getattr(state, "is_charging", False))
+                initially_charging = not pending_selection and bool(getattr(state, "is_charging", False))
                 smart_solar_continuity = False
                 running = None
                 if not forecast_only and vehicle_id == selected_shared_profile and shared_physical_loadpoint:
@@ -12466,6 +12532,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 # average. Reconsider only the exact accepted
                                 # row for the running owner, at this slot's quote.
                                 rolled_starts = frozenset(rolled_starts) | adopted["paid_grid_starts"]
+                    pending = getattr(self, '_pending_unverified_smart_allocation', None)
+                    if (pending and pending[0] == vehicle_id
+                            and getattr(pending[2].get('input_plan'), 'settings_revision', None)
+                                == getattr(state, 'settings_revision', 0)
+                            and isinstance(selector_changed, datetime)
+                            and 0 <= (now - selector_changed).total_seconds() < 60):
+                        # Reconsider previously paid rows in this fresh solve,
+                        # under the current price/window gates, never at I/O.
+                        rolled_starts = frozenset(rolled_starts) | pending[2].get('paid_grid_starts', frozenset())
                 power_by_slot = None
                 allow_grid = ()
                 allow_solar = ()
@@ -12477,6 +12552,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 window_sources = ()
                 optimizer_only_slots = []
                 smart_solar_preference_by_slot = []
+                minimum_topup = None
                 if raw_windows is not None:
                     power_values: list[float] = []
                     grid_values: list[bool] = []
@@ -12720,8 +12796,24 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 charger_power_kw,
                                 planned_power_kw if is_solar else charger_power_kw,
                             )
+                        if (i == 0 and is_current and not forecast_only and vehicle_id == selected_shared_profile
+                                and can_use_window and window_power_kw + 1e-6 >= min_power_kw > 0
+                                and strategy in ('cost_optimized', 'solar_preferred') and not limit_grid
+                                and cents is not None and cents > FREE_GRID_PRICE_EPSILON_CENTS
+                                and callable(demand_blocked) and not demand_blocked(comparison)
+                                and is_smart_schedule_grid_price_allowed(source='grid_cheap', price_cents=cents,
+                                    max_grid_price_cents=max_price, priority=priority)
+                                and entry_data.get('_smart_minimum_topup') is not None):
+                            from ..automations.actions import _smart_minimum_topup_input
+
+                            topup = _smart_minimum_topup_input(hass, self.config_entry, vehicle_id, selector_changed,
+                                getattr(state, 'settings_revision', 0), schedule_timestamps[0], now)
+                            if topup is not None and abs(topup[0][4][2] - cents) <= .01:
+                                minimum_topup = topup
+                                window_power_kw = min_power_kw
+                                source = 'grid_cheap'
                         power_values.append(window_power_kw)
-                        grid_values.append(can_use_window and not is_solar)
+                        grid_values.append(can_use_window and (not is_solar or (i == 0 and minimum_topup is not None)))
                         solar_values.append(can_use_window)
                         # Native self-consumption can supply a supported Smart
                         # grid-capable window even without a custom EV floor.
@@ -12758,6 +12850,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             strategy == "solar_preferred" else 0.0
                         )
 
+                    if pending_selection:
+                        # The previously known car can inform future demand,
+                        # but unknown present connection must not reserve now.
+                        power_values[0] = 0.
+                        grid_values[0] = solar_values[0] = battery_values[0] = False
+                        source_values[0] = 'unavailable_now'
                     power_by_slot = power_values
                     allow_grid = grid_values
                     allow_solar = solar_values
@@ -12883,6 +12981,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     smart_solar_preference_per_kwh=smart_solar_preference_by_slot,
                     smart_optimizer_only_slots=(optimizer_only_slots if any(optimizer_only_slots) else ()),
                 )
+                if intent is not None and minimum_topup is not None:
+                    intent = replace(intent, smart_minimum_grid_kw=minimum_topup[3])
+                    self._pending_smart_minimum_topup = minimum_topup
                 # Keep Smart's fixed overlay suppressed even when it needs no energy
                 # yet. Only its selected profile may offer an independent joint plan.
                 energy = getattr(charging_plan, "energy_needed_kwh", None)

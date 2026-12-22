@@ -217,6 +217,32 @@ def resolve_active_shared_profile(hass: Any, config_entry: Any) -> str | None:
     return binding.resolve_state(state.state)
 
 
+def shared_planning_profile(hass, config_entry, now):
+    """Return (confirmed, pending) without broadening command selection."""
+    binding = binding_for_entry(config_entry)
+    physical = canonical_shared_loadpoint_id(config_entry, PROFILE_A_ID)
+    if binding is None or physical is None or hass is None:
+        return None, None
+    data = hass.data.setdefault('power_sync', {}).setdefault(config_entry.entry_id, {})
+    state = hass.states.get(binding.connected_vehicle_entity)
+    raw = _normalise_state(getattr(state, 'state', None))
+    confirmed = binding.resolve_state(raw)
+    key = '_shared_smart_planning_selection'
+    if confirmed:
+        data[key] = (binding, physical, confirmed, None)
+        return confirmed, None
+    previous = data.get(key)
+    if raw in ('unknown', 'unavailable') and previous and previous[:2] == (binding, physical):
+        changed = getattr(state, 'last_changed', None)
+        if changed is not None and getattr(changed, 'tzinfo', None) is not None:
+            began = previous[3] if previous[3] is not None else changed.timestamp()
+            if 0 <= now.timestamp() - began < 30:
+                data[key] = (*previous[:3], began)
+                return None, previous[2]
+    data.pop(key, None)
+    return None, None
+
+
 def resolve_shared_profile_soc(
     hass: Any, config_entry: Any, profile_id: str
 ) -> SharedProfileSocSample | None:

@@ -90,6 +90,7 @@ CLASS_FIELDS = {
         "smart_solar_continuity",
         "price_battery_priority_now",
         "price_site_hold_now",
+        "smart_minimum_grid_kw",
     ),
     "CostNeutralPlan": (
         "day_ids", "earnings_caps_by_day", "forecast_import_costs_by_day",
@@ -232,10 +233,11 @@ def _valid_dataclass_fields(name, values):
         return fields == expected
     # Successive older captures predate these trailing fields. Never accept
     # unknown fields or a missing older field in a newer full capture.
-    previous_schema = expected - {"price_site_hold_now"}
+    previous_latest = expected - {"smart_minimum_grid_kw"}
+    previous_schema = previous_latest - {"price_site_hold_now"}
     previous = previous_schema - {"price_battery_priority_now"}
     older = previous - {"smart_solar_continuity"}
-    return fields in (expected, previous_schema, previous, older, older - {"smart_boost_cutoff_soc"})
+    return fields in (expected, previous_latest, previous_schema, previous, older, older - {"smart_boost_cutoff_soc"})
 
 
 def decode(value, module, depth=0):

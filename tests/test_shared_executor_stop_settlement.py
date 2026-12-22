@@ -4386,6 +4386,64 @@ def _adopt_solved_smart_overlap(monkeypatch, hass, entry, *, battery_only=False,
 
 
 @pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
+def test_accepted_smart_forecast_zero_holds_only_the_same_running_session(monkeypatch, backend):
+    from dataclasses import replace
+    from test_ev_load_profile_bucketing import _extract_coordinator_method
+    from test_shared_pause_evac_behavior import setup
+
+    hass, entry, _, physical, params, runtime, lease = setup(backend)
+    profile = 'shared_ev_profile_a'
+    params.update(owner_mode='smart_schedule', sigenergy_charger_type='evac')
+    runtime.update(session_id='current', current_amps=8, charging_started=True, ownership=lease)
+    lease.update(owner_mode='smart_schedule', session_id='current')
+    entry.options = {**entry.options, 'electricity_provider': 'amber',
+                     'shared_loadpoint_profile_a_soc_entity': 'sensor.tank_soc'}
+    supplied = hass.states.get
+    hass.states.get = lambda key: supplied(key) if key != 'sensor.tank_soc' else SimpleNamespace(state='14')
+    data = hass.data['power_sync'][entry.entry_id]
+    monkeypatch.setattr(actions, '_price_source_meter', lambda *args: 1.8)
+    monkeypatch.setattr(actions, '_running_charger_confirms_availability', lambda *args: True)
+    monkeypatch.setattr(actions, '_optimizer_planned_battery_charge_kw', lambda *args: 0.)
+    try:
+        opt, positive, slot = _adopt_solved_smart_overlap(monkeypatch, hass, entry, slot_kw=2., grid_only=True)
+        executor = ev_planner._auto_schedule_executor
+        executor._settings[profile] = ev_planner.AutoScheduleSettings(
+            enabled=True, vehicle_id=profile, target_soc=50, max_grid_price_cents=35.,
+        )
+        executor.planner._is_grid_charging_blocked_at = lambda now: False
+        include_slot = dt = slot + timedelta(seconds=60)
+        monkeypatch.setattr(actions.dt_util, 'now', lambda: dt)
+        monkeypatch.setattr(actions.dt_util, 'utcnow', lambda: dt)
+        data['amber_coordinator'] = SimpleNamespace(data={'current': [dict(
+            type='CurrentInterval', channelType='general', estimate=False,
+            startTime=slot.isoformat(), endTime=(slot + timedelta(minutes=5)).isoformat(), duration=5, perKwh=27.91,
+        )]})
+        intent = opt._pending_ev_charge_plan[0]
+        opt._pending_ev_charge_plan = [replace(intent, allow_grid=(False, True, False))]
+        adopt = _extract_coordinator_method('_adopt_solved_ev_series')
+        zero = SimpleNamespace(feasible=True, solver_used='highs', degraded=False,
+            schedule=opt._current_schedule, ev_charge_by_vehicle_w={profile: [0.] * 3},
+            ev_source_by_vehicle_w={profile: {source: [0.] * 3 for source in ('grid', 'solar', 'battery')}})
+        adopt(opt, zero, inputs_at=slot, settlement_import_prices=[.2968] * 3)
+        live = dict(solar_power=0., grid_power=1800., battery_power=0., load_power=1800., battery_soc=50.)
+        hold = actions._shared_smart_reprice_hold
+        assert positive['running_paid_budgets'] and opt._adopted_smart_handover[profile]['running_paid_budgets']
+        assert hold(hass, entry, physical, runtime, live, 5.)
+        assert not hold(hass, entry, physical, runtime, live, 1.)
+        dt = slot + timedelta(seconds=91)
+        assert not hold(hass, entry, physical, runtime, live, 5.)
+        dt = include_slot
+        adopt(opt, zero, inputs_at=slot, settlement_import_prices=[.2791] * 3)
+        assert not hold(hass, entry, physical, runtime, live, 5.)
+        runtime['session_id'] = lease['session_id'] = 'replacement'
+        adopt(opt, zero, inputs_at=slot, settlement_import_prices=[.2968] * 3)
+        assert not hold(hass, entry, physical, runtime, live, 5.)
+        hass.services.async_call.assert_not_awaited()
+    finally:
+        actions._dynamic_ev_state.clear()
+
+
+@pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
 @pytest.mark.parametrize('after_start', [
     'supply', 'mains_full', 'battery_masks_grid', 'cap_lost', 'plan_lost',
     'adoption_replaced_during_read', 'lease_replaced_during_read', 'slot_exit',
@@ -5392,9 +5450,25 @@ def test_smart_above_forecast_only_credits_measured_additional_solar(solar, batt
     assert (total, used_solar, used_battery) == pytest.approx((expected, solar, min(.5, battery)))
 
 
+@pytest.mark.parametrize('live_cents, input_cents, secs, cap, expected', [
+    (27.91, 29.68, 60, 35., True),  # Covering quote corrected a forecast zero.
+    (27.91, 27.91, 60, 35., False),  # Refreshed solve still says zero.
+    (36., 40., 60, 35., False),  # Confirmed quote breaches cap.
+    (27.91, 29.68, 120, 35., False),  # Never renew the bounded pause deferral.
+    (30., 29.68, 60, 35., False),  # Does not hold through a price rise.
+])
+def test_smart_forecast_zero_requires_a_lower_covering_price_before_deferral(live_cents, input_cents, secs, cap, expected):
+    slot_at = datetime(2026, 12, 23, 0, tzinfo=timezone.utc)
+    assert actions._paid_smart_reprice_pending(
+        slot_at + timedelta(seconds=secs), slot_at, slot_at + timedelta(minutes=5),
+        (slot_at, slot_at + timedelta(minutes=5), live_cents), input_cents / 100., cap,
+    ) is expected
+
+
 @pytest.mark.parametrize('settlement', ['solar_fallback', 'battery_follows', 'cutoff', 'withdrawn', 'stale',
                                         'site_limit', 'reserve', 'phase_limit', 'same_sample', 'subminimum', 'incidental_charge',
-                                        'verified_excess', 'hidden_solar', 'hidden_import', 'idle_incidental', 'idle_reserved'])
+                                        'verified_excess', 'hidden_solar', 'hidden_import', 'idle_incidental', 'idle_reserved',
+                                        'price_gap_reduction'])
 @pytest.mark.parametrize('backend', ['sigenergy', 'generic'])
 def test_mixed_smart_tries_recommended_rate_before_solar_fallback(monkeypatch, settlement, backend):
     from test_shared_loadpoint_action_guard import _generic_params
@@ -5419,7 +5493,7 @@ def test_mixed_smart_tries_recommended_rate_before_solar_fallback(monkeypatch, s
         assert [optimizer._last_ev_source_by_vehicle_w[profile][key][1] for key in ('grid','solar','battery')] == pytest.approx([0,2000,3520])
         hidden = settlement in ('hidden_solar', 'hidden_import')
         idle_case = settlement in ('idle_incidental', 'idle_reserved')
-        solar_only = hidden or idle_case or settlement in ('incidental_charge', 'verified_excess')
+        solar_only = hidden or idle_case or settlement in ('incidental_charge', 'verified_excess', 'price_gap_reduction')
         if solar_only:
             kw = 4.0155 if settlement == 'incidental_charge' else 1.61
             optimizer._last_ev_charge_by_vehicle_w[profile][1] = kw * 1000
@@ -5505,6 +5579,15 @@ def test_mixed_smart_tries_recommended_rate_before_solar_fallback(monkeypatch, s
             runtime.pop('_shared_start_waiting', None)
             runtime['charging_started'] = True
             actions.record_smart_schedule_effective_authorization(entry, profile, allowed=True, source='grid', hass=hass)
+            if settlement == 'price_gap_reduction':
+                physical_sample.update(pv_power_kw=2.38, grid_power_kw=.13, battery_power_kw=0.)
+                native.data = await update(native)
+                runtime['_policy_input_gaps'] = {'smart_price': 'Current retail price unavailable'}
+                await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
+                assert runtime['current_amps'] == 6
+                assert 'turn_off' not in switches
+                controller.stop_charging.assert_not_awaited()
+                return
             if not minimum_case:
                 monkeypatch.setattr(actions, '_active_solar_retest_rate_verifiable', lambda *_: True)
             await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)

@@ -3851,6 +3851,8 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None, start
 
     def policy_data_ready():
         runtime = _dynamic_ev_state.get(config_entry.entry_id, {}).get(physical) if config_entry is not None else None
+        if '_smart_gap_reduce_ready' in params:
+            return not starting and _smart_gap_rate_reduction_ready(runtime, params, amps)
         return not (runtime and runtime.get("_policy_input_gaps")
                     and (runtime.get("params") or {}).get("owner_mode") == params.get("owner_mode"))
 
@@ -10577,7 +10579,8 @@ async def _set_vehicle_amps(
         if runtime and runtime.get("_shared_start_waiting"):
             return False  # Do not replay or adjust a submitted Start awaiting evidence.
         if (runtime and runtime.get("_policy_input_gaps")
-                and (runtime.get("params") or {}).get("owner_mode") == params.get("owner_mode")):
+                and (runtime.get("params") or {}).get("owner_mode") == params.get("owner_mode")
+                and not _smart_gap_rate_reduction_ready(runtime, params, amps)):
             return False
     if (amps == 0 and config_entry is not None
             and params.get("shared_loadpoint_binding")
@@ -13285,6 +13288,76 @@ def _request_smart_start_without_battery(hass, config_entry, vehicle_id, params)
     return True
 
 
+def _request_smart_minimum_topup(hass, entry, physical, runtime, share, available, minimum, live):
+    """Record one exact-session minimum-power comparison for the existing solver."""
+    from .ev_charging_planner import get_auto_schedule_executor
+    from .ev_pricing import get_covering_amber_import_quote, uses_amber_smart_price
+
+    params = runtime['params']
+    if (params.get('owner_mode') != 'smart_schedule' or not params.get('shared_loadpoint_binding')
+            or params.get('no_grid_import') or runtime.get('_policy_input_gaps') or minimum <= 0
+            or _exact_smart_grid_share(hass, entry, physical, params) != share):
+        return False
+    slot = _optimizer_ev_slot(hass, entry, physical, params)
+    scope = _running_ev_gap_scope(hass, entry, physical, params, runtime)
+    if slot is None or slot[3] + 1e-6 < minimum or scope is None or scope[-1] is None or not runtime.get('session_id'):
+        return False
+    coordinator, profile, index, _ = slot
+    executor = get_auto_schedule_executor()
+    if executor is None or executor.config_entry is not entry:
+        return False
+    data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+    now = dt_util.now()
+    quote = get_covering_amber_import_quote(data, now=now, confirmed_only=True)
+    stamp = coordinator._current_schedule.actions[index].timestamp
+    end = stamp + timedelta(minutes=coordinator._config.interval_minutes)
+    if (quote is None or not uses_amber_smart_price(entry, data) or quote[2] <= 0
+            or not quote[0] <= stamp <= now < end <= quote[1]
+            or not _price_source_meter(hass, entry, physical, params, live)
+            or _site_sample_predates_ev_rate_change(live, runtime)):
+        return False
+    non_grid = min(share[1], max(0., available[0])) + min(share[2], max(0., available[1]))
+    required_grid = minimum - non_grid
+    if not share[0] + 1e-6 < required_grid <= minimum:
+        return False
+    refresh = getattr(coordinator, '_schedule_settings_reoptimization', None)
+    if not callable(refresh):
+        return False
+    key = (profile, scope[-1][1], runtime['session_id'], stamp, quote,
+           executor.get_state(profile).settings_revision)
+    previous = data.get('_smart_minimum_topup')
+    if previous and previous[0] == key:
+        return False
+    data['_smart_minimum_topup'] = (
+        key, runtime, physical, required_grid, min(end, now + timedelta(seconds=60)), scope[3],
+    )
+    refresh()
+    return True
+
+
+def _smart_minimum_topup_input(hass, entry, profile, selector_changed, revision, slot_start, now):
+    """Bind a measurement to one solver slot, current selector, lease and quote."""
+    from .ev_ownership import get_ev_ownership, manual_stop_hold_reason
+    from .ev_pricing import get_covering_amber_import_quote
+    from .shared_loadpoint import resolve_active_shared_profile
+
+    data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+    request = data.get('_smart_minimum_topup')
+    if request is None:
+        return None
+    key, runtime, physical, _, expiry, lease_identity = request
+    owner = get_ev_ownership(hass, entry, physical)[1]
+    quote = get_covering_amber_import_quote(data, now=now, confirmed_only=True)
+    if (now >= expiry or resolve_active_shared_profile(hass, entry) != profile
+            or key != (profile, selector_changed, runtime.get('session_id'), slot_start, quote, revision)
+            or _dynamic_ev_state.get(entry.entry_id, {}).get(physical) is not runtime
+            or not owner or id(owner) != lease_identity or owner.get('session_id') != runtime.get('session_id')
+            or owner.get('active_profile_id') != profile or owner.get('owner') != 'powersync'
+            or owner.get('owner_mode') != 'smart_schedule' or manual_stop_hold_reason(hass, entry, physical)):
+        return None
+    return request
+
+
 def _shared_solar_uses_joint_plan(hass, config_entry, vehicle_id, params):
     """Check whether the exact selected EV has a usable economic model."""
     from .shared_loadpoint import binding_for_entry
@@ -13652,6 +13725,105 @@ def _coordinated_paid_smart_start(entry, params):
     optimizer = entry.get('optimization_coordinator')
     return (params.get('owner_mode') == 'smart_schedule' and source.startswith('grid')
             and source != 'grid_free' and getattr(optimizer, '_enabled', False))
+
+
+def _paid_smart_reprice_pending(now, start, end, confirmed, planned_dollars, cap):
+    """Do not defer an economic zero once the solve includes the covering quote."""
+    from .ev_charging_planner import finite_price_cents
+    if confirmed is None or not start <= now < min(end, start + timedelta(seconds=90)):
+        return False
+    quoted_from, quoted_until, cents = confirmed
+    try:
+        cap = finite_price_cents(cap, 'max_grid_price_cents', legacy=True)
+        planned = finite_price_cents(planned_dollars * 100, 'price_cents')
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return quoted_from <= start < end <= quoted_until and 0 < cents <= cap and cents < planned - 0.01
+
+
+def _shared_smart_reprice_hold(hass, entry, physical, runtime, live, grid_limit_kw):
+    """Defer a forecast-only Stop, without issuing any charger command."""
+    from .ev_charging_planner import ChargingPriority, _plan_policy_weekday, get_auto_schedule_executor
+    from .ev_ownership import get_ev_ownership, manual_stop_hold_reason
+    from .ev_pricing import get_covering_amber_import_quote, uses_amber_smart_price
+    from .live_status import known_home_battery_soc
+    from .shared_loadpoint import resolve_shared_profile_soc
+
+    params = runtime.get('params') or {}
+    if (params.get('owner_mode') != 'smart_schedule' or not params.get('shared_loadpoint_binding')
+            or params.get('no_grid_import') or runtime.get('_shared_start_waiting')
+            or runtime.get('_evac_smart_boost_start') or runtime.get('_zero_export_active_retest')
+            or _has_pending_sigen_limit(runtime) or set(runtime.get('_policy_input_gaps') or ()) - {'smart_price'}
+            or _phase_load_management_applies(hass, entry, params)):
+        return False
+    data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+    if (not uses_amber_smart_price(entry, data) or data.get('solar_ev_load_probe')
+            or getattr(data.get('solar_ev_headroom'), 'lease', None)):
+        return False
+    slot = _optimizer_ev_slot(hass, entry, physical, params)
+    if slot is None or slot[3] != 0 or _shared_grid_only_hold_scope(hass, entry, physical, params) is not None:
+        return False
+    opt, profile, index, _ = slot
+    adopted = (getattr(opt, '_adopted_smart_handover', None) or {}).get(profile) or {}
+    opportunity = getattr(opt, '_adopted_shared_opportunity', None) or {}
+    if opportunity.get('winning_mode') and (opportunity.get('request') or {}).get('profile') == profile:
+        return False
+    start = opt._current_schedule.actions[index].timestamp
+    end = start + timedelta(minutes=opt._config.interval_minutes)
+    budget = adopted.get('running_paid_budgets', {}).get(start.timestamp())
+    prices = adopted.get('settlement_import_prices', ())
+    if budget is None or index >= len(prices):
+        return False
+    scope = _running_ev_gap_scope(hass, entry, physical, params, runtime)
+    lease = get_ev_ownership(hass, entry, physical)[1]
+    if (not scope or scope != adopted.get('paid_reprice_session')
+            or scope[-1] != (profile, adopted.get('selector_changed'))
+            or not lease or not runtime.get('session_id') or runtime['session_id'] != lease.get('session_id')
+            or is_shared_stop_fenced(hass, entry, physical) or manual_stop_hold_reason(hass, entry, physical)
+            or not _running_charger_confirms_availability(hass, entry, physical, params, runtime)):
+        return False
+    executor = get_auto_schedule_executor()
+    if executor is None or executor.config_entry is not entry:
+        return False
+    settings, state = executor.get_settings(profile), executor.get_state(profile)
+    plan = adopted.get('plan')
+    if (plan is None or not settings.enabled or state.settings_write_pending
+            or executor.get_execution_plan(profile, state) is not plan):
+        return False
+    now = dt_util.now()
+    day = now.weekday()
+    pricing_day = _plan_policy_weekday(plan, day)
+    floor = settings.get_effective_consume_battery_level(day)
+    ev_soc, home_soc = resolve_shared_profile_soc(hass, entry, profile), known_home_battery_soc(live)
+    if (ev_soc is None or ev_soc.value >= settings.target_soc or home_soc is None
+            or (floor > 0 and home_soc <= floor and settings.get_effective_stop_at_battery_floor(day))
+            or settings.get_effective_limit_grid_import(day)
+            or settings.get_effective_priority(pricing_day) in (ChargingPriority.SOLAR_ONLY, ChargingPriority.TIME_CRITICAL)
+            or executor.planner._is_grid_charging_blocked_at(now)
+            or not _paid_smart_reprice_pending(now, start, end,
+                get_covering_amber_import_quote(data, now=now, confirmed_only=True),
+                prices[index], settings.get_effective_max_grid_price(pricing_day))):
+        return False
+    draw = _price_source_meter(hass, entry, physical, params, live)
+    if draw is None or draw <= .05 or _site_sample_predates_ev_rate_change(live, runtime):
+        return False
+    grid, solar, battery_w = (live.get(key) for key in ('grid_power', 'solar_power', 'battery_power'))
+    if (not all(type(value) in (float, int) and math.isfinite(value) for value in (grid, solar, battery_w))
+            or grid > grid_limit_kw * 1000
+            or (settings.get_effective_preserve_home_battery(day) and battery_w > 50)):
+        return False
+    reserve = _optimizer_planned_battery_charge_kw(hass, entry)
+    if reserve is None:
+        return False
+    pv, battery = _smart_grid_share_live_sources_kw(live, reserve, ev_kw_at_sample=draw)
+    grid_kw, pv_kw, battery_kw = budget
+    rate = runtime.get('current_amps', 0)
+    nominal = rate * params.get('voltage', 230) * params.get('phases', 1) / 1000
+    household_kw = max(0., (grid + solar + battery_w) / 1000 - draw)
+    return (_effective_min_charge_amps(params, hass) <= rate <= _effective_max_charge_amps(params, hass)
+            and nominal <= sum(budget) + 1e-6
+            and household_kw + nominal <= params.get('max_inverter_kw', 10.)
+            and draw <= grid_kw + min(pv_kw, pv) + min(battery_kw, battery) + .05)
 
 
 def _paid_smart_start_tariff_current(hass, config_entry, physical, entry, params):
@@ -15034,6 +15206,18 @@ def _running_charger_confirms_availability(
     return _supported_charger_has_fresh_draw(
         hass, config_entry, physical, plug_unreadable=plug_unreadable, after_pause=after_pause,
         selection_changed=selection[1] if selection is not None else None,
+    )
+
+
+def _smart_gap_rate_reduction_ready(runtime, params, amps):
+    """Allow only the verified in-flight downrate, never its reuse as a Start."""
+    ready = params.get('_smart_gap_reduce_ready')
+    return bool(
+        runtime and amps is not None and 0 < amps < runtime.get('current_amps', 0)
+        and params.get('shared_loadpoint_binding') and params.get('owner_mode') == 'smart_schedule'
+        and runtime.get('params') is params.get('_exact_runtime_rate_params')
+        and set(runtime.get('_policy_input_gaps') or ()) == {'smart_price'}
+        and callable(ready) and ready()
     )
 
 
@@ -20286,6 +20470,9 @@ async def _dynamic_ev_update(
         planned_ev_charge_kw = _optimizer_planned_ev_charge_kw(hass, config_entry, vehicle_id, params)
     else:
         planned_ev_charge_kw = recovery[1] if recovery[0] == 'live' else 0.0
+    if (planned_ev_charge_kw == 0 and not physical_restart_required and not recovery and available_power_kw >= -1e-6
+            and _shared_smart_reprice_hold(hass, config_entry, vehicle_id, state, live_status, max_grid_import_kw)):
+        return  # A covering quote changed the economic input, not the hardware permission.
     if (
         planned_ev_charge_kw == 0
         and params.get("owner_mode") == "smart_schedule"
@@ -20390,6 +20577,10 @@ async def _dynamic_ev_update(
             hass, config_entry, share, (live_solar_kw - other_kw, live_battery_kw - other_kw), state,
             allow_extra_solar=bonus,
         )
+        if (share_kw + 1e-6 < min_amps * voltage * phases / 1000 and not physical_restart_required
+                and paired_evac_kw is not None and paired_evac_kw > .05):
+            _request_smart_minimum_topup(hass, config_entry, vehicle_id, state, share,
+                (live_solar_kw - other_kw, live_battery_kw - other_kw), min_amps * voltage * phases / 1000, live_status)
         extra_solar_kw = max(0., used_solar_kw - share[1])
         planned_ev_charge_kw = (share_kw if planned_ev_charge_kw is None
                                 else min(planned_ev_charge_kw + extra_solar_kw, share_kw))
@@ -20551,8 +20742,35 @@ async def _dynamic_ev_update(
                 full_rate_fits = full_rate_fits and raw_new_amps + 1e-9 >= uncapped_max_amps
             new_amps = uncapped_max_amps if full_rate_fits else 0
 
+    smart_gap_reduction = None
     if state.get("_policy_input_gaps"):
-        new_amps = current_amps if new_amps >= current_amps else 0
+        if new_amps >= current_amps:
+            new_amps = current_amps
+        elif (new_amps >= min_amps and owner_mode == 'smart_schedule'
+                and set(state['_policy_input_gaps']) == {'smart_price'}
+                and params.get('shared_loadpoint_binding') and not physical_restart_required
+                and not mixed and not rate_control_unsupported
+                and share is not None and paired_evac_kw is not None and paired_evac_kw > .05
+                and planned_ev_charge_kw is not None):
+            exact_slot = _optimizer_ev_slot(hass, config_entry, vehicle_id, params)
+            site_at = live_status.get('site_measured_at') or live_status.get('site_observed_at')
+            schedule = getattr(optimizer, '_current_schedule', None)
+            scope = _running_ev_gap_scope(hass, config_entry, vehicle_id, params, state)
+            def reduction_ready():
+                return (scope is not None and exact_slot is not None and exact_slot[3] > 0
+                        and _session_still_owns_vehicle() and state.get('params') is params
+                        and _running_ev_gap_scope(hass, config_entry, vehicle_id, params, state) == scope
+                        and getattr(optimizer, '_current_schedule', None) is schedule
+                        and _optimizer_ev_slot(hass, config_entry, vehicle_id, params) == exact_slot
+                        and _exact_smart_grid_share(hass, config_entry, vehicle_id, params) == share
+                        and is_current_ev_power_observation(site_at, at=dt_util.utcnow(), max_age=timedelta(seconds=30)))
+            if reduction_ready():
+                smart_gap_reduction = {**params, '_exact_runtime_rate_params': params,
+                                       '_smart_gap_reduce_ready': reduction_ready, '_solar_rate_only': True}
+            else:
+                new_amps = 0
+        else:
+            new_amps = 0
 
     if (new_amps > current_amps and not rate_control_unsupported
             and params.get("charger_type") in {"generic", "sigenergy"}
@@ -20678,7 +20896,8 @@ async def _dynamic_ev_update(
                 f"ev_relevant={ev_relevant_grid_kw:.2f}kW, inverter_max={max_inverter_kw:.1f}kW), "
                 f"reducing to {new_amps}A"
             )
-            success = await _set_vehicle_amps(hass, config_entry, vehicle_id, new_amps, params)
+            success = await _set_vehicle_amps(hass, config_entry, vehicle_id, new_amps,
+                                              smart_gap_reduction or params)
             if not _session_is_current():
                 return
             if success:
@@ -20751,7 +20970,7 @@ async def _dynamic_ev_update(
                 vehicle_id,
             )
             return
-        write_params = params
+        write_params = smart_gap_reduction or params
         if probe_offer is not None:
             trial_lease, trial_sample, trial_publication, trial_now, trial_ready = probe_offer
             if not trial_ready() or state.get('_zero_export_active_retest'):
@@ -20813,6 +21032,7 @@ async def _dynamic_ev_update(
         if (amps_set is False and (share is not None or mixed or active_price_budget is not None)
                 and 0 < new_amps < current_amps
                 and _session_still_owns_vehicle()
+                and (smart_gap_reduction is None or _smart_gap_rate_reduction_ready(state, write_params, new_amps))
                 and not _active_shared_sigen_limit(hass, params, state)):
             # If the charger rejected a mandatory reduction, pause via its
             # ordinary ownership/settlement path instead of retaining the rate.

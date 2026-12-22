@@ -4130,6 +4130,139 @@ def test_lp_plan_suppresses_only_its_loadpoint_overlay():
     assert load == [3200.0, 3200.0, 2000.0, 2000.0]
 
 
+def test_unknown_selector_preserves_one_pending_smart_plan_without_dispatch_authority(monkeypatch):
+    from test_shared_loadpoint_action_guard import _Entry, _Hass
+
+    now = datetime(2026, 12, 23, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(_ha_dt, 'now', lambda: now)
+    monkeypatch.setattr(_ha_dt, 'parse_datetime', datetime.fromisoformat, raising=False)
+    monkeypatch.setattr(_ha_dt, 'UTC', timezone.utc, raising=False)
+    times = [now + timedelta(minutes=5*i) for i in range(4)]
+    hass, entry = _Hass(profile_a_soc='50'), _Entry()
+    selector = hass.states.get('sensor.connected_vehicle')
+    selector.last_changed = now - timedelta(minutes=30)
+    profile = 'shared_ev_profile_a'
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, ev_planner.ChargingPlanner(hass, entry))
+    executor._settings[profile] = ev_planner.AutoScheduleSettings(enabled=True, vehicle_id=profile)
+    state = executor.get_state(profile)
+    draft = ev_planner.ChargingPlan(profile, 50, 60, times[3].isoformat(), .5, windows=[
+        ev_planner.PlannedChargingWindow(times[0].isoformat(), times[3].isoformat(), 'grid_offpeak', 4., .5, 10., 'window'),
+    ])
+    state.current_plan = draft
+    monkeypatch.setattr(ev_planner, 'get_auto_schedule_executor', lambda: executor)
+    old_series = [4000., 4000., 0., 0.]
+    coordinator = SimpleNamespace(
+        hass=hass, config_entry=entry, _enabled=True, _ev_integration_enabled=True,
+        _config=SimpleNamespace(interval_minutes=5), _last_ev_charge_by_vehicle_w={profile: old_series},
+        _adopted_smart_handover={profile: {'plan': draft}},
+    )
+    hass.data['power_sync'][entry.entry_id]['optimization_coordinator'] = coordinator
+    build = _extract_coordinator_method('_build_ev_charge_plan')
+    adopt = _extract_coordinator_method('_adopt_solved_ev_series')
+    [initial] = build(coordinator, times, retail_import_prices=[.10]*4)
+    assert not initial.forecast_only
+    assert executor._reconcile_shared_profile_plan_eligibility(profile)
+
+    selector.state, selector.last_changed = 'unknown', now
+    assert not executor._reconcile_shared_profile_plan_eligibility(profile)
+    assert state.current_plan is draft
+    assert executor.get_execution_plan(profile, state) is None
+    [pending] = build(coordinator, times, retail_import_prices=[.10]*4)
+    assert pending.vehicle_id == profile and pending.forecast_only
+    assert pending.max_power_kw[0] == 0 and any(pending.max_power_kw[1:])
+    coordinator._pending_ev_charge_plan = [pending]
+    adopt(coordinator, SimpleNamespace(schedule=SimpleNamespace(last_updated=now, actions=[]),
+                                       ev_charge_by_vehicle_w={profile: [0., 4000., 0., 0.]}))
+    assert coordinator._last_ev_charge_by_vehicle_w is None
+    assert coordinator._pending_unverified_smart_allocation[1] == tuple(old_series)
+    assert profile not in coordinator._adopted_smart_handover
+
+    selector.state, selector.last_changed = 'none', now + timedelta(seconds=2)
+    assert not build(coordinator, times, retail_import_prices=[.10]*4)
+    assert not executor._reconcile_shared_profile_plan_eligibility(profile)
+    assert state.current_plan is None
+    assert coordinator._pending_unverified_smart_allocation is None
+
+
+def test_measured_smart_minimum_shortfall_requests_only_one_current_slot_solve(monkeypatch):
+    from unittest.mock import Mock
+    from test_shared_pause_evac_behavior import setup
+    from test_shared_loadpoint_action_guard import actions
+
+    hass, entry, _, physical, params, runtime, lease = setup('generic')
+    now = datetime(2026, 12, 23, 0, tzinfo=timezone.utc)
+    times = [now + timedelta(minutes=5*i) for i in range(4)]
+    slot = times[0]
+    now = now + timedelta(seconds=30)
+    monkeypatch.setattr(_ha_dt, 'now', lambda: now)
+    monkeypatch.setattr(_ha_dt, 'parse_datetime', datetime.fromisoformat, raising=False)
+    monkeypatch.setattr(_ha_dt, 'UTC', timezone.utc, raising=False)
+    profile = 'shared_ev_profile_a'
+    changed = times[0] - timedelta(minutes=15)
+    hass.states.get('sensor.connected_vehicle').last_changed = changed
+    params.update(owner_mode='smart_schedule')
+    runtime.update(session_id='paid', charging_started=True, ownership=lease)
+    lease.update(owner_mode='smart_schedule', session_id='paid')
+    entry.options = {**entry.options, 'electricity_provider': 'amber'}
+    data = hass.data['power_sync'][entry.entry_id]
+    data['amber_coordinator'] = SimpleNamespace(data={'current': [dict(
+        type='CurrentInterval', channelType='general', estimate=False,
+        endTime=times[1].isoformat(), duration=5, perKwh=20.,
+    )]})
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, ev_planner.ChargingPlanner(hass, entry))
+    executor._settings[profile] = ev_planner.AutoScheduleSettings(
+        enabled=True, vehicle_id=profile, max_grid_price_cents=35.,
+    )
+    state = executor.get_state(profile)
+    state.current_plan = ev_planner.ChargingPlan(profile, 50, 60, times[3].isoformat(), .5, windows=[
+        ev_planner.PlannedChargingWindow(times[0].isoformat(), times[3].isoformat(), 'grid_offpeak', 4., .5, 20., 'window'),
+    ])
+    opt = SimpleNamespace(hass=hass, config_entry=entry, _enabled=True, _ev_integration_enabled=True,
+        _config=SimpleNamespace(interval_minutes=5),
+        _current_schedule=SimpleNamespace(actions=[SimpleNamespace(timestamp=t) for t in times]),
+        _schedule_settings_reoptimization=Mock())
+    data['optimization_coordinator'] = opt
+    monkeypatch.setattr(ev_planner, 'get_auto_schedule_executor', lambda: executor)
+    monkeypatch.setattr(actions, '_price_source_meter', lambda *args: 1.38)
+    share = (.05, 1.33, 0.)
+    monkeypatch.setattr(actions, '_exact_smart_grid_share', lambda *args: share)
+    monkeypatch.setattr(actions, '_optimizer_ev_slot', lambda *args: (opt, profile, 0, 1.38))
+    build = _extract_coordinator_method('_build_ev_charge_plan')
+    try:
+        [initial] = build(opt, times, retail_import_prices=[.20]*4)
+        assert actions._request_smart_minimum_topup(hass, entry, physical, runtime, share, (1.15, 0.), 1.38, {})
+        assert not actions._request_smart_minimum_topup(hass, entry, physical, runtime, share, (1.15, 0.), 1.38, {})
+        [topup] = build(opt, times, retail_import_prices=[.20]*4)
+        assert topup.max_power_kw[0] == pytest.approx(topup.min_power_kw)
+        assert topup.max_power_kw[1:] == initial.max_power_kw[1:]
+        assert topup.smart_minimum_grid_kw == pytest.approx(.23)
+        assert opt._pending_smart_minimum_topup is data['_smart_minimum_topup']
+        opt._schedule_settings_reoptimization.assert_called_once()
+        state.settings_revision += 1
+        assert actions._smart_minimum_topup_input(hass, entry, profile, changed, state.settings_revision, slot, now) is None
+        hass.services.async_call.assert_not_awaited()
+    finally:
+        actions._dynamic_ev_state.clear()
+
+
+@pytest.mark.parametrize('solar, expected', [(1.15, 1380.), (.9, 0.)])
+def test_smart_minimum_topup_cannot_spend_more_grid_than_the_live_shortfall(solar, expected):
+    battery = importlib.import_module('power_sync.optimization.battery_optimizer')
+    start = datetime(2026, 12, 23, 0, tzinfo=timezone.utc)
+    times = [start + timedelta(minutes=5*i) for i in range(3)]
+    plan = battery.EVChargePlan('car', (1.38, 1.38, 0.), 1.38 / 12.,
+        min_power_kw=1.38, charge_efficiency=1., allow_battery=(False,)*3,
+        smart_minimum_grid_kw=.23)
+    optimizer = battery.BatteryOptimizer(max_discharge_w=0, max_charge_w=0,
+                                         interval_minutes=5, horizon_hours=1)
+    result = optimizer.optimize(import_prices=[.20, .40, .40], export_prices=[0.]*3,
+        solar_forecast=[solar, 0., 0.], load_forecast=[0.]*3, current_soc=.5,
+        ev_plan=plan, schedule_timestamps=times, allow_grid_charge=False, allow_battery_export=False)
+    assert result.feasible and not result.degraded
+    assert result.ev_charge_by_vehicle_w['car'][0] == pytest.approx(expected)
+    assert result.ev_source_by_vehicle_w['car']['grid'][0] <= 230 + 1e-4
+
+
 def test_historical_jobs_are_displayed_but_never_published_as_ev_directives():
     adopt = _extract_coordinator_method('_adopt_solved_ev_series')
     updated = datetime(2026, 11, 16, 10, tzinfo=timezone.utc)

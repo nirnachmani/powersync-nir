@@ -6715,6 +6715,11 @@ class AutoScheduleExecutor:
         entry = getattr(self, "config_entry", None)
         if draft is None or entry is None:
             return draft
+        from .shared_loadpoint import PROFILE_A_ID, PROFILE_B_ID, binding_for_entry, resolve_active_shared_profile
+
+        if (vehicle_id in (PROFILE_A_ID, PROFILE_B_ID) and binding_for_entry(entry) is not None
+                and resolve_active_shared_profile(self.hass, entry) != vehicle_id):
+            return None  # Pending planning identity is never an execution fallback.
         data = getattr(getattr(self, "hass", None), "data", {}).get(DOMAIN, {})
         coordinator = data.get(entry.entry_id, {}).get("optimization_coordinator")
         if not getattr(coordinator, "_enabled", False):
@@ -6742,8 +6747,6 @@ class AutoScheduleExecutor:
                 and -60 <= dt_util.now().timestamp() - inputs_at.timestamp()
                 <= 120 * getattr(getattr(coordinator, "_config", None), "interval_minutes", 5)):
             if record.get("optimizer_only_starts") or record.get("selector_changed") is not None:
-                from .shared_loadpoint import binding_for_entry, resolve_active_shared_profile
-
                 binding = binding_for_entry(self.config_entry)
                 selected = resolve_active_shared_profile(self.hass, self.config_entry) if binding else None
                 selector = self.hass.states.get(binding.connected_vehicle_entity) if binding else None
@@ -7953,7 +7956,7 @@ class AutoScheduleExecutor:
             PROFILE_A_ID,
             PROFILE_B_ID,
             binding_for_entry,
-            resolve_active_shared_profile,
+            shared_planning_profile,
         )
 
         if vehicle_id not in (PROFILE_A_ID, PROFILE_B_ID):
@@ -7961,14 +7964,17 @@ class AutoScheduleExecutor:
         if binding_for_entry(self.config_entry) is None:
             return True
 
-        selected_profile = resolve_active_shared_profile(
-            self.hass, self.config_entry
-        )
+        selected_profile, pending_profile = shared_planning_profile(self.hass, self.config_entry, dt_util.now())
         for profile_id in (PROFILE_A_ID, PROFILE_B_ID):
             if profile_id == selected_profile:
                 continue
             sibling_state = self._state.get(profile_id)
             if sibling_state is None:
+                continue
+            if profile_id == pending_profile:
+                sibling_state.current_window = None
+                sibling_state.last_decision = 'waiting'
+                sibling_state.last_decision_reason = 'Vehicle selection temporarily unverified; plan pending'
                 continue
             sibling_state.current_plan = None
             sibling_state.current_window = None
@@ -8386,9 +8392,7 @@ class AutoScheduleExecutor:
         )
 
         # The planner can refuse before the executor's tariff guard sees a
-        # source. Only retain a source that this exact session already used:
-        # a planned solar slot or an explicit free-grid period. A paid window
-        # ending is not a missing-price exception.
+        # source. A missing quote is not the same as an ended paid window.
         price_hold = None
         running_mode = (gap_runtime.get("params") or {}).get("owner_mode") if gap_runtime else None
         if running_mode == "smart_schedule_solar_surplus":
@@ -8500,6 +8504,34 @@ class AutoScheduleExecutor:
         # Apply additional constraints based on priority mode
         checks_running_grid_price = False
         demand_blocked = False
+        shared_paid_gap = (running_mode == 'smart_schedule' and gap_scope is not None
+                           and gap_runtime['params'].get('shared_loadpoint_binding'))
+        ordinary_paid = source.startswith('grid') and source not in {'grid_free', 'grid_opportunistic'}
+        if shared_paid_gap:
+            from . import actions
+
+            physical = gap_runtime['params']['vehicle_id']
+            slot = actions._optimizer_ev_slot(self.hass, self.config_entry, physical, gap_runtime['params'])
+            eligible = (slot is not None and slot[3] > 0 and not effective_limit_grid
+                        and effective_priority not in {ChargingPriority.SOLAR_ONLY, ChargingPriority.TIME_CRITICAL}
+                        and not self.planner._is_grid_charging_blocked_at(ha_now)
+                        and actions._running_charger_confirms_availability(
+                            self.hass, self.config_entry, physical, gap_runtime['params'], gap_runtime))
+            policy = (state.settings_revision, effective_priority, effective_max_price, settings.target_soc)
+            allowed_quote = (current_price_cents is not None and current_price_cents > FREE_GRID_PRICE_EPSILON_CENTS
+                             and is_smart_schedule_grid_price_allowed(source='grid_offpeak',
+                                 price_cents=current_price_cents, max_grid_price_cents=effective_max_price,
+                                 priority=effective_priority))
+            missing = (eligible and current_price_cents is None and
+                       ((should_charge and ordinary_paid) or reason == 'Current retail price unavailable'))
+            shared_hold = _shared_paid_smart_price_gap(
+                gap_runtime, (*gap_scope, policy), ha_now.timestamp(), missing=missing,
+                valid=eligible and should_charge and ordinary_paid and allowed_quote,
+            )
+            if shared_hold:
+                price_hold = shared_hold
+                should_charge, source = True, source if ordinary_paid else 'grid_offpeak'
+            checks_running_grid_price = missing or bool(shared_hold)
         if should_charge and source.startswith("grid"):
             # Check price constraint (but not for time_critical - deadline takes priority)
             price_allowed = is_smart_schedule_grid_price_allowed(
@@ -8508,7 +8540,7 @@ class AutoScheduleExecutor:
                 max_grid_price_cents=effective_max_price,
                 priority=effective_priority,
             )
-            if source not in {"grid_free", "grid_opportunistic"} and effective_priority not in {
+            if not shared_paid_gap and source not in {"grid_free", "grid_opportunistic"} and effective_priority not in {
                 ChargingPriority.SOLAR_ONLY, ChargingPriority.TIME_CRITICAL,
             }:
                 checks_running_grid_price = True
@@ -8733,7 +8765,22 @@ class AutoScheduleExecutor:
             pass
 
         if not should_charge and source == "waiting" and gap_runtime is not None and shared_owner_id is not None:
-            from .actions import _shared_smart_solar_rollover_hold
+            from .actions import _resolve_max_grid_import_kw, _shared_smart_reprice_hold, _shared_smart_solar_rollover_hold
+
+            if (current_price_cents is not None and current_price_cents > 0 and gap_scope is not None
+                    and (gap_runtime.get('params') or {}).get('owner_mode') == 'smart_schedule'):
+                limit = await _resolve_max_grid_import_kw(self.hass, self.config_entry, gap_runtime['params'])
+                live_runtime, live_scope = _running_policy_gap_scope(
+                    self.hass, self.config_entry, vehicle_id, 'smart_schedule',
+                )
+                if (live_runtime is not gap_runtime or live_scope != gap_scope
+                        or self.get_execution_plan(vehicle_id, state) is not execution_plan):
+                    return  # A successor decision must use the new scope/plan.
+                if _shared_smart_reprice_hold(self.hass, self.config_entry, shared_owner_id,
+                        gap_runtime, live_status, 12.5 if limit is None else limit):
+                    state.last_decision = 'charging'
+                    state.last_decision_reason = 'Holding verified rate while Smart replans at the confirmed price'
+                    return
 
             if _shared_smart_solar_rollover_hold(
                 self.hass, self.config_entry, shared_owner_id, gap_runtime, live_status,
@@ -11005,6 +11052,34 @@ def _policy_data_gap(runtime, key, scope, policy, *, missing, valid, label):
     else:
         gaps.pop(key, None)
     return gaps[key] if minutes is not None else None
+
+
+def _shared_paid_smart_price_gap(runtime, scope, now, *, missing, valid):
+    """Remember an approved session, not the identity of its replaceable plan."""
+    key = 'smart_price'
+    flags = runtime.setdefault('_policy_input_gaps', {})
+    if valid:
+        runtime['_smart_paid_price_gap'] = (scope, now, None)
+        flags.pop(key, None)
+        return None
+    if not missing:
+        runtime.pop('_smart_paid_price_gap', None)
+        flags.pop(key, None)
+        return None
+    label = 'Current retail price unavailable'
+    flags[key] = label
+    previous = runtime.get('_smart_paid_price_gap')
+    if previous is None or previous[0] != scope:
+        return None
+    _, confirmed_at, began = previous
+    if began is None:
+        began = now
+        runtime['_smart_paid_price_gap'] = (scope, confirmed_at, began)
+    # Cover a delayed interval handoff, not a prolonged loss of paid pricing.
+    if not (0 <= began - confirmed_at <= 90 and 0 <= now - began < 90):
+        return None
+    flags[key] = label + '; keeping the verified charge briefly while it returns'
+    return flags[key]
 
 
 async def _hold_coordinated_import_gap(executor, vehicle_id, family, decision):
