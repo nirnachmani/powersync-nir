@@ -13,6 +13,18 @@ PowerSync processes Solcast's full cached forecast in the background so that
 refreshing a plan, including after a manual force command, can keep Home
 Assistant responsive on smaller hosts. No forecast settings need to change.
 
+If PowerSync fetches directly from Solcast, restarting Home Assistant or
+reloading PowerSync can reuse a complete forecast saved today without making
+another forecast request. The endpoint, API key, rooftop sites and estimate
+type must still match, and the original refresh must not be due yet. Elapsed
+periods don't count toward remaining solar, but the saved full-day total stays
+intact. A missing, expired or mismatched cache falls back to normal polling
+and quota checks. The Home Assistant Solcast integration and a configured
+caching proxy keep their own refresh schedules.
+
+PowerSync's direct-client daily counter resets at 00:00 UTC. An HTTP 429 from
+the provider does not tell PowerSync when requests will be accepted again.
+
 ## Historical charging in the optimizer plan
 
 The dashboard labels measured battery charging as **Solar charge** when recorded
