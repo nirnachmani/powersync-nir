@@ -15641,6 +15641,7 @@ class ScheduledChargingExecutor:
         self._vehicle_results: dict[str, dict] = {}
         self._pending_stops: dict[str, dict] = {}
         self._fleet_vins: list[str] = []
+        self._failed_start_scope: tuple[str, Optional[str], Optional[datetime]] | None = None
 
     def _get_settings(self) -> dict:
         """Get scheduled charging settings from store."""
@@ -15817,10 +15818,63 @@ class ScheduledChargingExecutor:
         )
         return available and power <= _ACTIVE_EV_POWER_EPSILON_KW
 
+    def _supported_start_scope(self) -> tuple[str, Optional[str], Optional[datetime]] | None:
+        """Identify a supported loadpoint and, when shared, its selection episode."""
+        from ..const import CONF_SIGENERGY_CHARGER_TYPE, SIGENERGY_CHARGER_EVAC
+        from .shared_loadpoint import (
+            binding_for_entry, canonical_shared_loadpoint_id, resolve_active_shared_profile,
+        )
+
+        entry = self.config_entry
+        opts = {**entry.data, **entry.options}
+        charger = _configured_charger_type(opts)
+        if (charger == "sigenergy"
+                and opts.get(CONF_SIGENERGY_CHARGER_TYPE, SIGENERGY_CHARGER_EVAC) != SIGENERGY_CHARGER_EVAC):
+            return None
+        physical = {"generic": "generic_ev", "sigenergy": "sigenergy_charger"}.get(charger)
+        if physical is None:
+            return None
+        binding = binding_for_entry(entry)
+        if binding is None:
+            return physical, None, None
+        selected = resolve_active_shared_profile(self.hass, entry)
+        if not selected or canonical_shared_loadpoint_id(entry, selected, charger) != physical:
+            return None
+        selector = self.hass.states.get(binding.connected_vehicle_entity)
+        return physical, selected, getattr(selector, "last_changed", None)
+
+    def _failed_start_has_unowned_draw(self, scope: tuple[str, Optional[str], Optional[datetime]]) -> bool:
+        """Keep battery intent on measured draw, without adopting charger control."""
+        from .actions import (
+            DEFAULT_VEHICLE_ID, _dynamic_ev_state, _supported_charger_has_fresh_draw, is_shared_stop_fenced,
+        )
+        from .ev_ownership import ev_boost_dispatch_in_flight, get_ev_ownership
+
+        physical, selected, selection_changed = scope
+        if selected is not None and selection_changed is None:
+            return False  # Cannot attribute a shared sample to this selection.
+        entry = self.config_entry
+        runtimes = _dynamic_ev_state.get(entry.entry_id, {})
+        return (
+            get_ev_ownership(self.hass, entry, physical)[1] is None
+            and not any(runtimes.get(key, {}).get("active") for key in (physical, DEFAULT_VEHICLE_ID))
+            and not ev_boost_dispatch_in_flight(self.hass, entry, physical)
+            and not is_shared_stop_fenced(self.hass, entry, physical)
+            and _supported_charger_has_fresh_draw(
+                self.hass, entry, physical, selection_changed=selection_changed,
+            )
+        )
+
     async def _start_charging(self, reason: str) -> bool:
         """Acquire Scheduled control, then publish only the accepted outcome."""
-        await self.apply_preserve_home_battery(True, reason)
+        scope = self._supported_start_scope()
+        shared, selected = _selected_shared_coordinated_vehicle(self.hass, self.config_entry)
+        # Give the first attempt the existing pre-start hold; a refusing charger
+        # must not toggle it back on at the start of every eligible retry.
+        if (not shared or selected) and (scope is None or scope != self._failed_start_scope):
+            await self.apply_preserve_home_battery(True, reason)
         success = await self._start_scheduled_tesla_vehicles(reason)
+        keep_unowned_draw = False
         if success is None:
             shared, selected = _selected_shared_coordinated_vehicle(
                 self.hass, self.config_entry,
@@ -15849,8 +15903,13 @@ class ScheduledChargingExecutor:
                 _bind_shared_executor_runtime(self, self._state, selected, "scheduled")
             self._state.last_decision = "started" if success else "start_failed"
             self._state.last_decision_reason = reason if success else f"{reason}; start unsuccessful"
+            self._failed_start_scope = (
+                scope if not success and scope is not None and scope == self._supported_start_scope() else None
+            )
+            if self._failed_start_scope is not None and self._get_settings().get("preserve_home_battery"):
+                keep_unowned_draw = self._failed_start_has_unowned_draw(self._failed_start_scope)
         await self.apply_preserve_home_battery(
-            bool(self._state.is_charging) or bool(self._pending_stops),
+            bool(self._state.is_charging) or bool(self._pending_stops) or keep_unowned_draw,
             self._state.last_decision_reason,
         )
         return bool(success)
@@ -16160,6 +16219,8 @@ class ScheduledChargingExecutor:
             self._state.last_decision_reason = hold
             return
 
+        if not should_charge:
+            self._failed_start_scope = None
         # Take action
         if should_charge and (not self._state.is_charging or _configured_charger_type(
             {**self.config_entry.data, **self.config_entry.options}
@@ -16604,6 +16665,8 @@ class EVChargingModeCoordinator:
                     and scheduled_exec._state.last_decision not in ("away", "unplugged")
                     and _matching_shared_mode_owner(self.hass, self.config_entry, selected_before, "scheduled"))
             )
+            if not wants_charge and scheduled_hold is None:
+                scheduled_exec._failed_start_scope = None
             if scheduled_hold is not None:
                 scheduled_active = True
                 scheduled_exec._state.last_decision = "charging"
@@ -16616,6 +16679,9 @@ class EVChargingModeCoordinator:
                     self.hass, self.config_entry,
                 )
                 if shared and not selected:
+                    if scheduled_exec._failed_start_scope is not None and not had_scheduled_control:
+                        await scheduled_exec.apply_preserve_home_battery(False, "Shared EV selector unresolved")
+                    scheduled_exec._failed_start_scope = None
                     scheduled_active = False
                     scheduled_exec._state.last_decision = "waiting"
                     scheduled_exec._state.last_decision_reason = "Shared EV selector unresolved"

@@ -631,6 +631,67 @@ def test_ev_preserve_refresh_handles_repeated_price_stop_restart(opt_module):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("drawing", [False, True])
+def test_scheduled_retry_reaches_sigenergy_hold_without_repeated_restore(opt_module, monkeypatch, drawing):
+    """Let inverter refresh finish during each refused Start, as a slow charger can."""
+    from test_shared_executor_stop_settlement import _ACTION_CONST, ev_planner as planner
+    from test_shared_loadpoint_action_guard import actions
+
+    monkeypatch.setitem(sys.modules, "power_sync.const", _ACTION_CONST)
+    monkeypatch.setitem(sys.modules, "power_sync.automations.actions", actions)
+    monkeypatch.setattr(planner, "get_auto_schedule_executor", lambda: None)
+    monkeypatch.setattr(planner, "get_price_level_executor", lambda: None)
+
+    async def run():
+        optimizer, _, commands = _ev_preserve_refresh_coordinator(opt_module)
+        optimizer.battery_system = "sigenergy"
+        del optimizer._scheduled_ev_preserve_active
+        entry = SimpleNamespace(entry_id=optimizer.entry_id, data={}, options={
+            "generic_charger_enabled": True, "generic_charger_power_entity": "sensor.charger_power",
+        })
+        hass = optimizer.hass
+        data = hass.data.setdefault("power_sync", {}).setdefault(entry.entry_id, {})
+        data.update(optimization_coordinator=optimizer, automation_store=SimpleNamespace(_data={
+            "scheduled_charging": {"enabled": True, "preserve_home_battery": True},
+        }))
+        power = SimpleNamespace(state="1380" if drawing else "0", attributes={"unit_of_measurement": "W"},
+                                last_reported=datetime.now(timezone.utc))
+        hass.states = SimpleNamespace(get=lambda entity: power if entity == "sensor.charger_power" else None)
+        scheduled = planner.ScheduledChargingExecutor(hass, entry)
+
+        async def settle_refresh():
+            if task := optimizer._ev_preserve_refresh_task:
+                await task
+
+        starts = []
+
+        async def start(*_args, **_kwargs):
+            await settle_refresh()
+            starts.append(optimizer._scheduled_ev_no_discharge_active)
+            return len(starts) == 5
+
+        monkeypatch.setattr(planner, "_start_coordinated_charging", start)
+        for _ in range(3):
+            assert not await scheduled._start_charging("Scheduled window")
+            await settle_refresh()
+        assert starts == [True, drawing, drawing]
+        assert commands == (["hold"] if drawing else ["hold", "restore"])
+
+        power.state = "0"
+        assert not await scheduled._start_charging("Scheduled window")
+        await settle_refresh()
+        assert starts[-1] is drawing
+        assert commands == ["hold", "restore"]
+
+        assert await scheduled._start_charging("Scheduled window")
+        await settle_refresh()
+        assert starts[-1] is False
+        assert commands == ["hold", "restore", "hold"]
+        assert optimizer._last_executed_action == "no_discharge"
+
+    asyncio.run(run())
+
+
 def test_ev_preserve_refresh_coalesces_and_rechecks_after_solve(opt_module):
     """Waiting work uses the latest intent and shares the hardware lock."""
     async def run():

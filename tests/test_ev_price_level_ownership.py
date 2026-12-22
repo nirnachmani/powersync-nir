@@ -3762,6 +3762,104 @@ def test_scheduled_handoff_retry_preserves_prior_state_until_new_profile_starts(
     assert all(call.kwargs["vehicle_vin"] == "shared_ev_profile_b" for call in start.await_args_list)
 
 
+@pytest.mark.parametrize("backend", ["generic", "sigenergy"])
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("observation", ["idle", "drawing", "stale", "foreign", "stop_fenced"])
+def test_scheduled_preserve_does_not_pulse_on_failed_start(monkeypatch, backend, shared, observation):
+    now = datetime.now(timezone.utc)
+    hass = _FakeHass(states={"sensor.connected_vehicle": "tank", "sensor.garage_power": "0"})
+    entry = _FakeConfigEntry()
+    entry.options = {
+        "generic_charger_enabled": backend == "generic",
+        "generic_charger_power_entity": "sensor.garage_power",
+        "sigenergy_charger_enabled": backend == "sigenergy",
+        "sigenergy_charger_type": "evac",
+    }
+    if shared:
+        entry.options.update(
+            shared_loadpoint_connected_vehicle_entity="sensor.connected_vehicle",
+            shared_loadpoint_profile_a_name="Tank", shared_loadpoint_profile_a_state="tank",
+            shared_loadpoint_profile_b_name="Future", shared_loadpoint_profile_b_state="future",
+        )
+    hass.states.get("sensor.connected_vehicle").last_changed = now - timedelta(seconds=2)
+    runtime: dict = hass.data["power_sync"][entry.entry_id]
+    runtime["automation_store"]._data["scheduled_charging"] = {
+        "enabled": True, "preserve_home_battery": True,
+    }
+
+    def observe(watts, observed_at):
+        power = hass.states.get("sensor.garage_power")
+        power.state = str(watts)
+        power.attributes = {"unit_of_measurement": "W"}
+        power.last_reported = observed_at
+        runtime.update(
+            observed_sigenergy_charger_state_at=observed_at,
+            observed_sigenergy_charger_state=SimpleNamespace(
+                charger_type="evac", status="c1" if watts else "b1", is_connected=True,
+                is_charging=bool(watts), power_kw=watts / 1000,
+            ),
+        )
+
+    observed_at = now - timedelta(minutes=10) if observation == "stale" else now
+    observe(0 if observation == "idle" else 1380, observed_at)
+
+    published = []
+    runtime["optimization_coordinator"] = SimpleNamespace(request_ev_preservation_refresh=lambda:
+        published.append(runtime["scheduled_ev_preserve_state"]["active"]))
+    scheduled = ev_planner.ScheduledChargingExecutor(hass, entry)
+    coordinator = ev_planner.EVChargingModeCoordinator(hass, entry)
+    monkeypatch.setattr(ev_planner, "get_scheduled_charging_executor", lambda: scheduled)
+    monkeypatch.setattr(ev_planner, "get_price_level_executor", lambda: None)
+    monkeypatch.setattr(ev_planner, "get_auto_schedule_executor", lambda: None)
+    monkeypatch.setattr(scheduled, "_is_in_time_window", lambda *_: True)
+    monkeypatch.setattr(ev_planner, "get_ev_location", AsyncMock(return_value="home"))
+    monkeypatch.setattr(ev_planner, "is_ev_plugged_in", AsyncMock(return_value=True))
+    start = AsyncMock(return_value=False)
+    monkeypatch.setattr(ev_planner, "_start_coordinated_charging", start)
+    physical = "generic_ev" if backend == "generic" else "sigenergy_charger"
+    if observation == "foreign":
+        runtime["ev_ownership"] = {physical: {"owner": "powersync", "owner_mode": "manual"}}
+    if observation == "stop_fenced":
+        runtime["_shared_stop_fences"] = {physical: {"waiting": True}}
+
+    for _ in range(4):
+        asyncio.run(coordinator.evaluate({}, 10))
+    assert start.await_count == 4
+    assert {call.kwargs["vehicle_vin"] for call in start.await_args_list} == {
+        "shared_ev_profile_a" if shared else None,
+    }
+    assert published == ([True] if observation == "drawing" else [True, False])
+    assert scheduled.get_state()["is_charging"] is False
+    assert coordinator.get_state()["active_modes"] == []
+    hass.services.async_call.assert_not_awaited()
+
+    expected = [True, False]
+    if shared and observation == "drawing":
+        # Losing and re-selecting A starts a new episode, even if the physical
+        # meter still shows a fresh reading from before that selection.
+        selector = hass.states.get("sensor.connected_vehicle")
+        selector.state = "unknown"
+        asyncio.run(coordinator.evaluate({}, 10))
+        assert start.await_count == 4
+        assert published == expected
+        selector.state = "tank"
+        selector.last_changed = now + timedelta(milliseconds=1)
+        asyncio.run(coordinator.evaluate({}, 10))
+        assert start.await_count == 5
+        expected += [True, False]
+        assert published == expected
+
+    observe(0, now)
+    asyncio.run(coordinator.evaluate({}, 10))
+    assert published == expected
+    runtime.pop("ev_ownership", None)
+    runtime.pop("_shared_stop_fences", None)
+    start.return_value = True
+    asyncio.run(coordinator.evaluate({}, 10))
+    assert published == [*expected, True]
+    assert coordinator.get_state()["active_modes"] == ["Scheduled"]
+
+
 def test_scheduled_shared_decision_is_logged_before_existing_start_behavior(monkeypatch):
     hass = _FakeHass(states={"sensor.connected_vehicle": "tank"})
     entry = _FakeConfigEntry()
