@@ -965,7 +965,39 @@ _LIVE_DISPATCH_GUARDS = {
 }
 
 
+_SCHEDULED_PRESERVE_REVIEWED = '6f9026d3597fc08fceec0468a8451dace4eb8d22'
+_EV_START_REFUSALS = OPTIMIZATION.parent / 'automations/ev_start_refusals.py'
+_MAINTAINER_EV_SOURCES = (
+    (_SCHEDULED_PRESERVE_REVIEWED, {_SOLAR_RETEST_ROLLBACK_ACTIONS, _EV_PLANNER}),
+    ('34fcc59323ffa8a1cdbb181c378622e28d10bf92', {_EV_PLANNER}),
+    ('841aa7dd62919142a086f0e67cb010a54b28ffc2', {_SOLAR_RETEST_ROLLBACK_ACTIONS, _EV_PLANNER}),
+    ('d9e9b9c1b65da5649832020af5fb88dd10edc120', {_SOLAR_RETEST_ROLLBACK_ACTIONS, _EV_PLANNER, _EV_START_REFUSALS}),
+    ('bf12a5c52b1a7285fa392b8b4cbc907311eb37af', {_EV_PLANNER}),
+)
+
+
+def _before_maintainer_ev_sources(actual, path):
+    for revision, paths in _MAINTAINER_EV_SOURCES:
+        if path in paths and actual == _git_show(revision, path):
+            actual = _git_show(revision + '^', path)
+    return actual
+
+
+@pytest.mark.parametrize('path,base,guard', [
+    (_SOLAR_RETEST_ROLLBACK_ACTIONS, _LIVE_DISPATCH_REVIEWED, 'and (scheduled_ready is None or scheduled_ready())'),
+    (_EV_PLANNER, _CHARGE_NOW_AUDIT_REVIEWED, 'if force.get("active") and force.get("type") in {"charge", "discharge"}:'),
+])
+def test_maintainer_ev_sources_reject_changed_scheduled_write_guards(path, base, guard):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_maintainer_ev_sources(actual, path) == _git_show(base, path)
+    changed = actual.replace(guard, 'True  # unreviewed Scheduled control edit', 1)
+    assert changed != actual
+    assert _before_maintainer_ev_sources(changed, path) == changed
+    assert _before_merged_price(changed, path) == changed
+
+
 def _before_live_dispatch(actual, path):
+    actual = _before_maintainer_ev_sources(actual, path)
     if path in _LIVE_DISPATCH_GUARDS and actual == _git_show(_LIVE_DISPATCH_REVIEWED, path):
         return _git_show(_LIVE_DISPATCH_BASE, path)
     return actual
@@ -3531,6 +3563,22 @@ def test_smart_solar_projection_retry_continuity_rejects_bypassed_guards():
         assert not _smart_solar_accepted_energy_is_allowlisted(edited)
 
 
+_ENABLED_TRANSITION_MODULE = OPTIMIZATION / 'enabled_transition.py'
+_ENABLED_TRANSITION_REVIEWED = 'fc5e95c29d52e72ae13c0e15d258903e0ee9fa6d'
+
+
+def _is_reviewed_enabled_transition(source):
+    return source == _git_show(_ENABLED_TRANSITION_REVIEWED, _ENABLED_TRANSITION_MODULE)
+
+
+def test_enabled_transition_continuity_rejects_queue_order_changes():
+    actual = (ROOT / _ENABLED_TRANSITION_MODULE).read_text(encoding='utf-8')
+    assert _is_reviewed_enabled_transition(actual)
+    guard = 'await _wait_for_transition(previous)'
+    assert guard in actual
+    assert not _is_reviewed_enabled_transition(actual.replace(guard, 'pass', 1))
+
+
 def test_core_optimizer_sources_match_the_pre_rename_baseline():
     """Domain restoration must not alter grid/PV/battery optimizer behavior."""
     assert _git("rev-parse", f"{BASELINE}^{{}}").strip() == BASELINE_COMMIT
@@ -3559,7 +3607,9 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
         and path.relative_to(ROOT) != _AMBER_TRADE_WITNESS_MODULE
         and path.relative_to(ROOT) != _EV_MODE_DEMAND
         and path.relative_to(ROOT) != _COOLING_MODULE
+        and path.relative_to(ROOT) != _ENABLED_TRANSITION_MODULE
     )
+    assert _is_reviewed_enabled_transition((ROOT / _ENABLED_TRANSITION_MODULE).read_text(encoding='utf-8'))
     assert (ROOT / _COOLING_MODULE).read_text(encoding='utf-8') == _git_show(
         _COOLING_REVIEWED, _COOLING_MODULE,
     )
