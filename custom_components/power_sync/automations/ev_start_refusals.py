@@ -38,6 +38,7 @@ _REASONS = {
     "grid_after_floor": "The current home battery reading or grid-after-floor decision no longer permits this start.",
     "home_battery_supply": "The measured non-grid supply cannot support this Smart Schedule battery start.",
     "evac_handover_rate": "Smart Schedule could not verify an executable EVAC handover rate; no Start was sent.",
+    "evac_owner_soc_changed": "The EVAC battery reading reached the target, became unavailable, or no longer matches the charger binding.",
     "optimizer_start_rate": "The adopted Smart Schedule allocation is below the shared charger's minimum current.",
     "smart_start_tariff_pending": "Waiting for an eligible Smart Schedule plan at the current Amber buy price.",
     "smart_paid_source_shortfall": "The adopted Smart Schedule sources cannot supply a usable start rate; no Start was sent.",

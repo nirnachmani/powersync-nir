@@ -4017,6 +4017,16 @@ async def _start_sigenergy_charger(
     def authorize_start_write():
         if not shared_guard():
             return False
+        soc_scope = params.get("_standalone_evac_soc_scope")
+        if soc_scope is not None and _smart_sigenergy_command(params):
+            from .generic_charger_soc import read_charger_soc, standalone_evac_soc_entities
+
+            expected_entities, target_soc = soc_scope
+            entities = standalone_evac_soc_entities(config_entry, params.get("vehicle_id"))
+            soc = read_charger_soc(hass, entities) if tuple(entities) == expected_entities else None
+            if soc is None or soc >= target_soc or config != _sigenergy_charger_config(config_entry, {}):
+                _explain_start_refusal("evac_owner_soc_changed")
+                return False
         if shared_runtime is not None:
             shared_runtime.pop("_idle_solar_monitor", None)
         return True

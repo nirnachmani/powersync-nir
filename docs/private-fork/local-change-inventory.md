@@ -466,10 +466,12 @@ canonical identity and ownership checks; they are not API payload bypasses.
   EV battery percentage sensor and fallback under EV Charging → Generic
   charger, with Generic control disabled. Android and Home Assistant show
   that reading separately from charger availability. Smart Schedule and
-  Price Level read it directly, not from the Modbus cache. Shared EVs still
-  use their individual sensors, and a separately enabled charger cannot
-  lend its sensor pair to EVAC. No change to who controls charging or
-  which site allocation can dispatch.
+  Price Level read it directly, not from the Modbus cache. With this sensor
+  pair configured, Smart Schedule waits when both readings are unavailable
+  instead of guessing 50%, and checks the same sensor pair and charger again
+  at the Start write. A valid backup still works; a stale Smart session cannot
+  stop its replacement owner. Shared EVs still use their individual sensors,
+  and a separately enabled charger cannot lend its sensor pair to EVAC.
 
 - On shared Generic and Sigenergy EVAC, a fixed-rate manual forecast needs
   fresh measured draw as well as the exact running physical lease and matching

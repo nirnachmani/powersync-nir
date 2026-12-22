@@ -7091,12 +7091,15 @@ class AutoScheduleExecutor:
             CONF_TESLA_BLE_ENTITY_PREFIX,
             DEFAULT_TESLA_BLE_ENTITY_PREFIX,
         )
-        from .generic_charger_soc import resolve_generic_charger_soc, resolve_standalone_evac_soc
+        from .generic_charger_soc import read_charger_soc, resolve_generic_charger_soc, standalone_evac_soc_entities
         from homeassistant.helpers import entity_registry as er, device_registry as dr
 
-        ev_soc = resolve_standalone_evac_soc(self.hass, self.config_entry, vehicle_id)
-        if ev_soc is not None:
-            return int(ev_soc)
+        evac_entities = standalone_evac_soc_entities(self.config_entry, vehicle_id)
+        if evac_entities:
+            # Never substitute the legacy estimate or another vehicle's cache
+            # for an explicit owner binding whose sensors are unavailable.
+            ev_soc = read_charger_soc(self.hass, evac_entities)
+            return int(ev_soc) if ev_soc is not None else None
 
         live_soc = None
         entries = self.hass.config_entries.async_entries(DOMAIN)
@@ -7995,6 +7998,15 @@ class AutoScheduleExecutor:
                 )
 
         # Keep the plan fresh before checking availability.
+        from .generic_charger_soc import read_charger_soc, standalone_evac_soc_entities
+
+        evac_entities = standalone_evac_soc_entities(self.config_entry, vehicle_id)
+
+        def current_owner_soc():
+            if evac_entities != standalone_evac_soc_entities(self.config_entry, vehicle_id):
+                return None
+            return read_charger_soc(self.hass, evac_entities)
+
         ev_soc = await self._get_vehicle_soc(vehicle_id)
         gap_runtime, gap_scope = _running_policy_gap_scope(self.hass, self.config_entry, vehicle_id, "smart_schedule")
         if shared_owner_id is not None and gap_scope is not None:
@@ -8093,6 +8105,16 @@ class AutoScheduleExecutor:
             return
 
         # Check if EV has reached target SoC
+        if evac_entities:
+            live_soc = current_owner_soc()
+            if live_soc is None:
+                state.current_plan = state.current_window = None
+                state.last_decision = "no_soc"
+                state.last_decision_reason = "Standalone EVAC battery reading or binding changed"
+                return
+            ev_soc = int(live_soc)
+            if ev_soc >= settings.target_soc:
+                state.current_plan = state.current_window = None
         if ev_soc is not None and ev_soc >= settings.target_soc:
             if shared_owner_id is not None:
                 from .actions import record_smart_schedule_effective_authorization
@@ -8681,6 +8703,14 @@ class AutoScheduleExecutor:
             should_charge = False
             reason = "Waiting for the optimizer to allocate paid Smart charging"
 
+        if should_charge and evac_entities:
+            live_soc = current_owner_soc()
+            if live_soc is None or live_soc >= settings.target_soc:
+                state.current_plan = state.current_window = None
+                state.last_decision = "waiting"
+                state.last_decision_reason = "Standalone EVAC battery reading changed; rechecking next cycle"
+                return
+
         # Publish the effective, post-policy decision separately from the
         # stored optimizer envelope. A bounded exact-VIN free-grid signal is
         # the only authority dynamic control may use to disregard an LP zero.
@@ -8823,6 +8853,7 @@ class AutoScheduleExecutor:
                     current_window=current_window,
                 ),
                 **({"grid_after_floor_pct": grid_after_floor_pct} if grid_after_floor_pct is not None else {}),
+                **({"standalone_evac_soc_scope": (tuple(evac_entities), settings.target_soc)} if evac_entities else {}),
             )
             if started is not False and state.is_charging:
                 if (
@@ -9975,6 +10006,7 @@ class AutoScheduleExecutor:
         force_max_rate: bool = False,
         *,
         grid_after_floor_pct: float | None = None,
+        standalone_evac_soc_scope: tuple[tuple[str, ...], int] | None = None,
     ) -> bool:
         """Coalesce one full dynamic start transaction per physical vehicle."""
         failure = getattr(self, "_start_failure_state", {}).get(vehicle_id)
@@ -10018,6 +10050,7 @@ class AutoScheduleExecutor:
                 source,
                 force_max_rate=force_max_rate,
                 grid_after_floor_pct=grid_after_floor_pct,
+                standalone_evac_soc_scope=standalone_evac_soc_scope,
             )
         finally:
             starts_in_flight.discard(physical_vehicle_id)
@@ -10031,6 +10064,7 @@ class AutoScheduleExecutor:
         force_max_rate: bool = False,
         *,
         grid_after_floor_pct: float | None = None,
+        standalone_evac_soc_scope: tuple[tuple[str, ...], int] | None = None,
     ) -> bool:
         """Start dynamic charging after per-vehicle admission succeeds."""
         from .actions import _action_start_ev_charging_dynamic
@@ -10240,6 +10274,8 @@ class AutoScheduleExecutor:
 
         if self.get_execution_plan(vehicle_id, state) is not execution_plan:
             return False
+        if standalone_evac_soc_scope is not None:
+            params["_standalone_evac_soc_scope"] = standalone_evac_soc_scope
         try:
             from asyncio import current_task
             from .ev_start_refusals import is_pre_dispatch_start_refusal, start_refusal_scope

@@ -56,7 +56,12 @@ def _soc_from_state(state: Any) -> float | None:
 
 def resolve_generic_charger_soc(hass: Any, opts: Mapping[str, Any]) -> float | None:
     """Return the first valid generic charger SOC from primary then fallback."""
-    for entity_id in generic_charger_soc_entities(opts):
+    return read_charger_soc(hass, generic_charger_soc_entities(opts))
+
+
+def read_charger_soc(hass: Any, entities: list[str]) -> float | None:
+    """Read the first valid percentage from an ordered same-car sensor pair."""
+    for entity_id in entities:
         state = hass.states.get(entity_id)
         if state is None:
             continue
@@ -66,12 +71,10 @@ def resolve_generic_charger_soc(hass: Any, opts: Mapping[str, Any]) -> float | N
     return None
 
 
-def resolve_standalone_evac_soc(
-    hass: Any, entry: Any, vehicle_id: str | None,
-) -> float | None:
-    """Read the same-car sensor pair only for an unshared, unambiguous EVAC."""
+def standalone_evac_soc_entities(entry: Any, vehicle_id: str | None) -> list[str]:
+    """Return the same-car sensor pair only for an unshared, unambiguous EVAC."""
     if entry is None or vehicle_id not in (None, "_default", "ev", "sigenergy_charger"):
-        return None
+        return []
     opts = {**entry.data, **entry.options}
     if (
         not opts.get(CONF_SIGENERGY_CHARGER_ENABLED)
@@ -80,11 +83,17 @@ def resolve_standalone_evac_soc(
         or opts.get(CONF_OCPP_ENABLED)
         or (opts.get(CONF_ZAPTEC_STANDALONE_ENABLED) and opts.get(CONF_ZAPTEC_USERNAME))
     ):
-        return None
+        return []
 
     from .shared_loadpoint import binding_for_entry
 
     if binding_for_entry(entry) is not None:
-        return None
-    # Re-read HA's source every time. Owner sensors are not Modbus telemetry.
-    return resolve_generic_charger_soc(hass, opts)
+        return []
+    return generic_charger_soc_entities(opts)
+
+
+def resolve_standalone_evac_soc(
+    hass: Any, entry: Any, vehicle_id: str | None,
+) -> float | None:
+    """Re-read HA's source; owner sensors are never Modbus telemetry."""
+    return read_charger_soc(hass, standalone_evac_soc_entities(entry, vehicle_id))

@@ -10105,8 +10105,125 @@ def test_standalone_evac_soc_in_policy_and_price_dispatch(monkeypatch, fake_acti
 
         hass.states._states["sensor.evac_backup_soc"].state = "unavailable"
         assert await ev_planner.get_ev_battery_level(hass, entry, vehicle) is None
-        assert await smart._get_vehicle_soc(vehicle) == 50  # Existing unshared default, not cached 55.
+        assert await smart._get_vehicle_soc(vehicle) is None  # Do not use cached 55 or guess 50.
         assert await price._get_ev_soc(vehicle) is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("transition", [
+    "full", "replacement_owner", "retired_binding", "fallback", "both_unavailable", "full_during_evaluation",
+    "full_after_policy",
+])
+def test_standalone_evac_smart_schedule_rechecks_adopted_window(monkeypatch, fake_actions, transition):
+    from dataclasses import replace
+
+    ownership = importlib.import_module("power_sync.automations.ev_ownership")
+
+    now = datetime(2026, 11, 21, 12, 46, tzinfo=timezone.utc)
+    monkeypatch.setattr(ev_planner.dt_util, "now", lambda: now)
+    monkeypatch.setattr(ev_planner, "_ha_local_now_naive", lambda: now.replace(tzinfo=None))
+    monkeypatch.setattr(ev_planner, "get_ev_location", AsyncMock(return_value="home"))
+    monkeypatch.setattr(ev_pricing, "get_current_export_price", lambda *_: 0)
+    entry = _FakeConfigEntry()
+    entry.options = {
+        "sigenergy_charger_enabled": True, "sigenergy_charger_type": "evac",
+        "sigenergy_charger_host": "charger.invalid",
+        "generic_charger_soc_entity": "sensor.evac_soc",
+        "generic_charger_soc_entity_2": "sensor.evac_backup_soc",
+    }
+    hass = _FakeHass(states={"sensor.evac_soc": "60", "sensor.evac_backup_soc": "60"}, entries=[entry])
+    primary = hass.states._states["sensor.evac_soc"]
+
+    async def plugged_in(*_args):
+        if transition == "full_during_evaluation":
+            primary.state = "85"
+        return True
+
+    monkeypatch.setattr(ev_planner, "is_ev_plugged_in", plugged_in)
+    vehicle = "sigenergy_charger"
+    planner = ev_planner.ChargingPlanner(hass, entry)
+    monkeypatch.setattr(planner, "_is_grid_charging_blocked_at", lambda _: False)
+    if transition == "full_after_policy":
+        decide = planner.should_charge_now
+
+        async def after_policy(**kwargs):
+            decision = await decide(**kwargs)
+            assert decision[0]
+            primary.state = "85"
+            return decision
+
+        monkeypatch.setattr(planner, "should_charge_now", after_policy)
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, planner)
+    monkeypatch.setattr(executor, "_resolve_effective_charger_capability", AsyncMock(return_value=None))
+    monkeypatch.setattr(fake_actions, "_record_automated_shared_loadpoint_decision", Mock(), raising=False)
+    start = fake_actions._action_start_ev_charging_dynamic = AsyncMock(return_value=True)
+    stop = fake_actions._action_stop_ev_charging_dynamic = AsyncMock(return_value=True)
+    settings = ev_planner.AutoScheduleSettings.from_dict({
+        "vehicle_id": vehicle, "enabled": True, "target_soc": 80, "charger_type": "sigenergy",
+        "priority": "cost_optimized", "charge_from": "cheapest", "max_grid_price_cents": 35,
+    })
+    state = executor.get_state(vehicle)
+    window = ev_planner.PlannedChargingWindow(
+        start_time=now.isoformat(), end_time=(now + timedelta(minutes=5)).isoformat(),
+        source="grid_cheap", estimated_power_kw=3.68, estimated_energy_kwh=0.3,
+        price_cents_kwh=20, reason="planned grid window",
+    )
+
+    async def run():
+        # Inject an accepted optimizer slot, not a second solver. SoC lookup,
+        # Smart policy, adopted-plan lookup, stop ownership and routing are real.
+        adopted_at = now - timedelta(minutes=1)
+        original_soc = await executor._get_vehicle_soc(vehicle)
+        assert original_soc is not None and original_soc < settings.target_soc
+        draft = state.current_plan = ev_planner.ChargingPlan(
+            vehicle_id=vehicle, current_soc=original_soc, target_soc=80, energy_needed_kwh=12,
+            target_time=(now + timedelta(hours=2)).isoformat(), windows=[],
+        )
+        state.last_plan_update = adopted_at.replace(tzinfo=None)
+        adopted = replace(draft, windows=[window])
+        hass.data["power_sync"][entry.entry_id]["optimization_coordinator"] = SimpleNamespace(
+            _enabled=True, _current_schedule=SimpleNamespace(last_updated=adopted_at),
+            _adopted_smart_handover={vehicle: {
+                "schedule_updated": adopted_at, "input_plan": draft, "plan": adopted,
+            }},
+        )
+        assert executor.get_execution_plan(vehicle, state) is adopted
+        replacement = None
+        if transition in {"full", "replacement_owner"}:
+            primary.state = "85"
+        if transition == "replacement_owner":
+            state.is_charging = True  # Stale Smart bookkeeping from its prior session.
+            ownership.claim_ev_ownership(hass, entry, vehicle, owner_mode="smart_schedule", session_id="old-smart")
+            replacement = ownership.claim_ev_ownership(
+                hass, entry, vehicle, owner_mode="manual_full_grid", session_id="new-manual",
+            )
+        if transition == "retired_binding":
+            entry.options.update(sigenergy_charger_enabled=False, generic_charger_enabled=True)
+        if transition in {"fallback", "both_unavailable"}:
+            primary.state = "unavailable"
+        if transition == "both_unavailable":
+            hass.states._states["sensor.evac_backup_soc"].state = "unavailable"
+
+        await executor._evaluate_vehicle(vehicle, settings, {
+            "battery_soc": 80, "solar_power": 0, "load_power": 500, "grid_power": 500,
+        }, current_price_cents=20)
+        if transition == "fallback":
+            start.assert_awaited_once()
+            sent = start.await_args
+            assert sent is not None
+            params = sent.args[2]
+            assert params["vehicle_id"] == vehicle
+            assert params["owner_mode"] == "smart_schedule"
+            assert params["_standalone_evac_soc_scope"] == (("sensor.evac_soc", "sensor.evac_backup_soc"), 80)
+            assert state.current_window is window
+            assert state.last_decision == "started"
+        else:
+            start.assert_not_awaited()
+            assert executor.get_execution_plan(vehicle, state) is None
+        stop.assert_not_awaited()
+        if replacement is not None:
+            assert ownership.get_ev_ownership(hass, entry, vehicle)[1] is replacement
 
     asyncio.run(run())
 

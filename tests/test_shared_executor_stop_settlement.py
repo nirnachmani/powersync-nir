@@ -1589,6 +1589,48 @@ def test_disabling_sigenergy_during_connection_revokes_cached_smart_write(monkey
         actions._dynamic_ev_state.clear()
 
 
+@pytest.mark.parametrize('change,starts', [
+    ('full', False), ('unavailable', False), ('sensor_binding', False),
+    ('modbus_binding', False), ('fallback', True),
+])
+def test_standalone_evac_smart_start_rechecks_owner_soc_at_write(monkeypatch, change, starts):
+    hass, entry, controller, _ = _idle_shared_smart_site(monkeypatch, 'sigenergy')
+    entry.options = {key: value for key, value in entry.options.items() if not key.startswith('shared_loadpoint_')}
+    entry.options.update(generic_charger_enabled=False,
+                         generic_charger_soc_entity='sensor.evac_soc',
+                         generic_charger_soc_entity_2='sensor.evac_backup_soc')
+    states = {key: SimpleNamespace(state='60', attributes={'unit_of_measurement': '%'})
+              for key in ('sensor.evac_soc', 'sensor.evac_backup_soc', 'sensor.other_car')}
+    original_get = hass.states.get
+    monkeypatch.setattr(hass.states, 'get', lambda key: states.get(key) or original_get(key))
+    params = {'charger_type': 'sigenergy', 'owner_mode': 'smart_schedule', 'vehicle_id': 'sigenergy_charger',
+              '_standalone_evac_soc_scope': (('sensor.evac_soc', 'sensor.evac_backup_soc'), 80)}
+    writes = []
+
+    async def after_connect(amps=None):
+        await asyncio.sleep(0)
+        if change == 'full':
+            states['sensor.evac_soc'].state = '85'
+        elif change in ('unavailable', 'fallback'):
+            states['sensor.evac_soc'].state = 'unavailable'
+            if change == 'unavailable':
+                states['sensor.evac_backup_soc'].state = 'unavailable'
+        elif change == 'sensor_binding':
+            entry.options['generic_charger_soc_entity'] = 'sensor.other_car'
+        else:
+            entry.options['sigenergy_charger_slave_id'] = 2
+        if not controller._shared_write_authorized():
+            return False
+        writes.append('start')
+        return True
+
+    controller.start_charging.side_effect = after_connect
+    result = asyncio.run(actions._start_sigenergy_charger(hass, entry, params))
+    controller.start_charging.assert_awaited_once()
+    assert result is starts
+    assert writes == (['start'] if starts else [])
+
+
 @pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
 @pytest.mark.parametrize('grid_kw,age,late,starts', [
     (1.5, 1, False, False), (-8., 120, False, False), (-8., 1, False, True), (-8., 1, True, False),
