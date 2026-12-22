@@ -246,18 +246,92 @@ async def async_get_latest_published_release(
                     response.status,
                 )
                 return None
-            tag = str((await response.json()).get("tag_name") or "").strip()
-    except (aiohttp.ClientError, TimeoutError) as err:
+            payload = await response.json()
+            tag = payload.get("tag_name") if isinstance(payload, dict) else None
+    except (aiohttp.ClientError, TimeoutError, ValueError) as err:
         _LOGGER.debug(
             "PowerSync auto-update: published-release lookup failed: %s", err
         )
         return None
 
-    if _FORK_RELEASE_VERSION.fullmatch(tag) is None:
+    if not isinstance(tag, str) or _FORK_RELEASE_VERSION.fullmatch(tag) is None:
         _LOGGER.debug("PowerSync auto-update: published release is not a fork tag")
         return None
-    version = tag.lstrip("v")
+    version = tag.removeprefix("v")
     return PublishedRelease(tag=tag, version=version)
+
+
+def _live_fork_update_state(
+    hass: HomeAssistant, entity_id: str, exclude_entity_id: str | None,
+) -> Any | None:
+    """Revalidate the same, unique install-capable target after awaited I/O."""
+    state = hass.states.get(entity_id)
+    if (
+        state is None or state.state in ("unavailable", "unknown")
+        or find_power_sync_update_entities(hass, exclude_entity_id=exclude_entity_id) != [entity_id]
+    ):
+        return None
+    return state
+
+
+async def _async_install_current_fork_release(
+    hass: HomeAssistant, entity_id: str, attempt: int, exclude_entity_id: str | None,
+) -> AutoUpdateInstallResult | None:
+    state = _live_fork_update_state(hass, entity_id, exclude_entity_id)
+    if state is None:
+        return None
+
+    published = None
+    if _supports_specific_version(state):
+        # The HACS refresh republishes cached data even when it lists an
+        # update. Compare with GitHub before installing or restarting.
+        published = await async_get_latest_published_release(hass)
+        state = _live_fork_update_state(hass, entity_id, exclude_entity_id)
+        if state is None or not _supports_specific_version(state):
+            return None
+        if published is not None and (
+            _FORK_RELEASE_VERSION.fullmatch(published.tag) is None
+            or published.tag.removeprefix("v") != published.version
+        ):
+            published = None
+
+    installed = state.attributes.get("installed_version")
+    listed = state.attributes["latest_version"]
+    pending = _state_has_pending_update(state)
+    tag = listed if pending and _supports_specific_version(state) else None
+    if (
+        published is not None
+        and _version_is_newer(published.version, installed)
+        and (tag is None or _version_is_newer(published.version, tag))
+    ):
+        tag = published.tag
+
+    if tag is not None:
+        _LOGGER.info(
+            "PowerSync auto-update: installing %s via %s (attempt %d, installed=%s, HACS latest=%s)",
+            tag, entity_id, attempt, installed, listed,
+        )
+        await hass.services.async_call(
+            UPDATE_DOMAIN,
+            SERVICE_INSTALL,
+            {ATTR_ENTITY_ID: entity_id, "version": tag},
+            blocking=True,
+        )
+        return AutoUpdateInstallResult(entity_id=entity_id, action=AUTO_UPDATE_ACTION_INSTALLED)
+
+    if (
+        _state_needs_restart(state) and not pending
+        and _FORK_RELEASE_VERSION.fullmatch(str(installed or ""))
+    ):
+        _LOGGER.info("PowerSync auto-update: %s is already pending a Home Assistant restart", entity_id)
+        return AutoUpdateInstallResult(entity_id=entity_id, action=AUTO_UPDATE_ACTION_PENDING_RESTART)
+
+    if published is not None and attempt == HACS_REFRESH_RETRIES and (
+        str(installed or "").removeprefix("v") == published.version
+        or _version_is_newer(installed, published.version)
+    ):
+        _clear_auto_update_failed_notice(hass)
+    return None
 
 
 async def async_install_power_sync_update(
@@ -304,108 +378,9 @@ async def async_install_power_sync_update(
             entity_ids,
         )
         await _refresh_hacs_entities(hass, entity_ids)
-
-        stale_entities: list[Any] = []
-        for entity_id in entity_ids:
-            state = hass.states.get(entity_id)
-            if state is None or not _is_verified_fork_entity(hass, state):
-                continue
-
-            if (
-                _state_needs_restart(state)
-                and _FORK_RELEASE_VERSION.fullmatch(
-                    str(state.attributes.get("installed_version") or "")
-                )
-                and not _state_has_pending_update(state)
-            ):
-                _LOGGER.info(
-                    "PowerSync auto-update: %s is already pending a Home "
-                    "Assistant restart",
-                    entity_id,
-                )
-                return AutoUpdateInstallResult(
-                    entity_id=entity_id,
-                    action=AUTO_UPDATE_ACTION_PENDING_RESTART,
-                )
-
-            if _state_has_pending_update(state) and _supports_specific_version(state):
-                tag = str(state.attributes.get("latest_version") or "")
-                _LOGGER.info(
-                    "PowerSync auto-update: installing via %s "
-                    "(attempt %d, installed=%s, latest=%s)",
-                    entity_id,
-                    attempt,
-                    state.attributes.get("installed_version"),
-                    tag,
-                )
-                await hass.services.async_call(
-                    UPDATE_DOMAIN,
-                    SERVICE_INSTALL,
-                    {ATTR_ENTITY_ID: entity_id, "version": tag},
-                    blocking=True,
-                )
-                return AutoUpdateInstallResult(
-                    entity_id=entity_id,
-                    action=AUTO_UPDATE_ACTION_INSTALLED,
-                )
-
-            stale_entities.append(state)
-
-        # `homeassistant.update_entity` is not a HACS repository refresh: the
-        # HACS entity only republishes its current cached data. If HACS has not
-        # polled since a PowerSync release was published, use the public release
-        # tag as fresh truth but leave the download/install to HACS's supported
-        # update entity boundary. This is deliberately fail-closed.
-        if stale_entities:
-            published_release = await async_get_latest_published_release(hass)
-            if published_release is not None:
-                for state in stale_entities:
-                    state = hass.states.get(state.entity_id)
-                    if state is None or not _is_verified_fork_entity(hass, state):
-                        continue
-                    installed_version = state.attributes.get("installed_version")
-                    if (
-                        not _supports_specific_version(state)
-                        or _FORK_RELEASE_VERSION.fullmatch(published_release.tag) is None
-                        or published_release.tag.lstrip("v") != published_release.version
-                    ):
-                        continue
-                    if not _version_is_newer(published_release.version, installed_version):
-                        # A missing or unverified entity also returns no update.
-                        # Recheck discoverability after the awaited release lookup.
-                        if (
-                            attempt == HACS_REFRESH_RETRIES
-                            and (
-                                str(installed_version).removeprefix("v") == published_release.version
-                                or _version_is_newer(installed_version, published_release.version)
-                            )
-                            and state.state not in ("unavailable", "unknown")
-                            and find_power_sync_update_entities(
-                                hass, require_install=True, exclude_entity_id=exclude_entity_id,
-                            ) == [state.entity_id]
-                        ):
-                            _clear_auto_update_failed_notice(hass)
-                        continue
-                    _LOGGER.info(
-                        "PowerSync auto-update: installing published %s via %s "
-                        "despite stale HACS metadata (installed=%s)",
-                        published_release.tag,
-                        state.entity_id,
-                        installed_version,
-                    )
-                    await hass.services.async_call(
-                        UPDATE_DOMAIN,
-                        SERVICE_INSTALL,
-                        {
-                            ATTR_ENTITY_ID: state.entity_id,
-                            "version": published_release.tag,
-                        },
-                        blocking=True,
-                    )
-                    return AutoUpdateInstallResult(
-                        entity_id=state.entity_id,
-                        action=AUTO_UPDATE_ACTION_INSTALLED,
-                    )
+        result = await _async_install_current_fork_release(hass, entity_ids[0], attempt, exclude_entity_id)
+        if result is not None:
+            return result
 
         if attempt < HACS_REFRESH_RETRIES:
             _LOGGER.info(

@@ -148,6 +148,11 @@ current repository only; it is not a deployment or upstream-update procedure.
 - Upstream `4b9dccd4`: repeat that install-capable HACS entity check after the
   awaited release lookup. Keep the existing Repairs notice if the verified
   entity became unavailable, lost install support, or is no longer unique.
+- Upstream `1001eb1e`: check the fork's GitHub release even when HACS already
+  lists an update or reports a downloaded version awaiting restart. Compare
+  against current HACS state after the lookup, including the fork serial, and
+  pin the newer valid release. If GitHub is unavailable or its response is
+  malformed, use the HACS tag only if it is still verified, newer and pinnable.
 
 ## Shared EV stop, ownership and handoff lifecycle
 

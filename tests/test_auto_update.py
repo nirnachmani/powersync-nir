@@ -138,6 +138,16 @@ for _module_name, _module in _PREVIOUS_MODULES.items():
         sys.modules[_module_name] = _module  # type: ignore[assignment]
 
 
+@pytest.fixture(autouse=True)
+def _offline_github_lookup(monkeypatch):
+    """Keep tests offline unless they explicitly supply a release response."""
+    import aiohttp
+
+    helper = types.ModuleType("homeassistant.helpers.aiohttp_client")
+    setattr(helper, "async_get_clientsession", Mock(side_effect=aiohttp.ClientConnectionError("offline")))
+    monkeypatch.setitem(sys.modules, helper.__name__, helper)
+
+
 class _State:
     def __init__(self, entity_id: str, state: str, attrs: dict) -> None:
         self.entity_id = entity_id
@@ -503,6 +513,132 @@ def test_pending_restart_of_older_fork_release_installs_newer_before_restart():
     }, True) in hass.services.calls
 
 
+@pytest.mark.parametrize(("installed", "listed", "published", "pending_restart", "expected"), [
+    ("v2.12.2184-nir.1", "v2.12.2184-nir.2", "v2.12.2186-nir.1", False, "v2.12.2186-nir.1"),
+    ("v2.12.2186-nir.1", "v2.12.2186-nir.2", "v2.12.2186-nir.10", False, "v2.12.2186-nir.10"),
+    ("v2.12.2184-nir.1", "v2.12.2186-nir.2", "v2.12.2186-nir.1", False, "v2.12.2186-nir.2"),
+    ("v2.12.2184-nir.1", "v2.12.2186-nir.2", "v2.12.2186-nir.2", False, "v2.12.2186-nir.2"),
+    ("v2.12.2184-nir.1", "v2.12.2184-nir.2", None, False, "v2.12.2184-nir.2"),
+    ("v2.12.2184-nir.1", "v2.12.2184-nir.2", "v2.12.2186", False, "v2.12.2184-nir.2"),
+    ("v2.12.2184-nir.2", "v2.12.2184-nir.2", "v2.12.2186-nir.1", True, "v2.12.2186-nir.1"),
+    ("v2.12.2184-nir.2", "v2.12.2184-nir.2", None, True, None),
+])
+def test_scheduled_update_pins_newest_verified_fork_release(
+    monkeypatch, installed, listed, published, pending_restart, expected,
+):
+    state = _State("update.power_sync_update", "on", {
+        "supported_features": 3, "installed_version": installed, "latest_version": listed,
+        "release_summary": "Home Assistant restart required" if pending_restart else "",
+    })
+    hass = _Hass([state])
+    lookup = AsyncMock(return_value=(
+        auto_update.PublishedRelease(published, published.removeprefix("v")) if published else None
+    ))
+    monkeypatch.setattr(auto_update, "async_get_latest_published_release", lookup)
+    monkeypatch.setattr(auto_update.asyncio, "sleep", AsyncMock())
+    asyncio.run(auto_update.async_run_power_sync_auto_update(
+        hass, types.SimpleNamespace(entry_id="nightly"), _Store(),
+    ))
+    assert [call for call in hass.services.calls if call[:2] == ("update", "install")] == (
+        [("update", "install", {"entity_id": state.entity_id, "version": expected}, True)]
+        if expected else []
+    )
+    assert hass.services.calls[-1] == ("homeassistant", "restart", None, False)
+    lookup.assert_awaited_once_with(hass)
+
+
+@pytest.mark.parametrize("change", [
+    "repository", "registry", "duplicate", "install_lost", "version_lost", "unavailable", "removed",
+    "newer_listing", "newer_installed",
+])
+def test_pending_update_rechecks_live_entity_and_versions_after_lookup(monkeypatch, change):
+    cached = "v2.12.2184-nir.2"
+    published = "v2.12.2186-nir.1"
+    newer = "v2.12.2186-nir.2"
+    state = _State("update.power_sync_update", "on", {
+        "supported_features": 3, "installed_version": "v2.12.2184-nir.1", "latest_version": cached,
+    })
+    hass = _Hass([state])
+
+    async def lookup(_hass):
+        if change == "repository":
+            state.attributes["release_url"] = f"https://github.com/other/powersync-nir/releases/{cached}"
+        elif change == "registry":
+            hass.entity_registry.async_get = lambda _: types.SimpleNamespace(platform="hacs", unique_id="123")
+        elif change == "duplicate":
+            hass.states = _States([state, _State("update.powersync_update", "on", dict(state.attributes))])
+        elif change == "install_lost":
+            state.attributes["supported_features"] = 2
+        elif change == "version_lost":
+            state.attributes["supported_features"] = 1
+        elif change == "unavailable":
+            state.state = "unavailable"
+        elif change == "removed":
+            hass.states = _States([])
+        elif change == "newer_listing":
+            state.attributes["latest_version"] = newer
+            state.attributes["release_url"] = f"https://github.com/nirnachmani/powersync-nir/releases/{newer}"
+        elif change == "newer_installed":
+            state.attributes["installed_version"] = newer
+        return auto_update.PublishedRelease(published, published.removeprefix("v"))
+
+    monkeypatch.setattr(auto_update, "async_get_latest_published_release", lookup)
+    monkeypatch.setattr(auto_update, "HACS_REFRESH_RETRIES", 1)
+    monkeypatch.setattr(auto_update.asyncio, "sleep", AsyncMock())
+    asyncio.run(auto_update.async_run_power_sync_auto_update(
+        hass, types.SimpleNamespace(entry_id="nightly"), _Store(),
+    ))
+    expected = [("homeassistant", "update_entity", {"entity_id": [state.entity_id]}, True)]
+    if change == "newer_listing":
+        expected.extend([
+            ("update", "install", {"entity_id": state.entity_id, "version": newer}, True),
+            ("homeassistant", "restart", None, False),
+        ])
+    assert hass.services.calls == expected
+
+
+@pytest.mark.parametrize(("payload", "expected"), [
+    ({"tag_name": "v2.12.2186-nir.1"}, "v2.12.2186-nir.1"),
+    (ValueError("not JSON"), "v2.12.2184-nir.2"),
+    ([], "v2.12.2184-nir.2"),
+    (None, "v2.12.2184-nir.2"),
+    ({"tag_name": 12}, "v2.12.2184-nir.2"),
+    ({"tag_name": "v2.12.2186"}, "v2.12.2184-nir.2"),
+    ({"tag_name": " v2.12.2186-nir.1 "}, "v2.12.2184-nir.2"),
+])
+def test_fork_github_response_selects_published_or_safe_pinned_fallback(monkeypatch, payload, expected):
+    tag = "v2.12.2184-nir.2"
+    state = _State("update.power_sync_update", "on", {
+        "supported_features": 3, "installed_version": "v2.12.2184-nir.1", "latest_version": tag,
+    })
+    hass = _Hass([state])
+
+    class _Response:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            pass
+
+        async def json(self):
+            if isinstance(payload, Exception):
+                raise payload
+            return payload
+
+    get = Mock(return_value=_Response())
+    helper = types.ModuleType("homeassistant.helpers.aiohttp_client")
+    setattr(helper, "async_get_clientsession", lambda _: types.SimpleNamespace(get=get))
+    monkeypatch.setitem(sys.modules, helper.__name__, helper)
+    assert asyncio.run(auto_update.async_install_power_sync_update(hass)) == (
+        auto_update.AutoUpdateInstallResult(state.entity_id, auto_update.AUTO_UPDATE_ACTION_INSTALLED)
+    )
+    assert hass.services.calls[-1] == ("update", "install", {"entity_id": state.entity_id, "version": expected}, True)
+    get.assert_called_once()
+    assert get.call_args.args == ("https://api.github.com/repos/nirnachmani/powersync-nir/releases/latest",)
+
+
 def test_install_handles_hacs_pending_restart_without_reinstalling():
     state = _State(
         "update.power_sync_update",
@@ -576,7 +712,8 @@ def test_install_uses_published_tag_when_hacs_metadata_stays_stale():
     ]
 
 
-def test_stale_hacs_metadata_fails_closed_without_specific_version_support():
+@pytest.mark.parametrize("pending", [False, True])
+def test_hacs_fails_closed_without_specific_version_support(pending):
     state = _State(
         "update.powersync_update",
         "off",
@@ -584,7 +721,7 @@ def test_stale_hacs_metadata_fails_closed_without_specific_version_support():
             "friendly_name": "PowerSync update",
             "supported_features": 1,
             "installed_version": "2.12.1238-nir.1",
-            "latest_version": "2.12.1238-nir.1",
+            "latest_version": "2.12.1240-nir.1" if pending else "2.12.1238-nir.1",
         },
     )
     hass = _Hass([state])
@@ -737,7 +874,7 @@ def test_install_retries_when_hacs_entity_appears_after_scheduler_starts():
         entity_id="update.power_sync_update",
         action=auto_update.AUTO_UPDATE_ACTION_INSTALLED,
     )
-    assert hass.states.discovery_count == 2
+    assert hass.states.discovery_count == 4  # rediscovery, then recheck after each awaited boundary
 
 
 def test_scheduler_dispatches_state_refresh_for_already_ran_decision():
