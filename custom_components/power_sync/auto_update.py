@@ -372,10 +372,17 @@ async def async_install_power_sync_update(
                         continue
                     if not _version_is_newer(published_release.version, installed_version):
                         # A missing or unverified entity also returns no update.
-                        # Clear only when the verified fork is actually current.
-                        if attempt == HACS_REFRESH_RETRIES and (
-                            str(installed_version).removeprefix("v") == published_release.version
-                            or _version_is_newer(installed_version, published_release.version)
+                        # Recheck discoverability after the awaited release lookup.
+                        if (
+                            attempt == HACS_REFRESH_RETRIES
+                            and (
+                                str(installed_version).removeprefix("v") == published_release.version
+                                or _version_is_newer(installed_version, published_release.version)
+                            )
+                            and state.state not in ("unavailable", "unknown")
+                            and find_power_sync_update_entities(
+                                hass, require_install=True, exclude_entity_id=exclude_entity_id,
+                            ) == [state.entity_id]
                         ):
                             _clear_auto_update_failed_notice(hass)
                         continue

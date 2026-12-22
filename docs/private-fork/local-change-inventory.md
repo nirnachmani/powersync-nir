@@ -108,6 +108,9 @@ current repository only; it is not a deployment or upstream-update procedure.
   warning with a bounded error message. Clear it on a successful pinned
   install or a fresh published-version check that verifies the installed fork
   is current. A missing, ambiguous or unverified entity is not recovery.
+- Upstream `4b9dccd4`: repeat that install-capable HACS entity check after the
+  awaited release lookup. Keep the existing Repairs notice if the verified
+  entity became unavailable, lost install support, or is no longer unique.
 
 ## Shared EV stop, ownership and handoff lifecycle
 

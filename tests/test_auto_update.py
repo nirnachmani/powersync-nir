@@ -1021,3 +1021,41 @@ def test_scheduled_fork_install_failure_opens_repair_until_verified_recovery(
         assert len(restarts) == 1
     else:
         assert installs == restarts == []
+
+
+@pytest.mark.parametrize("change", ["install_feature_lost", "duplicate", "unavailable"])
+def test_current_release_does_not_clear_repair_when_fork_entity_is_not_installable(monkeypatch, change):
+    tag = "v2.12.2158-nir.1"
+    fork = _State("update.power_sync_update", "off", {
+        "supported_features": 3, "installed_version": tag, "latest_version": tag,
+    })
+    hass = _Hass([fork])
+    clear = Mock()
+    monkeypatch.setattr(auto_update, "_clear_auto_update_failed_notice", clear)
+    monkeypatch.setattr(auto_update.asyncio, "sleep", AsyncMock())
+    attempts = 0
+
+    async def read_release(_hass):
+        nonlocal attempts
+        attempts += 1
+        if attempts == auto_update.HACS_REFRESH_RETRIES:
+            if change == "install_feature_lost":
+                # SPECIFIC_VERSION alone does not make an entity install-capable.
+                fork.attributes["supported_features"] = 2
+            elif change == "duplicate":
+                hass.states = _States([fork, _State(
+                    "update.powersync_update", "off", dict(fork.attributes),
+                )])
+            else:
+                fork.state = "unavailable"
+        return auto_update.PublishedRelease(tag, tag.removeprefix("v"))
+
+    monkeypatch.setattr(auto_update, "async_get_latest_published_release", read_release)
+    entry = types.SimpleNamespace(entry_id="nightly")
+    asyncio.run(auto_update.async_run_power_sync_auto_update(hass, entry, _Store()))
+
+    assert attempts == auto_update.HACS_REFRESH_RETRIES
+    assert hass.services.calls == [
+        ("homeassistant", "update_entity", {"entity_id": [fork.entity_id]}, True),
+    ] * attempts
+    clear.assert_not_called()
