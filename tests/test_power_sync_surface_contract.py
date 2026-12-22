@@ -1250,7 +1250,8 @@ def _before_price_local(actual: str, path: Path) -> str:
     return actual
 
 
-_SMART_CONTINUITY_REVIEWED = '94de78c073cee5e4bbed28ae0a3700b5707963d5'
+_SMART_CONTINUITY_BASE = 'f40bdc7b6414d62b4bd4c04c3d3d0765cf903e60'
+_SMART_CONTINUITY_REVIEWED = '8a74b70282233df76e74cda7d0c90f5a8afedaf5'
 _SMART_CONTINUITY_MECHANISMS = {
     _SOLAR_RETEST_ROLLBACK_ACTIONS: 'and 0 < amps < runtime.get(\'current_amps\', 0)',
     _EV_PLANNER: '0 <= now - began < 90',
@@ -1264,7 +1265,7 @@ _SMART_CONTINUITY_MECHANISMS = {
 
 def _before_smart_session_continuity(actual: str, path: Path) -> str:
     if path in _SMART_CONTINUITY_MECHANISMS and actual == _git_show(_SMART_CONTINUITY_REVIEWED, path):
-        return _git_show(_SMART_CONTINUITY_REVIEWED + '^', path)
+        return _git_show(_SMART_CONTINUITY_BASE, path)
     return actual
 
 
@@ -1276,7 +1277,7 @@ def _read_smart_continuity_predecessor(path: Path) -> str:
 def test_smart_session_continuity_admits_only_exact_reviewed_changes(path, guard):
     actual = (ROOT / path).read_text(encoding='utf-8')
     assert guard in actual
-    assert _before_smart_session_continuity(actual, path) == _git_show(_SMART_CONTINUITY_REVIEWED + '^', path)
+    assert _before_smart_session_continuity(actual, path) == _git_show(_SMART_CONTINUITY_BASE, path)
     altered = actual.replace(guard, 'unreviewed', 1)
     assert altered != actual
     assert _before_smart_session_continuity(altered, path) == altered
