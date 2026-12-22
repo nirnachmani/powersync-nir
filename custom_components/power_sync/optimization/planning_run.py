@@ -77,6 +77,7 @@ class OptimizationRun:
     preference_attempts: int = 0
     preference_skips: int = 0
     superseded: Event = field(default_factory=Event)
+    committed: bool = False
     parent: OptimizationRun | None = field(default=None, repr=False)
     # The owning worker's completed, optimal native results. The speculative
     # worker owns a separate OptimizationRun; no solver result crosses runs.

@@ -18,6 +18,19 @@ current repository only; it is not a deployment or upstream-update procedure.
 - `LoadEstimator` projects hourly circuit means through the house history selection, clipping, weighting and adjustment path. Add at most the remaining deficit to native watts; never subtract load or redistribute elapsed demand. The 63/37 early/pre-dawn target split is not a second reserve. Do not apply a second correction to EV overlays, schedules or inverter dispatch.
 - Preserve `history_diagnostics.cooling` on load forecast sensors. `targets_kwh` are alternative estimates, `projected_kwh` includes the native component and any top-up, and elapsed plan energy is not an actual meter reading. Keep the pre-night issue distinct from later replans. Tests: `test_load_estimator.py`, `test_config_flow_weather_options.py`, `test_power_sync_surface_contract.py`.
 
+## Optimizer battery permission edits
+
+- Upstream `58ce9910`: while the optimizer owns a force, enabling Block Battery
+  Export or disabling grid charging queues cleanup behind the hardware lock,
+  independently of the solver or a cached plan. Recheck ownership and the live
+  setting, preserve monitoring and manual controls, and require the existing
+  restore service's confirmation before clearing the local force. No extra
+  self-use or EV command is sent by the settings task.
+- A stale charge row cannot issue or extend a grid force after grid charging is
+  disabled. Native solar-only charging stays on the self-use path. Real
+  settings changes supersede unfinished solves without cancelling a published
+  command or replacing the fork's EV plan-publication fences.
+
 ## Solcast startup and quota
 
 - Upstream `31fdba28`: on restart, the built-in direct client can reuse a

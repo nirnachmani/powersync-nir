@@ -260,6 +260,23 @@ def test_tesla_forced_restore_requires_handler_confirmation():
         restore()
 
 
+def test_permission_stop_requires_confirmation_without_forcing_a_restore():
+    module, restore = _load_controller_module()
+    try:
+        for response, expected in (({"success": True}, True), ({"success": False}, False), (None, False)):
+            services = _Services(response)
+            controller = module.BatteryControllerWrapper(SimpleNamespace(services=services), "sigenergy")
+            assert asyncio.run(controller.restore_normal(confirm=True)) is expected
+            assert services.return_response_requests == [True]
+            assert services.calls[0][2] == {
+                "source": "optimizer",
+                "_allow_monitoring_restore": True,
+                "_confirm_restore": True,
+            }
+    finally:
+        restore()
+
+
 def test_only_solax_routes_total_battery_discharge_to_service():
     module, restore = _load_controller_module()
     try:

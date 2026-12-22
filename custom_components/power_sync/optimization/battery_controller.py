@@ -229,7 +229,7 @@ class BatteryControllerWrapper:
                 self._record_force_result("force_discharge", e)
             return False
 
-    async def restore_normal(self, *, force_restore: bool = False) -> bool:
+    async def restore_normal(self, *, force_restore: bool = False, confirm: bool = False) -> bool:
         """
         Restore battery to normal autonomous operation.
 
@@ -252,6 +252,7 @@ class BatteryControllerWrapper:
                 # and require its confirmed result rather than treating a
                 # no-op service return as a successful recovery.
                 service_data["_force_restore"] = True
+            if force_restore or confirm:
                 service_data["_confirm_restore"] = True
                 response = await self.hass.services.async_call(
                     "power_sync",
@@ -263,7 +264,7 @@ class BatteryControllerWrapper:
                 if not isinstance(response, dict) or response.get("success") is not True:
                     error = response.get("error") if isinstance(response, dict) else None
                     _LOGGER.warning(
-                        "Optimizer: Tesla forced restore was not confirmed%s",
+                        "Optimizer: restore was not confirmed%s",
                         f": {error}" if error else "",
                     )
                     return False

@@ -12,6 +12,7 @@ import hashlib
 import json
 import logging
 import math
+from copy import copy
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from time import monotonic
@@ -1030,6 +1031,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._site_model_applied = False
         self._deferred_restore_task: asyncio.Task | None = None
         self._settings_reoptimize_task: asyncio.Task | None = None
+        self._blocked_action_stop_task: asyncio.Task | None = None
         self._settings_reoptimize_requested = False
         self._economic_mode_revision = 0
         self._economic_replan_pending = False
@@ -2309,6 +2311,80 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._run_settings_reoptimization(),
             "powersync_settings_reoptimize",
         )
+
+    def supersede_unfinished_solve(self) -> None:
+        """Discard uncommitted work without cancelling an accepted dispatch."""
+        run = getattr(self, "_active_optimization_run", None)
+        if run is not None and not run.committed:
+            run.superseded.set()
+
+    def _blocked_optimizer_force_type(self) -> str | None:
+        force = self._get_active_force_state() or {}
+        if not force.get("active") or force.get("source") != "optimizer":
+            return None
+        kind = force.get("type")
+        if kind == "discharge" and self._user_blocks_battery_export():
+            return kind
+        if kind == "charge" and not getattr(self._config, "allow_grid_charge", True):
+            return kind
+        return None
+
+    def _schedule_blocked_action_stop(self) -> None:
+        """Queue a live cleanup behind hardware I/O, not behind the solver."""
+        if not getattr(self, "_enabled", False):
+            return
+        task = getattr(self, "_blocked_action_stop_task", None)
+        if task is not None and not task.done():
+            return
+        lock = getattr(self, "_execute_lock", None)
+        if lock is None or (not lock.locked() and self._blocked_optimizer_force_type() is None):
+            return
+        self._blocked_action_stop_task = self.hass.async_create_background_task(
+            self._stop_blocked_action(), "powersync_blocked_action_stop",
+        )
+
+    async def _stop_blocked_action(self) -> None:
+        async with self._execute_lock:
+            if not self._enabled or self._blocked_optimizer_force_type() is None:
+                return
+            # A permission stop never needs a price or a remaining plan row.
+            await self._execute_optimizer_action(
+                ScheduleAction(dt_util.now(), "self_consumption", 0.0),
+                execution_trigger="settings_stop",
+            )
+        self.async_set_updated_data(self.get_api_data())
+
+    async def _restore_settings_blocked_force(self, kind: str) -> None:
+        """Release just the optimizer force; retain unconfirmed cleanup for retry."""
+        if self._battery_restore_blocked() or self._blocked_optimizer_force_type() != kind:
+            return
+        entry = self.hass.data.get("power_sync", {}).get(self.entry_id, {})
+        if (entry.get("optimizer_force_restart_restore_pending")
+                or entry.get("sigenergy_export_limit_owner") == "manual_force"
+                or entry.get("calibration_suspected")):
+            return
+        battery = self._executor.battery_controller
+        state = getattr(self, "_optimizer_force_state", None) or {}
+        self._optimizer_restore_in_progress = True
+        try:
+            restored = await battery.restore_normal(confirm=True)
+        except Exception:
+            _LOGGER.exception("Optimizer: could not release settings-blocked force %s", kind)
+            return
+        finally:
+            self._optimizer_restore_in_progress = False
+        if restored is not True:
+            _LOGGER.warning("Optimizer: settings-blocked force %s restore not confirmed", kind)
+            return
+        if self._battery_restore_blocked():
+            return
+        current = getattr(self, "_optimizer_force_state", None)
+        if current is state:
+            self._clear_optimizer_force_state()
+        elif current and current.get("active"):
+            return
+        self._last_executed_planned_action = "self_consumption"
+        self._last_executed_action = "self_consumption"
 
     def _dispatch_auto_apply_reserve_state(self) -> None:
         """Notify HA switches after config-flow/API/mobile changes."""
@@ -6908,7 +6984,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._amber_trade_price_seen = None
         pending_tasks = []
         for attr in ("_polling_task", "_owned_export_boundary_task", "_initial_opt_task", "_deferred_restore_task",
-                     "_settings_reoptimize_task", "_price_reoptimize_task", "_site_model_load_task",
+                     "_blocked_action_stop_task", "_settings_reoptimize_task", "_price_reoptimize_task", "_site_model_load_task",
                      "_amber_trade_price_task", "_amber_trade_shadow_task", "_idle_price_task"):
             task = getattr(self, attr, None)
             if task is not None and task is not asyncio.current_task() and not task.done():
@@ -9935,6 +10011,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._apply_auto_reserve_recommendation(reserve_reference_result)
             planning_run.tracking_ev_inputs = False
             self._current_schedule = result.schedule
+            planning_run.committed = True
             self._committed_idle_import = (result.schedule, idle_import)
             self._committed_export_bridge = (result.schedule, committed_export_bridge)
             self._amber_trade_witness = None
@@ -13524,6 +13601,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if (
             force_state.get("scope") != "optimizer"
             or force_state.get("type") != "charge"
+            or not getattr(self._config, "allow_grid_charge", True)
         ):
             return None
 
@@ -14894,6 +14972,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "Optimizer: skipping reentrant action while restoring battery mode"
             )
             return
+        if kind := self._blocked_optimizer_force_type():
+            await self._restore_settings_blocked_force(kind)
+            return
+        if execution_trigger == "settings_stop":
+            return  # Never write an unrelated mode, reserve or EV hold on a setting edit.
         prestart = getattr(self, "_price_ev_preserve_prestart", None)
         if prestart and prestart["ready"]():
             return
@@ -14906,6 +14989,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         runtime_action = self._effective_runtime_action(
             evac_action or getattr(action, "action", None),
         )
+        if runtime_action == "charge" and not getattr(self._config, "allow_grid_charge", True):
+            # A cached grid-charge row is not permission to send a new force.
+            # Solar-only battery charging uses the existing self-use path.
+            runtime_action = "self_consumption"
         demand_protected = self._demand_protection_active()
         if demand_protected and runtime_action in ("charge", "idle"):
             runtime_action = "self_consumption"
@@ -15611,7 +15698,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             # so the TOU force window is rolled forward too.
                             if force_type == "charge":
                                 require_current_dispatch(self)
-                                if self._amber_trade_denied(action, "charge"):
+                                if (not getattr(self._config, "allow_grid_charge", True)
+                                        or self._amber_trade_denied(action, "charge")):
                                     return  # Independent guarded boundary worker will release it.
                                 refresh_result = await battery.force_charge(
                                     duration_minutes=extend_mins,
@@ -16427,7 +16515,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             charge_duration, mins_to_demand,
                         )
                         require_current_dispatch(self)
-                        if self._amber_trade_denied(action, "charge"):
+                        if (not getattr(self._config, "allow_grid_charge", True)
+                                or self._amber_trade_denied(action, "charge")):
                             return
                         force_result = await battery.force_charge(
                             duration_minutes=charge_duration,
@@ -16452,7 +16541,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         )
                     else:
                         require_current_dispatch(self)
-                        if self._amber_trade_denied(action, "charge"):
+                        if (not getattr(self._config, "allow_grid_charge", True)
+                                or self._amber_trade_denied(action, "charge")):
                             return
                         force_result = await battery.force_charge(
                             duration_minutes=charge_duration,
@@ -25147,6 +25237,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 setattr(self._config, key, value)
         self._config.interval_minutes = FIXED_OPTIMIZATION_INTERVAL_MINUTES
 
+        if (kwargs.get("block_battery_export") is True
+                or ("allow_grid_charge" in kwargs and not self._config.allow_grid_charge)):
+            self._schedule_blocked_action_stop()
         if was_zero_import != self._strict_zero_grid_import() and getattr(self, "_enabled", False):
             self._invalidate_economic_plan()
 
@@ -26607,6 +26700,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return {"success": False, "error": "amber_forecast_confidence_enabled must be a boolean", "changes": []}
         rerun_after_settings = False
         charge_by_time_display_changed = False
+        config_before = copy(getattr(self, "_config", None))
 
         if "daily_supply_charge" in settings:
             try:
@@ -27451,6 +27545,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.async_set_updated_data(self.get_api_data())
 
         if rerun_after_settings and getattr(self, "_enabled", False):
+            if getattr(self, "_config", None) != config_before:
+                self.supersede_unfinished_solve()
             self._schedule_settings_reoptimization()
 
         return response
