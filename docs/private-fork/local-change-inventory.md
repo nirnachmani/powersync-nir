@@ -38,6 +38,9 @@ current repository only; it is not a deployment or upstream-update procedure.
   before requesting an options reload. This also covers pending optimizer
   cleanup while the entry is still loaded. Monitoring mode, a manual battery
   owner, Sigenergy DC export ownership, and EVAC reload fences are unchanged.
+  Switch and app toggle requests share one per-entry queue. If an unresolved
+  EVAC stop prevents reload, a later switch-on re-enables the still-loaded
+  optimizer after cleanup without clearing the EVAC fence.
 
 ## Interval reserve and EVAC discharge protection
 

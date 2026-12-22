@@ -968,6 +968,7 @@ from .network_envelope import (
     NetworkExportEnvelope,
 )
 from .optimization.cost_neutral import CONF_COST_NEUTRAL_DAILY_TARGET, parse_cost_neutral_daily_target
+from .optimization.enabled_transition import queue_enabled_transition, wait_for_enabled_transitions
 from .optimization.coordinator import (
     OptimizationCoordinator,
     battery_specs_source_by_field,
@@ -46409,6 +46410,10 @@ async def _async_options_update_listener(hass: HomeAssistant, entry: ConfigEntry
         entry_data.pop("_skip_reload", None)
         _LOGGER.info("Config entry options updated via API — skipping reload")
         return
+    if entry_data.get("_optimization_settings_transition_task") is not None:
+        await wait_for_enabled_transitions(entry_data)
+        if hass.data.get(DOMAIN, {}).get(entry.entry_id) is not entry_data:
+            return
     from .automations.actions import async_retire_owned_shared_evac, evac_reload_requires_handback
 
     if evac_reload_requires_handback(hass, entry):
@@ -47425,26 +47430,10 @@ class OptimizationSettingsView(HomeAssistantView):
                 ):
                     transition_settings = dict(settings)
                     requested_enabled = bool(settings["enabled"])
-                    previous_task = (
-                        transition_task if transition_active else None
-                    )
-                    if isinstance(entry_data, dict):
-                        entry_data[
-                            "_optimization_settings_target_enabled"
-                        ] = requested_enabled
 
                     async def _apply_optimizer_settings_transition() -> None:
-                        if previous_task is not None:
-                            try:
-                                await previous_task
-                            except asyncio.CancelledError:
-                                return
-                            except Exception as err:
-                                _LOGGER.warning(
-                                    "Previous optimizer settings transition "
-                                    "failed: %s",
-                                    err,
-                                )
+                        if self._hass.data.get(DOMAIN, {}).get(entry_id) is not entry_data:
+                            return
 
                         # Persist the requested toggle before the first slow
                         # hardware await.  The coordinator repeats this write
@@ -47485,40 +47474,10 @@ class OptimizationSettingsView(HomeAssistantView):
                                 exc_info=True,
                             )
 
-                    queued_task = self._hass.async_create_task(
-                        _apply_optimizer_settings_transition()
+                    queue_enabled_transition(
+                        self._hass, entry_data, requested_enabled,
+                        _apply_optimizer_settings_transition,
                     )
-                    if isinstance(entry_data, dict):
-                        entry_data[
-                            "_optimization_settings_transition_task"
-                        ] = queued_task
-
-                        def _clear_completed_transition(
-                            completed_task: asyncio.Task,
-                        ) -> None:
-                            current_entry_data = self._hass.data.get(
-                                DOMAIN,
-                                {},
-                            ).get(entry_id, {})
-                            if (
-                                isinstance(current_entry_data, dict)
-                                and current_entry_data.get(
-                                    "_optimization_settings_transition_task"
-                                )
-                                is completed_task
-                            ):
-                                current_entry_data.pop(
-                                    "_optimization_settings_transition_task",
-                                    None,
-                                )
-                                current_entry_data.pop(
-                                    "_optimization_settings_target_enabled",
-                                    None,
-                                )
-
-                        queued_task.add_done_callback(
-                            _clear_completed_transition
-                        )
 
                     return web.json_response({
                         "success": True,

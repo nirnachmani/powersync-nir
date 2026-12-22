@@ -7,9 +7,11 @@ import asyncio
 from datetime import datetime
 import json
 import math
+import runpy
 import textwrap
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import importlib
@@ -2113,7 +2115,7 @@ def test_optimization_settings_api_backgrounds_slow_enabled_transitions():
     )[0]
     assert '"enabled" in settings' in coordinator_branch
     assert "async def _apply_optimizer_settings_transition" in coordinator_branch
-    assert "async_create_task(" in coordinator_branch
+    assert "queue_enabled_transition(" in coordinator_branch
     assert "_optimization_settings_transition_task" in coordinator_branch
     assert "_optimization_settings_target_enabled" in coordinator_branch
     assert "Optimizer transition continuing in background" in coordinator_branch
@@ -2186,10 +2188,13 @@ def test_optimization_settings_api_returns_before_slow_disable_completes():
         data={"power_sync": {"entry-1": entry_data}},
         async_create_task=asyncio.create_task,
     )
-    namespace = {
+    namespace: dict[str, Any] = {
         "asyncio": asyncio,
         "CONF_OPTIMIZATION_ENABLED": "optimization_enabled",
         "DOMAIN": "power_sync",
+        "queue_enabled_transition": runpy.run_path(str(
+            INIT_PATH.parent / "optimization" / "enabled_transition.py"
+        ))["queue_enabled_transition"],
         "_LOGGER": SimpleNamespace(
             warning=lambda *args, **kwargs: None,
             error=lambda *args, **kwargs: None,

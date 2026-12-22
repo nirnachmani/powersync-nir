@@ -29,7 +29,8 @@ import logging
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -460,10 +461,25 @@ def _disable_coordinator(opt_module):
 @pytest.mark.parametrize("case,restores", [
     ("enabled", True), ("shutdown_pending", True), ("hold_pending", True), ("uncertain_hold", True),
     ("monitoring", False), ("manual_force", False), ("disabled", False), ("absent", False),
-    ("failure", True), ("rapid_reenable", True),
+    ("failure", True), ("switch_reenable", True), ("api_reenable", True),
+    ("api_off_during_reenable", True),
 ])
-def test_switch_off_cleans_up_sigenergy_before_options_reload(opt_module, case, restores):
+def test_switch_off_cleans_up_sigenergy_before_options_reload(opt_module, case, restores, monkeypatch):
     root = Path(__file__).resolve().parents[1] / "custom_components" / "power_sync"
+    transitions = importlib.import_module("power_sync.optimization.enabled_transition")
+    fenced = case.endswith("reenable")
+    if fenced:
+        actions = ModuleType("power_sync.automations.actions")
+        actions.__dict__.update(DOMAIN="power_sync", _dynamic_ev_state={})
+        actions_path = root / "automations" / "actions.py"
+        gate_names = {"_sigenergy_ev_charger_enabled", "_retired_evac_unresolved",
+                      "evac_reload_requires_handback", "is_shared_stop_fenced"}
+        gate_nodes: list[ast.stmt] = [node for node in ast.parse(actions_path.read_text()).body
+                                    if isinstance(node, ast.FunctionDef) and node.name in gate_names]
+        exec(compile(ast.Module(body=gate_nodes, type_ignores=[]), str(actions_path), "exec"), actions.__dict__)
+        monkeypatch.setitem(sys.modules, actions.__name__, actions)
+        monkeypatch.setattr(sys.modules["power_sync.const"], "CONF_SIGENERGY_CHARGER_ENABLED",
+                            "sigenergy_charger_enabled", raising=False)
 
     def load_method(filename, class_name, method_name, **globals_):
         path = root / filename
@@ -474,19 +490,38 @@ def test_switch_off_cleans_up_sigenergy_before_options_reload(opt_module, case, 
         exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), globals_)
         return globals_[method_name]
 
-    turn_off = load_method("switch.py", "OptimizationEnabledSwitch", "async_turn_off",
-                           Any=object, DOMAIN="power_sync", CONF_OPTIMIZATION_ENABLED="optimization_enabled",
-                           _LOGGER=logging.getLogger(__name__))
-    turn_on = load_method("switch.py", "OptimizationEnabledSwitch", "async_turn_on",
-                          Any=object, CONF_OPTIMIZATION_ENABLED="optimization_enabled",
-                          CONF_OPTIMIZATION_PROVIDER="optimization_provider", OPT_PROVIDER_POWERSYNC="powersync",
-                          _LOGGER=logging.getLogger(__name__))
+    switch_path = root / "switch.py"
+    switch_node = next(node for node in ast.parse(switch_path.read_text()).body
+                       if isinstance(node, ast.ClassDef) and node.name == "OptimizationEnabledSwitch")
+    namespace: dict[str, Any] = dict(
+        __package__="power_sync", asyncio=asyncio, Any=object, SwitchEntity=object,
+        EntityCategory=SimpleNamespace(CONFIG="config"), DOMAIN="power_sync", HomeAssistant=object,
+        ConfigEntry=object, SwitchEntityDescription=object, HomeAssistantError=RuntimeError,
+        CONF_OPTIMIZATION_ENABLED="optimization_enabled", CONF_OPTIMIZATION_PROVIDER="optimization_provider",
+        OPT_PROVIDER_POWERSYNC="powersync", _LOGGER=logging.getLogger(__name__),
+        queue_enabled_transition=transitions.queue_enabled_transition,
+    )
+    exec(compile(ast.Module(body=[switch_node], type_ignores=[]), str(switch_path), "exec"), namespace)
+    if fenced:
+        init_path = root / "__init__.py"
+        listener = next(node for node in ast.parse(init_path.read_text()).body
+                        if isinstance(node, ast.AsyncFunctionDef) and node.name == "_async_options_update_listener")
+        listener_namespace: dict[str, Any] = {
+            **namespace, "wait_for_enabled_transitions": transitions.wait_for_enabled_transitions,
+        }
+        exec(compile(ast.Module(body=[listener], type_ignores=[]), str(init_path), "exec"), listener_namespace)
+        post = load_method("__init__.py", "OptimizationSettingsView", "post", **{
+            **namespace, "web": SimpleNamespace(Request=object, Response=object,
+                                                 json_response=lambda body, **_: body),
+        })
     restore_no_discharge = load_method("coordinator.py", "SigenergyEnergyCoordinator",
                                       "restore_no_discharge_mode", DOMAIN="power_sync")
 
     async def run():
         events = []
+        listeners = []
         restoring, allow_restore = asyncio.Event(), asyncio.Event()
+        starting, allow_start = asyncio.Event(), asyncio.Event()
         entry = SimpleNamespace(entry_id="entry", data={}, options={"optimization_enabled": True, "keep": 42})
         coordinator = _disable_coordinator(opt_module)
         coordinator.battery_system = "sigenergy"
@@ -512,23 +547,39 @@ def test_switch_off_cleans_up_sigenergy_before_options_reload(opt_module, case, 
                 assert preserve_export_limit is True
                 assert entry.options["optimization_enabled"]  # The reload has not been requested yet.
                 events.append("restore")
-                if case == "rapid_reenable":
+                if fenced:
                     restoring.set()
                     await allow_restore.wait()
                 return case != "failure"
 
         def update(_entry, *, options, data=None):
+            if options == _entry.options and (data is None or data == _entry.data):
+                return
             events.append(("options/reload", options["optimization_enabled"]))
             assert options["keep"] == 42
             _entry.options = options
             if data is not None:
                 _entry.data = data
+            if fenced:
+                listeners.append(asyncio.create_task(listener_namespace["_async_options_update_listener"](hass, entry)))
 
         runtime = {"sigenergy_export_limit_owner": "dc_zero"}
+        fence = {"pending_stop": True}
+        if fenced:
+            runtime["_shared_stop_fences"] = {"sigenergy_charger": fence}
+
+            async def unconfirmed_handback(hass, entry):
+                assert actions.is_shared_stop_fenced(hass, entry, "sigenergy_charger")
+
+            actions.__dict__["async_retire_owned_shared_evac"] = unconfirmed_handback
         if case != "absent":
             runtime["optimization_coordinator"] = coordinator
+        async def unexpected_reload(_entry_id):
+            raise AssertionError("options listener must not reload with EVAC Stop fenced")
         hass = SimpleNamespace(data={"power_sync": {entry.entry_id: runtime}},
-                               config_entries=SimpleNamespace(async_update_entry=update))
+                               async_create_task=asyncio.create_task,
+                               config_entries=SimpleNamespace(async_entries=lambda domain: [entry],
+                                                              async_update_entry=update, async_reload=unexpected_reload))
         coordinator.hass = hass
         energy = SimpleNamespace(hass=hass, _entry_id=entry.entry_id, _controller=Controller())
         energy.restore_no_discharge_mode = lambda: restore_no_discharge(energy)
@@ -539,28 +590,83 @@ def test_switch_off_cleans_up_sigenergy_before_options_reload(opt_module, case, 
                 assert restore_normal
                 return False
             coordinator._executor = SimpleNamespace(battery_controller=None, stop=fail_stop)
-        switch = SimpleNamespace(hass=hass, _entry=entry, _attr_is_on=True, _toggle_lock=asyncio.Lock(),
-                                 async_write_ha_state=lambda: events.append("state"))
-        if case == "rapid_reenable":
+        switch = namespace["OptimizationEnabledSwitch"](hass, entry, SimpleNamespace(key="optimization_enabled"))
+        switch.async_write_ha_state = lambda: events.append("state")
+        if fenced:
+            async def request(enabled):
+                async def payload():
+                    return {"enabled": enabled}
+
+                response = await post(SimpleNamespace(_hass=hass), SimpleNamespace(json=payload))
+                assert response["changes"] == ["queued optimizer enabled-state transition"]
+                return runtime["_optimization_settings_transition_task"]
+
+            async def executor_start(*, use_periodic_timer):
+                assert not use_periodic_timer
+                assert actions.is_shared_stop_fenced(hass, entry, "sigenergy_charger")
+                if case == "api_off_during_reenable":
+                    starting.set()
+                    await allow_start.wait()
+                events.append("executor owns battery")
+                return True
+
+            async def executor_stop(*, restore_normal):
+                assert restore_normal
+                events.append("executor stopped")
+                return True
+
+            def no_background_io(coro, name):
+                coro.close()
+
+            coordinator._executor = SimpleNamespace(battery_controller=None, set_config=lambda _: None,
+                                                    start=executor_start, stop=executor_stop)
+            coordinator._optimizer = object()
+            coordinator._config = object()
+            coordinator._sync_cost_tracking_listeners = lambda: None
+            coordinator._request_solar_site_model_preload = lambda: None
+            coordinator._setup_price_listener = _noop_async
+            hass.async_create_background_task = no_background_io
             async with asyncio.TaskGroup() as tasks:
-                tasks.create_task(turn_off(switch))
+                tasks.create_task(switch.async_turn_off())
                 await asyncio.wait_for(restoring.wait(), timeout=2)
-                yes = tasks.create_task(turn_on(switch))
-                await asyncio.sleep(0)
-                assert not yes.done()
+                if case != "api_reenable":
+                    yes = tasks.create_task(switch.async_turn_on())
+                    await asyncio.sleep(0)
+                    assert not yes.done()
+                else:
+                    yes = await request(True)
+                assert not coordinator.enabled
                 assert events == ["restore"]
                 allow_restore.set()
+                if case == "api_off_during_reenable":
+                    await asyncio.wait_for(starting.wait(), timeout=2)
+                    assert not coordinator.enabled
+                    latest = await request(False)
+                    allow_start.set()
+                    await latest
+                await yes
+            await asyncio.gather(*listeners)
         else:
-            await turn_off(switch)
+            await switch.async_turn_off()
 
         expected = (["restore"] if restores else []) + [("options/reload", False), "state"]
-        if case == "rapid_reenable":
-            expected += [("options/reload", True), "state"]
+        if fenced:
+            expected.insert(1, "executor stopped")
+            expected += (["executor owns battery", ("options/reload", True), "state"]
+                         if case != "api_reenable" else [("options/reload", True), "executor owns battery"])
+            if case == "api_off_during_reenable":
+                expected += [("options/reload", False), "executor stopped"]
+            assert runtime["_evac_reload_deferred"]
+            assert runtime["_shared_stop_fences"]["sigenergy_charger"] is fence
+            assert "_optimization_settings_transition_task" not in runtime
         assert events == expected
-        assert switch._attr_is_on is (case == "rapid_reenable")
+        final_enabled = fenced and case != "api_off_during_reenable"
+        assert entry.options["optimization_enabled"] is final_enabled
+        if case != "api_off_during_reenable":
+            assert switch._attr_is_on is (case == "switch_reenable")
         assert runtime["sigenergy_export_limit_owner"] == "dc_zero"
         if case != "absent":
-            assert not coordinator.enabled
+            assert coordinator.enabled is final_enabled
             assert coordinator._scheduled_ev_no_discharge_active is (case in {"manual_force", "monitoring", "failure"})
             assert not coordinator._scheduled_ev_no_discharge_uncertain
         if case == "failure":
