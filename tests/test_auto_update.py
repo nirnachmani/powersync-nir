@@ -171,7 +171,8 @@ class _States:
 
 
 class _Services:
-    def __init__(self) -> None:
+    def __init__(self, hass) -> None:
+        self._hass = hass
         self.calls: list[tuple[str, str, dict | None, bool]] = []
 
     async def async_call(
@@ -183,12 +184,17 @@ class _Services:
         blocking: bool = False,
     ) -> None:
         self.calls.append((domain, service, data, blocking))
+        if (domain, service) == ("update", "install"):
+            assert blocking and data is not None and "version" in data
+            state = self._hass.states.get(data["entity_id"])
+            assert state is not None
+            state.attributes.update(installed_version=data["version"], in_progress=False)
 
 
 class _Hass:
     def __init__(self, states: list[_State], *, registry_entries: dict | None = None) -> None:
         self.states = _States(states)
-        self.services = _Services()
+        self.services = _Services(self)
         self.data = {}
         # Existing fixtures represent the HACS fork entity unless overridden.
         if registry_entries is None:
@@ -311,6 +317,7 @@ def test_install_pins_the_fork_tag_even_if_hacs_latest_changes():
     async def changed_during_install(domain, service, data=None, *, blocking=False):
         if domain == "update" and service == "install":
             state.attributes["latest_version"] = "v2.12.1573-nir.1"
+            state.attributes["release_url"] = "https://github.com/nirnachmani/powersync-nir/releases/v2.12.1573-nir.1"
         await original_call(domain, service, data, blocking=blocking)
 
     hass.services.async_call = changed_during_install
@@ -548,7 +555,7 @@ def test_scheduled_update_pins_newest_verified_fork_release(
 
 
 @pytest.mark.parametrize("change", [
-    "repository", "registry", "duplicate", "install_lost", "version_lost", "unavailable", "removed",
+    "repository", "registry", "duplicate", "install_lost", "version_lost", "unavailable", "removed", "busy",
     "newer_listing", "newer_installed",
 ])
 def test_pending_update_rechecks_live_entity_and_versions_after_lookup(monkeypatch, change):
@@ -575,6 +582,8 @@ def test_pending_update_rechecks_live_entity_and_versions_after_lookup(monkeypat
             state.state = "unavailable"
         elif change == "removed":
             hass.states = _States([])
+        elif change == "busy":
+            state.attributes["in_progress"] = True
         elif change == "newer_listing":
             state.attributes["latest_version"] = newer
             state.attributes["release_url"] = f"https://github.com/nirnachmani/powersync-nir/releases/{newer}"
@@ -595,6 +604,96 @@ def test_pending_update_rechecks_live_entity_and_versions_after_lookup(monkeypat
             ("homeassistant", "restart", None, False),
         ])
     assert hass.services.calls == expected
+
+
+@pytest.mark.parametrize("outcome", ["refused", "stale_readback", "still_downloading", "completed"])
+def test_older_pending_restart_waits_for_newer_pinned_install(monkeypatch, outcome):
+    old = "v2.12.2184-nir.2"
+    new = "v2.12.2186-nir.1"
+    fork = _State("update.power_sync_update", "off", {
+        "supported_features": 3, "installed_version": old, "latest_version": old,
+        "release_summary": "Restart of Home Assistant required", "in_progress": False,
+    })
+    hass = _Hass([fork])
+    entry = types.SimpleNamespace(entry_id="nightly")
+    install = ("update", "install", {"entity_id": fork.entity_id, "version": new}, True)
+    restart = ("homeassistant", "restart", None, False)
+    clear_repair = Mock()
+    report_failure = Mock()
+    sleep = AsyncMock()
+    monkeypatch.setattr(auto_update, "_clear_auto_update_failed_notice", clear_repair)
+    monkeypatch.setattr(auto_update, "_raise_auto_update_failed_notice", report_failure)
+    monkeypatch.setattr(auto_update.asyncio, "sleep", sleep)
+    monkeypatch.setattr(auto_update, "async_get_latest_published_release", AsyncMock(
+        return_value=auto_update.PublishedRelease(new, new.removeprefix("v")),
+    ))
+
+    async def run():
+        install_started = asyncio.Event()
+        finish_install = asyncio.Event()
+
+        async def call(domain, service, data=None, *, blocking=False):
+            request = (domain, service, data, blocking)
+            hass.services.calls.append(request)
+            if request == install:
+                fork.attributes["in_progress"] = True
+                install_started.set()
+                await finish_install.wait()
+                fork.attributes["in_progress"] = outcome == "still_downloading"
+                if outcome == "refused":
+                    raise RuntimeError("HACS refused the newer release")
+                if outcome in ("completed", "still_downloading"):
+                    # Even a matching tag is not completion if progress is active.
+                    fork.attributes["installed_version"] = new.removeprefix("v")
+            elif request == restart:
+                assert fork.attributes["installed_version"] == new.removeprefix("v")
+                assert fork.attributes["in_progress"] is False
+                clear_repair.assert_called_once_with(hass)
+                sleep.assert_awaited_once_with(auto_update.AUTO_UPDATE_RESTART_DELAY)
+
+        monkeypatch.setattr(hass.services, "async_call", call)
+        task = asyncio.create_task(auto_update.async_run_power_sync_auto_update(hass, entry, _Store()))
+        try:
+            await asyncio.wait_for(install_started.wait(), 1)
+            assert not task.done() and fork.attributes["installed_version"] == old
+            assert hass.services.calls == [
+                ("homeassistant", "update_entity", {"entity_id": [fork.entity_id]}, True), install,
+            ]
+            clear_repair.assert_not_called()
+            report_failure.assert_not_called()
+            sleep.assert_not_awaited()
+        finally:
+            finish_install.set()
+            await asyncio.wait_for(task, 1)
+
+        assert hass.services.calls[2:] == ([restart] if outcome == "completed" else [])
+        result = hass.data["power_sync"][entry.entry_id]["auto_update_last_result"]
+        if outcome == "completed":
+            assert result == auto_update.AUTO_UPDATE_ACTION_INSTALLED
+            report_failure.assert_not_called()
+        else:
+            assert result == "error"
+            report_failure.assert_called_once()
+            clear_repair.assert_not_called()
+            sleep.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+def test_existing_download_cannot_restart_while_hacs_is_busy(monkeypatch):
+    old = "v2.12.2184-nir.2"
+    fork = _State("update.power_sync_update", "off", {
+        "supported_features": 3, "installed_version": old, "latest_version": old,
+        "release_summary": "Restart of Home Assistant required", "in_progress": True,
+    })
+    hass = _Hass([fork])
+    clear_repair = Mock()
+    monkeypatch.setattr(auto_update, "_clear_auto_update_failed_notice", clear_repair)
+    monkeypatch.setattr(auto_update, "HACS_REFRESH_RETRIES", 1)
+    monkeypatch.setattr(auto_update.asyncio, "sleep", AsyncMock())
+    asyncio.run(auto_update.async_run_power_sync_auto_update(hass, types.SimpleNamespace(entry_id="nightly"), _Store()))
+    assert hass.services.calls == [("homeassistant", "update_entity", {"entity_id": [fork.entity_id]}, True)]
+    clear_repair.assert_not_called()
 
 
 @pytest.mark.parametrize(("payload", "expected"), [
@@ -874,7 +973,7 @@ def test_install_retries_when_hacs_entity_appears_after_scheduler_starts():
         entity_id="update.power_sync_update",
         action=auto_update.AUTO_UPDATE_ACTION_INSTALLED,
     )
-    assert hass.states.discovery_count == 4  # rediscovery, then recheck after each awaited boundary
+    assert hass.states.discovery_count == 5  # rediscovery, then recheck after each awaited boundary
 
 
 def test_scheduler_dispatches_state_refresh_for_already_ran_decision():
@@ -1112,9 +1211,10 @@ def test_scheduled_fork_install_failure_opens_repair_until_verified_recovery(
     monkeypatch.setattr(auto_update, "async_get_latest_published_release", lookup)
 
     async def refuse(domain, service, data=None, *, blocking=False):
-        await _Services.async_call(hass.services, domain, service, data, blocking=blocking)
         if (domain, service) == ("update", "install"):
+            hass.services.calls.append((domain, service, data, blocking))
             raise RuntimeError("Read the Marketplace warning first.\n" + "x" * 500)
+        await _Services.async_call(hass.services, domain, service, data, blocking=blocking)
 
     def run():
         asyncio.run(auto_update.async_run_power_sync_auto_update(hass, entry, _Store()))

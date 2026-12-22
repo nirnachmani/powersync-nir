@@ -264,10 +264,11 @@ async def async_get_latest_published_release(
 def _live_fork_update_state(
     hass: HomeAssistant, entity_id: str, exclude_entity_id: str | None,
 ) -> Any | None:
-    """Revalidate the same, unique install-capable target after awaited I/O."""
+    """Revalidate the same, unique, idle install-capable target after awaited I/O."""
     state = hass.states.get(entity_id)
     if (
         state is None or state.state in ("unavailable", "unknown")
+        or state.attributes.get("in_progress")
         or find_power_sync_update_entities(hass, exclude_entity_id=exclude_entity_id) != [entity_id]
     ):
         return None
@@ -317,6 +318,15 @@ async def _async_install_current_fork_release(
             {ATTR_ENTITY_ID: entity_id, "version": tag},
             blocking=True,
         )
+        # A pending-restart summary may still describe an older download.
+        # HACS exposes the completed download as installed_version, even
+        # before HA restarts and loads it. Check that exact pin, not the summary.
+        completed = _live_fork_update_state(hass, entity_id, exclude_entity_id)
+        if (
+            completed is None
+            or str(completed.attributes.get("installed_version") or "").removeprefix("v") != tag.removeprefix("v")
+        ):
+            raise RuntimeError(f"HACS did not confirm completion of {tag}; Home Assistant was not restarted")
         return AutoUpdateInstallResult(entity_id=entity_id, action=AUTO_UPDATE_ACTION_INSTALLED)
 
     if (

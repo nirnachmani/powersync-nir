@@ -153,6 +153,10 @@ current repository only; it is not a deployment or upstream-update procedure.
   against current HACS state after the lookup, including the fork serial, and
   pin the newer valid release. If GitHub is unavailable or its response is
   malformed, use the HACS tag only if it is still verified, newer and pinnable.
+  Busy HACS cannot trigger a restart. After a pinned install, wait for the
+  blocking service and verify the same idle HACS entity reports the requested
+  downloaded version before clearing Repairs or starting the restart delay.
+  An older pending restart is not confirmation of the newer download.
 
 ## Shared EV stop, ownership and handoff lifecycle
 
