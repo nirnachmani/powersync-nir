@@ -19,7 +19,7 @@ from calendar import day_name
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, time as dt_time, timezone
-from typing import Optional, List, Dict, Any, Tuple, Iterator, Mapping, Sequence
+from typing import Optional, List, Dict, Any, Tuple, Iterator, Mapping, Sequence, Callable
 from enum import Enum
 
 import aiohttp
@@ -12856,6 +12856,7 @@ async def _start_coordinated_charging(
     require_physical_start_confirmation: bool = False,
     opportunity_generation: Optional[str] = None,
     price_preserve_prestart: Optional[dict] = None,
+    scheduled_start_ready: Callable[[], bool] | None = None,
     log_prefix: str = "EV charging",
 ) -> bool:
     """Start charging through the configured dynamic charger action."""
@@ -12952,6 +12953,8 @@ async def _start_coordinated_charging(
     from .actions import _action_start_ev_charging_dynamic
 
     try:
+        if scheduled_start_ready is not None:
+            params["_scheduled_start_ready"] = scheduled_start_ready
         if price_preserve_prestart is not None:
             from .actions import _shared_opportunity_handover_adopted, _shared_smart_intent
 
@@ -15865,12 +15868,29 @@ class ScheduledChargingExecutor:
             )
         )
 
+    def _start_preserve_ready(self, scope: tuple[str, Optional[str], Optional[datetime]], reason: str) -> bool:
+        """Recheck force authority and request the ordinary hold before a positive write."""
+        settings = self._get_settings()
+        if scope != self._supported_start_scope() or not settings.get("enabled"):
+            return False
+        entry_data = self.hass.data.get(self._domain, {}).get(self.config_entry.entry_id, {})
+        if any((entry_data.get(key) or {}).get("active") for key in ("force_discharge_state", "force_charge_state")):
+            return False
+        optimizer = entry_data.get("optimization_coordinator")
+        force_state = getattr(optimizer, "_get_active_force_state", None)
+        force = force_state() if callable(force_state) else {}
+        if force.get("active") and force.get("type") in {"charge", "discharge"}:
+            return False  # Includes a native optimizer force absent from entry data.
+        if settings.get("preserve_home_battery"):
+            self._set_preserve_home_battery_intent(reason)
+        return True
+
     async def _start_charging(self, reason: str) -> bool:
         """Acquire Scheduled control, then publish only the accepted outcome."""
         scope = self._supported_start_scope()
         shared, selected = _selected_shared_coordinated_vehicle(self.hass, self.config_entry)
-        # Give the first attempt the existing pre-start hold; a refusing charger
-        # must not toggle it back on at the start of every eligible retry.
+        # Keep the first attempt's early request. A retry waits until the
+        # charger write boundary instead of toggling the hold during preflight.
         if (not shared or selected) and (scope is None or scope != self._failed_start_scope):
             await self.apply_preserve_home_battery(True, reason)
         success = await self._start_scheduled_tesla_vehicles(reason)
@@ -15884,12 +15904,19 @@ class ScheduledChargingExecutor:
             if shared and not selected:
                 success = False
             else:
+                start_scope = scope
+                start_options = {}
+                if start_scope is not None and self._get_settings().get("preserve_home_battery"):
+                    # A refused preflight need not toggle the inverter. Request
+                    # the hold before the first write of any authorized retry.
+                    start_options["scheduled_start_ready"] = lambda: self._start_preserve_ready(start_scope, reason)
                 success = await _start_coordinated_charging(
                     self.hass, self._domain, self.config_entry,
                     owner_mode="scheduled", reason=reason,
                     vehicle_vin=selected,
                     no_grid_import=self._get_settings().get("no_grid_import", False),
                     allow_ownership_takeover=True, log_prefix="Scheduled charging",
+                    **start_options,
                 )
             # A failed B handoff must not erase evidence of A's still-owned
             # session; the physical lease/idle fence decides when B can start.

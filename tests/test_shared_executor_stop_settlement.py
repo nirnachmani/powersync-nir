@@ -17,6 +17,149 @@ from test_sigenergy_controller import sigenergy_module
 _ACTION_CONST = sys.modules['power_sync.const']
 
 
+@pytest.mark.parametrize('backend', ['generic_amps', 'generic_switch', 'evac'])
+@pytest.mark.parametrize('retry', [False, True])
+def test_scheduled_preserve_request_precedes_charger_write(monkeypatch, opt_module, backend, retry):
+    from test_optimizer_restore_retry import _ev_preserve_refresh_coordinator
+
+    monkeypatch.setitem(sys.modules, 'power_sync.const', _ACTION_CONST)
+    monkeypatch.setitem(sys.modules, 'power_sync.automations.actions', actions)
+    monkeypatch.setattr(actions, '_dynamic_ev_state', {})
+    monkeypatch.setattr(ev_planner, 'get_auto_schedule_executor', lambda: None)
+    monkeypatch.setattr(ev_planner, 'get_price_level_executor', lambda: None)
+
+    async def scenario():
+        hass, entry = _Hass(profile_a_soc='35'), _Entry()
+        hass.states.async_all = lambda: []
+        hass.states.get('sensor.connected_vehicle').last_changed = datetime.now(timezone.utc)
+        hass.states.get('switch.shared_ev').state = 'off'
+        entry.options = dict(entry.options)
+        if backend == 'generic_switch':
+            entry.options.pop('generic_charger_amps_entity')
+        elif backend == 'evac':
+            entry.options.update(generic_charger_enabled=False, sigenergy_charger_enabled=True,
+                                 sigenergy_charger_type='evac', sigenergy_charger_host='charger.invalid')
+
+        optimizer, _, battery_commands = _ev_preserve_refresh_coordinator(opt_module)
+        del optimizer._scheduled_ev_preserve_active
+        del optimizer._get_active_force_state
+        optimizer.battery_system = 'sigenergy'
+        optimizer.hass, optimizer._entry, optimizer.entry_id = hass, entry, entry.entry_id
+        monkeypatch.setattr(hass, 'async_create_background_task',
+                            lambda coro, name: asyncio.create_task(coro, name=name), raising=False)
+        data = hass.data['power_sync'][entry.entry_id]
+        data.update(optimization_coordinator=optimizer, automation_store=SimpleNamespace(_data={
+            'scheduled_charging': {'enabled': True, 'preserve_home_battery': True},
+        }))
+        scheduled = ev_planner.ScheduledChargingExecutor(hass, entry)
+        coordinator = ev_planner.EVChargingModeCoordinator(hass, entry)
+        monkeypatch.setattr(ev_planner, 'get_scheduled_charging_executor', lambda: scheduled)
+        monkeypatch.setattr(scheduled, '_is_in_time_window', lambda *_: True)
+        monkeypatch.setattr(ev_planner, 'get_ev_location', AsyncMock(return_value='home'))
+        monkeypatch.setattr(ev_planner, 'is_ev_plugged_in', AsyncMock(return_value=True))
+        monkeypatch.setattr(actions, '_is_vehicle_charge_complete', AsyncMock(return_value=False))
+        monkeypatch.setattr(actions, '_wait_for_generic_physical_start', AsyncMock(return_value=(True, 'test report')))
+        monkeypatch.setattr(actions, '_get_initial_smart_schedule_live_status', AsyncMock(return_value={
+            'grid_power': 0., 'battery_power': 800., 'solar_power': 0., 'load_power': 800., 'battery_soc': 75.,
+        }))
+
+        writes = []
+        force = {'active': False, 'type': 'discharge', 'source': 'optimizer'}
+        optimizer._optimizer_force_state = force
+        # Keep refresh queued until the transport observes the dispatched write.
+        # The inverter can still be in self-consumption at that point.
+        def write(kind):
+            writes.append((kind, data['scheduled_ev_preserve_state']['active'], optimizer._scheduled_ev_no_discharge_active))
+
+        async def settle():
+            if task := optimizer._ev_preserve_refresh_task:
+                await task
+
+        preflight_ok = True
+        appear_after_policy = False
+
+        async def generic_wake(*_args):
+            if appear_after_policy:
+                force['active'] = True
+            return preflight_ok
+
+        monkeypatch.setattr(actions, '_run_pre_charge_wake_sequence', generic_wake)
+
+        async def service(domain, name, payload, **_kwargs):
+            if (domain, name) in {('number', 'set_value'), ('switch', 'turn_on')}:
+                write(name)
+            await settle()
+
+        hass.services.async_call.side_effect = service
+
+        class Charger:
+            _shared_write_authorized = staticmethod(lambda: False)
+
+            async def set_charging_amps(self, amps, **_kwargs):
+                if appear_after_policy:
+                    force['active'] = True
+                if not preflight_ok or not self._shared_write_authorized():
+                    return False
+                write('evac-current')
+                await settle()
+                return True
+
+            async def start_charging(self, **_kwargs):
+                if not self._shared_write_authorized():
+                    return False
+                write('evac-start')
+                await settle()
+                return True
+
+            async def disconnect(self):
+                pass
+
+        monkeypatch.setattr(actions, '_new_sigenergy_charger', lambda _config: Charger())
+
+        # Public force is rejected by the outer coordinator on either path.
+        data['force_discharge_state'] = {'active': True, 'source': 'user'}
+        await coordinator.evaluate({}, 10)
+        assert writes == battery_commands == []
+        data.pop('force_discharge_state')
+
+        if retry:
+            preflight_ok = False
+            for _ in range(3):
+                await coordinator.evaluate({}, 10)
+                await settle()
+            assert writes == []
+            assert coordinator.get_state()['active_modes'] == []
+            preflight_ok = True
+
+        # A private force that becomes active during charger preparation is
+        # invisible to the outer check but must still veto the physical write.
+        appear_after_policy = True
+        await coordinator.evaluate({}, 10)
+        await settle()
+        assert writes == [] and force['active']
+        assert coordinator.get_state()['active_modes'] == []
+        force['active'] = False
+        appear_after_policy = False
+        if not retry:
+            scheduled._failed_start_scope = None  # Compare a separate first attempt without a force.
+
+        await coordinator.evaluate({}, 10)
+        await settle()
+        expected = {
+            'generic_amps': ['set_value', 'turn_on'],
+            'generic_switch': ['turn_on'],
+            'evac': ['evac-current', 'evac-start'],
+        }
+        assert [event[0] for event in writes] == expected[backend]
+        assert all(intent for _, intent, _ in writes)
+        assert writes[0][2] is False  # Request ordered; hardware hold remains asynchronous.
+        assert battery_commands[-1] == 'hold'
+        assert optimizer._last_executed_action == 'no_discharge'
+        assert coordinator.get_state()['active_modes'] == ['Scheduled']
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize('backend', ['generic', 'evac'])
 @pytest.mark.parametrize('invalidate,paid_topup', [
     (None, False), ('selector', False), ('price', False), ('monitoring', False), ('manual_force', False),

@@ -477,12 +477,17 @@ canonical identity and ownership checks; they are not API payload bypasses.
 ## Unified EV and site energy planning
 
 - Upstream `bc200e13`: ordinary Scheduled Charging still requests battery
-  preservation before the first Generic/EVAC Start. Repeated refused starts
-  for that loadpoint and selection episode no longer toggle the hold; an
-  accepted retry requests it again. Fresh unowned draw can keep the hold
-  without claiming a charge. A foreign owner, unresolved Stop, or sample from
-  before the shared selector changed cannot retain it. Smart Schedule and
-  the optimizer's site allocation are unchanged.
+  preservation before the first Generic/EVAC Start. Repeated refusals before
+  a charger write no longer toggle the hold for that loadpoint and selection
+  episode. A retry that reaches a positive write requests the hold before
+  dispatch and rechecks force ownership, including native optimizer force.
+  A device rejection after dispatch can still request and release the hold.
+  Ordinary Scheduled preservation is asynchronous: self-consumption can
+  supply load until the inverter applies the hold; unlike a paid Price-Level
+  start, it does not wait for verified inverter readback. Fresh unowned draw
+  can keep the hold without claiming a charge. A foreign owner, unresolved
+  Stop, or sample from an old selector episode cannot retain it. Smart
+  Schedule and the optimizer's site allocation are unchanged.
 
 - Upstream `4d5f5e37`: Smart Schedule reports a retained 0 A grid controller
   as waiting, not charging, for Generic and Sigenergy EVAC. On a shared

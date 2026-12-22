@@ -395,6 +395,7 @@ async def _set_generic_charger_amps_entity(
     manual_failure: dict | None = None,
     *,
     on_dispatch: Callable[[], None] | None = None,
+    authorize_write: Callable[[], bool] | None = None,
 ) -> bool:
     """Set a generic charger's current through its configured HA entity domain."""
     entity_id = str(entity_id or "").strip()
@@ -428,6 +429,8 @@ async def _set_generic_charger_amps_entity(
         return False
 
     try:
+        if authorize_write is not None and not authorize_write():
+            return False
         if amps == 0:
             _mark_shared_stop_dispatch()
         if on_dispatch is not None:
@@ -4029,7 +4032,7 @@ async def _start_sigenergy_charger(
                 return False
         if shared_runtime is not None:
             shared_runtime.pop("_idle_solar_monitor", None)
-        return True
+        return params.get("_scheduled_start_ready", lambda: True)()
 
     if (hass is not None and params.get("shared_loadpoint_binding")
             and config["charger_type"] == "evac" and start_amps is None):
@@ -4054,7 +4057,8 @@ async def _start_sigenergy_charger(
     else:
         start_guard = authorize_start_write
     if (params.get("shared_loadpoint_binding") or _smart_sigenergy_command(params)
-            or "_price_preserve_ready" in params or "_unmodeled_solar_write_ready" in params):
+            or "_price_preserve_ready" in params or "_unmodeled_solar_write_ready" in params
+            or "_scheduled_start_ready" in params):
         controller._shared_write_authorized = start_guard
     try:
         success = await controller.start_charging(amps=start_amps)
@@ -4216,7 +4220,8 @@ async def _set_sigenergy_charger_amps(
 
     guard = None
     if (params.get("shared_loadpoint_binding") or _smart_sigenergy_command(params)
-            or "_price_preserve_ready" in params or "_unmodeled_solar_write_ready" in params):
+            or "_price_preserve_ready" in params or "_unmodeled_solar_write_ready" in params
+            or "_scheduled_start_ready" in params):
         guard = _shared_positive_write_guard(hass, config_entry, params, amps=amps)
         if not guard():
             return False
@@ -4230,7 +4235,7 @@ async def _set_sigenergy_charger_amps(
                 return False
             if runtime is not None:
                 runtime.pop("_idle_solar_monitor", None)
-            return True
+            return params.get("_scheduled_start_ready", lambda: True)()
 
         setattr(controller, '_shared_write_authorized', authorize_limit_write)
     _attach_evac_write_diagnostics(controller, hass, config_entry, params)
@@ -10774,6 +10779,7 @@ async def _set_vehicle_amps_io(
             if applied_amps > 0:
                 target_params = dict(params)
                 target_params.pop("_user_initiated", None)
+                target_params.pop("_scheduled_start_ready", None)
                 entry_targets[vehicle_id] = {
                     "amps": applied_amps,
                     "params": target_params,
@@ -11263,6 +11269,8 @@ async def _set_vehicle_amps_unchecked(
 
                     try:
                         dispatch_kw = {"on_dispatch": mark_initial_current_dispatch} if automatic_start else {}
+                        if (scheduled_ready := params.get("_scheduled_start_ready")) is not None:
+                            dispatch_kw["authorize_write"] = scheduled_ready
                         rate_set = await _set_generic_charger_amps_entity(
                             hass, amps_entity, applied_amps, manual_failure, **dispatch_kw,
                         )
@@ -11291,7 +11299,8 @@ async def _set_vehicle_amps_unchecked(
                 diagnostic_link = False
                 if switch_entity and not solar_rate_only:
                     switch_kwargs = {}
-                    guarded = shared_lease is not None or local_guarded
+                    scheduled_ready = params.get("_scheduled_start_ready")
+                    guarded = shared_lease is not None or local_guarded or scheduled_ready is not None
                     diagnostic_link = guarded and _opportunity_diagnostic_link(hass, config_entry)
                     if priority_switch:
                         assert config_entry is not None
@@ -11353,7 +11362,8 @@ async def _set_vehicle_amps_unchecked(
                                         and get_ev_ownership(hass, config_entry, vehicle_id)[1] is shared_lease
                                         and _generic_shared_start_still_authorized(hass, config_entry, vehicle_id, params)
                                         and ("_opportunity_generation" not in params or
-                                             _shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, params)))
+                                             _shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, params))
+                                        and (scheduled_ready is None or scheduled_ready()))
                         switch_kwargs["authorize_write"] = authorize_write
                     try:
                         async with asyncio.timeout(_GENERIC_EVAC_BOOST_VERIFY_SECONDS if boost_pilot else None):
@@ -21419,6 +21429,9 @@ async def _action_start_ev_charging_dynamic_locked(
     """Inner implementation of dynamic EV charging start (caller holds _start_dynamic_lock)."""
     from ..const import DOMAIN
 
+    if "_scheduled_start_ready" in params:
+        params = dict(params)
+    scheduled_start_ready = params.pop("_scheduled_start_ready", None)
     entry_id = config_entry.entry_id
     vehicle_id = params.get("vehicle_vin") or params.get("vehicle_id") or DEFAULT_VEHICLE_ID
 
@@ -22941,6 +22954,8 @@ async def _action_start_ev_charging_dynamic_locked(
                 )
         elif charger_type in ("ocpp", "generic", "zaptec", "sigenergy") or _is_ha_native_charger_type(charger_type):
             start_params = dict(params)
+            if scheduled_start_ready is not None:
+                start_params["_scheduled_start_ready"] = scheduled_start_ready
             priority_switch = _prioritise_switch_only_price_level(hass, config_entry, params)
             if priority_switch:
                 start_amps = max_charge_amps
