@@ -1282,7 +1282,9 @@ def test_shared_smart_toggle_invalidates_adopted_plan_before_save(monkeypatch):
             entered.set()
             await finish.wait()
 
-        hass = _Hass([], entry_data={'store': SimpleNamespace(async_save=save)}, config_entries=[entry])
+        selector = _State('select.connected_ev', 'tank')
+        setattr(selector, 'last_changed', now)
+        hass = _Hass([selector], entry_data={'store': SimpleNamespace(async_save=save)}, config_entries=[entry])
         executor = smart.AutoScheduleExecutor(hass, entry, smart.ChargingPlanner(hass, entry))
         hass.data['power_sync'][entry.entry_id]['auto_schedule_executor'] = executor
         monkeypatch.setattr(smart, 'get_auto_schedule_executor', lambda: executor)
@@ -1299,7 +1301,7 @@ def test_shared_smart_toggle_invalidates_adopted_plan_before_save(monkeypatch):
         coordinator = SimpleNamespace(_enabled=True, _smart_availability_generation=4,
             _config=SimpleNamespace(interval_minutes=5), _current_schedule=SimpleNamespace(last_updated=now),
             _adopted_smart_handover={profile: {'input_plan': draft, 'plan': adopted,
-                                             'schedule_updated': now}},
+                                             'schedule_updated': now, 'selector_changed': now}},
             _schedule_settings_reoptimization=Mock())
         hass.data['power_sync'][entry.entry_id]['optimization_coordinator'] = coordinator
         toggle = power_sync.AutoScheduleToggleView(hass, entry)
