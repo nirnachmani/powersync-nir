@@ -1,3 +1,14 @@
+<!-- release: v2.12.2187-nir.2 -->
+
+## Keep verified Smart Schedule sessions steady across brief data gaps
+
+- A verified, already-running paid Smart Schedule session can ride through a brief missing Amber price without starting or raising charging. Replacing the plan cannot restart that grace period. If fresh measurements support only a lower valid current, PowerSync can reduce to it rather than stop.
+- When a lower confirmed Amber price arrives before the replacement solve, PowerSync can briefly defer a stop based on the older forecast. The new solve still decides, and tariff, site, battery and session protections still take precedence.
+- If measured supply drops just below the charger's minimum, Smart Schedule can request a fresh solve with a grid top-up capped at the shortfall. The request cannot authorize a charger command on its own.
+- A brief unknown shared-vehicle selection keeps the last known demand pending for planning only. The old allocation cannot command the charger; a confirmed selection and a fresh plan are required.
+
+No settings migration is required.
+
 <!-- release: v2.12.2187-nir.1 -->
 
 ## Safer scheduled updates, steadier EV charging, and Solcast restart reuse
