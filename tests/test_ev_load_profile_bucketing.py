@@ -4130,7 +4130,8 @@ def test_lp_plan_suppresses_only_its_loadpoint_overlay():
     assert load == [3200.0, 3200.0, 2000.0, 2000.0]
 
 
-def test_unknown_selector_preserves_one_pending_smart_plan_without_dispatch_authority(monkeypatch):
+@pytest.mark.parametrize('resolution', ['confirmed_return', 'confirmed_disconnect', 'timeout'])
+def test_unknown_selector_preserves_one_pending_smart_plan_without_dispatch_authority(monkeypatch, resolution):
     from test_shared_loadpoint_action_guard import _Entry, _Hass
 
     now = datetime(2026, 12, 23, 0, tzinfo=timezone.utc)
@@ -4177,7 +4178,23 @@ def test_unknown_selector_preserves_one_pending_smart_plan_without_dispatch_auth
     assert coordinator._pending_unverified_smart_allocation[1] == tuple(old_series)
     assert profile not in coordinator._adopted_smart_handover
 
-    selector.state, selector.last_changed = 'none', now + timedelta(seconds=2)
+    if resolution == 'confirmed_return':
+        selector.state, selector.last_changed = 'tank', now + timedelta(seconds=2)
+        now += timedelta(seconds=2)
+        [resolved] = build(coordinator, times, retail_import_prices=[.10]*4)
+        assert not resolved.forecast_only
+        assert coordinator._pending_smart_selector[-1] == selector.last_changed
+        assert coordinator._last_ev_charge_by_vehicle_w is None  # Nothing old became executable.
+        coordinator._pending_ev_charge_plan = [resolved]
+        adopt(coordinator, SimpleNamespace(schedule=SimpleNamespace(last_updated=now, actions=[]),
+                                           ev_charge_by_vehicle_w={profile: [0.] * 4}))
+        assert coordinator._last_ev_charge_by_vehicle_w == {profile: [0.] * 4}
+        assert coordinator._pending_unverified_smart_allocation is None
+        return
+    if resolution == 'confirmed_disconnect':
+        selector.state, selector.last_changed = 'none', now + timedelta(seconds=2)
+    else:
+        now += timedelta(seconds=31)
     assert not build(coordinator, times, retail_import_prices=[.10]*4)
     assert not executor._reconcile_shared_profile_plan_eligibility(profile)
     assert state.current_plan is None

@@ -8507,11 +8507,19 @@ class AutoScheduleExecutor:
         shared_paid_gap = (running_mode == 'smart_schedule' and gap_scope is not None
                            and gap_runtime['params'].get('shared_loadpoint_binding'))
         ordinary_paid = source.startswith('grid') and source not in {'grid_free', 'grid_opportunistic'}
+        slot = None
         if shared_paid_gap:
             from . import actions
 
             physical = gap_runtime['params']['vehicle_id']
             slot = actions._optimizer_ev_slot(self.hass, self.config_entry, physical, gap_runtime['params'])
+            # Preserve the existing explicit-window hold when there never was
+            # a usable optimizer row. It cannot extend a former optimizer hold
+            # after its authority disappears, or mask a known zero.
+            if slot is None and should_charge and ordinary_paid and '_smart_paid_price_gap' not in gap_runtime:
+                shared_paid_gap = False
+        if shared_paid_gap:
+            _policy_data_gap(gap_runtime, 'smart_price', None, (), missing=False, valid=False, label='')
             eligible = (slot is not None and slot[3] > 0 and not effective_limit_grid
                         and effective_priority not in {ChargingPriority.SOLAR_ONLY, ChargingPriority.TIME_CRITICAL}
                         and not self.planner._is_grid_charging_blocked_at(ha_now)
