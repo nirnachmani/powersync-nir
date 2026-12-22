@@ -462,6 +462,15 @@ canonical identity and ownership checks; they are not API payload bypasses.
 
 ## Unified EV and site energy planning
 
+- Upstream `931f17e7`: an unshared native Sigenergy EVAC can use the existing
+  EV battery percentage sensor and fallback under EV Charging → Generic
+  charger, with Generic control disabled. Android and Home Assistant show
+  that reading separately from charger availability. Smart Schedule and
+  Price Level read it directly, not from the Modbus cache. Shared EVs still
+  use their individual sensors, and a separately enabled charger cannot
+  lend its sensor pair to EVAC. No change to who controls charging or
+  which site allocation can dispatch.
+
 - On shared Generic and Sigenergy EVAC, a fixed-rate manual forecast needs
   fresh measured draw as well as the exact running physical lease and matching
   selected profile. A retained pilot, an armed timer, or a plugged-in idle

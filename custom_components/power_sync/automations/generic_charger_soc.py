@@ -1,4 +1,4 @@
-"""Helpers for generic charger EV state of charge sensors."""
+"""Helpers for owner-configured charger EV state of charge sensors."""
 
 from __future__ import annotations
 
@@ -6,8 +6,15 @@ from collections.abc import Mapping
 from typing import Any
 
 from ..const import (
+    CONF_GENERIC_CHARGER_ENABLED,
     CONF_GENERIC_CHARGER_SOC_ENTITY,
     CONF_GENERIC_CHARGER_SOC_ENTITY_2,
+    CONF_OCPP_ENABLED,
+    CONF_SIGENERGY_CHARGER_ENABLED,
+    CONF_SIGENERGY_CHARGER_TYPE,
+    CONF_ZAPTEC_STANDALONE_ENABLED,
+    CONF_ZAPTEC_USERNAME,
+    SIGENERGY_CHARGER_EVAC,
 )
 
 
@@ -57,3 +64,27 @@ def resolve_generic_charger_soc(hass: Any, opts: Mapping[str, Any]) -> float | N
         if soc is not None:
             return soc
     return None
+
+
+def resolve_standalone_evac_soc(
+    hass: Any, entry: Any, vehicle_id: str | None,
+) -> float | None:
+    """Read the same-car sensor pair only for an unshared, unambiguous EVAC."""
+    if entry is None or vehicle_id not in (None, "_default", "ev", "sigenergy_charger"):
+        return None
+    opts = {**entry.data, **entry.options}
+    if (
+        not opts.get(CONF_SIGENERGY_CHARGER_ENABLED)
+        or opts.get(CONF_SIGENERGY_CHARGER_TYPE, SIGENERGY_CHARGER_EVAC) != SIGENERGY_CHARGER_EVAC
+        or opts.get(CONF_GENERIC_CHARGER_ENABLED)
+        or opts.get(CONF_OCPP_ENABLED)
+        or (opts.get(CONF_ZAPTEC_STANDALONE_ENABLED) and opts.get(CONF_ZAPTEC_USERNAME))
+    ):
+        return None
+
+    from .shared_loadpoint import binding_for_entry
+
+    if binding_for_entry(entry) is not None:
+        return None
+    # Re-read HA's source every time. Owner sensors are not Modbus telemetry.
+    return resolve_generic_charger_soc(hass, opts)

@@ -10058,6 +10058,59 @@ def test_price_level_generic_soc_uses_fallback_sensor():
     assert asyncio.run(executor._get_ev_soc()) == 68
 
 
+def test_standalone_evac_soc_in_policy_and_price_dispatch(monkeypatch, fake_actions):
+    entry = _FakeConfigEntry()
+    entry.options = {
+        "sigenergy_charger_enabled": True, "sigenergy_charger_type": "evac",
+        "sigenergy_charger_host": "192.0.2.10",
+        "generic_charger_soc_entity": "sensor.evac_soc",
+        "generic_charger_soc_entity_2": "sensor.evac_backup_soc",
+    }
+    hass = _FakeHass(
+        price_settings={"home_battery_minimum": 0, "opportunity_price_cents": 10},
+        states={"sensor.evac_soc": "100", "sensor.evac_backup_soc": "55"}, entries=[entry],
+    )
+    vehicle = "sigenergy_charger"
+    smart = ev_planner.AutoScheduleExecutor(hass, entry, planner=SimpleNamespace())
+    price = ev_planner.PriceLevelChargingExecutor(hass, entry)
+    monkeypatch.setattr(smart, "_resolve_effective_charger_capability", AsyncMock(return_value=None))
+    monkeypatch.setattr(smart, "_regenerate_plan", AsyncMock())
+    monkeypatch.setattr(price, "apply_preserve_home_battery", AsyncMock())
+    monkeypatch.setattr(ev_planner, "discover_all_tesla_vehicles", AsyncMock(return_value=[]))
+    monkeypatch.setattr(ev_planner, "get_ev_location", AsyncMock(return_value="home"))
+    monkeypatch.setattr(ev_planner, "is_ev_plugged_in", AsyncMock(return_value=True))
+    fake_actions._action_start_ev_charging_dynamic = AsyncMock(return_value=True)
+
+    async def run():
+        full = (await price.evaluate_all_vehicles(1))[vehicle]
+        assert not full[0] and "already full" in full[1]
+        fake_actions._action_start_ev_charging_dynamic.assert_not_awaited()
+        assert await ev_planner.get_ev_battery_level(hass, entry, vehicle) == 100
+        assert await smart._get_vehicle_soc(vehicle) == 100
+        settings = ev_planner.AutoScheduleSettings(vehicle_id=vehicle, charger_type="sigenergy", target_soc=80)
+        await smart._evaluate_vehicle(vehicle, settings, {}, 1)
+        assert smart.get_state(vehicle).last_decision == "complete"
+        smart._regenerate_plan.assert_not_awaited()
+        fake_actions._action_start_ev_charging_dynamic.assert_not_awaited()
+        for other, prior_fallback in ((VIN, 50), ("generic_ev", 50), ("shared_ev_profile_a", None)):
+            assert await ev_planner.get_ev_battery_level(hass, entry, other) is None
+            assert await smart._get_vehicle_soc(other) == prior_fallback
+            assert await price._get_ev_soc(other) is None
+
+        hass.states._states["sensor.evac_soc"].state = "unavailable"
+        assert await smart._get_vehicle_soc(vehicle) == 55
+        assert (await price.evaluate_all_vehicles(1))[vehicle][0]
+        fake_actions._action_start_ev_charging_dynamic.assert_awaited_once()
+        assert fake_actions._action_start_ev_charging_dynamic.await_args.args[2]["vehicle_id"] == vehicle
+
+        hass.states._states["sensor.evac_backup_soc"].state = "unavailable"
+        assert await ev_planner.get_ev_battery_level(hass, entry, vehicle) is None
+        assert await smart._get_vehicle_soc(vehicle) == 50  # Existing unshared default, not cached 55.
+        assert await price._get_ev_soc(vehicle) is None
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("unit,expected", [(None, 71), ("%", 71), ("percent", 71), ("kWh", 68)])
 def test_generic_soc_rejects_non_percentage_units_and_uses_fallback(unit, expected):
     from power_sync.automations.generic_charger_soc import resolve_generic_charger_soc

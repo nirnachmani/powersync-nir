@@ -1784,8 +1784,12 @@ async def get_ev_battery_level(
         DEFAULT_TESLA_BLE_ENTITY_PREFIX,
         CONF_GENERIC_CHARGER_ENABLED,
     )
-    from .generic_charger_soc import resolve_generic_charger_soc
+    from .generic_charger_soc import resolve_generic_charger_soc, resolve_standalone_evac_soc
     from homeassistant.helpers import entity_registry as er, device_registry as dr
+
+    ev_soc = resolve_standalone_evac_soc(hass, config_entry, vehicle_vin)
+    if ev_soc is not None:
+        return ev_soc
 
     # Generic charger — check configured SoC sensor
     if config_entry:
@@ -7087,8 +7091,12 @@ class AutoScheduleExecutor:
             CONF_TESLA_BLE_ENTITY_PREFIX,
             DEFAULT_TESLA_BLE_ENTITY_PREFIX,
         )
-        from .generic_charger_soc import resolve_generic_charger_soc
+        from .generic_charger_soc import resolve_generic_charger_soc, resolve_standalone_evac_soc
         from homeassistant.helpers import entity_registry as er, device_registry as dr
+
+        ev_soc = resolve_standalone_evac_soc(self.hass, self.config_entry, vehicle_id)
+        if ev_soc is not None:
+            return int(ev_soc)
 
         live_soc = None
         entries = self.hass.config_entries.async_entries(DOMAIN)
@@ -13528,7 +13536,7 @@ class PriceLevelChargingExecutor:
         from ..const import (
             CONF_GENERIC_CHARGER_ENABLED,
         )
-        from .generic_charger_soc import resolve_generic_charger_soc
+        from .generic_charger_soc import resolve_generic_charger_soc, resolve_standalone_evac_soc
         from .shared_loadpoint import (
             PROFILE_A_ID, PROFILE_B_ID, resolve_shared_profile_soc,
         )
@@ -13548,6 +13556,10 @@ class PriceLevelChargingExecutor:
             )
             # Never inherit a sibling's or the retired charger's SoC.
             return int(sample.value) if sample is not None else None
+
+        ev_soc = resolve_standalone_evac_soc(self.hass, self.config_entry, vehicle_vin)
+        if ev_soc is not None:
+            return int(ev_soc)
 
         config_entries = getattr(self.hass, "config_entries", None)
         if vehicle_vin in (None, "_default", "generic_ev", "ev") and config_entries:

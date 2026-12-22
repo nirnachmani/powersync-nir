@@ -3176,6 +3176,18 @@ def _configured_sigenergy_charger_state(entry):
     )
 
 
+def _sigenergy_state_for_ev_display(hass, entry, state):
+    """Enrich only the display copy, never the native state or its cache."""
+    from dataclasses import replace
+    from .automations.generic_charger_soc import resolve_standalone_evac_soc
+    from .const import SIGENERGY_CHARGER_EVAC
+
+    if state.vehicle_soc is not None or state.charger_type != SIGENERGY_CHARGER_EVAC:
+        return state
+    soc = resolve_standalone_evac_soc(hass, entry, "sigenergy_charger")
+    return replace(state, vehicle_soc=soc) if soc is not None else state
+
+
 def _configured_sigenergy_charger_capabilities(entry, hass=None):
     """Return config-aware Sigenergy EV charger capability flags."""
     from .const import (
@@ -15802,7 +15814,7 @@ class EVVehiclesView(HomeAssistantView):
                 native_scope = capture_native_display_read(self._hass, entry)
                 state = await _read_sigenergy_charger_state_for_entry(entry, self._hass)
                 sigenergy_vehicle = sigenergy_charger_state_to_vehicle(
-                    state or configured_state,
+                    _sigenergy_state_for_ev_display(self._hass, entry, state or configured_state),
                     updated_at=dt_util.now().isoformat(),
                     online=state is not None,
                     capabilities=_configured_sigenergy_charger_capabilities(
@@ -20322,7 +20334,9 @@ class EVLoadpointStatusView(HomeAssistantView):
                 native_read = (native_scope, sigenergy_state)
                 observed_vehicles.append(
                     sigenergy_charger_state_to_loadpoint_observation(
-                        sigenergy_state or configured_sigenergy_state,
+                        _sigenergy_state_for_ev_display(
+                            self._hass, self._config_entry, sigenergy_state or configured_sigenergy_state,
+                        ),
                         capabilities=_configured_sigenergy_charger_capabilities(
                             self._config_entry,
                             self._hass,

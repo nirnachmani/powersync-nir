@@ -2927,8 +2927,8 @@
               "generic_charger_status_entity": "Optional plug status. Leave blank to skip plug detection.",
               "generic_charger_prioritise_price_level_ev": "With grid charging allowed and phase load management off, let the inverter manage battery charging while the switch-only EV runs. Import headroom and the EV plan still apply.",
               "generic_charger_power_entity": "Optional measured EV charging power in W or kW.",
-              "generic_charger_soc_entity": "Optional EV battery state of charge in percent.",
-              "generic_charger_soc_entity_2": "Used only if the primary SoC reading is unavailable or invalid.",
+              "generic_charger_soc_entity": "Optional EV battery percentage for Generic charging or a standalone Sigenergy EVAC. Leave Generic charger control off when using native EVAC control. For a shared charger, set the SoC sensor on each logical EV instead.",
+              "generic_charger_soc_entity_2": "Optional fallback for the same EV when the primary reading is unavailable or invalid.",
               "generic_charger_battery_capacity_kwh": "Usable capacity for the anonymous EV. Leave blank to use the 60 kWh estimate. Logical EVs have independent capacity settings.",
               "generic_charger_evac_boost_cutoff_soc": "-1 turns this off. Only for a shared Sigenergy EVAC controlled through Generic switch, current and measured power entities, with native Sigenergy site metering. Enable Fast Charging and Battery Boost in mySigen and mirror its home battery cutoff here. PowerSync attempts minimum current and stops if post-start power does not match the plan. A brief grid import is possible."
             }

@@ -12,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from test_sigenergy_ev_charger import charger_module
 
 
 ROOT = Path(__file__).resolve().parent.parent / "custom_components"
@@ -235,6 +236,66 @@ class _Hass:
             async_entries=lambda domain: config_entries or [],
             async_domains=lambda: [],
         )
+
+
+@pytest.mark.parametrize("case, expected", [
+    ("live", 61), ("offline", 61), ("fallback", 48), ("generic", None),
+    ("ocpp", None), ("shared", None), ("evdc", None),
+])
+def test_standalone_evac_soc_reaches_android_and_ha_display(monkeypatch, charger_module, case, expected):
+    ps = _power_sync_module()
+    entry = _Entry()
+    entry.options = {
+        "sigenergy_charger_enabled": True,
+        "sigenergy_charger_type": "evdc" if case == "evdc" else "evac",
+        "generic_charger_soc_entity": "sensor.primary_soc",
+        "generic_charger_soc_entity_2": "sensor.backup_soc",
+        "generic_charger_enabled": case == "generic",
+        "ocpp_enabled": case == "ocpp",
+    }
+    if case == "shared":
+        entry.options.update(
+            shared_loadpoint_connected_vehicle_entity="input_select.connected_ev",
+            shared_loadpoint_profile_a_name="Car A", shared_loadpoint_profile_a_state="a",
+            shared_loadpoint_profile_b_name="Car B", shared_loadpoint_profile_b_state="b",
+        )
+    state = charger_module.SigenergyChargerState(
+        charger_type=entry.options["sigenergy_charger_type"], status="connected", is_connected=True,
+    )
+    hass = _Hass([
+        _State("sensor.primary_soc", "61", {"unit_of_measurement": "kWh" if case == "fallback" else "%"}),
+        _State("sensor.backup_soc", "48"), _State("input_select.connected_ev", "a"),
+    ], config_entries=[entry])
+
+    async def read_state(*_args):
+        return None if case == "offline" else state
+
+    monkeypatch.setattr(ps, "_read_sigenergy_charger_state_for_entry", read_state)
+    monkeypatch.setattr(ps.web, "json_response", lambda value, status=200: SimpleNamespace(
+        body=ps.json.dumps(value).encode(), status=status, value=value,
+    ))
+
+    async def read_views():
+        android = await ps.EVVehiclesView(hass).get(None)
+        display = await ps._get_ev_display_coordinator(hass, entry).async_refresh()
+        return android.value, display
+
+    vehicles, display = asyncio.run(read_views())
+    assert vehicles["success"], vehicles
+    ids = {"shared_ev_profile_a", "shared_ev_profile_b"} if case == "shared" else {"sigenergy_charger"}
+    rows = [row for row in vehicles["vehicles"] if row["vehicle_id"] in ids]
+    assert rows and all(row["battery_level"] == expected for row in rows)
+    if case == "offline":
+        assert rows[0]["is_online"] is False
+        assert rows[0]["is_plugged_in"] is False
+    loadpoints = [row for row in display["loadpoints"] if row["loadpoint_id"] == "sigenergy_charger"]
+    assert loadpoints and all(row["soc"] == expected for row in loadpoints)
+    if case != "generic":
+        ev_display = importlib.import_module("power_sync.ev_display")
+        assert ev_display.display_snapshot_to_sensor_data(display)["ev_soc"] == expected
+    assert state.vehicle_soc is None
+    cached = hass.data["power_sync"][entry.entry_id].get("observed_sigenergy_charger_state")
+    assert cached is None or cached.vehicle_soc is None
 
 
 @pytest.mark.parametrize("measurement, method, home_kw, expected", [
