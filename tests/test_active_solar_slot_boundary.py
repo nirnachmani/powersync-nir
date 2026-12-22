@@ -275,6 +275,9 @@ def test_active_solar_respects_remaining_grant_window(rig, monkeypatch, backend,
             if not ramp:
                 rig.runtime.update(current_amps=31, target_amps=31)
             data['solar_ev_headroom'].request = AsyncMock(return_value=False)
+            if scenario == 'ac_recover':
+                rate_write_at = datetime.now(timezone.utc)
+                monkeypatch.setattr(actions.dt_util, 'utcnow', lambda: rate_write_at, raising=False)
             await tick()
             decision = next(e for e in reversed(events) if e['event']=='solar_rate_decision')
             if scenario == 'ac_curtail':
@@ -298,12 +301,22 @@ def test_active_solar_respects_remaining_grant_window(rig, monkeypatch, backend,
                 assert rate.await_args.args[3] == 13
                 assert not decision['solar_trial_active']
                 if scenario == 'ac_recover':
-                    rig.runtime['_ev_rate_changed_at'] = datetime.now(timezone.utc) - timedelta(seconds=30)
-                    sample(3000, 16500, 0, 5250)
-                    rig.live.update(load_power=2250, site_load_power=5250, battery_power=-11250,
-                                    native_zero_export=False, is_curtailed=False)
+                    def recovered_sample():
+                        sample(3000, 16500, 0, 5250)
+                        rig.live.update(load_power=2250, site_load_power=5250, battery_power=-11250,
+                                        native_zero_export=False, is_curtailed=False)
+
+                    # First sample is inside the new raise fence; then model
+                    # the same recovered load after the site meter settles.
+                    assert rig.runtime['_solar_rate_changed_at'] == rate_write_at
+                    recovered_sample()
                     await tick()
-                    assert [c.args[3] for c in rate.await_args_list] == [13, 31]
+                    assert [c.args[3] for c in rate.await_args_list] == [13]
+                    rig.runtime['_solar_rate_changed_at'] -= timedelta(seconds=30)
+                    monkeypatch.setattr(actions.dt_util, 'utcnow', lambda: datetime.now(timezone.utc), raising=False)
+                    recovered_sample()
+                    await tick()
+                    assert [c.args[3] for c in rate.await_args_list] == [13, 31], events[-3:]
             return
         if scenario == 'no_trial':
             data['_active_solar_retest_after'] = float('inf')
