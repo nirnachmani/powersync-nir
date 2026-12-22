@@ -103,8 +103,8 @@ def test_active_solar_respects_remaining_grant_window(rig, monkeypatch, backend,
     events = []
     data['decision_diagnostics'] = SimpleNamespace(emit=lambda _, event: events.append(event))
 
-    def sample(ev_w, pv_w, grid_w, load_w):
-        seen = datetime.now(timezone.utc)
+    def sample(ev_w, pv_w, grid_w, load_w, *, seen=None):
+        seen = seen or datetime.now(timezone.utc)
         rig.power.state, rig.power.last_reported = str(ev_w), seen
         rig.live.update(battery_soc=100, battery_power=0, grid_power=grid_w, solar_power=pv_w,
                         load_power=load_w, native_zero_export=True, is_curtailed=True,
@@ -347,6 +347,9 @@ def test_active_solar_respects_remaining_grant_window(rig, monkeypatch, backend,
             sample(6045, 6966, 50, 7016)
             rig.runtime.update(current_amps=26, target_amps=26)
             coordinator._last_ev_charge_by_vehicle_w = {profile: [7680, 0]}
+        if scenario == 'severe_deficit':
+            trial_write_at = datetime.now(timezone.utc)
+            monkeypatch.setattr(actions.dt_util, 'utcnow', lambda: trial_write_at, raising=False)
         await tick()  # Valid current-slot grant before rollover.
         assert data['_shared_opportunity_request'] is request
         if scenario == 'early':
@@ -357,7 +360,13 @@ def test_active_solar_respects_remaining_grant_window(rig, monkeypatch, backend,
         before_roll = [x.args[3] for x in rate.await_args_list]
         at = end + timedelta(seconds=18.66 if disagreement else 4)
         grid_w = {'deficit': 180, 'severe_deficit': 1300}.get(scenario, -36)
-        sample(1756 if before_roll else 1509, 6880, grid_w, 6843)
+        seen = datetime.now(timezone.utc)
+        if scenario == 'severe_deficit':
+            # The trial's site sample is fresh, but within the 15-second
+            # fence for raises. It must still be allowed to force a Stop.
+            assert rig.runtime['_solar_rate_changed_at'] == trial_write_at
+            assert trial_write_at <= seen < trial_write_at + timedelta(seconds=15)
+        sample(1756 if before_roll else 1509, 6880, grid_w, 6843, seen=seen)
         if disagreement:
             # The plant poll includes a fresh, balanced EV sample. The later
             # direct EVAC read sees different watts, so it cannot prove a gain.

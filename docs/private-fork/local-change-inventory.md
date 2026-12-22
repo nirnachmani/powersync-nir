@@ -897,7 +897,9 @@ caller and port only the missing outcome; don't copy a second planning path.
   reading did not go out. A settled reading allowed 15 A; surplus and phase
   cuts still reached the adapter at 7 A. Untimed inputs retain their existing
   behavior. The adopted allocation and separately guarded solar trials stay
-  in charge of their own decisions.
+  in charge of their own decisions. Keep the ordinary raise-only timestamp
+  separate from the older deficit-settling marker: a fresh severe deficit
+  during trial rollover must still dispatch the normal fenced Stop.
 
 - Upstream `e5cc4f9a`: ordinary Profit Max export below the stored acquisition
   price can use an affordable later refill, bounded by the allocated solar or

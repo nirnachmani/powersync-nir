@@ -9572,9 +9572,11 @@ def _curtailed_full_battery_idle_ev_probe_kw(
     return max(0.0, (min_amps * voltage * phases) / 1000)
 
 
-def _site_sample_predates_ev_rate_change(live_status: dict, state: dict) -> bool:
+def _site_sample_predates_ev_rate_change(
+    live_status: dict, state: dict, *, timestamp_key: str = "_ev_rate_changed_at",
+) -> bool:
     """Whether this site's measurement cannot include the latest EV rate command."""
-    changed_at = state.get("_ev_rate_changed_at")
+    changed_at = state.get(timestamp_key)
     measured_at = live_status.get("site_measured_at") or live_status.get("site_observed_at")
     return (isinstance(changed_at, datetime) and changed_at.tzinfo is not None
             and isinstance(measured_at, datetime) and measured_at.tzinfo is not None
@@ -18011,7 +18013,9 @@ async def _dynamic_ev_update_surplus_impl(
                              and params.get("sigenergy_charger_type") == "evac"))
     awaiting_rate_sample = (tracks_solar_rate and new_amps > effective_current_amps > 0
                             and not trial_active and load_probe_amps is None
-                            and _site_sample_predates_ev_rate_change(live_status, state))
+                            and (_site_sample_predates_ev_rate_change(live_status, state)
+                                 or _site_sample_predates_ev_rate_change(
+                                     live_status, state, timestamp_key="_solar_rate_changed_at")))
     if awaiting_rate_sample:
         # A faster EV meter can already include the new draw while the site
         # meter still includes the old draw. Do not spend that surplus again.
@@ -18226,7 +18230,9 @@ async def _dynamic_ev_update_surplus_impl(
             if max_after_set is not None and applied_amps > 0:
                 applied_amps = min(applied_amps, max_after_set)
             if tracks_solar_rate and applied_amps != current_amps:
-                state["_ev_rate_changed_at"] = dt_util.utcnow()
+                # This timestamp only fences raises. Do not let the new
+                # settling window suppress an existing deficit or trial stop.
+                state["_solar_rate_changed_at"] = dt_util.utcnow()
             state["current_amps"] = applied_amps
             state["target_amps"] = applied_amps
             if retest_rollback and applied_amps <= retest["amps"]:

@@ -10953,7 +10953,7 @@ def test_solar_surplus_waits_for_site_sample_after_rate_change(monkeypatch, back
     meter.return_value = (2.88, True)
     # The EV meter already sees 12 A, but the site still includes only 8 A.
     assert tick() == [12]
-    assert state["_ev_rate_changed_at"] == changed
+    assert state["_solar_rate_changed_at"] == changed
     # A newer reading is not necessarily a settled one (15 s grace).
     live["site_measured_at"] = changed + timedelta(seconds=10)
     clock[0] = now
