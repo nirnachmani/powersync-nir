@@ -757,7 +757,7 @@ def _before_amber_confidence_default(actual: str, path: Path) -> str:
 
 
 def test_amber_confidence_default_only_admits_reviewed_setting_restore():
-    actual = (ROOT / COORDINATOR).read_text(encoding='utf-8')
+    actual = _read_smart_continuity_predecessor(COORDINATOR)
     assert _before_amber_confidence_default(actual, COORDINATOR) == _git_show(_AMBER_CONFIDENCE_DEFAULT + '^', COORDINATOR)
     for before, after in (
         ('self._entry.options.get(\n                    CONF_AMBER_FORECAST_CONFIDENCE_ENABLED,',
@@ -779,7 +779,7 @@ def _before_ev_history_source_split(actual: str, path: Path) -> str:
 
 @pytest.mark.parametrize('path, guard', _EV_HISTORY_MUTATIONS.items())
 def test_ev_history_only_admits_reviewed_cost_source_changes(path, guard):
-    actual = _before_merged_price((ROOT / path).read_text(encoding='utf-8'), path)
+    actual = _before_merged_price(_read_smart_continuity_predecessor(path), path)
     assert _before_ev_history_source_split(actual, path) == _git_show(_EV_HISTORY_SOURCE_SPLIT + '^', path)
     assert guard in actual
     changed = actual.replace(guard, 'unreviewed', 1)
@@ -826,7 +826,7 @@ def _before_grid_ev_hold(actual: str, path: Path) -> str:
     (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'and await _read_shared_grid_only_hold(hass, config_entry)'),
 ])
 def test_grid_ev_hold_lineage_rejects_unreviewed_solver_or_dispatch_changes(path, guard):
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _read_smart_continuity_predecessor(path)
     assert _before_grid_ev_hold(actual, path) == _git_show(_GRID_EV_HOLD + '^', path)
     assert guard in actual
     changed = actual.replace(guard, 'unreviewed', 1)
@@ -841,7 +841,7 @@ def test_grid_ev_hold_lineage_rejects_unreviewed_solver_or_dispatch_changes(path
     (_SITE_COORDINATOR, 'self._controller.release_grid_only_ev_hold(authorized=authorized)'),
 ])
 def test_grid_ev_hold_release_lineage_rejects_solver_or_ownership_mutations(path, guard):
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _read_smart_continuity_predecessor(path)
     assert _before_grid_ev_hold_release(actual, path) == _git_show(_GRID_EV_HOLD_RELEASE + '^', path)
     assert guard in actual
     changed = actual.replace(guard, 'unreviewed', 1)
@@ -857,7 +857,7 @@ def _before_grid_ev_house_deficit(actual: str, path: Path) -> str:
 
 def test_grid_ev_house_deficit_lineage_rejects_scope_and_source_changes():
     path = BATTERY_OPTIMIZER
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _read_smart_continuity_predecessor(path)
     assert _before_grid_ev_house_deficit(actual, path) == _git_show(_GRID_EV_HOUSE_DEFICIT + '^', path)
     for old, new in (
         ('exact_ev_sources = any(cost_neutral_slots)', 'exact_ev_sources = True'),
@@ -903,7 +903,7 @@ def _before_pre_grid_hold_ports(actual: str, path: Path) -> str:
 
 @pytest.mark.parametrize('path', sorted(set().union(*(paths for _, paths in _PRE_GRID_HOLD_PORTS))))
 def test_pre_grid_hold_ports_rejoin_only_exact_source_lineage(path):
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _read_smart_continuity_predecessor(path)
     # The solar reservation change has its own older guard and is peeled later.
     expected = _git_show('ee084ca3abdcb49d63b9876400406f5dbab0bdf0', path)
     assert _before_pre_grid_hold_ports(actual, path) == expected
@@ -966,7 +966,7 @@ def _before_household_projection(actual, path):
 
 def test_household_projection_lineage_preserves_refill_and_verification_guards():
     path = BATTERY_OPTIMIZER
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _read_smart_continuity_predecessor(path)
     assert _before_household_projection(actual, path) == _git_show(_HOUSEHOLD_PROJECTION_BASE, path)
     for guard in ('or _solar_only_export_refill_slot(t)', 'minimum_terminal_soc=ending_soc',
                   'not self._verify_retained_deadline_plan(trial, solar, load)'):
@@ -1017,7 +1017,7 @@ def _before_settings_force_stop(actual, path):
 
 @pytest.mark.parametrize('path,guard', _SETTINGS_FORCE_STOP_GUARDS.items())
 def test_settings_force_stop_only_accepts_the_reviewed_source(path, guard):
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _read_smart_continuity_predecessor(path)
     assert _before_settings_force_stop(actual, path) == _git_show(_SETTINGS_FORCE_STOP_REVIEWED + '^', path)
     assert actual.count(guard) == 1
     altered = actual.replace(guard, 'unreviewed', 1)
@@ -1054,7 +1054,7 @@ def test_solar_rate_settling_rejects_unreviewed_control_changes(guard, replaceme
 ])
 def test_solar_raise_only_fence_rejects_changed_deficit_or_raise_authority(guard, replacement):
     path = _SOLAR_RETEST_ROLLBACK_ACTIONS
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _read_smart_continuity_predecessor(path)
     assert _before_maintainer_ev_sources(actual, path) == _git_show(_LIVE_DISPATCH_REVIEWED, path)
     assert actual.count(guard) == 1
     changed = actual.replace(guard, replacement, 1)
@@ -1066,7 +1066,7 @@ def test_solar_raise_only_fence_rejects_changed_deficit_or_raise_authority(guard
     (_EV_PLANNER, _CHARGE_NOW_AUDIT_REVIEWED, 'if force.get("active") and force.get("type") in {"charge", "discharge"}:'),
 ])
 def test_maintainer_ev_sources_reject_changed_scheduled_write_guards(path, base, guard):
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _read_smart_continuity_predecessor(path)
     assert _before_maintainer_ev_sources(actual, path) == _git_show(base, path)
     changed = actual.replace(guard, 'True  # unreviewed Scheduled control edit', 1)
     assert changed != actual
@@ -1083,7 +1083,7 @@ def _before_live_dispatch(actual, path):
 
 @pytest.mark.parametrize('path,guards', _LIVE_DISPATCH_GUARDS.items())
 def test_live_dispatch_guards_are_bound_to_the_exact_reviewed_sources(path, guards):
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _read_smart_continuity_predecessor(path)
     assert _before_live_dispatch(actual, path) == _git_show(_LIVE_DISPATCH_BASE, path)
     for guard in guards:
         assert guard in actual
@@ -1100,7 +1100,7 @@ def _before_full_solar_recovery(actual, path):
 
 @pytest.mark.parametrize('path,guard', _FULL_SOLAR_GUARDS.items())
 def test_full_battery_solar_recovery_accepts_only_the_reviewed_source(path, guard):
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _read_smart_continuity_predecessor(path)
     assert _before_full_solar_recovery(actual, path) == _git_show(_FULL_SOLAR_REVIEWED + '^', path)
     assert guard in actual
     changed = actual.replace(guard, '# unreviewed recovery edit', 1)
@@ -1117,7 +1117,7 @@ def _before_ps042(actual, path):
 
 @pytest.mark.parametrize('path,guard', _PS042_GUARDS.items())
 def test_zero_export_solar_review_does_not_accept_unreviewed_edits(path, guard):
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _read_smart_continuity_predecessor(path)
     assert _before_ps042(actual, path) == _git_show(_PS042_REVIEWED + '^', path)
     assert guard in actual
     changed = actual.replace(guard, '# removed coordination safeguard', 1)
@@ -1149,12 +1149,12 @@ def _before_merged_price(actual, path, *, base=_MERGED_PRICE_UPSTREAM):
 
 
 def _read_price_history(path):
-    return _before_merged_price((ROOT / path).read_text(encoding='utf-8'), path, base=_MERGED_PRICE_LOCAL)
+    return _before_merged_price(_read_smart_continuity_predecessor(path), path, base=_MERGED_PRICE_LOCAL)
 
 
 @pytest.mark.parametrize('path', sorted(_MERGED_PRICE_PATHS))
 def test_merged_price_surface_requires_exact_reviewed_source(path):
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _read_smart_continuity_predecessor(path)
     assert _before_charge_now_audit(actual, path) == _git_show(_MERGED_PRICE_REVIEWED, path)
     assert _before_merged_price(actual, path) == _git_show(_MERGED_PRICE_UPSTREAM, path)
     changed = actual + '\n# unreviewed control edit\n'
@@ -1164,7 +1164,7 @@ def test_merged_price_surface_requires_exact_reviewed_source(path):
 
 @pytest.mark.parametrize('path,guard', _CHARGE_NOW_AUDIT_GUARDS.items())
 def test_charge_now_source_lineage_rejects_bypassed_shortfall_or_paid_guard(path, guard):
-    actual = _before_idle_monitor_fix((ROOT / path).read_text(encoding='utf-8'), path)
+    actual = _before_idle_monitor_fix(_read_smart_continuity_predecessor(path), path)
     assert actual == _git_show(_CHARGE_NOW_AUDIT_REVIEWED, path)
     assert guard in actual
     bypassed = actual.replace(guard, 'pass # unreviewed Charge Now bypass', 1)
@@ -1174,7 +1174,7 @@ def test_charge_now_source_lineage_rejects_bypassed_shortfall_or_paid_guard(path
 
 def test_idle_monitor_lineage_does_not_accept_weaker_ownership_checks():
     path = _IDLE_MONITOR_ACTIONS
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _read_smart_continuity_predecessor(path)
     assert _before_idle_monitor_fix(actual, path) == _git_show(_CHARGE_NOW_AUDIT_REVIEWED, path)
     for guard in ('and runtime.get("_idle_solar_monitor") is monitor',
                   'and get_ev_ownership(hass, config_entry, physical)[1] is original_lease'):
@@ -1250,9 +1250,41 @@ def _before_price_local(actual: str, path: Path) -> str:
     return actual
 
 
+_SMART_CONTINUITY_REVIEWED = '94de78c073cee5e4bbed28ae0a3700b5707963d5'
+_SMART_CONTINUITY_MECHANISMS = {
+    _SOLAR_RETEST_ROLLBACK_ACTIONS: 'and 0 < amps < runtime.get(\'current_amps\', 0)',
+    _EV_PLANNER: '0 <= now - began < 90',
+    _EV_PLANNER.with_name('shared_loadpoint.py'): '0 <= now.timestamp() - began < 30',
+    COORDINATOR: 'power_values[0] = 0.',
+    BATTERY_OPTIMIZER: 'grid_capability = min(grid_capability, plan.smart_minimum_grid_kw)',
+    OPTIMIZATION / 'ev_load_plan.py': 'smart_minimum_grid_kw: float | None = None',
+    OPTIMIZATION.parent / 'regression' / 'contract.py': 'previous_latest = expected - {"smart_minimum_grid_kw"}',
+}
+
+
+def _before_smart_session_continuity(actual: str, path: Path) -> str:
+    if path in _SMART_CONTINUITY_MECHANISMS and actual == _git_show(_SMART_CONTINUITY_REVIEWED, path):
+        return _git_show(_SMART_CONTINUITY_REVIEWED + '^', path)
+    return actual
+
+
+def _read_smart_continuity_predecessor(path: Path) -> str:
+    return _before_smart_session_continuity((ROOT / path).read_text(encoding='utf-8'), path)
+
+
+@pytest.mark.parametrize('path,guard', _SMART_CONTINUITY_MECHANISMS.items())
+def test_smart_session_continuity_admits_only_exact_reviewed_changes(path, guard):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert guard in actual
+    assert _before_smart_session_continuity(actual, path) == _git_show(_SMART_CONTINUITY_REVIEWED + '^', path)
+    altered = actual.replace(guard, 'unreviewed', 1)
+    assert altered != actual
+    assert _before_smart_session_continuity(altered, path) == altered
+
+
 def _read_existing_surface(path: Path) -> str:
     """Walk older lineage checks from the exact reviewed Price delta only."""
-    return _before_price_local(_before_merged_price((ROOT / path).read_text(encoding='utf-8'), path), path)
+    return _before_price_local(_before_merged_price(_read_smart_continuity_predecessor(path), path), path)
 
 
 @pytest.mark.parametrize('path,guard', list(_PRICE_LOCAL_GUARDS.items()))
@@ -1327,7 +1359,7 @@ def _before_smart_solar_partial_reserve(actual: str, path: Path) -> str:
 ])
 def test_smart_solar_partial_reserve_lineage_rejects_guard_mutations(guard):
     path = _SOLAR_RETEST_ROLLBACK_ACTIONS
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _read_smart_continuity_predecessor(path)
     assert _before_smart_solar_partial_reserve(actual, path) == _git_show(_EVAC_SOLAR_REATTACH_REVIEWED, path)
     assert guard in actual
     changed = actual.replace(guard, 'unreviewed', 1)
