@@ -734,8 +734,10 @@ _GRID_EV_HOLD = '34e42cdb2f0d5c2fb72a5eede2e44c02b8508184'
 _GRID_EV_HOLD_PATHS = {BATTERY_OPTIMIZER, COORDINATOR, _SOLAR_RETEST_ROLLBACK_ACTIONS}
 _GRID_EV_HOLD_RELEASE = '55b25d2c8fe1c0242c5a8eb6112be29d7a1bf4dd'
 _SIGENERGY_INVERTER = COORDINATOR.parent.parent / 'inverters/sigenergy.py'
+_SITE_COORDINATOR = COORDINATOR.parent.parent / 'coordinator.py'
+_SOLCAST_RESTART_REVIEWED = '5370ba860835d287264b04258d61868909b7a234'
 _GRID_EV_HOLD_RELEASE_PATHS = _GRID_EV_HOLD_PATHS | {
-    _SIGENERGY_INVERTER, COORDINATOR.parent.parent / 'coordinator.py',
+    _SIGENERGY_INVERTER, _SITE_COORDINATOR,
 }
 _EV_HISTORY_SOURCE_SPLIT = 'fbc2a33ae1ce9b084350fdb3ccb5431072f1c307'
 _EV_HISTORY_MUTATIONS = {
@@ -786,9 +788,22 @@ def test_ev_history_only_admits_reviewed_cost_source_changes(path, guard):
 def _before_grid_ev_hold_release(actual: str, path: Path) -> str:
     actual = _before_amber_confidence_default(actual, path)
     actual = _before_ev_history_source_split(actual, path)
+    if path == _SITE_COORDINATOR and actual == _git_show(_SOLCAST_RESTART_REVIEWED, path):
+        actual = _git_show(_SOLCAST_RESTART_REVIEWED + '^', path)
     if path in _GRID_EV_HOLD_RELEASE_PATHS and actual == _git_show(_GRID_EV_HOLD_RELEASE, path):
         return _git_show(_GRID_EV_HOLD_RELEASE + '^', path)
     return actual
+
+
+def test_solcast_restart_only_admits_the_reviewed_source_delta():
+    actual = (ROOT / _SITE_COORDINATOR).read_text(encoding='utf-8')
+    assert _before_grid_ev_hold_release(actual, _SITE_COORDINATOR) == _git_show(
+        _GRID_EV_HOLD_RELEASE + '^', _SITE_COORDINATOR,
+    )
+    guard = 'or cache.get("account") != self._direct_cache_account()'
+    assert actual.count(guard) == 1
+    changed = actual.replace(guard, 'or False  # bypass account match', 1)
+    assert _before_grid_ev_hold_release(changed, _SITE_COORDINATOR) == changed
 
 
 def _before_grid_ev_hold(actual: str, path: Path) -> str:
@@ -817,7 +832,7 @@ def test_grid_ev_hold_lineage_rejects_unreviewed_solver_or_dispatch_changes(path
     (COORDINATOR, 'and not grid_only_ev_hold_in_use(self.hass, self._entry)'),
     (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'or hold_lease is not expected_ownership'),
     (_SIGENERGY_INVERTER, 'await self._write_holding_registers(address, previous, authorized=authorized)'),
-    (COORDINATOR.parent.parent / 'coordinator.py', 'self._controller.release_grid_only_ev_hold(authorized=authorized)'),
+    (_SITE_COORDINATOR, 'self._controller.release_grid_only_ev_hold(authorized=authorized)'),
 ])
 def test_grid_ev_hold_release_lineage_rejects_solver_or_ownership_mutations(path, guard):
     actual = (ROOT / path).read_text(encoding='utf-8')
