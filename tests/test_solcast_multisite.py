@@ -13,6 +13,7 @@ from typing import Any
 from urllib.parse import quote
 
 import aiohttp
+import pytest
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -52,6 +53,16 @@ class _Logger:
     error = debug
 
 
+class _UpdateCoordinator:
+    @property
+    def update_interval(self):
+        return self._update_interval
+
+    @update_interval.setter
+    def update_interval(self, interval):
+        self._update_interval = interval
+
+
 def _coordinator_class():
     tree = ast.parse(COORDINATOR_PATH.read_text())
     source = COORDINATOR_PATH.read_text()
@@ -65,7 +76,7 @@ def _coordinator_class():
     assert class_source is not None
     namespace = {
         "Any": Any,
-        "DataUpdateCoordinator": object,
+        "DataUpdateCoordinator": _UpdateCoordinator,
         "DEFAULT_SOLCAST_ESTIMATE_TYPE": "estimate",
         "DOMAIN": "power_sync",
         "Store": object,
@@ -84,7 +95,9 @@ def _coordinator_class():
         "dt_util": _FrozenDtUtil,
         "timedelta": timedelta,
     }
-    exec("from __future__ import annotations\n" + class_source, namespace)
+    imports = [ast.unparse(node) for node in tree.body if isinstance(node, ast.Import)
+               and any(alias.name == "hashlib" for alias in node.names)]
+    exec("\n".join(["from __future__ import annotations", *imports, class_source]), namespace)
     return namespace["SolcastForecastCoordinator"]
 
 
@@ -103,6 +116,9 @@ def _make_coordinator(responses: list[list[dict[str, Any]] | None], calls: int =
     coordinator._daily_forecast_date = None
     coordinator._daily_forecast_kwh = None
     coordinator._daily_forecast_peak_kw = None
+    coordinator._startup_cache_checked = False
+    coordinator._direct_cache_refresh_pending = False
+    coordinator._budget_interval = coordinator.update_interval = timedelta(hours=6)
     coordinator.data = None
     saved: list[dict[str, Any]] = []
     scheduled: list[asyncio.Task[Any]] = []
@@ -161,7 +177,6 @@ def _proxy_coordinator(responses):
     coordinator._proxy_mode = False
     coordinator._verify_proxy_ssl = True
     coordinator._endpoint_error = None
-    coordinator._update_interval = timedelta(hours=6)
     requests = []
 
     def get(url, **kwargs):
@@ -184,6 +199,145 @@ def _run_update(coordinator):
         return result
 
     return asyncio.run(run())
+
+
+class _ForecastStore:
+    data: dict[str, Any] | None = None
+
+    async def async_load(self):
+        return self.data
+
+    async def async_save(self, data):
+        self.data = data
+
+
+def _direct_with_store(store, value, *, sites=("site-a", "site-b")):
+    rows = [_period("2026-10-10T00:30:00+10:00", value),
+            _period("2026-10-10T01:30:00+10:00", 2 * value)]
+    coordinator, _, tracked = _make_coordinator([rows] * len(sites), calls=4)
+    coordinator._resource_ids = list(sites)
+    coordinator._api_key = "synthetic-account-key"
+    coordinator._verify_proxy_ssl = True
+    coordinator._budget_interval = coordinator.update_interval = timedelta(hours=3 if len(sites) == 1 else 6)
+    coordinator._api_calls_date = None
+    coordinator._rate_limit_store = SimpleNamespace(async_load=lambda: asyncio.sleep(
+        0, result={"date": _FrozenDtUtil.utcnow().strftime("%Y-%m-%d"), "calls": 4},
+    ))
+    coordinator._forecast_store = store
+    # Exercise the shipped save and load routines across coordinator instances.
+    del coordinator._save_forecast_cache
+    return coordinator, tracked
+
+
+@pytest.mark.parametrize("sites", [("site-a",), ("site-a", "site-b")])
+def test_direct_solcast_restart_reuses_forecast_until_original_due_time(monkeypatch, sites):
+    store = _ForecastStore()
+    first, tracked = _direct_with_store(store, 2, sites=sites)
+    first_result = _run_update(first)
+    assert tracked() == len(sites)
+    assert "synthetic-account-key" not in repr(store.data)
+
+    later = NOW + timedelta(hours=1)
+    monkeypatch.setattr(_FrozenDtUtil, "now", lambda: later)
+    monkeypatch.setattr(_FrozenDtUtil, "utcnow", lambda: later.astimezone(timezone.utc))
+    for _ in range(2):
+        restarted, tracked = _direct_with_store(store, 9, sites=sites)
+        restarted.data = _run_update(restarted)
+        assert tracked() == 0 and restarted._api_calls_today == 4
+        assert restarted.data["current_estimate_kw"] == 4 * len(sites)
+        assert restarted.data["today_remaining_kwh"] == 2 * len(sites)
+        assert restarted.data["today_forecast_kwh"] == first_result["today_forecast_kwh"]
+        assert restarted.data["last_update"] == first_result["last_update"]
+        assert restarted.update_interval == restarted._budget_interval - timedelta(hours=1)
+        assert store.data is not None
+        assert store.data["fetched_at"] == first_result["last_update"].isoformat()
+
+    later = NOW + restarted._budget_interval
+    assert _run_update(restarted)["current_estimate_kw"] == 9 * len(sites)
+    assert tracked() == len(sites)
+    assert restarted.update_interval == restarted._budget_interval
+
+
+@pytest.mark.parametrize("change", ["key", "endpoint", "site", "estimate", "due", "day", "future",
+                                     "legacy", "proxy", "bad_rows", "elapsed"])
+def test_direct_solcast_restart_fetches_when_cache_cannot_be_reused(change):
+    store = _ForecastStore()
+    first, _ = _direct_with_store(store, 2, sites=("site-a",))
+    _run_update(first)
+    assert store.data is not None
+    restarted, tracked = _direct_with_store(store, 9, sites=("other-site" if change == "site" else "site-a",))
+    if change == "key":
+        restarted._api_key = "synthetic-replacement-key"
+    elif change == "endpoint":
+        restarted.SOLCAST_API_URL = "https://different.example.test"
+    elif change == "estimate":
+        restarted._estimate_type = "estimate10"
+    elif change in {"due", "future"}:
+        when = NOW - restarted._budget_interval if change == "due" else NOW + timedelta(seconds=1)
+        store.data["fetched_at"] = when.isoformat()
+    elif change == "day":
+        store.data["date"] = (NOW - timedelta(days=1)).strftime("%Y-%m-%d")
+    elif change == "legacy":
+        store.data.pop("account")
+        store.data.pop("fetched_at")
+    elif change == "proxy":
+        store.data["source"] = "proxy"
+    elif change == "bad_rows":
+        store.data["forecasts"] = ["not a period"]
+    elif change == "elapsed":
+        store.data["forecasts"] = [_period(NOW.isoformat(), 2)]
+
+    assert _run_update(restarted)["current_estimate_kw"] == 9
+    assert tracked() == 1
+    assert restarted.update_interval == restarted._budget_interval
+
+
+@pytest.mark.parametrize("provider", ["integration", "proxy", "custom_direct"])
+def test_direct_startup_cache_preserves_source_precedence(provider):
+    store = _ForecastStore()
+    first, _ = _direct_with_store(store, 2)
+    _run_update(first)
+    assert store.data is not None
+    rows = [_period("2026-10-10T01:30:00+10:00", 5)]
+    headers = {"x-solcast-proxy": "true", "x-proxy-forecast-mode": "cron",
+               "x-proxy-forecast-cron": "20 14 * * *"}
+    proxy, _, tracked, requests = _proxy_coordinator(
+        [_ProxyResponse(headers=headers), *[_ProxyResponse(headers=headers, rows=rows) for _ in range(2)]]
+        if provider == "proxy" else [_ProxyResponse()]
+    )
+    proxy._forecast_store = store
+    # The custom endpoint may now serve as a proxy even if it used to be direct.
+    store.data["account"] = proxy._direct_cache_account()
+    integration_result = {"available": True, "today_forecast_kwh": 12, "source": "integration"}
+    if provider == "integration":
+        proxy._try_read_from_solcast_integration = lambda: asyncio.sleep(0, result=integration_result)
+    result = _run_update(proxy)
+    assert tracked() == 0
+    if provider == "integration":
+        assert result == integration_result and not requests
+    elif provider == "proxy":
+        assert result["source"] == "proxy" and result["current_estimate_kw"] == 10
+        assert len(requests) == 3 and proxy.update_interval != proxy._budget_interval
+    else:
+        assert result["source"] == "api" and result["current_estimate_kw"] == 4
+        assert len(requests) == 1  # Discovery only, no forecast request.
+
+
+def test_direct_solcast_quota_warning_names_the_utc_reset(monkeypatch):
+    coordinator, _, _ = _make_coordinator([], calls=9)
+    store = _ForecastStore()
+    coordinator._rate_limit_store = store
+    warnings = []
+    monkeypatch.setattr(_Logger, "warning", lambda _, message: warnings.append(message))
+
+    async def run():
+        type(coordinator)._track_api_call(coordinator)
+        await asyncio.gather(*coordinator._scheduled)
+
+    asyncio.run(run())
+    assert coordinator._rate_limited
+    assert "00:00 UTC" in warnings[0]
+    assert store.data == {"date": _FrozenDtUtil.utcnow().strftime("%Y-%m-%d"), "calls": 10}
 
 
 def test_shared_proxy_registers_once_filters_elapsed_periods_and_keeps_complete_cache():
