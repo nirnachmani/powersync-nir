@@ -966,8 +966,10 @@ _LIVE_DISPATCH_GUARDS = {
 
 
 _SCHEDULED_PRESERVE_REVIEWED = '6f9026d3597fc08fceec0468a8451dace4eb8d22'
+_SOLAR_RATE_SETTLING_REVIEWED = 'b2a69408d6396c58186acd6d71ec89f382ada2b7'
 _EV_START_REFUSALS = OPTIMIZATION.parent / 'automations/ev_start_refusals.py'
 _MAINTAINER_EV_SOURCES = (
+    (_SOLAR_RATE_SETTLING_REVIEWED, {_SOLAR_RETEST_ROLLBACK_ACTIONS}),
     (_SCHEDULED_PRESERVE_REVIEWED, {_SOLAR_RETEST_ROLLBACK_ACTIONS, _EV_PLANNER}),
     ('34fcc59323ffa8a1cdbb181c378622e28d10bf92', {_EV_PLANNER}),
     ('841aa7dd62919142a086f0e67cb010a54b28ffc2', {_SOLAR_RETEST_ROLLBACK_ACTIONS, _EV_PLANNER}),
@@ -981,6 +983,20 @@ def _before_maintainer_ev_sources(actual, path):
         if path in paths and actual == _git_show(revision, path):
             actual = _git_show(revision + '^', path)
     return actual
+
+
+@pytest.mark.parametrize('guard,replacement', [
+    ('and _site_sample_predates_ev_rate_change(live_status, state))\n    if awaiting_rate_sample:',
+     'and False)\n    if awaiting_rate_sample:'),
+    ('state["_ev_rate_changed_at"] = dt_util.utcnow()', 'pass'),
+])
+def test_solar_rate_settling_rejects_unreviewed_control_changes(guard, replacement):
+    path = _SOLAR_RETEST_ROLLBACK_ACTIONS
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_maintainer_ev_sources(actual, path) == _git_show(_LIVE_DISPATCH_REVIEWED, path)
+    assert actual.count(guard) == 1
+    changed = actual.replace(guard, replacement, 1)
+    assert _before_merged_price(changed, path) == changed
 
 
 @pytest.mark.parametrize('path,base,guard', [
