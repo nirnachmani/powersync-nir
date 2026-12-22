@@ -4204,7 +4204,7 @@ def _adopt_solved_smart_overlap(monkeypatch, hass, entry, *, battery_only=False,
 @pytest.mark.parametrize('after_start', [
     'supply', 'mains_full', 'battery_masks_grid', 'cap_lost', 'plan_lost',
     'adoption_replaced_during_read', 'lease_replaced_during_read', 'slot_exit',
-    'manual_battery_during_release', 'disable_idle',
+    'manual_battery_during_release', 'disable_idle', 'disable_idle_running',
 ])
 def test_cost_neutral_grid_only_shared_slot_does_not_use_battery(opt_module, sigenergy_module, monkeypatch, backend, after_start):
     import ast
@@ -4319,6 +4319,10 @@ def test_cost_neutral_grid_only_shared_slot_does_not_use_battery(opt_module, sig
         grid, battery = {'mains_full': (6200., 0.), 'battery_masks_grid': (500., 3800.)}.get(after_start, (4300., 0.))
         if after_start == 'cap_lost':
             regs[discharge_cap] = sigen._from_unsigned32(1000)
+        if after_start == 'disable_idle_running':
+            # Eligibility is lost even before the hardware cap disappears.
+            coordinator._config.disable_idle_enabled = True
+            assert regs[discharge_cap] == [0, 0]
         if after_start == 'plan_lost':
             coordinator._adopted_smart_handover = {}
             coordinator._last_ev_charge_by_vehicle_w = None
@@ -4377,8 +4381,11 @@ def test_cost_neutral_grid_only_shared_slot_does_not_use_battery(opt_module, sig
             charger.stop_charging.assert_awaited_once()
 
         if after_start in ('cap_lost', 'battery_masks_grid', 'plan_lost', 'adoption_replaced_during_read',
-                           'slot_exit', 'manual_battery_during_release'):
+                           'slot_exit', 'manual_battery_during_release', 'disable_idle_running'):
             assert state['pending_stop']['lease'] is original_lease
+        if after_start == 'disable_idle_running':
+            assert coordinator._current_schedule is adopted_site._current_schedule
+            assert regs[discharge_cap] == [0, 0]
         if after_start in ('slot_exit', 'manual_battery_during_release'):
             await coordinator._execute_optimizer_action(following)
             assert not inverter_writes  # A Stop request is not proof of physical idle.

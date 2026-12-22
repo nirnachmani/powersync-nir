@@ -1403,13 +1403,14 @@ def test_cost_neutral_ev_reassigns_existing_grid_import_after_projection(
         assert sources is None
 
 
-@pytest.mark.parametrize('allow_battery,disable_idle,import_cap_w,neutral_tomorrow', [
-    (False, False, 8500, True), (False, True, 8500, True),
-    (True, False, 8500, True), (False, False, 7200, True),
-    (False, False, 8500, False),
+@pytest.mark.parametrize('allow_battery,disable_idle,import_cap_w,neutral_tomorrow,free_window', [
+    (False, False, 8500, True, False), (False, True, 8500, True, False),
+    (True, False, 8500, True, False), (False, False, 7200, True, False),
+    (False, False, 8500, False, False),
+    (False, True, 8500, True, True),
 ])
 def test_future_day_cost_neutral_keeps_ev_sources_with_varying_house_load(
-    optimizer_module, allow_battery, disable_idle, import_cap_w, neutral_tomorrow,
+    optimizer_module, allow_battery, disable_idle, import_cap_w, neutral_tomorrow, free_window,
 ):
     """Do not use the period-average house deficit to supply a grid-only EV."""
     module = optimizer_module
@@ -1428,7 +1429,8 @@ def test_future_day_cost_neutral_keeps_ev_sources_with_varying_house_load(
         vehicle_id='shared_ev_profile_a', max_power_kw=tuple(7.36 if active else 0. for active in window),
         energy_needed_kwh=3.68, min_power_kw=1.38, charge_efficiency=1.,
         allow_grid=window, allow_solar=(False,) * n, allow_battery=(allow_battery,) * n,
-        deadline_requirements=((last - 1, 3.68),), window_source=('grid_cheapest',) * n,
+        deadline_requirements=((last - 1, 3.68),),
+        window_source=('grid_free' if free_window else 'grid_cheapest',) * n,
     )
     house = [.62, .70] * (n // 2)
     optimizer = module.BatteryOptimizer(
@@ -1436,7 +1438,8 @@ def test_future_day_cost_neutral_keeps_ev_sources_with_varying_house_load(
         efficiency=.95, max_grid_import_w=import_cap_w, backup_reserve=.1,
         hardware_reserve=.1, interval_minutes=5, horizon_hours=7, terminal_weight=0.,
     )
-    imports, zeros = [.31] * n, [0.] * n
+    imports = [0. if free_window and active else .31 for active in window]
+    zeros = [0.] * n
     result = optimizer.optimize(
         import_prices=imports, export_prices=zeros, current_soc=.5,
         solar_forecast=zeros, load_forecast=house, allow_battery_export=False,
