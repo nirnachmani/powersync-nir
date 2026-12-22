@@ -1,3 +1,16 @@
+<!-- release: v2.12.2187-nir.1 -->
+
+## Safer scheduled updates, steadier EV charging, and Solcast restart reuse
+
+- Scheduled HACS updates compare the cached listing with the latest published fork release, and request the newer exact version from the verified fork entity. If GitHub is unavailable, a verified, explicitly pinnable HACS tag still works. The scheduler confirms the requested download finished before clearing its Repairs warning or restarting. A refused or unconfirmed download leaves a warning instead of restarting an older one. An existing warning also stays if the fork's update entity cannot be verified.
+- Turning off Smart Optimization stops the optimizer and attempts battery cleanup before reloading. If EVAC delays reload, switching on again can resume the loaded optimizer without dropping charger Stop protection. Separately, disabling optimizer battery export or grid charging withdraws that permission immediately: the optimizer attempts to release its matching active force without waiting for a new plan, and outdated work cannot renew that force. Manual battery control is unchanged.
+- A standalone native Sigenergy EVAC can show and use its own Home Assistant EV battery percentage and fallback sensors. Configure them under EV Charging → Generic charger with Generic charger control off. With configured sensors but no valid reading, Smart Schedule waits rather than assuming 50%. Shared EVs keep their individual sensors.
+- A grid Smart Schedule session retaining control at 0 A shows waiting when there is no fresh evidence of charging. Ordinary Scheduled charging no longer repeatedly toggles “Keep home battery for the house” when a Start is refused before dispatch. A permitted attempt still requests the hold before the charger command; inverter confirmation remains asynchronous.
+- Running Generic or Sigenergy EVAC Solar Surplus charging waits for the site meter to reflect its last rate change before raising the rate again. Reductions and fenced Stops still apply, including a severe shortfall during a trial at optimizer-slot rollover.
+- The built-in direct Solcast client can reuse a complete, matching forecast saved earlier in the same UTC day after restart, without advancing the next poll or counting elapsed solar as remaining. The full-day total, HA Solcast integration and configured proxy cadence are unchanged. Quota notices identify the local midnight UTC reset without promising a reset time for provider refusals.
+
+No settings migration is required. Verified offline; this GitHub publication does not install or restart Home Assistant.
+
 <!-- release: v2.12.2152-nir.8 -->
 
 ## Keep proven live Solar charging and check the battery reserve to the slot end
