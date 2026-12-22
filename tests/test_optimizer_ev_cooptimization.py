@@ -2383,6 +2383,13 @@ def build_ev_charge_plan(native_evse_planning_floor_code, smart_backend_code):
         "resolve_active_shared_profile",
         lambda _hass, _entry: holder.get("selected_profile"),
     )
+    # This fixture controls the confirmed selection only; pending selection is
+    # exercised with the actual shared binding and Smart executor separately.
+    setattr(
+        shared_loadpoint,
+        "shared_planning_profile",
+        lambda _hass, _entry, _now: (holder.get("selected_profile") if not holder.get("unshared") else None, None),
+    )
     sys.modules.update(
         {
             "power_sync": package,
