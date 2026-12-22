@@ -41,7 +41,7 @@ class _FrozenDtUtil:
 
     @staticmethod
     def as_local(value: datetime) -> datetime:
-        return value
+        return value.astimezone(NOW.tzinfo)
 
 
 class _Logger:
@@ -211,9 +211,10 @@ class _ForecastStore:
         self.data = data
 
 
-def _direct_with_store(store, value, *, sites=("site-a", "site-b")):
-    rows = [_period("2026-10-10T00:30:00+10:00", value),
-            _period("2026-10-10T01:30:00+10:00", 2 * value)]
+def _direct_with_store(store, value, *, sites=("site-a", "site-b"), rows=None):
+    if rows is None:
+        rows = [_period("2026-10-10T00:30:00+10:00", value),
+                _period("2026-10-10T01:30:00+10:00", 2 * value)]
     coordinator, _, tracked = _make_coordinator([rows] * len(sites), calls=4)
     coordinator._resource_ids = list(sites)
     coordinator._api_key = "synthetic-account-key"
@@ -253,9 +254,52 @@ def test_direct_solcast_restart_reuses_forecast_until_original_due_time(monkeypa
         assert store.data["fetched_at"] == first_result["last_update"].isoformat()
 
     later = NOW + restarted._budget_interval
+    monkeypatch.setattr(restarted, "_fetch_forecast_for_resource", lambda _: asyncio.sleep(
+        0, result=[_period((later + timedelta(minutes=30)).isoformat(), 9)],
+    ))
     assert _run_update(restarted)["current_estimate_kw"] == 9 * len(sites)
     assert tracked() == len(sites)
     assert restarted.update_interval == restarted._budget_interval
+
+
+def test_two_site_restart_matches_live_rows_at_optimizer_boundary(monkeypatch):
+    from test_load_estimator import _FakeStates, _load_estimator_module
+
+    rows = [_period("2026-10-10T00:30:00+10:00", 6),
+            _period("2026-10-10T01:00:00+10:00", 2),
+            _period("2026-10-10T01:30:00+10:00", 4),
+            _period("2026-10-10T02:00:00+10:00", 1)]
+    store = _ForecastStore()
+    first, _ = _direct_with_store(store, 0, rows=rows)
+    first.data = _run_update(first)
+    start = NOW.replace(hour=1, minute=0)
+    monkeypatch.setattr(_FrozenDtUtil, "now", lambda: start)
+    monkeypatch.setattr(_FrozenDtUtil, "utcnow", lambda: start.astimezone(timezone.utc))
+    restarted, cached_calls = _direct_with_store(store, 0, rows=rows)
+    restarted.data = _run_update(restarted)
+    # An ordinary refresh of the original coordinator receives the identical
+    # raw payload from each site, including periods ending on/before start.
+    rows_by_site = iter([rows, rows])
+    monkeypatch.setattr(first, "_fetch_forecast_for_resource", lambda _: asyncio.sleep(0, result=next(rows_by_site)))
+    first.data = _run_update(first)
+    fresh, fresh_calls = _direct_with_store(_ForecastStore(), 0, rows=rows)
+    fresh.data = _run_update(fresh)
+    assert cached_calls() == 0
+    assert fresh_calls() == 2
+    assert restarted.data["forecasts"] == [_period(row["period_end"], 2 * row["pv_estimate"]) for row in rows[2:]]
+    module = _load_estimator_module(monkeypatch)
+    monkeypatch.setattr(module.dt_util, "utcnow", _FrozenDtUtil.utcnow)
+    for coordinator in (restarted, first, fresh):
+        hass = SimpleNamespace(states=_FakeStates([], {}),
+                               data={"power_sync": {"entry": {"solcast_coordinator": coordinator}}})
+        forecaster = module.SolcastForecaster(hass, interval_minutes=30)
+        assert asyncio.run(forecaster.get_forecast(1, start)) == [8000, 2000]
+        assert forecaster.last_forecast_source == "solcast"
+        assert asyncio.run(forecaster.get_daily_summary(1, start))["today_kwh"] == 5
+        assert coordinator.data["today_remaining_kwh"] == 5
+        assert coordinator.data["today_forecast_kwh"] == coordinator.data["today_total_kwh"] == 13
+        assert coordinator.data["today_peak_kw"] == 12
+        assert coordinator.data["current_estimate_kw"] == 8
 
 
 @pytest.mark.parametrize("change", ["key", "endpoint", "site", "estimate", "due", "day", "future",
@@ -336,8 +380,26 @@ def test_direct_solcast_quota_warning_names_the_utc_reset(monkeypatch):
 
     asyncio.run(run())
     assert coordinator._rate_limited
-    assert "00:00 UTC" in warnings[0]
+    assert "PowerSync's counter resets at 00:00 UTC" in warnings[0]
     assert store.data == {"date": _FrozenDtUtil.utcnow().strftime("%Y-%m-%d"), "calls": 10}
+
+
+def test_direct_solcast_provider_429_does_not_promise_a_reset_time(monkeypatch):
+    coordinator, _, _, requests = _proxy_coordinator([_ProxyResponse(status=429)])
+    store = _ForecastStore()
+    coordinator._rate_limit_store = store
+    warnings = []
+    monkeypatch.setattr(_Logger, "warning", lambda _, message, *args: warnings.append(message % args))
+
+    async def run():
+        assert await type(coordinator)._fetch_forecast_for_resource(coordinator, "site-a") is None
+        await asyncio.gather(*coordinator._scheduled)
+
+    asyncio.run(run())
+    assert len(requests) == 1 and coordinator._rate_limited
+    assert store.data == {"date": _FrozenDtUtil.utcnow().strftime("%Y-%m-%d"), "calls": 10}
+    assert any("HTTP 429" in warning for warning in warnings)
+    assert all("00:00 UTC" not in warning and "tomorrow" not in warning for warning in warnings)
 
 
 def test_shared_proxy_registers_once_filters_elapsed_periods_and_keeps_complete_cache():

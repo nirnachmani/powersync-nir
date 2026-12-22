@@ -26,8 +26,10 @@ current repository only; it is not a deployment or upstream-update procedure.
   republished as remaining solar, and reuse never rewrites the acquisition
   time. In offline startup checks, one- and two-site setups spent zero calls
   instead of one and two respectively. The HA Solcast integration and the
-  configured proxy retain precedence and their own cadence. Direct quota
-  warnings name midnight UTC rather than local “tomorrow”.
+  configured proxy retain precedence and their own cadence. For identical
+  two-site rows, cached and live polling deliver the same 5 kWh remaining to
+  the optimizer and preserve the 13 kWh full-day total. The local quota counter
+  resets at midnight UTC; provider HTTP 429 warnings promise no reset time.
 
 ## Reviewed upstream baseline
 

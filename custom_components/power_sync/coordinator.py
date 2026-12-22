@@ -12590,9 +12590,8 @@ class SolcastForecastCoordinator(DataUpdateCoordinator):
                         })
                     )
                 _LOGGER.warning(
-                    f"Solcast API rate limit hit for resource {resource_id[:8]}... "
-                    f"(API calls today: {self._api_calls_today}/{self.DAILY_API_LIMIT}). "
-                    "Will use cached data until the allowance resets at 00:00 UTC."
+                    "Solcast API returned HTTP 429 for resource %s...; using cached data if available.",
+                    resource_id[:8],
                 )
                 return None
             if response.status != 200:
@@ -13143,7 +13142,7 @@ class SolcastForecastCoordinator(DataUpdateCoordinator):
             self._rate_limited = True
             _LOGGER.warning(
                 f"Solcast API daily limit reached ({self._api_calls_today}/{self.DAILY_API_LIMIT}). "
-                "Using cached data until the allowance resets at 00:00 UTC."
+                "Using cached data if available. PowerSync's counter resets at 00:00 UTC."
             )
 
         # Persist to survive restarts
@@ -13323,13 +13322,14 @@ class SolcastForecastCoordinator(DataUpdateCoordinator):
             tomorrow_end = today_end + timedelta(days=1)
 
             today_remaining = 0.0  # Future production today (from forecasts)
+            today_from_rows = 0.0  # Include elapsed rows supplied for today.
             tomorrow_total = 0.0
             today_peak = 0.0
             tomorrow_peak = 0.0
             current_estimate = None
             period_hours = 0.5  # 30-minute periods
 
-            # Sum up future production from forecasts
+            # Keep full-day totals separate from remaining generation and current power.
             for forecast in forecasts:
                 period_end_str = forecast.get("period_end", "")
                 pv_estimate = self._get_pv_estimate(forecast)
@@ -13338,13 +13338,16 @@ class SolcastForecastCoordinator(DataUpdateCoordinator):
                     period_end = datetime.fromisoformat(period_end_str.replace("Z", "+00:00"))
                     period_end_local = dt_util.as_local(period_end)
 
-                    # Set current estimate to first forecast period
+                    if period_end_local.date() == now.date():
+                        today_from_rows += pv_estimate * period_hours
+                        today_peak = max(today_peak, pv_estimate)
+                    if period_end_local <= now:
+                        continue
                     if current_estimate is None:
                         current_estimate = pv_estimate
 
                     if period_end_local <= today_end:
                         today_remaining += pv_estimate * period_hours
-                        today_peak = max(today_peak, pv_estimate)
                     elif period_end_local <= tomorrow_end:
                         tomorrow_total += pv_estimate * period_hours
                         tomorrow_peak = max(tomorrow_peak, pv_estimate)
@@ -13356,15 +13359,15 @@ class SolcastForecastCoordinator(DataUpdateCoordinator):
             today_str = now.strftime("%Y-%m-%d")
 
             if self._daily_forecast_date == today_str:
-                today_forecast = self._daily_forecast_kwh or today_remaining
+                today_forecast = self._daily_forecast_kwh or today_from_rows
                 today_peak = self._daily_forecast_peak_kw or today_peak
             else:
-                if now.hour >= 10 and today_remaining < 5.0:
+                if now.hour >= 10 and today_from_rows < 5.0:
                     _LOGGER.warning("Solcast: no full-day cache; today's total may contain only remaining production")
                 self._daily_forecast_date = today_str
-                self._daily_forecast_kwh = today_remaining
+                self._daily_forecast_kwh = today_from_rows
                 self._daily_forecast_peak_kw = today_peak
-                today_forecast = today_remaining
+                today_forecast = today_from_rows
 
             result = {
                 "available": True,
