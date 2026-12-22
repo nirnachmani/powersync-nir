@@ -736,6 +736,7 @@ _GRID_EV_HOLD_RELEASE = '55b25d2c8fe1c0242c5a8eb6112be29d7a1bf4dd'
 _SIGENERGY_INVERTER = COORDINATOR.parent.parent / 'inverters/sigenergy.py'
 _SITE_COORDINATOR = COORDINATOR.parent.parent / 'coordinator.py'
 _SOLCAST_RESTART_REVIEWED = '5370ba860835d287264b04258d61868909b7a234'
+_SOLCAST_FORECAST_SUMMARY_REVIEWED = '7c575829c7ed5312ed42de1526e18784f795cb01'
 _GRID_EV_HOLD_RELEASE_PATHS = _GRID_EV_HOLD_PATHS | {
     _SIGENERGY_INVERTER, _SITE_COORDINATOR,
 }
@@ -788,21 +789,26 @@ def test_ev_history_only_admits_reviewed_cost_source_changes(path, guard):
 def _before_grid_ev_hold_release(actual: str, path: Path) -> str:
     actual = _before_amber_confidence_default(actual, path)
     actual = _before_ev_history_source_split(actual, path)
-    if path == _SITE_COORDINATOR and actual == _git_show(_SOLCAST_RESTART_REVIEWED, path):
-        actual = _git_show(_SOLCAST_RESTART_REVIEWED + '^', path)
+    if path == _SITE_COORDINATOR:
+        for revision in (_SOLCAST_FORECAST_SUMMARY_REVIEWED, _SOLCAST_RESTART_REVIEWED):
+            if actual == _git_show(revision, path):
+                actual = _git_show(revision + '^', path)
     if path in _GRID_EV_HOLD_RELEASE_PATHS and actual == _git_show(_GRID_EV_HOLD_RELEASE, path):
         return _git_show(_GRID_EV_HOLD_RELEASE + '^', path)
     return actual
 
 
-def test_solcast_restart_only_admits_the_reviewed_source_delta():
+@pytest.mark.parametrize('guard,replacement', [
+    ('or cache.get("account") != self._direct_cache_account()', 'or False  # bypass account match'),
+    ('if period_end_local <= now:', 'if False:  # count elapsed generation'),
+])
+def test_solcast_restart_only_admits_the_reviewed_source_delta(guard, replacement):
     actual = (ROOT / _SITE_COORDINATOR).read_text(encoding='utf-8')
     assert _before_grid_ev_hold_release(actual, _SITE_COORDINATOR) == _git_show(
         _GRID_EV_HOLD_RELEASE + '^', _SITE_COORDINATOR,
     )
-    guard = 'or cache.get("account") != self._direct_cache_account()'
     assert actual.count(guard) == 1
-    changed = actual.replace(guard, 'or False  # bypass account match', 1)
+    changed = actual.replace(guard, replacement, 1)
     assert _before_grid_ev_hold_release(changed, _SITE_COORDINATOR) == changed
 
 
