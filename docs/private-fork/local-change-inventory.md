@@ -465,6 +465,12 @@ canonical identity and ownership checks; they are not API payload bypasses.
 
 ## Unified EV and site energy planning
 
+- Upstream `4d5f5e37`: Smart Schedule reports a retained 0 A grid controller
+  as waiting, not charging, for Generic and Sigenergy EVAC. On a shared
+  charger require the selected profile's exact lease and a settled pause
+  with no new verified draw. A positive target from Smart Solar is not a
+  zero-current hold. Plan, control ownership, and charger writes are unchanged.
+
 - Upstream `931f17e7`: an unshared native Sigenergy EVAC can use the existing
   EV battery percentage sensor and fallback under EV Charging → Generic
   charger, with Generic control disabled. Android and Home Assistant show

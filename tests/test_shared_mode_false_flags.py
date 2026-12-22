@@ -77,6 +77,11 @@ def test_smart_solar_live_policy_honours_real_controller_stop_grace(monkeypatch,
         assert state.last_decision == 'waiting'
         assert 'Solar controller paused' in state.last_decision_reason
         assert state.is_charging is flag  # Keep ownership bookkeeping unchanged.
+        runtime['target_amps'] = 6
+        asyncio.run(executor._evaluate_vehicle('shared_ev_profile_a', settings,
+            {'battery_soc': 80, 'solar_power': 0, 'load_power': 1000, 'grid_power': 1000}, 10))
+        assert state.last_decision == 'charging'  # Positive target is not a 0 A hold.
+        executor._stop_charging.assert_not_awaited()
 
 
 @pytest.mark.parametrize('backend,physical', [('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger')])
@@ -136,6 +141,100 @@ def test_smart_schedule_target_false_flag_retains_pending_stop(monkeypatch, back
     executor._stop_charging.assert_not_awaited()
     assert state.last_decision == 'complete'
     assert 'stop unconfirmed' not in state.last_decision_reason
+
+
+@pytest.mark.parametrize('backend,physical', [('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger')])
+@pytest.mark.parametrize('case,waiting', [
+    ('standalone_hold', True), ('shared_hold', True), ('shared_unconfirmed', False),
+    ('standalone_draw', False), ('shared_draw', False),
+    ('starting', False), ('stopping', False), ('replacement', False),
+])
+def test_smart_grid_zero_hold_status_preserves_controller_ownership(monkeypatch, backend, physical, case, waiting):
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    actions = importlib.import_module('power_sync.automations.actions')
+    ownership = importlib.import_module('power_sync.automations.ev_ownership')
+    shared = case.startswith('shared_')
+    profile = 'shared_ev_profile_a' if shared else physical
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(ev_planner.dt_util, 'now', lambda: now)
+    monkeypatch.setattr(ev_planner, 'get_ev_location', AsyncMock(return_value='home'))
+    monkeypatch.setattr(ev_planner, 'is_ev_plugged_in', AsyncMock(return_value=True))
+    hass = _FakeHass(states={'sensor.connected_vehicle': 'tank', 'sensor.charger_power': '1500'})
+    entry = _FakeConfigEntry()
+    entry.options = {'generic_charger_enabled': backend == 'generic',
+        'sigenergy_charger_enabled': backend == 'sigenergy', 'sigenergy_charger_type': 'evac',
+        'sigenergy_charger_host': 'charger.invalid'}
+    if shared:
+        entry.options.update(shared_loadpoint_connected_vehicle_entity='sensor.connected_vehicle',
+            shared_loadpoint_profile_a_name='Tank', shared_loadpoint_profile_a_state='tank',
+            shared_loadpoint_profile_b_name='Future', shared_loadpoint_profile_b_state='future')
+        hass.states.get('sensor.connected_vehicle').last_changed = now - timedelta(minutes=2)
+        lease = ownership.acquire_shared_loadpoint_ownership(hass, entry, physical,
+            active_profile_id=profile, owner_mode='smart_schedule')
+        assert lease
+        lease['session_id'] = 'grid-session'
+    else:
+        lease = ownership.claim_ev_ownership(hass, entry, physical, owner='powersync',
+            owner_mode='smart_schedule', session_id='grid-session')
+    assert lease
+    runtime = {'active': True, 'active_profile_id': profile if shared else None,
+        'session_id': 'old-session' if case == 'replacement' else 'grid-session',
+        'current_amps': 0, 'target_amps': 6 if case == 'starting' else 0,
+        'params': {'owner_mode': 'smart_schedule', 'dynamic_mode': 'battery_target', 'charger_type': backend,
+                   'sigenergy_charger_type': 'evac', 'active_logical_vehicle_id': profile if shared else None}}
+    if case in {'shared_hold', 'shared_draw'}:
+        runtime['_shared_confirmed_pause'] = (now - timedelta(minutes=1), lease, 'grid-session')
+    if case.endswith('_draw'):
+        if backend == 'generic':
+            entry.options['generic_charger_power_entity'] = 'sensor.charger_power'
+            sample = hass.states.get('sensor.charger_power')
+            sample.attributes = {'unit_of_measurement': 'W'}
+            sample.last_reported = now
+        else:
+            entry_data = cast(dict[str, Any], hass.data['power_sync'][entry.entry_id])
+            entry_data['observed_sigenergy_charger_state'] = SimpleNamespace(
+                charger_type='evac', status='c2', is_connected=True, is_charging=True, power_kw=1.5,
+            )
+            entry_data['observed_sigenergy_charger_state_at'] = now
+    if case == 'stopping':
+        runtime['pending_stop'] = {'reason': 'unconfirmed stop'}
+    monkeypatch.setitem(actions._dynamic_ev_state, entry.entry_id, {physical: runtime})
+
+    planner = ev_planner.ChargingPlanner(hass, entry)
+    planner.should_charge_now = AsyncMock(return_value=(True, 'planned grid slot', 'grid_offpeak'))
+    planner._is_grid_charging_blocked_at = lambda *args: False
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, planner)
+    executor._get_vehicle_soc = AsyncMock(return_value=40)
+    executor._get_solar_surplus_config = AsyncMock(return_value={})
+    executor._resolve_effective_charger_capability = AsyncMock(return_value=None)
+    executor._start_charging = AsyncMock(return_value=False)
+    executor._stop_charging = AsyncMock(return_value=False)
+    settings = ev_planner.AutoScheduleSettings(enabled=True, vehicle_id=profile, charger_type=backend, target_soc=80)
+    executor._settings[profile] = settings
+    state = executor.get_state(profile)
+    state.is_charging = True
+    state.current_plan = ev_planner.ChargingPlan(
+        vehicle_id=profile, current_soc=40, target_soc=80, energy_needed_kwh=16, target_time=None, windows=[],
+    )
+    state.last_plan_update = ev_planner._ha_local_now_naive()
+    asyncio.run(executor._evaluate_vehicle(profile, settings,
+        {'battery_soc': 70, 'solar_power': 0, 'load_power': 1200, 'grid_power': 1200}, 10))
+
+    executor._start_charging.assert_not_awaited()
+    executor._stop_charging.assert_not_awaited()
+    assert ownership.get_ev_ownership(hass, entry, physical)[1] is lease
+    assert state.is_charging  # Controller retained independently of the displayed result.
+    assert state.last_decision == ('waiting' if waiting else 'charging')
+    projected = executor.get_all_states()[profile]
+    assert projected['is_charging'] is not waiting
+    assert projected['last_decision'] == state.last_decision
+    if case == 'shared_draw':
+        assert actions._shared_smart_pause_without_draw(hass, entry, profile)  # Control is unchanged.
+    if waiting:
+        assert projected['last_decision_reason'] == 'Held at 0 A: waiting to resume grid charging'
 
 
 def test_smart_schedule_records_reached_target_decision(monkeypatch):

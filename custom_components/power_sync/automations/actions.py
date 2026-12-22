@@ -15005,7 +15005,7 @@ def _request_manual_ev_preservation_refresh(hass, entry) -> None:
 
 
 def _running_charger_confirms_availability(
-    hass, config_entry, physical, params, state, *, plug_unreadable=False, after_pause=None,
+    hass, config_entry, physical, params, state, *, plug_unreadable=False, after_pause=None, allow_zero_rate=False,
 ) -> bool:
     """Read exact supported charger draw to retain an existing session only."""
     from .shared_loadpoint import canonical_shared_loadpoint_id
@@ -15013,7 +15013,7 @@ def _running_charger_confirms_availability(
     if _dynamic_ev_state.get(config_entry.entry_id, {}).get(physical) is not state:
         return False
     scope = _running_ev_gap_scope(hass, config_entry, physical, params, state,
-                                  require_started=after_pause is None)
+                                  require_started=after_pause is None, allow_zero_rate=allow_zero_rate)
     if scope is None:
         return False
     selection = scope[-1]
@@ -15066,8 +15066,8 @@ def _supported_charger_has_fresh_draw(
             and (selection_changed is None or _datetime_is_after(observed_at, selection_changed)))
 
 
-def _shared_smart_pause_without_draw(hass, config_entry, profile):
-    """A settled pause retains control but is not physical charging."""
+def _shared_smart_pause_without_draw(hass, config_entry, profile, *, display=False):
+    """A settled pause retains control; grid status may credit draw at a 0 A command."""
     from .ev_ownership import get_ev_ownership, owner_family
     from .shared_loadpoint import canonical_shared_loadpoint_id, resolve_active_shared_profile
 
@@ -15089,6 +15089,7 @@ def _shared_smart_pause_without_draw(hass, config_entry, profile):
         return False
     return bool(runtime.get("_shared_start_waiting")) or not _running_charger_confirms_availability(
         hass, config_entry, physical, params, runtime, after_pause=observed_at,
+        allow_zero_rate=display and params.get("owner_mode") == "smart_schedule",
     )
 
 

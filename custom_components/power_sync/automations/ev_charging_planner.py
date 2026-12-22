@@ -6802,6 +6802,50 @@ class AutoScheduleExecutor:
             return None
         return detached.current_plan if matches(detached.current_plan) else None
 
+    def _smart_grid_hold_reason(self, vehicle_id: str) -> str | None:
+        """Describe a retained 0 A grid controller without changing its authority."""
+        from .shared_loadpoint import canonical_shared_loadpoint_id, is_retired_shared_vehicle_id
+
+        entry = self.config_entry
+        shared_id = canonical_shared_loadpoint_id(entry, vehicle_id)
+        physical = shared_id or vehicle_id
+        charger = {"generic_ev": "generic", "sigenergy_charger": "sigenergy"}.get(physical)
+        if charger is None or is_retired_shared_vehicle_id(entry, vehicle_id):
+            return None
+        if charger == "sigenergy":
+            opts = {**entry.data, **entry.options}
+            if str(opts.get("sigenergy_charger_type") or "evac").lower() != "evac":
+                return None
+
+        from .actions import (
+            _dynamic_ev_state,
+            _shared_smart_pause_without_draw,
+            _supported_charger_has_fresh_draw,
+        )
+        from .ev_ownership import get_ev_ownership
+
+        runtime = _dynamic_ev_state.get(entry.entry_id, {}).get(physical) or {}
+        params = runtime.get("params") or {}
+        if (not runtime.get("active") or params.get("owner_mode") != "smart_schedule"
+                or params.get("charger_type") != charger
+                or params.get("dynamic_mode") != "battery_target"
+                or runtime.get("current_amps") != 0 or runtime.get("target_amps") != 0
+                or runtime.get("pending_stop") or runtime.get("stop_outcome")
+                or runtime.get("transport_recovery_pending")):
+            return None
+        lease_id, lease = get_ev_ownership(self.hass, entry, physical)
+        if (lease_id != physical or not lease or lease.get("owner") != "powersync"
+                or lease.get("owner_mode") != "smart_schedule" or lease.get("stop_settling")
+                or lease.get("session_id") != runtime.get("session_id")):
+            return None
+        if shared_id:
+            if not _shared_smart_pause_without_draw(self.hass, entry, vehicle_id, display=True):
+                return None
+        elif _supported_charger_has_fresh_draw(self.hass, entry, physical):
+            return None
+        reason = runtime.get("paused_reason") or runtime.get("reason") or "waiting to resume grid charging"
+        return f"Held at 0 A: {reason}"
+
     def get_all_states(self, *, enabled_only: bool = False) -> Dict[str, dict]:
         """Get API-safe vehicle states, optionally limited to enabled schedules."""
         from .actions import _shared_smart_pause_without_draw
@@ -6841,10 +6885,14 @@ class AutoScheduleExecutor:
             elif vehicle_id == inactive_profile:
                 state_data.update(is_charging=False, started_at=None, last_decision="waiting",
                                   last_decision_reason=inactive_reason)
-            elif _shared_smart_pause_without_draw(self.hass, self.config_entry, vehicle_id):
-                state_data.update(is_charging=False, started_at=None)
-                if state_data.get("last_decision") in {"charging", "started", "switched"}:
-                    state_data.update(last_decision="waiting", last_decision_reason="Smart charger paused; waiting for verified draw")
+            else:
+                grid_hold = self._smart_grid_hold_reason(vehicle_id)
+                if grid_hold or _shared_smart_pause_without_draw(self.hass, self.config_entry, vehicle_id, display=True):
+                    state_data.update(is_charging=False, started_at=None)
+                    if state_data.get("last_decision") in {"charging", "started", "switched"}:
+                        state_data.update(last_decision="waiting", last_decision_reason=(
+                            grid_hold or "Smart charger paused; waiting for verified draw"
+                        ))
 
             states[vehicle_id] = state_data
 
@@ -8956,10 +9004,14 @@ class AutoScheduleExecutor:
                         and (runtime.get("params") or {}).get("owner_mode") == active_owner_mode
                         and (not shared_owner_id or runtime.get("active_profile_id") == vehicle_id)
                         and runtime.get("current_amps") == 0
+                        and (runtime.get("target_amps") or 0) <= 0
                         and not runtime.get("transport_recovery_pending")):
                     pause_reason = runtime.get("paused_reason") or runtime.get("reason") or "waiting for surplus"
                     state.last_decision = "waiting"
                     state.last_decision_reason = f"Solar controller paused: {pause_reason}"
+            elif active_owner_mode == "smart_schedule" and (grid_hold := self._smart_grid_hold_reason(vehicle_id)):
+                state.last_decision = "waiting"
+                state.last_decision_reason = grid_hold
         self._sync_active_charging_preserve_intent(
             vehicle_id,
             effective_preserve_home_battery,
