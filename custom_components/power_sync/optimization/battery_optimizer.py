@@ -9421,6 +9421,78 @@ class BatteryOptimizer:
                     raise
                 except Exception:
                     _LOGGER.debug("Could not prove Smart continuity under its own limits", exc_info=True)
+        smart_paid_continuations = []
+        if (economic_selection_proven and p_n > 1 and periods[0].end == 1
+                and periods[1].start == 1 and periods[1].end == 2):
+            for vehicle, deadline in smart_deadlines.items():
+                plan = ev_plans_lp[vehicle]
+                hours = plan.first_slot_remaining_hours
+                if (not plan.smart_paid_continuity or not plan.initially_charging or plan.forecast_only
+                        or plan.opportunity_power_kw > 0 or plan.current_economic_solar is not None
+                        or hours is None or not 0 < hours <= 2 / 60
+                        or not all(0 < price for price in p_import[:2])
+                        or not p_ev_allow_grid[vehicle][0] or is_opportunistic_period(vehicle, 0)
+                        or result.x[ev_charge_var(vehicle, 0)] > 1e-7):
+                    continue
+                next_lane = overlap_by_vehicle.get(vehicle, vehicle) if 1 in overlapping_periods.get(vehicle, ()) else vehicle
+                if (not p_ev_allow_grid[next_lane][1] or is_opportunistic_period(next_lane, 1)
+                        or not all(ev_plans_lp[lane].window_source[t].startswith("grid_")
+                                   and ev_plans_lp[lane].window_source[t] != "grid_free"
+                                   for lane, t in ((vehicle, 0), (next_lane, 1)))):
+                    continue
+                minimum = p_ev_min_power_by_vehicle[vehicle][0]
+                credit = ev_stage_credit(plan, deadline, 1)
+                if (not 0 < minimum <= p_ev_required_max_by_vehicle[vehicle][0] or credit <= 0
+                        or any(stage == 0 for stage, _ in plan.staged_requirements)):
+                    continue
+                adjacent = float(result.x[ev_charge_var(next_lane, 1)])
+                shifted = minimum * ev_stage_credit(plan, deadline, 0) / credit
+                if (shifted <= 0 or adjacent - shifted < p_ev_min_power_by_vehicle[next_lane][1] - 1e-8
+                        or abs(adjacent - result.x[ev_grid_source_var(next_lane, 1)]) > 1e-7):
+                    continue
+                remaining = solve_time_limit - (time.monotonic() - solver_start)
+                if remaining <= 0:
+                    break
+                # Don't reward charging. Compare the same energy, moving only
+                # the remainder at the minimum from the very next Smart slot.
+                # Battery, PV export, all other EV power and deadlines are fixed.
+                original_bounds = opportunity_bounds if opportunity_solve_used else bounds
+                held_bounds = list(original_bounds)
+                edits = {(vehicle, 0): minimum, (next_lane, 1): adjacent - shifted}
+                for t in range(p_n):
+                    fixed = [charge_var(t), discharge_var(t), grid_charge_var(t), curtail_var(t), grid_export_var(t)]
+                    if t > 1:
+                        fixed.append(grid_import_var(t))
+                    if battery_to_grid_active:
+                        fixed.append(battery_to_grid_var(t))
+                    for lane in range(n_ev_vehicles):
+                        columns = (ev_charge_var(lane, t), ev_grid_source_var(lane, t),
+                                   ev_solar_source_var(lane, t), ev_battery_source_var(lane, t))
+                        if (lane, t) in edits:
+                            rate = edits[lane, t]
+                            for column, value in zip(columns, (rate, rate, 0., 0.)):
+                                held_bounds[column] = (value, value)
+                        else:
+                            fixed.extend(columns)
+                    for column in fixed:
+                        value = max(0., float(result.x[column]))
+                        held_bounds[column] = (value, value)
+                for i in range(len(ev_stages)):
+                    column = ev_shortfall_var(i)
+                    held_bounds[column] = (0., max(0., float(result.x[column])))
+                try:
+                    held = _solve_lp_highs(c, A_ub, b_ub, A_eq, b_eq, held_bounds,
+                        time_limit=remaining, integer_indices=integer_indices, solve_role="tiebreak")
+                    if (held.success and held.status == optimal_status
+                            and all(_solver_point_is_feasible(held.x, A_ub, b_ub, A_eq, b_eq, limits,
+                                integer_indices, getattr(held, 'stats', {}).get('feasibility_tolerance', 1e-7))
+                                for limits in (held_bounds, original_bounds))):
+                        result = held
+                        smart_paid_continuations.append(plan.vehicle_id)
+                except OptimizerPlanSuperseded:
+                    raise
+                except Exception:
+                    _LOGGER.debug("Could not prove the adjacent paid Smart continuation", exc_info=True)
         solver_time_s = time.monotonic() - wall_start
         lp_stats = {
             "backend": "highspy",
@@ -9430,6 +9502,7 @@ class BatteryOptimizer:
             "ev_charge_now_joint": charge_now_stats,
             "ev_price_continuations": price_continuations,
             "ev_smart_continuations": smart_continuations,
+            "ev_smart_paid_continuations": smart_paid_continuations,
             "ev_smart_solar_preference_credit": math.fsum(
                 weight * max(0.0, float(result.x[col]))
                 for col, weight in smart_solar_preference.items()

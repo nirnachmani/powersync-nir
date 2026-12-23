@@ -4418,6 +4418,21 @@ def test_accepted_smart_forecast_zero_holds_only_the_same_running_session(monkey
             type='CurrentInterval', channelType='general', estimate=False,
             startTime=slot.isoformat(), endTime=(slot + timedelta(minutes=5)).isoformat(), duration=5, perKwh=27.91,
         )]})
+        end = slot + timedelta(minutes=5)
+        scope = actions._running_paid_smart_continuity_scope(hass, entry, physical, slot, end, 27.91)
+        assert scope
+        proof = (scope, physical, slot, end, 27.91)
+        positive['paid_minimum_continuation'] = proof
+        candidate = {**params, 'reserve_battery_charge': True, 'no_grid_import': False,
+                     '_smart_handover_source': 'grid_cheapest', '_smart_handover_plan_id': id(positive['plan'])}
+        assert actions._smart_paid_grid_share(hass, entry, physical, candidate) == pytest.approx((2., 0., 0.)), (
+            actions._optimizer_ev_slot(hass, entry, physical, candidate), positive['sources_by_slot'])
+        assert actions._smart_paid_grid_share(hass, entry, physical, candidate, starting=True) == (0., 0., 0.)
+        assert not actions._paid_smart_start_tariff_current(hass, entry, physical, data, candidate)
+        lease['session_id'] = 'replacement'
+        assert actions._smart_paid_grid_share(hass, entry, physical, candidate) == (0., 0., 0.)
+        lease['session_id'] = runtime['session_id']
+        del positive['paid_minimum_continuation']
         intent = opt._pending_ev_charge_plan[0]
         opt._pending_ev_charge_plan = [replace(intent, allow_grid=(False, True, False))]
         adopt = _extract_coordinator_method('_adopt_solved_ev_series')
@@ -5277,6 +5292,8 @@ async def _assert_observer_keeps_handed_over_session(hass, entry, physical, sess
     ('evac', 40, 70, False, 0, 25, 'below_nominal'),
     ('evac', 40, 70, False, 0, 25, 'below_nominal_131'),
     ('evac', 40, 70, False, 0, 25, 'below_nominal_grid'),
+    ('evac', 40, 70, False, 0, 25, 'meter_margin'),
+    ('evac', 40, 70, False, 0, 25, 'over_meter_margin'),
     ('evac', 40, 70, False, 0, 25, 'at_cutoff'),
     ('evac', 40, 70, False, 0, 25, 'tariff_changed'),
     ('evac', 40, 40, False, 0, 25, None),
@@ -5375,15 +5392,17 @@ def test_adopted_battery_only_smart_start(monkeypatch, backend, cutoff, soc, pre
             checked_at = sample_time + timedelta(seconds=45 if post_start == 'expired' else 2)
             monkeypatch.setattr(actions.dt_util, 'utcnow', lambda: checked_at, raising=False)
             draw_kw = {'below_nominal': 1.33, 'below_nominal_131': 1.31,
-                       'below_nominal_grid': 1.33}.get(post_start, 1.44)
-            from_grid = post_start in ('grid', 'below_nominal_grid')
+                       'below_nominal_grid': 1.33, 'meter_margin': 1.345,
+                       'over_meter_margin': 1.345}.get(post_start, 1.44)
+            grid_draw = {'grid': draw_kw, 'below_nominal_grid': draw_kw,
+                         'meter_margin': .09, 'over_meter_margin': .11}.get(post_start, 0.)
             meter = AsyncMock(return_value=None if post_start == 'unpaired' else
                               SimpleNamespace(charger_type='evac', raw_state=5,
                                               power_kw=3.0 if post_start == 'imbalanced' else draw_kw))
             monkeypatch.setattr(sys.modules['power_sync'], '_read_sigenergy_charger_state_for_entry', meter, raising=False)
             native, update = _sigenergy_grid_coordinator({
-                'pv_power_kw': 0, 'grid_power_kw': draw_kw if from_grid else 0,
-                'battery_power_kw': 0 if from_grid else -draw_kw,
+                'pv_power_kw': 0, 'grid_power_kw': grid_draw,
+                'battery_power_kw': grid_draw - draw_kw,
                 'battery_soc': cutoff if post_start == 'at_cutoff' else soc,
             }, timestamps=lambda: next(measured_at, checked_at), hass=hass)
             # Use native site/charger polling and live-status normalization,
@@ -5393,10 +5412,16 @@ def test_adopted_battery_only_smart_start(monkeypatch, backend, cutoff, soc, pre
             meter.assert_awaited_once_with(entry, hass)
             await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
             assert writes.mock_calls == [call.rate(6), call.start(amps=None)]
-            if post_start in ('battery', 'below_nominal', 'below_nominal_131'):
+            if post_start in ('battery', 'below_nominal', 'below_nominal_131', 'meter_margin'):
                 assert not runtime.get('pending_stop')
                 assert '_evac_smart_boost_start' not in runtime
                 controller.stop_charging.assert_not_awaited()
+                if post_start == 'meter_margin':
+                    native.data = await update(native)
+                    await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
+                    assert runtime['current_amps'] == 6
+                    assert writes.mock_calls == [call.rate(6), call.start(amps=None)]
+                    controller.stop_charging.assert_not_awaited()
             else:
                 assert runtime.get('pending_stop')
                 assert '_evac_smart_boost_start' in runtime

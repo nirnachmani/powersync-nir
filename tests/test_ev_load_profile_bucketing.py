@@ -686,7 +686,7 @@ def test_smart_schedule_reports_timed_solar_owner_on_shared_loadpoint(monkeypatc
     assert entry_data['ev_ownership']['generic_ev'] is lease
 
 
-@pytest.mark.parametrize('scenario', ['wait', 'price', 'blocked'])
+@pytest.mark.parametrize('scenario', ['wait', 'price', 'blocked', 'blocked_grid_with_pv', 'valuable_export'])
 def test_adopted_smart_wait_does_not_become_optimizer_policy_denial(monkeypatch, scenario):
     from dataclasses import replace
     from unittest.mock import AsyncMock
@@ -712,7 +712,9 @@ def test_adopted_smart_wait_does_not_become_optimizer_policy_denial(monkeypatch,
         'grid_offpeak', 6., .5, 8., 'optimizer')
     draft = ev_planner.ChargingPlan(profile, 40, 55, (later + interval).isoformat(), .5,
                                     windows=[current, future])
-    adopted = replace(draft, windows=[current, future] if scenario == 'blocked' else [future])
+    pv = scenario in ('blocked_grid_with_pv', 'valuable_export')
+    blocked_grid = scenario == 'blocked' or pv
+    adopted = replace(draft, windows=[current, future] if blocked_grid else [future])
     coordinator = SimpleNamespace(hass=hass, config_entry=entry, _enabled=True,
         _current_schedule=SimpleNamespace(last_updated=now),
         _adopted_smart_handover={profile: {'input_plan': draft, 'plan': adopted,
@@ -733,7 +735,7 @@ def test_adopted_smart_wait_does_not_become_optimizer_policy_denial(monkeypatch,
     try:
         asyncio.run(executor._evaluate_vehicle(profile, settings,
             {'battery_soc': 80, 'solar_power': 0, 'load_power': 1000, 'grid_power': 1000},
-            12. if scenario == 'blocked' else 8.))
+            12. if blocked_grid else 8.))
         start.assert_not_awaited()
         assert actions._shared_smart_intent(hass, entry, 'generic_ev',
                    {'active_logical_vehicle_id': profile}) is False
@@ -744,20 +746,25 @@ def test_adopted_smart_wait_does_not_become_optimizer_policy_denial(monkeypatch,
                 'power_kw': 4., 'min_power_kw': 1.4, 'allow_grid': True, 'allow_battery': False,
             }
         plan = EVChargePlan(vehicle_id=profile, max_power_kw=(6., 6.), energy_needed_kwh=.5,
-                            charge_efficiency=1., allow_solar=(False, False), allow_battery=(False, False),
-                            window_source=('grid_offpeak', 'grid_offpeak'))
+                            charge_efficiency=1., allow_grid=(not pv, True),
+                            allow_solar=(pv, False), allow_battery=(False, False),
+                            window_source=('solar_surplus' if pv else 'grid_offpeak', 'grid_offpeak'))
         [intent] = merge(coordinator, [plan], [now, later])
-        assert intent.max_power_kw == (6. if scenario == 'wait' else 0., 6.)
+        assert intent.max_power_kw == (6. if scenario == 'wait' or pv else 0., 6.)
         assert intent.opportunity_power_kw == (4. if scenario == 'price' else 0.)
         optimizer = BatteryOptimizer(capacity_wh=40_000, max_charge_w=0, max_discharge_w=0,
                                      interval_minutes=5, horizon_hours=1)
-        result = optimizer.optimize(import_prices=[.08, .10], export_prices=[0., 0.],
-            solar_forecast=[0., 0.], load_forecast=[0., 0.], current_soc=1., allow_grid_charge=False,
+        result = optimizer.optimize(import_prices=[.12 if blocked_grid else .08, .10],
+            export_prices=[.20 if scenario == 'valuable_export' else 0., 0.],
+            solar_forecast=[6. if pv else 0., 0.], load_forecast=[0., 0.], current_soc=1., allow_grid_charge=False,
             schedule_timestamps=[now, later], ev_plan=[intent])
         assert result.feasible and not result.degraded and result.solver_used == 'highs'
-        if scenario == 'wait':
+        if scenario in ('wait', 'blocked_grid_with_pv'):
             assert result.ev_charge_by_vehicle_w[profile][:2] == pytest.approx([6000., 0.], abs=1)
-        elif scenario == 'blocked':
+            if pv:
+                assert result.ev_source_by_vehicle_w[profile]['solar'][0] == pytest.approx(6000., abs=1)
+                assert result.ev_source_by_vehicle_w[profile]['grid'][0] == 0
+        elif scenario in ('blocked', 'valuable_export'):
             assert result.ev_charge_by_vehicle_w[profile][:2] == pytest.approx([0., 6000.], abs=1)
         else:
             assert result.lp_stats['ev_opportunity_solve_used'] is True

@@ -254,6 +254,8 @@ class EVChargePlan:
     price_site_hold_now: bool = False
     # Measured shortfall for this Smart EV at its physical minimum, slot zero only.
     smart_minimum_grid_kw: float | None = None
+    # A proven running paid Smart session may retain its minimum in slot zero.
+    smart_paid_continuity: bool = False
 
     @property
     def optional_only(self) -> bool:
@@ -421,6 +423,7 @@ def normalize_ev_charge_plan(
         price_site_hold_now=plan.price_site_hold_now is True,
         smart_minimum_grid_kw=(None if plan.smart_minimum_grid_kw is None
                                else max(0.0, _finite(plan.smart_minimum_grid_kw))),
+        smart_paid_continuity=plan.smart_paid_continuity is True,
     )
     return normalized if normalized.active else None
 

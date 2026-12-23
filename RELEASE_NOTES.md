@@ -1,3 +1,14 @@
+<!-- release: v2.12.2187-nir.3 -->
+
+## Steadier Smart charging and solar for planned departures
+
+- Near a tariff boundary, the optimizer can keep a verified paid Smart session at the charger minimum instead of stopping and restarting for the next paid slot. The solver moves only the equivalent energy from that adjacent slot, under the same site, battery and deadline constraints. It cannot start or resume charging on this continuation.
+- Shared Battery Boost sessions use the existing meter tolerance to verify or keep an already-delivered minimum. The tolerance does not increase the planned grid budget or authorize a higher current.
+- The running paid Smart price check uses the selected physical charger identity, and waiting for optimizer allocation no longer invalidates an otherwise current solve.
+- Smart departure planning considers PV left after household demand, even when its grid price limit blocks grid charging and standalone Solar Surplus is disabled or would reserve the PV. The optimizer weighs that PV against battery charging and export. The live charger still requires an adopted allocation and measured supply.
+
+No settings migration is required.
+
 <!-- release: v2.12.2187-nir.2 -->
 
 ## Keep verified Smart Schedule sessions steady across brief data gaps

@@ -7,6 +7,46 @@ import pytest
 from test_ev_price_level_ownership import _FakeHass, _FakeConfigEntry, ev_planner
 
 
+def test_optimizer_wait_does_not_invalidate_an_inflight_smart_solve(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    actions = importlib.import_module('power_sync.automations.actions')
+    hass = _FakeHass(states={'sensor.connected_vehicle': 'tank'})
+    entry = _FakeConfigEntry()
+    entry.options = {'generic_charger_enabled': True,
+        'shared_loadpoint_connected_vehicle_entity': 'sensor.connected_vehicle',
+        'shared_loadpoint_profile_a_name': 'Tank', 'shared_loadpoint_profile_a_state': 'tank',
+        'shared_loadpoint_profile_b_name': 'Future', 'shared_loadpoint_profile_b_state': 'future'}
+    selector = hass.states.get('sensor.connected_vehicle')
+    selector.last_changed = datetime.now(timezone.utc)
+    coordinator = SimpleNamespace(_enabled=True, _schedule_settings_reoptimization=Mock())
+    hass.data['power_sync'][entry.entry_id]['optimization_coordinator'] = coordinator
+    monkeypatch.setitem(actions._smart_schedule_effective_authorizations, entry.entry_id, {})
+    profile = 'shared_ev_profile_a'
+
+    def publish(allowed, *, waiting=False):
+        actions.record_smart_schedule_effective_authorization(entry, profile, allowed=allowed,
+            source='grid_offpeak', optimizer_wait=waiting, hass=hass)
+
+    publish(True)
+    generation = coordinator._smart_availability_generation
+    publish(False, waiting=True)
+    params = {'active_logical_vehicle_id': profile}
+    assert actions._shared_smart_intent(hass, entry, 'generic_ev', params) is False
+    assert actions._shared_smart_intent(hass, entry, 'generic_ev', params, for_planning=True) is None
+    publish(True)
+    assert coordinator._smart_availability_generation == generation
+    publish(False)
+    assert coordinator._smart_availability_generation == generation + 1
+    publish(False, waiting=True)
+    assert coordinator._smart_availability_generation == generation + 2
+    selector.last_changed += timedelta(seconds=1)
+    publish(False, waiting=True)
+    assert coordinator._smart_availability_generation == generation + 3
+
+
 def test_no_soc_invalidates_prior_shared_smart_decision(monkeypatch):
     from datetime import datetime, timezone
     actions = importlib.import_module('power_sync.automations.actions')
@@ -82,6 +122,53 @@ def test_smart_solar_live_policy_honours_real_controller_stop_grace(monkeypatch,
             {'battery_soc': 80, 'solar_power': 0, 'load_power': 1000, 'grid_power': 1000}, 10))
         assert state.last_decision == 'charging'  # Positive target is not a 0 A hold.
         executor._stop_charging.assert_not_awaited()
+
+
+@pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
+def test_running_paid_smart_reads_the_canonical_physical_charger(monkeypatch, backend):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from test_shared_pause_evac_behavior import setup
+    from test_shared_loadpoint_action_guard import _Entry
+
+    actions = importlib.import_module('power_sync.automations.actions')
+    monkeypatch.setitem(actions._dynamic_ev_state, _Entry().entry_id, {})
+    hass, entry, _, physical, params, runtime, lease = setup(backend)
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(ev_planner.dt_util, 'now', lambda: now)
+    hass.states.get('sensor.connected_vehicle').last_changed = now
+    profile = 'shared_ev_profile_a'
+    params.update(owner_mode='smart_schedule', sigenergy_charger_type='evac', shared_loadpoint_binding=True)
+    params.pop('vehicle_id', None)
+    runtime.update(session_id='test-paid', current_amps=6, charging_started=True, ownership=lease)
+    lease.update(owner_mode='smart_schedule', session_id='test-paid')
+    monkeypatch.setitem(actions._dynamic_ev_state, entry.entry_id, {physical: runtime})
+    shared = importlib.import_module('power_sync.automations.shared_loadpoint')
+    monkeypatch.setattr(shared, 'resolve_shared_profile_soc', lambda *args: SimpleNamespace(value=40))
+    monkeypatch.setattr(ev_planner, 'get_ev_location', AsyncMock(return_value='home'))
+    monkeypatch.setattr(ev_planner, 'is_ev_plugged_in', AsyncMock(return_value=True))
+    monkeypatch.setattr(actions, '_running_charger_confirms_availability', lambda *args: True)
+    slot = Mock(return_value=(None, profile, 0, 1.38))
+    monkeypatch.setattr(actions, '_optimizer_ev_slot', slot)
+    planner = ev_planner.ChargingPlanner(hass, entry)
+    planner.should_charge_now = AsyncMock(return_value=(True, 'planned', 'grid_offpeak'))
+    planner._is_grid_charging_blocked_at = lambda _: False
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, planner)
+    executor._get_vehicle_soc = AsyncMock(return_value=40)
+    executor._resolve_effective_charger_capability = AsyncMock(return_value=None)
+    executor._start_charging = AsyncMock()
+    executor._stop_charging = AsyncMock()
+    settings = ev_planner.AutoScheduleSettings(enabled=True, vehicle_id=profile, target_soc=80)
+    state = executor.get_state(profile)
+    state.is_charging = True
+    state.current_plan = SimpleNamespace(windows=[], target_time=None)
+    state.last_plan_update = ev_planner._ha_local_now_naive()
+    asyncio.run(executor._evaluate_vehicle(profile, settings,
+        {'battery_soc': 80, 'solar_power': 0, 'load_power': 1000, 'grid_power': 1000}, 10))
+    assert any(call.args[2:] == (physical, params) for call in slot.call_args_list), state.last_decision_reason
+    executor._start_charging.assert_not_awaited()
+    executor._stop_charging.assert_not_awaited()
 
 
 @pytest.mark.parametrize('backend,physical', [('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger')])

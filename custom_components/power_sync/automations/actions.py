@@ -8712,6 +8712,7 @@ def record_smart_schedule_effective_authorization(
     source: str,
     hass: Optional[HomeAssistant] = None,
     optimizer_wait: bool = False,
+    grid_policy_denied: bool = False,
 ) -> None:
     """Publish one exact-vehicle Smart Schedule execution decision.
 
@@ -8743,6 +8744,7 @@ def record_smart_schedule_effective_authorization(
         "recorded_at": now,
         "selection_changed": selection_changed,
         "optimizer_wait": optimizer_wait,
+        "grid_policy_denied": not allowed and grid_policy_denied,
     }
     if normalized_vin in logical_ids and hass is not None:
         stale = not isinstance(previous, dict) or previous.get("selection_changed") != selection_changed
@@ -8751,10 +8753,15 @@ def record_smart_schedule_effective_authorization(
                 stale = not -1 <= now - float(previous["recorded_at"]) <= _SMART_SCHEDULE_AUTHORIZATION_MAX_AGE_SECONDS
             except (KeyError, TypeError, ValueError):
                 stale = True
-        if stale or (isinstance(previous, dict) and (
-            previous.get("allowed") is not bool(allowed)
-            or previous.get("optimizer_wait", False) != optimizer_wait
-        )):
+        # Waiting for the optimizer (including an adopted zero) is an output,
+        # not loss of availability. A real live denial still invalidates the
+        # in-flight comparison; so does changing selector episodes.
+        denied = not (allowed or optimizer_wait)
+        was_denied = isinstance(previous, dict) and not (
+            previous.get("allowed") or previous.get("optimizer_wait") or previous.get("idle_free_grid_wait")
+        )
+        if (stale or denied != was_denied or (denied and isinstance(previous, dict)
+                and bool(previous.get("grid_policy_denied")) != grid_policy_denied)):
             coordinator = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {}).get("optimization_coordinator")
             refresh = getattr(coordinator, "_schedule_settings_reoptimization", None)
             if getattr(coordinator, "_enabled", False) and callable(refresh):
@@ -8785,7 +8792,8 @@ def _shared_smart_intent(hass, config_entry, vehicle_id, params, *, for_planning
         # A live free-grid policy can be valid without an executable takeover.
         # Keep deadline planning separate; only the live ownership veto yields.
         return None if for_planning else False
-    if for_planning and record.get('optimizer_wait') is True:
+    if for_planning and (record.get('optimizer_wait') is True
+            or (params.get('pv_only') is True and record.get('grid_policy_denied') is True)):
         return None
     if (not for_planning and record.get('allowed') is True
             and (params.get('owner_mode') or params.get('dynamic_mode')) == 'solar_surplus'):
@@ -12735,6 +12743,14 @@ def _smart_paid_grid_share(hass, config_entry, vehicle_id, params, *, starting=F
         return held
     if source == "grid_free":
         return held
+    continuation = adopted.get('paid_minimum_continuation')
+    if continuation and coordinator._current_schedule.actions[index].timestamp != continuation[2]:
+        continuation = None
+    if continuation and (starting or _running_paid_smart_continuity_scope(
+        hass, config_entry, *continuation[1:],
+    ) != continuation[0]):
+        params['_smart_paid_grid_share'] = (0., 0., 0.)
+        return params['_smart_paid_grid_share']
     if getattr(plan, "priority", None) == "time_critical":
         return None
     if params.get("shared_loadpoint_binding"):
@@ -12756,7 +12772,7 @@ def _smart_paid_grid_share(hass, config_entry, vehicle_id, params, *, starting=F
     if (not all(math.isfinite(kw) and kw >= 0 for kw in (grid, solar, battery))
             or not math.isclose(grid + solar + battery, total_kw, abs_tol=0.001)):
         return held
-    if held is None and (total_kw <= 0 or solar + battery <= 0.001):
+    if held is None and (total_kw <= 0 or (solar + battery <= 0.001 and continuation is None)):
         return None
     share = (grid, solar, battery)
     params["_smart_paid_grid_share"] = share
@@ -13741,6 +13757,34 @@ def _paid_smart_reprice_pending(now, start, end, confirmed, planned_dollars, cap
     return quoted_from <= start < end <= quoted_until and 0 < cents <= cap and cents < planned - 0.01
 
 
+def _running_paid_smart_continuity_scope(hass, entry, physical, start, end, cents):
+    """Prove same running session and same confirmed tariff, never grant a Start."""
+    from .ev_ownership import get_ev_ownership, manual_stop_hold_reason
+    from .ev_pricing import get_covering_amber_import_quote
+
+    runtime = _dynamic_ev_state.get(entry.entry_id, {}).get(physical) or {}
+    params = runtime.get('params') or {}
+    if (params.get('owner_mode') != 'smart_schedule' or not params.get('shared_loadpoint_binding')
+            or params.get('no_grid_import') or runtime.get('_shared_start_waiting')
+            or runtime.get('_evac_smart_boost_start') or runtime.get('_policy_input_gaps')
+            or _has_pending_sigen_limit(runtime) or is_shared_stop_fenced(hass, entry, physical)
+            or manual_stop_hold_reason(hass, entry, physical)):
+        return None
+    now = dt_util.now()
+    if not start <= now < end:
+        return None
+    data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+    quote = get_covering_amber_import_quote(data, now=now, confirmed_only=True)
+    if (quote is None or not quote[0] <= start < end <= quote[1]
+            or not math.isclose(quote[2], cents, rel_tol=0., abs_tol=1e-6)):
+        return None
+    _, lease = get_ev_ownership(hass, entry, physical)
+    if (not lease or not runtime.get('session_id') or lease.get('session_id') != runtime['session_id']
+            or not _running_charger_confirms_availability(hass, entry, physical, params, runtime)):
+        return None
+    return _running_ev_gap_scope(hass, entry, physical, params, runtime)
+
+
 def _shared_smart_reprice_hold(hass, entry, physical, runtime, live, grid_limit_kw):
     """Defer a forecast-only Stop, without issuing any charger command."""
     from .ev_charging_planner import ChargingPriority, _plan_policy_weekday, get_auto_schedule_executor
@@ -13838,6 +13882,9 @@ def _paid_smart_start_tariff_current(hass, config_entry, physical, entry, params
         return False
     optimizer, profile, index, _ = slot
     adopted = optimizer._adopted_smart_handover[profile]
+    continuation = adopted.get('paid_minimum_continuation')
+    if continuation and optimizer._current_schedule.actions[index].timestamp == continuation[2]:
+        return False  # The paid hold is not a new-start or resume grant.
     grid_w = ((getattr(optimizer, '_last_ev_source_by_vehicle_w', None) or {}).get(profile) or {}).get('grid')
     if grid_w is not None and index < len(grid_w) and grid_w[index] == 0:
         # A grid-labelled window can be wholly funded by battery/PV. Keep
@@ -16747,7 +16794,9 @@ async def _dynamic_ev_update_surplus_impl(
     deadline_override = bool(
         params.get("solar_export_price_deadline_override", False)
     )
-    joint_solar = _shared_solar_uses_joint_plan(hass, config_entry, vehicle_id, params)
+    joint_solar = (_shared_solar_uses_joint_plan(hass, config_entry, vehicle_id, params)
+                   or (params.get('shared_loadpoint_binding')
+                       and _smart_solar_redirect_scope(hass, config_entry, vehicle_id, params) is not None))
     export_allowed = solar_surplus_price_allows_charging(
         export_price_cents,
         params,
@@ -20589,6 +20638,15 @@ async def _dynamic_ev_update(
             available_power_kw = min(grid_headroom_kw, max(available_power_kw, planned_ev_charge_kw - commanded_kw))
     mixed_amps = None
     grant = None
+    # Do not add this meter tolerance to the source budget. It can only
+    # verify/retain an already measured minimum within the adopted allocation.
+    boost_meter_margin_kw = 0.0
+    if (share is not None and share[0] == 0 and share[2] > 0
+            and current_amps == min_amps and not physical_restart_required
+            and paired_evac_kw is not None and paired_evac_kw > .05
+            and share[1] + share[2] + 1e-6 >= paired_evac_kw
+            and grid_power_kw <= grid_import_tolerance_kw):
+        boost_meter_margin_kw = grid_import_tolerance_kw
     if boost is not None and "phase" in boost:
         grant = _mixed_evac_smart_grant(hass, config_entry, vehicle_id, params)
         now = dt_util.utcnow()
@@ -20652,7 +20710,8 @@ async def _dynamic_ev_update(
                 and _evac_battery_boost_cutoff(config_entry) == boost["cutoff"]
                 and _evac_smart_boost_tariff_allowed(hass, config_entry, params)
                 and share is not None and planned_ev_charge_kw is not None
-                and planned_ev_charge_kw + 1e-6 >= paired_evac_kw
+                and planned_ev_charge_kw > 0
+                and planned_ev_charge_kw + boost_meter_margin_kw + 1e-6 >= paired_evac_kw
                 and grid_power_kw <= max(0.0, boost["baseline_grid_kw"]) + share[0] + grid_import_tolerance_kw):
             state.pop("_evac_smart_boost_start", None)
         else:
@@ -20701,7 +20760,8 @@ async def _dynamic_ev_update(
     if (params.get("shared_loadpoint_binding") and share is not None
             and current_amps == min_amps <= max_amps and optimizer_ceiling_amps == 0
             and paired_evac_kw is not None and 0.05 < paired_evac_kw
-            and planned_ev_charge_kw is not None and planned_ev_charge_kw + 1e-6 >= paired_evac_kw
+            and planned_ev_charge_kw is not None and planned_ev_charge_kw > 0
+            and planned_ev_charge_kw + boost_meter_margin_kw + 1e-6 >= paired_evac_kw
             and live_power_delta_kw >= -1e-6 and grid_headroom_kw >= -1e-6
             and grid_power_kw <= share[0] + grid_import_tolerance_kw
             and not _site_sample_predates_ev_rate_change(live_status, state)):

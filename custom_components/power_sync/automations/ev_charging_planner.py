@@ -8504,14 +8504,15 @@ class AutoScheduleExecutor:
         # Apply additional constraints based on priority mode
         checks_running_grid_price = False
         demand_blocked = False
-        shared_paid_gap = (running_mode == 'smart_schedule' and gap_scope is not None
+        grid_policy_denied = False
+        shared_paid_gap = (shared_owner_id is not None and running_mode == 'smart_schedule' and gap_scope is not None
                            and gap_runtime['params'].get('shared_loadpoint_binding'))
         ordinary_paid = source.startswith('grid') and source not in {'grid_free', 'grid_opportunistic'}
         slot = None
         if shared_paid_gap:
             from . import actions
 
-            physical = gap_runtime['params']['vehicle_id']
+            physical = shared_owner_id
             slot = actions._optimizer_ev_slot(self.hass, self.config_entry, physical, gap_runtime['params'])
             # Preserve the existing explicit-window hold when there never was
             # a usable optimizer row. It cannot extend a former optimizer hold
@@ -8561,6 +8562,7 @@ class AutoScheduleExecutor:
                 )
             if not price_allowed and price_hold is None:
                 should_charge = False
+                grid_policy_denied = True
                 if current_price_cents is None:
                     reason = "Current retail price unavailable"
                 else:
@@ -8579,6 +8581,7 @@ class AutoScheduleExecutor:
             ):
                 should_charge = False
                 reason = "Solar-only mode - no grid charging"
+                grid_policy_denied = True
 
             # Block grid charging during demand-charge peak windows.
             # Mirrors the existing Tesla Powerwall block in __init__.py — when
@@ -8588,6 +8591,7 @@ class AutoScheduleExecutor:
             elif self.planner._is_grid_charging_blocked_at(dt_util.now()):
                 should_charge = False
                 demand_blocked = True
+                grid_policy_denied = True
                 reason = "In demand peak period - grid charging blocked (toggle 'Allow grid charging during demand windows' to override)"
         if not checks_running_grid_price or demand_blocked:
             _policy_data_gap(gap_runtime, "smart_price", None, (), missing=False, valid=False, label="")
@@ -8855,11 +8859,16 @@ class AutoScheduleExecutor:
                 allowed=should_charge,
                 source=source,
                 hass=self.hass,
+                grid_policy_denied=grid_policy_denied and not data_hold,
                 # A fresh adopted schedule can leave this slot empty. That
                 # yields live ownership but is not a ban on reconsidering it.
+                # A shared draft with no window is likewise not a policy
+                # veto of PV that the joint optimizer can allocate itself.
                 optimizer_wait=(waiting_for_paid_allocation or (
-                    not should_charge and source == "waiting" and execution_plan is not state.current_plan
-                    and (is_time_critical or current_price_cents is not None)
+                    not should_charge and source == "waiting" and not data_hold
+                    and ((execution_plan is not state.current_plan and (is_time_critical or current_price_cents is not None))
+                         or (shared_owner_id is not None and getattr(coordinator, "_enabled", False)
+                             and current_price_cents is not None))
                 )),
             )
 

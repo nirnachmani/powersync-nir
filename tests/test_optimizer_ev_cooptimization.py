@@ -110,6 +110,41 @@ def test_smart_grid_cost_uses_remaining_energy_in_current_slot(optimizer_module,
     assert result.ev_solver_deadlines['ev'][0][2] == pytest.approx(0.)
 
 
+@pytest.mark.parametrize('case', ['running', 'idle', 'blocked', 'gap', 'at_minimum', 'long_slot'])
+def test_paid_smart_only_moves_adjacent_paid_energy_to_protect_a_running_minimum(optimizer_module, case):
+    from dataclasses import replace
+
+    planner = importlib.import_module('power_sync.optimization.ev_load_plan')
+    profile = 'shared_ev_profile_a'
+    start = datetime(2026, 12, 9, 8, 5, tzinfo=timezone.utc)
+    stamps = [start + timedelta(minutes=5 * i) for i in range(12)]
+    now = start + timedelta(seconds=270 if case != 'long_slot' else 100)
+    target = .115 if case == 'at_minimum' else .4
+    plan = planner.ev_plan_from_demand(vehicle_id=profile,
+        energy_needed_kwh=target, charger_power_kw=6., min_power_kw=1.38,
+        schedule_timestamps=stamps, deadline=stamps[3], decision_time=now,
+        horizon_end=start + timedelta(hours=1), charge_efficiency=1.,
+        max_power_by_slot_kw=[0. if case == 'blocked' else 6., 0. if case == 'gap' else 6., 6.],
+        allow_grid=(case != 'blocked', True, True), allow_battery=(False,) * 12,
+        initially_charging=case != 'idle', window_source=('grid_offpeak',) * 12)
+    plan = replace(plan, smart_paid_continuity=case != 'idle')
+    optimizer = optimizer_module.BatteryOptimizer(interval_minutes=5, horizon_hours=1,
+        max_grid_import_w=7000, max_charge_w=0, max_discharge_w=0)
+    result = optimizer.optimize(import_prices=[.225, .21, .20 if case == 'gap' else .30] + [.5] * 9,
+        export_prices=[0.] * 12,
+        solar_forecast=[0.] * 12, load_forecast=[0.] * 12, current_soc=.5,
+        allow_grid_charge=False, schedule_timestamps=stamps, ev_plan=plan)
+    assert result.feasible and not result.degraded
+    grid = result.ev_source_by_vehicle_w[profile]['grid']
+    assert grid[0] == pytest.approx(1380. if case == 'running' else 0.)
+    if case == 'running':
+        assert grid[1] == pytest.approx(4662.)
+        assert profile in result.lp_stats['ev_smart_paid_continuations']
+    else:
+        assert profile not in result.lp_stats['ev_smart_paid_continuations']
+    assert result.ev_solver_deadlines[profile][0][2] == pytest.approx(0.)
+
+
 # 16.1 kW site import limit, 14.7 kW battery charge capability: the battery
 # alone can nearly saturate the connection.
 def _optimizer(module, *, max_grid_import_w=16_100):
@@ -3205,23 +3240,27 @@ def test_smart_solve_can_select_future_slot_the_legacy_draft_omitted(
     assert failed.ev_charge_by_vehicle_w == reference.ev_charge_by_vehicle_w
 
 
-@pytest.mark.parametrize('parallel, expected_power_kw', [(True, 1.5), (False, 3.5)])
-def test_joint_smart_forecast_honors_configured_reserves(
-    build_ev_charge_plan, optimizer_module, parallel, expected_power_kw,
+@pytest.mark.parametrize('parallel', [True, False])
+@pytest.mark.parametrize('draft_kind', ['empty', 'above_cap', 'away'])
+def test_smart_departure_exposes_pv_without_opportunistic_reserves(
+    build_ev_charge_plan, optimizer_module, parallel, draft_kind,
 ):
     build, holder, warnings = build_ev_charge_plan
     profile = holder['selected_profile'] = 'shared_ev_profile_a'
-    holder['solar_config'] = {'household_buffer_kw': .5, 'allow_parallel_charging': parallel,
-                              'max_battery_charge_rate_kw': 2.}
+    holder['solar_config'] = {'enabled': parallel, 'household_buffer_kw': .5,
+        'allow_parallel_charging': parallel, 'max_battery_charge_rate_kw': 10., 'home_battery_minimum': 80.}
     stamps = [_NOW + timedelta(minutes=5 * i) for i in range(4)]
     ns = types.SimpleNamespace
     settings = ns(enabled=True, max_charge_amps=25, voltage=240, phases=1,
-                  min_charge_amps=6, priority='solar_only', max_grid_price_cents=10.)
+                  min_charge_amps=6, priority='cost_optimized', max_grid_price_cents=35.)
     draft = ns(windows=[], energy_needed_kwh=.4, target_time=stamps[-1].isoformat())
+    if draft_kind == 'above_cap':
+        draft.windows = [ns(start_time=stamps[0].isoformat(), end_time=stamps[2].isoformat(),
+                            source='grid_offpeak', price_cents_kwh=20.)]
     holder['executor'] = ns(config_entry=_ENTRY, _settings={profile: settings},
-        _state={profile: ns(current_plan=draft)},
+        _state={profile: ns(current_plan=draft, last_decision=draft_kind)},
         planner=ns(_is_grid_charging_blocked_at=lambda _: False))
-    prices, pv, home = [.4] * 4, [0., 5000., 0., 0.], [1000.] * 4
+    prices, pv, home = [.50] * 4, [5000., 5000., 0., 6000.], [1000.] * 4
     [intent] = build(ns(config_entry=_ENTRY, _ev_integration_enabled=True), stamps,
                      retail_import_prices=prices, solar_forecast_w=pv, native_home_load_w=home)
     assert not warnings
@@ -3232,9 +3271,12 @@ def test_joint_smart_forecast_honors_configured_reserves(
         current_soc=.8, allow_grid_charge=False, allow_battery_export=False,
         schedule_timestamps=stamps, ev_plan=intent)
     assert result.feasible and not result.degraded and result.solver_used == 'highs'
-    assert result.ev_charge_by_vehicle_w[profile] == pytest.approx([0, expected_power_kw * 1000, 0, 0])
-    assert not any(result.ev_source_by_vehicle_w[profile]['grid'])
-    assert intent.max_power_kw == (0., expected_power_kw, 0., 0.)
+    sources = result.ev_source_by_vehicle_w[profile]
+    assert not any(sources['grid']) and not any(sources['battery'])
+    assert sum(sources['solar']) == pytest.approx(4000. if draft_kind == 'away' else 4800.)
+    assert intent.max_power_kw == (0. if draft_kind == 'away' else 4., 4., 0., 0.)
+    assert intent.allow_grid == intent.allow_battery == (False,) * 4
+    assert intent.window_source[0] == ('unavailable_now' if draft_kind == 'away' else 'solar_surplus')
 
 
 @pytest.mark.parametrize('strategy,draft,retail,covered,expected', [
