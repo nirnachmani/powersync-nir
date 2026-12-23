@@ -1269,13 +1269,40 @@ def _before_smart_session_continuity(actual: str, path: Path) -> str:
     return actual
 
 
+_SMART_DEPARTURE_BASE = '108f7ba7fe297552d7219af32162dc7dcc98d80d'
+_SMART_DEPARTURE_REVIEWED = 'd23b5931cc8dc4844208bd0c017317e417804331'
+_SMART_DEPARTURE_GUARDS = {
+    _SOLAR_RETEST_ROLLBACK_ACTIONS: 'and grid_power_kw <= grid_import_tolerance_kw):',
+    _EV_PLANNER: 'physical = shared_owner_id',
+    COORDINATOR: 'pv_only_kw >= min_power_kw',
+    BATTERY_OPTIMIZER: 'adjacent - shifted < p_ev_min_power_by_vehicle',
+    OPTIMIZATION / 'ev_load_plan.py': 'smart_paid_continuity=plan.smart_paid_continuity is True',
+    OPTIMIZATION.parent / 'regression' / 'contract.py': 'pre_paid_continuity = expected - {"smart_paid_continuity"}',
+}
+
+
+def _before_smart_departure(actual: str, path: Path) -> str:
+    if path in _SMART_DEPARTURE_GUARDS and actual == _git_show(_SMART_DEPARTURE_REVIEWED, path):
+        return _git_show(_SMART_DEPARTURE_BASE, path)
+    return actual
+
+
 def _read_smart_continuity_predecessor(path: Path) -> str:
-    return _before_smart_session_continuity((ROOT / path).read_text(encoding='utf-8'), path)
+    return _before_smart_session_continuity(_before_smart_departure((ROOT / path).read_text(encoding='utf-8'), path), path)
+
+
+@pytest.mark.parametrize('path,guard', _SMART_DEPARTURE_GUARDS.items())
+def test_smart_departure_admits_only_reviewed_changes(path, guard):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert guard in actual
+    assert _before_smart_departure(actual, path) == _git_show(_SMART_DEPARTURE_BASE, path)
+    changed = actual.replace(guard, 'unreviewed', 1)
+    assert _before_smart_departure(changed, path) == changed
 
 
 @pytest.mark.parametrize('path,guard', _SMART_CONTINUITY_MECHANISMS.items())
 def test_smart_session_continuity_admits_only_exact_reviewed_changes(path, guard):
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _before_smart_departure((ROOT / path).read_text(encoding='utf-8'), path)
     assert guard in actual
     assert _before_smart_session_continuity(actual, path) == _git_show(_SMART_CONTINUITY_BASE, path)
     altered = actual.replace(guard, 'unreviewed', 1)

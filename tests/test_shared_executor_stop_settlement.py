@@ -4434,6 +4434,22 @@ def test_accepted_smart_forecast_zero_holds_only_the_same_running_session(monkey
         lease['session_id'] = runtime['session_id']
         del positive['paid_minimum_continuation']
         intent = opt._pending_ev_charge_plan[0]
+        draft = executor.get_state(profile).current_plan
+        draft.target_time = (slot + timedelta(minutes=10)).isoformat()
+        executor.get_state(profile).is_charging = True
+        opt._ev_integration_enabled = True
+        data['dynamic_ev_state'] = {physical: runtime}
+        dt = slot + timedelta(seconds=210)
+        build = _extract_coordinator_method('_build_ev_charge_plan')
+        monkeypatch.setattr(build.__globals__['dt_util'], 'parse_datetime', datetime.fromisoformat, raising=False)
+        monkeypatch.setattr(build.__globals__['dt_util'], 'DEFAULT_TIME_ZONE', timezone.utc, raising=False)
+        stamps = [slot + i * timedelta(minutes=5) for i in range(3)]
+        [eligible] = build(opt, stamps, retail_import_prices=[.2791, .25, .29], priced_slots=[True] * 3)
+        assert eligible.smart_paid_continuity
+        assert opt._pending_smart_paid_continuity[profile] == proof
+        [over_cap] = build(opt, stamps, retail_import_prices=[.60, .25, .29], priced_slots=[True] * 3)
+        assert not over_cap.smart_paid_continuity
+        dt = include_slot
         opt._pending_ev_charge_plan = [replace(intent, allow_grid=(False, True, False))]
         adopt = _extract_coordinator_method('_adopt_solved_ev_series')
         zero = SimpleNamespace(feasible=True, solver_used='highs', degraded=False,
