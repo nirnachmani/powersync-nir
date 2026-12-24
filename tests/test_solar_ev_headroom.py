@@ -122,6 +122,37 @@ def test_shared_idle_discovery_retries_only_with_evidence_and_saves_physical_bud
     asyncio.run(scenario())
 
 
+def test_idle_retry_does_not_treat_a_temporary_probe_load_as_improvement():
+    async def run():
+        site = Site()
+
+        async def request(house, pv, forecast):
+            return await site.runtime.request(site.candidate, site.status(solar_power=pv),
+                load_only=True, retry_inputs=dict(sample_at=site.utcnow(), home_w=house,
+                    reserve_w=0, buffer_w=300, minimum_w=1440, forecast=forecast, standalone=True))
+
+        # Establish a steady idle load, then admit a trial on a rising forecast.
+        assert not await request(1100, 1100, (1900, 1900))
+        site.seconds = 31
+        assert await request(1100, 1100, (2400, 2900))
+        assert await site.runtime.command_started(site.candidate)
+        site.runtime.lease['load_retry_shortfall'] = (3658, 632)
+        site.seconds = 91
+        await site.runtime.expire(site.runtime.lease)
+        site.runtime = site.make_runtime()  # The trial baseline must survive reload.
+        site.seconds = 211
+        assert not await request(1240, 1240, (2900, 2900))
+        site.seconds = 242
+        assert not await request(1240, 1240, (2900, 2900))
+        # A real improvement still warrants a probe despite zero visible export.
+        site.seconds = 273
+        assert not await request(250, 250, (2900, 2900))
+        site.seconds = 304
+        assert await request(250, 250, (2900, 2900))
+
+    asyncio.run(run())
+
+
 def test_solar_retry_forecast_weights_absolute_windows_and_rejects_stale_data():
     start = datetime(2026, 11, 9, tzinfo=timezone.utc)
     ends = tuple(start + timedelta(minutes=5*i) for i in range(4))

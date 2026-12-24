@@ -442,6 +442,17 @@ class SolarEVHeadroom:
             tracking['closed'] = closed
         if closed is not None and obs.timestamp() <= closed:
             return 'waiting_post_stop_sample', operands, None
+        # Compare like with like: preserve a corroborated, at-rest house
+        # baseline before the next pulse. A transient during the previous
+        # pulse still limits the claimed improvement, but cannot create it.
+        idle_load = tracking.setdefault('idle_load', [])
+        if idle_load and obs < idle_load[-1][0]:
+            idle_load.clear()
+        idle_load[:] = [(at, watts) for at, watts in idle_load if obs - at <= timedelta(seconds=90)]
+        if not idle_load or obs > idle_load[-1][0]:
+            idle_load.append((obs, home))
+        pre_probe_home = (min(watts for _, watts in idle_load)
+                          if obs - idle_load[0][0] >= timedelta(seconds=30) else None)
         if closed is not None:
             tracking.setdefault('idle_net', net)
         gain = net - tracking.get('idle_net', net)
@@ -452,7 +463,9 @@ class SolarEVHeadroom:
                                or (prior_forecast is not None and forecast[0] >= prior_forecast + 200))
         shortfall = last.get('shortfall')
         gap = minimum - shortfall[1] if shortfall else None
-        drop = shortfall[0] - home if shortfall else None
+        before = last.get('pre_probe_home_w')
+        drop = (min(shortfall[0], before) - home if shortfall and isinstance(before, (int, float))
+                and not isinstance(before, bool) and math.isfinite(before) and before >= 0 else None)
 
         def sustained(key, condition):
             if not condition:
@@ -496,7 +509,8 @@ class SolarEVHeadroom:
         else:
             return 'awaiting_change' if forecast else 'awaiting_forecast_or_live_change', operands, None
         return reason, operands, {'starts': recent, 'last': {} if self._load_export_open else last,
-                                 'next': {'rising': rising, 'forecast_first_w': forecast[0] if forecast else None}}
+                                 'next': {'rising': rising, 'forecast_first_w': forecast[0] if forecast else None,
+                                          'pre_probe_home_w': pre_probe_home}}
 
     async def request(self, candidate, status, *, sustained_seconds=0, baseline_amps=0, baseline_power_kw=0,
                       load_only=False, load_min_soc: float = 99, retry_inputs=None):
