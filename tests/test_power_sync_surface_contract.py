@@ -1287,13 +1287,41 @@ def _before_smart_departure(actual: str, path: Path) -> str:
     return actual
 
 
+_CURRENT_SOLAR_BASE = '5e458a020af292ec91846805fed26322a476d2a4'
+_CURRENT_SOLAR_REVIEWED = '2bd3e681be71d545c18876ed91d8eaa57ed21179'
+_CURRENT_SOLAR_GUARDS = {
+    COORDINATOR: "solar_policy == \"surplus\" and not request['allow_grid'] and not request['allow_battery']",
+    OPTIMIZATION.parent / 'solar_ev_headroom.py': 'min(shortfall[0], before) - home',
+    OPTIMIZATION.parent / 'automations/ev_charging_session.py': 'session.start_time = dt_util.now().isoformat()',
+}
+
+
+def _before_current_solar_fixes(actual: str, path: Path) -> str:
+    if path in _CURRENT_SOLAR_GUARDS and actual == _git_show(_CURRENT_SOLAR_REVIEWED, path):
+        return _git_show(_CURRENT_SOLAR_BASE, path)
+    return actual
+
+
+def _read_before_current_solar_fixes(path: Path) -> str:
+    return _before_current_solar_fixes((ROOT / path).read_text(encoding='utf-8'), path)
+
+
+@pytest.mark.parametrize('path,guard', _CURRENT_SOLAR_GUARDS.items())
+def test_current_solar_fixes_admit_only_exact_reviewed_sources(path, guard):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert guard in actual
+    assert _before_current_solar_fixes(actual, path) == _git_show(_CURRENT_SOLAR_BASE, path)
+    mutated = actual.replace(guard, 'unreviewed', 1)
+    assert _before_current_solar_fixes(mutated, path) == mutated
+
+
 def _read_smart_continuity_predecessor(path: Path) -> str:
-    return _before_smart_session_continuity(_before_smart_departure((ROOT / path).read_text(encoding='utf-8'), path), path)
+    return _before_smart_session_continuity(_before_smart_departure(_read_before_current_solar_fixes(path), path), path)
 
 
 @pytest.mark.parametrize('path,guard', _SMART_DEPARTURE_GUARDS.items())
 def test_smart_departure_admits_only_reviewed_changes(path, guard):
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _read_before_current_solar_fixes(path)
     assert guard in actual
     assert _before_smart_departure(actual, path) == _git_show(_SMART_DEPARTURE_BASE, path)
     changed = actual.replace(guard, 'unreviewed', 1)
@@ -1302,7 +1330,7 @@ def test_smart_departure_admits_only_reviewed_changes(path, guard):
 
 @pytest.mark.parametrize('path,guard', _SMART_CONTINUITY_MECHANISMS.items())
 def test_smart_session_continuity_admits_only_exact_reviewed_changes(path, guard):
-    actual = _before_smart_departure((ROOT / path).read_text(encoding='utf-8'), path)
+    actual = _before_smart_departure(_read_before_current_solar_fixes(path), path)
     assert guard in actual
     assert _before_smart_session_continuity(actual, path) == _git_show(_SMART_CONTINUITY_BASE, path)
     altered = actual.replace(guard, 'unreviewed', 1)

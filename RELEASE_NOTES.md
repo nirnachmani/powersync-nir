@@ -1,3 +1,13 @@
+<!-- release: v2.12.2187-nir.4 -->
+
+## Solar Surplus charging and session history
+
+- Use available surplus can allocate solar to the selected shared EV now even if its battery percentage is unavailable. Only the current slot is added; household demand, battery protections and live charging limits still apply.
+- Under zero export, a short-lived increase in household demand during a failed solar test no longer counts as a later load drop. A retry based on lower household demand must be supported by sustained readings while the charger is idle.
+- Charging history starts when the charger confirms the session, not when the controller starts waiting. A long wait no longer causes stale cleanup to drop the first confirmed charge.
+
+No settings migration is required.
+
 <!-- release: v2.12.2187-nir.3 -->
 
 ## Steadier Smart charging and solar for planned departures
