@@ -846,7 +846,7 @@ def test_real_solver_opportunity_is_adopted_with_same_request(monkeypatch):
     result = optimizer.optimize(import_prices=[.1]*8, export_prices=[.05]*8,
         solar_forecast=[6.] + [0.]*7, load_forecast=[.5]*8,
         current_soc=1., schedule_timestamps=timestamps, allow_grid_charge=False, ev_plan=plans)
-    assert result.lp_stats['ev_opportunity_solve_used']
+    assert result.lp_stats['ev_charge_now_joint']['adoptable']
     adopt(coordinator, result)
     assert coordinator._adopted_shared_opportunity['request'] is request
     assert coordinator._last_ev_charge_by_vehicle_w['shared_ev_profile_a'][0] == pytest.approx(4000, abs=1)
@@ -860,6 +860,68 @@ def test_real_solver_opportunity_is_adopted_with_same_request(monkeypatch):
               '_opportunity_generation': request['generation'], 'voltage': 230, 'phases': 1,
               'min_charge_amps': 6, 'max_charge_amps': 32}
     assert actions._shared_opportunity_handover_adopted(hass, entry, 'generic_ev', params)
+
+
+@pytest.mark.parametrize(('policy', 'soc', 'pv_kw', 'ev_kw'), [
+    ('surplus', .85, 5.84, 4.73),
+    ('surplus', .79, 5.84, 0.),
+    ('surplus', .85, 2.2, 0.),  # Below the 1.44 kW minimum after house and buffer.
+    ('economic', .85, 5.84, 0.),
+])
+@pytest.mark.parametrize('backend,physical', [('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger')])
+def test_current_shared_solar_priority_without_vehicle_forecast(monkeypatch, policy, soc, pv_kw, ev_kw,
+                                                                 backend, physical):
+    from test_shared_loadpoint_action_guard import _Hass, _Entry, actions
+    optimizer_module = importlib.import_module('power_sync.optimization.battery_optimizer')
+    merge = _extract_coordinator_method('_merge_shared_opportunity')
+    adopt = _extract_coordinator_method('_adopt_solved_ev_series')
+    now = datetime(2026, 8, 21, 0, 5, tzinfo=timezone.utc)
+    monkeypatch.setattr(_ha_dt, 'now', lambda: now)
+    hass, entry = _Hass(), _Entry()
+    entry.options = {**entry.options, 'solar_opportunistic_policy': policy,
+                     'generic_charger_enabled': backend == 'generic',
+                     'sigenergy_charger_enabled': backend == 'sigenergy', 'sigenergy_charger_type': 'evac'}
+    selector = hass.states.get('sensor.connected_vehicle')
+    selector.last_changed = now - timedelta(minutes=1)
+    profile = 'shared_ev_profile_a'
+    request = dict(profile=profile, mode='solar_surplus', generation=object(), decided_at=now,
+                   selection_changed=selector.last_changed, solar_opportunistic_policy=policy,
+                   power_kw=7.68, min_power_kw=1.44, allow_grid=False, allow_battery=False,
+                   battery_floor_soc=.8, min_start_soc=.8)
+    site = hass.data['power_sync'][entry.entry_id]
+    site['_shared_opportunity_request'] = request
+    site['solar_surplus_config'] = {'household_buffer_kw': .3}
+    coordinator = SimpleNamespace(hass=hass, config_entry=entry,
+        _last_planned_ev_load_forecast_w=None, _last_effective_ev_load_forecast_w=None)
+    timestamps = [now + timedelta(minutes=5*i) for i in range(12)]
+    plans = merge(coordinator, None, timestamps)  # No SoC or future forecast.
+    coordinator._pending_ev_charge_plan = plans
+    optimizer = optimizer_module.BatteryOptimizer(capacity_wh=40000, max_charge_w=14700,
+        max_discharge_w=10000, max_grid_import_w=10000, backup_reserve=.05,
+        interval_minutes=5, horizon_hours=1)
+    result = optimizer.optimize(import_prices=[.28]*12, export_prices=[0.]*12,
+        solar_forecast=[pv_kw] + [0.]*11, load_forecast=[.81]*12,
+        current_soc=soc, schedule_timestamps=timestamps, allow_grid_charge=False,
+        native_ac_output_limit_w=10000, ev_plan=plans)
+    assert result.feasible and not result.degraded
+    series = result.ev_charge_by_vehicle_w[profile]
+    assert series[0] == pytest.approx(ev_kw * 1000, abs=1)
+    assert not any(series[1:])
+    assert result.ev_source_by_vehicle_w[profile]['solar'][0] == pytest.approx(ev_kw * 1000, abs=1)
+    assert result.ev_source_by_vehicle_w[profile]['grid'][0] == 0
+    assert result.ev_source_by_vehicle_w[profile]['battery'][0] == 0
+    adopt(coordinator, result)
+    assert coordinator._adopted_shared_opportunity['request'] is request
+    assert profile not in coordinator._joint_opportunistic_profiles
+    coordinator._enabled = True
+    coordinator._config = SimpleNamespace(interval_minutes=5)
+    coordinator._current_schedule = result.schedule
+    coordinator._get_current_action = lambda: result.schedule.actions[0]
+    site['optimization_coordinator'] = coordinator
+    params = dict(active_logical_vehicle_id=profile, owner_mode='solar_surplus', charger_type=backend,
+                  _opportunity_generation=request['generation'], voltage=240, phases=1,
+                  min_charge_amps=6, max_charge_amps=32)
+    assert actions._shared_opportunity_handover_adopted(hass, entry, physical, params) is bool(ev_kw)
 
 
 @pytest.mark.parametrize('valid', [True, False])

@@ -11454,6 +11454,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._joint_opportunistic_profiles = {
             plan.vehicle_id for plan in (getattr(self, "_pending_ev_charge_plan", None) or ())
             if (getattr(plan, "optional_only", False) or getattr(plan, "opportunistic_slots", ()))
+            # A current-only Solar request can use the joint solver without
+            # establishing a future economic model or bypassing live policy.
+            and not (getattr(plan, "solar_priority_now", False)
+                     and getattr(plan, "solar_fallback_policy", None) is None
+                     and not any(getattr(plan, "max_power_kw", ())))
             and not getattr(plan, "forecast_only", False)
         } if getattr(result, "feasible", False) and not getattr(result, "degraded", False) else set()
         self._adopted_shared_opportunity = None
@@ -12219,21 +12224,39 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 'expires_epoch': schedule_timestamps[1].timestamp()
                                     + min(90, self._config.interval_minutes * 60),
                             }
-            elif joint is not None:
+            elif not price_request:
                 from ..solar_surplus_config import get_stored_solar_surplus_config
 
                 solar_config = get_stored_solar_surplus_config(entry_data)
                 solar_policy = options.get("solar_opportunistic_policy", "surplus")
                 if request.get("solar_opportunistic_policy", solar_policy) != solar_policy:
                     return plans
-                merged = [replace(plan,
-                    solar_priority_now=plan.opportunity_power_kw > 0 and solar_policy != "economic",
-                    opportunistic_slots=(True, *plan.opportunistic_slots[1:])
-                    if not plan.optional_only and plan.opportunity_power_kw > 0
-                    else plan.opportunistic_slots,
-                    solar_household_buffer_kw=(max(0.0, float(solar_config["household_buffer_kw"])),
-                                               *plan.solar_household_buffer_kw[1:]),
-                ) if plan.vehicle_id == selected else plan for plan in merged]
+                buffer_kw = max(0.0, float(solar_config["household_buffer_kw"]))
+                if joint is not None:
+                    merged = [replace(plan,
+                        solar_priority_now=plan.opportunity_power_kw > 0 and solar_policy != "economic",
+                        opportunistic_slots=(True, *plan.opportunistic_slots[1:])
+                        if not plan.optional_only and plan.opportunity_power_kw > 0
+                        else plan.opportunistic_slots,
+                        solar_household_buffer_kw=(buffer_kw, *plan.solar_household_buffer_kw[1:]),
+                    ) if plan.vehicle_id == selected else plan for plan in merged]
+                elif (solar_policy == "surplus" and not request['allow_grid'] and not request['allow_battery']
+                      and not any(plan.vehicle_id == selected for plan in (opportunity_base or ()))):
+                    # A live, solar-only request can use the same immediate
+                    # priority path with no vehicle SoC/capacity forecast.
+                    # The energy bound is the most the charger could deliver
+                    # in this slot, not an invented vehicle capacity/target.
+                    if len(schedule_timestamps) >= 2:
+                        slot_hours = (schedule_timestamps[1].timestamp() - schedule_timestamps[0].timestamp()) / 3600
+                    else:
+                        slot_hours = getattr(getattr(self, '_config', None), 'interval_minutes', 0) / 60
+                    if not math.isfinite(slot_hours) or slot_hours <= 0:
+                        return plans
+                    merged = [replace(plan, solar_priority_now=True,
+                        optional_capacity_kwh=plan.opportunity_power_kw * slot_hours,
+                        solar_household_buffer_kw=(buffer_kw,))
+                        if plan.vehicle_id == selected and plan.opportunity_power_kw > 0 else plan
+                        for plan in merged]
         except (KeyError, TypeError, ValueError, OverflowError):
             return plans
         if not any(getattr(plan, 'vehicle_id', None) == selected
