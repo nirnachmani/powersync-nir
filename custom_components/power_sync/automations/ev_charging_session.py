@@ -142,6 +142,7 @@ class ChargingSession:
     _current_segment_start: Optional[str] = field(default=None, repr=False)
     _current_segment_source: Optional[str] = field(default=None, repr=False)
     _current_segment_readings: List[dict] = field(default_factory=list, repr=False)
+    _promoted_from_pending: bool = field(default=False, repr=False)
 
     def to_dict(self) -> dict:
         """Convert to dictionary for JSON serialization."""
@@ -275,6 +276,9 @@ class ChargingSession:
                 interval_seconds = min(interval_seconds, 120.0)
             except (ValueError, TypeError):
                 interval_seconds = 30.0
+        elif self._promoted_from_pending:
+            # Do not extrapolate the first reading into the idle monitor.
+            interval_seconds = max(0., min(30., (now - _parse_aware(self.start_time)).total_seconds()))
         else:
             # First reading — default to 30s
             interval_seconds = 30.0
@@ -679,6 +683,11 @@ class ChargingSessionManager:
                 or (still_selected is not None and not still_selected())
             ):
                 return False
+            # The pending record's clock belongs to the idle monitor, not to
+            # charging. Rebase the history start with the exact promotion;
+            # leave last_reading_time empty until an actual energy sample.
+            session.start_time = dt_util.now().isoformat()
+            session._promoted_from_pending = True
             session.pending = False
             return True
 

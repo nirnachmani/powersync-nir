@@ -128,6 +128,33 @@ def test_stale_cleanup_keeps_pending_session_for_live_controller(tmp_path):
     asyncio.run(run())
 
 
+def test_first_confirmed_draw_survives_old_solar_monitor_cleanup(tmp_path, monkeypatch):
+    from datetime import timedelta
+    module, manager = _manager(tmp_path)
+    now = module.dt_util.now()
+    monkeypatch.setattr(module.dt_util, "now", lambda: now)
+
+    async def run():
+        key = "sigenergy_charger"
+        session = await manager.start_session(PROFILE_B_ID, "solar_surplus", loadpoint_id=key, pending=True)
+        session.start_time = (module.dt_util.now() - timedelta(minutes=36)).isoformat()
+        assert await manager.cleanup_stale_sessions() == []
+        assert await manager.promote_pending_session(key, PROFILE_B_ID, session.id)
+        manager._last_cleanup_time = float("-inf")
+        assert await manager.cleanup_stale_sessions() == []
+        assert manager.active_sessions[key] is session
+        assert session.start_time == now.isoformat()
+        assert await manager.update_session(key, 4.0, 18, True) is session
+        assert session.last_reading_time is not None
+        assert session.total_energy_kwh == 0  # The first sample cannot bill the wait.
+        session.last_reading_time = (module.dt_util.now() - timedelta(minutes=31)).isoformat()
+        manager._last_cleanup_time = float("-inf")
+        assert await manager.cleanup_stale_sessions() == [key]
+        manager._history_retry_handle.cancel()
+
+    asyncio.run(run())
+
+
 def test_stale_cleanup_does_not_close_new_pending_replacement(tmp_path):
     from datetime import timedelta
     module, manager = _manager(tmp_path)
