@@ -1309,6 +1309,7 @@ _EV_GRID_CHARGE_RESERVATION_REVIEWED = '16b04ec6ad0a47ccaa54bcd37ec6d411cfd871ed
 _MIXED_PRIORITY_REFILL_REVIEWED = 'bfcb37d4f442352d5294c691b0599a4ef39b7df0'
 _ACKNOWLEDGED_BATTERY_CLAMP_BASE = '1e231c6dc642e0319cd96b1e40d8ae2214149407'
 _ACKNOWLEDGED_BATTERY_CLAMP_REVIEWED = '151d295f7ed36c98dff6d85aaf46b713d5516346'
+_STANDALONE_GENERIC_ADOPTION_REVIEWED = '8a84c21e04bc699a11dbaf55d57ab6552ce894b6'
 
 
 def _before_ev_grid_charge_reservation(actual: str, path: Path) -> str:
@@ -1330,7 +1331,14 @@ def _before_acknowledged_battery_clamp(actual: str, path: Path) -> str:
     return actual
 
 
+def _before_standalone_generic_adoption(actual: str, path: Path) -> str:
+    if path == _SOLAR_RETEST_ROLLBACK_ACTIONS and actual == _git_show(_STANDALONE_GENERIC_ADOPTION_REVIEWED, path):
+        return _git_show(_STANDALONE_GENERIC_ADOPTION_REVIEWED + '^', path)
+    return actual
+
+
 def _before_solar_runtime_fixes(actual: str, path: Path) -> str:
+    actual = _before_standalone_generic_adoption(actual, path)
     actual = _before_acknowledged_battery_clamp(actual, path)
     actual = _before_mixed_priority_refill(actual, path)
     actual = _before_ev_grid_charge_reservation(actual, path)
@@ -1365,7 +1373,8 @@ def test_mixed_priority_refill_lineage_rejects_unreviewed_edits(guard):
 ])
 def test_ev_grid_charge_reservation_lineage_rejects_unreviewed_edits(guard):
     path = _SOLAR_RETEST_ROLLBACK_ACTIONS
-    actual = _before_acknowledged_battery_clamp((ROOT / path).read_text(encoding='utf-8'), path)
+    before_adoption = _before_standalone_generic_adoption((ROOT / path).read_text(encoding='utf-8'), path)
+    actual = _before_acknowledged_battery_clamp(before_adoption, path)
     assert _before_ev_grid_charge_reservation(actual, path) == _git_show(_EV_GRID_CHARGE_RESERVATION_BASE, path)
     assert guard in actual
     mutated = actual.replace(guard, 'unreviewed', 1)
@@ -1383,13 +1392,31 @@ def test_ev_grid_charge_reservation_lineage_rejects_unreviewed_edits(guard):
     (_SOLAR_RETEST_ROLLBACK_ACTIONS, '_ev_battery_charge_is_import_limited(hass, entry, params) == import_limited'),
 ])
 def test_acknowledged_battery_clamp_lineage_rejects_unreviewed_edits(path, guard):
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _before_standalone_generic_adoption((ROOT / path).read_text(encoding='utf-8'), path)
     assert _before_acknowledged_battery_clamp(actual, path) == _git_show(
         _ACKNOWLEDGED_BATTERY_CLAMP_BASE, path,
     )
     assert guard in actual
     mutated = actual.replace(guard, 'unreviewed', 1)
     assert _before_acknowledged_battery_clamp(mutated, path) == mutated
+
+
+@pytest.mark.parametrize('guard', [
+    'if stopped is not None and changed <= stopped:',
+    'max(changed, now - _GENERIC_RUNNING_ADOPTION_MAX_AGE) <= stamp <= now',
+    'binding_for_entry(config_entry) is None\n                                    and not params.get("shared_loadpoint_binding")',
+    'if standalone_price and switch_domain and not start_dispatched:',
+    '_generic_running_switch_observation(hass, params, switch_entity) != running_switch',
+])
+def test_standalone_generic_adoption_lineage_rejects_unreviewed_edits(guard):
+    path = _SOLAR_RETEST_ROLLBACK_ACTIONS
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_standalone_generic_adoption(actual, path) == _git_show(
+        _STANDALONE_GENERIC_ADOPTION_REVIEWED + '^', path,
+    )
+    assert guard in actual
+    mutated = actual.replace(guard, 'unreviewed', 1)
+    assert _before_standalone_generic_adoption(mutated, path) == mutated
 
 
 @pytest.mark.parametrize('path,guard', _SOLAR_RUNTIME_FIX_GUARDS.items())
