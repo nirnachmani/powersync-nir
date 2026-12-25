@@ -49,12 +49,14 @@ def test_optimizer_continuity_runner_uses_project_venv_and_complete_core_corpus(
 
 def test_optimizer_gate_test_dependencies_are_exactly_pinned():
     requirements = (ROOT / "requirements-test.txt").read_text(encoding="utf-8")
-
-    assert "aiohttp==3.14.4" in requirements
+    assert "aiohttp==3.14.5" in requirements
     assert "cryptography==50.0.2" in requirements
     assert "highspy==1.15.1" in requirements
+    assert "idna==3.22" in requirements
+    assert "multidict==6.9.1" in requirements
     assert "pytest==8.4.2" in requirements
     assert "tesla-protocol==4.0.0" in requirements
+    assert "yarl==1.25.1" in requirements
     assert "aiohttp>=" not in requirements
     assert "cryptography>=" not in requirements
     assert "highspy>=" not in requirements
@@ -68,9 +70,7 @@ def test_optimizer_continuity_runner_bootstraps_an_isolated_missing_venv(tmp_pat
     runner = root / "scripts" / "private-fork" / RUNNER.name
     runner.parent.mkdir(parents=True)
     shutil.copy2(RUNNER, runner)
-    (root / "requirements-test.txt").write_text(
-        "aiohttp==3.14.4\ncryptography==50.0.2\nhighspy==1.15.1\npytest==8.4.2\ntesla-protocol==4.0.0\n"
-    )
+    shutil.copy2(ROOT / "requirements-test.txt", root)
 
     calls = tmp_path / "calls.log"
     fake_bin = tmp_path / "fake-bin"
@@ -112,9 +112,7 @@ def test_private_runner_bootstraps_an_isolated_missing_venv(tmp_path):
     scripts.mkdir(parents=True)
     shutil.copy2(RUNNER, scripts / RUNNER.name)
     shutil.copy2(ROOT / "scripts" / "private-fork" / "run_private_tests.sh", scripts)
-    (root / "requirements-test.txt").write_text(
-        "aiohttp==3.14.4\ncryptography==50.0.2\nhighspy==1.15.1\npytest==8.4.2\ntesla-protocol==4.0.0\n"
-    )
+    shutil.copy2(ROOT / "requirements-test.txt", root)
 
     calls = tmp_path / "private-calls.log"
     fake_bin = tmp_path / "private-fake-bin"
