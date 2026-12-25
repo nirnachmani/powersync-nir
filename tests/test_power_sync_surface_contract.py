@@ -1307,6 +1307,7 @@ _SOLAR_RUNTIME_FIX_GUARDS = {
 _EV_GRID_CHARGE_RESERVATION_BASE = '5bd5003b71f6ff1ae532415250a97b940748e1f6'
 _EV_GRID_CHARGE_RESERVATION_REVIEWED = '16b04ec6ad0a47ccaa54bcd37ec6d411cfd871ed'
 _MIXED_PRIORITY_REFILL_REVIEWED = 'bfcb37d4f442352d5294c691b0599a4ef39b7df0'
+_ACKNOWLEDGED_BATTERY_CLAMP_REVIEWED = '9c5089339fe42826d5e6ae658dc42349691a02e6'
 
 
 def _before_ev_grid_charge_reservation(actual: str, path: Path) -> str:
@@ -1321,7 +1322,15 @@ def _before_mixed_priority_refill(actual: str, path: Path) -> str:
     return actual
 
 
+def _before_acknowledged_battery_clamp(actual: str, path: Path) -> str:
+    if path in (_SOLAR_RETEST_ROLLBACK_ACTIONS, COORDINATOR):
+        if actual == _git_show(_ACKNOWLEDGED_BATTERY_CLAMP_REVIEWED, path):
+            return _git_show(_ACKNOWLEDGED_BATTERY_CLAMP_REVIEWED + '^', path)
+    return actual
+
+
 def _before_solar_runtime_fixes(actual: str, path: Path) -> str:
+    actual = _before_acknowledged_battery_clamp(actual, path)
     actual = _before_mixed_priority_refill(actual, path)
     actual = _before_ev_grid_charge_reservation(actual, path)
     if path in _SOLAR_RUNTIME_FIX_GUARDS and actual == _git_show(_SOLAR_RUNTIME_FIX_REVIEWED, path):
@@ -1355,11 +1364,28 @@ def test_mixed_priority_refill_lineage_rejects_unreviewed_edits(guard):
 ])
 def test_ev_grid_charge_reservation_lineage_rejects_unreviewed_edits(guard):
     path = _SOLAR_RETEST_ROLLBACK_ACTIONS
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _before_acknowledged_battery_clamp((ROOT / path).read_text(encoding='utf-8'), path)
     assert _before_ev_grid_charge_reservation(actual, path) == _git_show(_EV_GRID_CHARGE_RESERVATION_BASE, path)
     assert guard in actual
     mutated = actual.replace(guard, 'unreviewed', 1)
     assert _before_ev_grid_charge_reservation(mutated, path) == mutated
+
+
+@pytest.mark.parametrize('path,guard', [
+    (COORDINATOR, 'charge_action=force_window_action if force_type == "charge" else None'),
+    (COORDINATOR, 'charge_action=action,'),
+    (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'force.get("charge_command_plan") == (start, scheduled_w)'),
+    (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'start <= now < min(expires, start + timedelta(minutes=interval))'),
+    (_SOLAR_RETEST_ROLLBACK_ACTIONS, '_ev_battery_charge_is_import_limited(hass, entry, params) == import_limited'),
+])
+def test_acknowledged_battery_clamp_lineage_rejects_unreviewed_edits(path, guard):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_acknowledged_battery_clamp(actual, path) == _git_show(
+        _ACKNOWLEDGED_BATTERY_CLAMP_REVIEWED + '^', path,
+    )
+    assert guard in actual
+    mutated = actual.replace(guard, 'unreviewed', 1)
+    assert _before_acknowledged_battery_clamp(mutated, path) == mutated
 
 
 @pytest.mark.parametrize('path,guard', _SOLAR_RUNTIME_FIX_GUARDS.items())
