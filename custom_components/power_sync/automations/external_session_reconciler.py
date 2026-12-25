@@ -1218,6 +1218,31 @@ def reconcile_shared_external_session(
     return state
 
 
+def is_fresh_external_shared_observation(
+    context: Mapping[str, Any] | None,
+    binding_id: str | None,
+    active_profile_id: str | None,
+    now: datetime,
+) -> bool:
+    """Whether the selected physical loadpoint has fresh external draw."""
+    if binding_id not in {"generic_ev", "sigenergy_charger"} or not active_profile_id:
+        return False
+    if not isinstance(context, Mapping):
+        return False
+    timestamp = context.get("observed_at")
+    observed_at = _as_utc(timestamp) if isinstance(timestamp, datetime) else None
+    expected_evidence = "fresh_power" if binding_id == "generic_ev" else "fresh_evac_state"
+    return (
+        context.get("binding_id") == binding_id
+        and context.get("active_profile_id") == active_profile_id
+        and context.get("origin") == "external"
+        and context.get("physical_active") is True
+        and context.get("evidence") == expected_evidence
+        and observed_at is not None
+        and 0 <= (now - observed_at).total_seconds() <= DEFAULT_FRESHNESS_SECONDS
+    )
+
+
 async def resolve_end_of_cycle_external_shared_session(
     *,
     binding_id: str | None,
@@ -1252,15 +1277,8 @@ async def resolve_end_of_cycle_external_shared_session(
     expected_evidence = (
         "fresh_power" if binding_id == "generic_ev" else "fresh_evac_state"
     )
-    context_is_current_fresh_external_session = (
-        isinstance(cycle_context, Mapping)
-        and cycle_context.get("binding_id") == binding_id
-        and cycle_context.get("active_profile_id") == active_profile_id
-        and cycle_context.get("origin") == "external"
-        and cycle_context.get("physical_active") is True
-        and cycle_context.get("evidence") == expected_evidence
-        and observed_at is not None
-        and 0 <= (current - observed_at).total_seconds() <= DEFAULT_FRESHNESS_SECONDS
+    context_is_current_fresh_external_session = is_fresh_external_shared_observation(
+        cycle_context, binding_id, active_profile_id, current,
     )
     context_is_current_fresh_idle = (
         isinstance(cycle_context, Mapping)

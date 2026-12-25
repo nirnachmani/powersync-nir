@@ -13010,6 +13010,36 @@ async def _start_coordinated_charging(
     try:
         from .ev_ownership import can_claim_ev_ownership, record_ev_command
 
+        if params.get("shared_loadpoint_binding"):
+            from .actions import is_shared_stop_fenced
+            from .ev_ownership import (
+                EXTERNAL_CONTROL_POLICY_YIELD,
+                get_ev_ownership,
+                get_external_control_policy,
+            )
+            from .external_session_reconciler import is_fresh_external_shared_observation
+
+            # Check before can_claim: an override claim can release an external
+            # lease, whereas a pending shared Stop must retain it until settlement.
+            if is_shared_stop_fenced(hass, config_entry, loadpoint_id):
+                return False
+            profile = params.get("active_logical_vehicle_id")
+            if (
+                profile
+                and get_external_control_policy(hass, config_entry, profile) == EXTERNAL_CONTROL_POLICY_YIELD
+            ):
+                entry_data = hass.data.get(domain, {}).get(config_entry.entry_id, {})
+                _, lease = get_ev_ownership(hass, config_entry, loadpoint_id)
+                if (
+                    lease and lease.get("owner") == "external" and lease.get("active_profile_id") == profile
+                ) or is_fresh_external_shared_observation(
+                    entry_data.get("_shared_loadpoint_cycle_context"), loadpoint_id, profile,
+                    datetime.now(timezone.utc),
+                ):
+                    # Leave attribution to the selected-loadpoint resolver. A
+                    # Scheduled/Price-Level decision is not a manual takeover.
+                    return False
+
         can_claim, _lease_id, _lease, blocked_reason = can_claim_ev_ownership(
             hass,
             config_entry,
