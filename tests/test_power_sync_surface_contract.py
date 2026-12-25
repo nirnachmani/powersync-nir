@@ -1310,7 +1310,8 @@ _MIXED_PRIORITY_REFILL_REVIEWED = 'bfcb37d4f442352d5294c691b0599a4ef39b7df0'
 _ACKNOWLEDGED_BATTERY_CLAMP_BASE = '1e231c6dc642e0319cd96b1e40d8ae2214149407'
 _ACKNOWLEDGED_BATTERY_CLAMP_REVIEWED = '151d295f7ed36c98dff6d85aaf46b713d5516346'
 _STANDALONE_GENERIC_ADOPTION_REVIEWED = '8a84c21e04bc699a11dbaf55d57ab6552ce894b6'
-_ABOVE_RESERVE_RATE_RETENTION_REVIEWED = '8d44bb3bae29c3e9868ace0f6e403c9dd1d73f43'
+_ABOVE_RESERVE_RATE_RETENTION_BASE = '3533b878d0ca079373784b670d9f16dc935004ce'
+_ABOVE_RESERVE_RATE_RETENTION_REVIEWED = '35908fb2d3786ec549097be93beb58d971afd1ce'
 
 
 def _before_ev_grid_charge_reservation(actual: str, path: Path) -> str:
@@ -1334,7 +1335,7 @@ def _before_acknowledged_battery_clamp(actual: str, path: Path) -> str:
 
 def _before_above_reserve_rate_retention(actual: str, path: Path) -> str:
     if path == _SOLAR_RETEST_ROLLBACK_ACTIONS and actual == _git_show(_ABOVE_RESERVE_RATE_RETENTION_REVIEWED, path):
-        return _git_show(_ABOVE_RESERVE_RATE_RETENTION_REVIEWED + '^', path)
+        return _git_show(_ABOVE_RESERVE_RATE_RETENTION_BASE, path)
     return actual
 
 
@@ -1428,8 +1429,9 @@ def test_standalone_generic_adoption_lineage_rejects_unreviewed_edits(guard):
 
 
 @pytest.mark.parametrize('guard', [
-    '-_SITE_HEADROOM_EPSILON_KW <= grid_headroom_kw < 0',
+    '0 < grid_power_w - max_grid_import_kw * 1000 <= _SITE_HEADROOM_EPSILON_KW * 1000 + 1e-6',
     'not (prioritise_ev or no_grid_import or physical_restart_required or bridge_slot or boost)',
+    'not _phase_load_management_applies(hass, config_entry, params)\n        and effective_battery_target_kw > 0',
     'max(target_battery_charge_kw, effective_battery_target_kw) + _BATTERY_TARGET_SHORTFALL_KW',
     'rate_meter is not None and abs(site_at - rate_meter[1]) <= timedelta(seconds=5)',
     'rate_headroom_kw = 0.0 if retain_at_import_limit else grid_headroom_kw',
@@ -1439,7 +1441,7 @@ def test_above_reserve_rate_retention_lineage_rejects_unreviewed_edits(guard):
     path = _SOLAR_RETEST_ROLLBACK_ACTIONS
     actual = (ROOT / path).read_text(encoding='utf-8')
     assert _before_above_reserve_rate_retention(actual, path) == _git_show(
-        _ABOVE_RESERVE_RATE_RETENTION_REVIEWED + '^', path,
+        _ABOVE_RESERVE_RATE_RETENTION_BASE, path,
     )
     assert guard in actual
     mutated = actual.replace(guard, 'unreviewed', 1)
