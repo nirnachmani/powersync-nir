@@ -3933,6 +3933,16 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None, start
             return denied('grid_only_battery_hold_unconfirmed')
         if not (params.get('_shared_idle_free_grid') is not _SHARED_IDLE_FREE_GRID or _shared_free_grid_authorized(hass, config_entry, physical, params)):
             return denied('free_grid_authority_lost')
+        solar_resume = (starting and current is not None and params.get('owner_mode') == 'smart_schedule_solar_surplus'
+                and (not params.get('_optimizer_smart_start') or current.get('_shared_confirmed_pause') is not None)
+                and getattr(coordinator, '_enabled', False)
+                and not (params.get('_shared_solar_load_trial') is True
+                         and callable(params.get('_unmodeled_solar_write_ready'))))
+        if solar_resume:
+            cap = _shared_smart_solar_current_cap(hass, config_entry, physical, params)
+            if cap is None or requested_rate is None or not 0 < requested_rate <= cap:
+                _explain_start_refusal('plan_superseded')
+                return denied('smart_handover_rejected')
         smart_start = params
         if (starting and current is not None and params.get('_smart_paid_runtime')
                 and getattr(entry.get('optimization_coordinator'), '_enabled', False)):
@@ -3949,7 +3959,7 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None, start
             if not _coordinated_paid_smart_start(entry, smart_start):
                 return denied('smart_handover_rejected')
         paid_smart_start = starting and _coordinated_paid_smart_start(entry, smart_start)
-        if (params.get('_optimizer_smart_start') or paid_smart_start) and not _shared_smart_handover_adopted(
+        if ((params.get('_optimizer_smart_start') and not solar_resume) or paid_smart_start) and not _shared_smart_handover_adopted(
             hass, config_entry, physical, smart_start,
         ):
             if starting:
@@ -13988,6 +13998,25 @@ def _shared_smart_handover_adopted(hass, config_entry, vehicle_id, params):
         return denied(reason, planned_kw=planned_kw, granted_amps=ceiling,
                       min_amps=params.get('min_charge_amps', 6), max_amps=params.get('max_charge_amps', 32), **join)
     return True
+
+
+def _shared_smart_solar_current_cap(hass, entry, physical, params):
+    """Read the executable Smart Solar grant, not a rolled-forward forecast row."""
+    slot = _optimizer_ev_slot(hass, entry, physical, params)
+    if slot is None or slot[2] != 0:
+        return None
+    optimizer, profile, _, power_kw = slot
+    adopted = (getattr(optimizer, '_adopted_smart_handover', None) or {}).get(profile) or {}
+    if adopted.get('plan') is None or _adopted_smart_slot_source(adopted, 0) != 'solar_surplus':
+        return None
+    current = {**params, '_smart_handover_plan_id': id(adopted['plan']),
+               '_smart_handover_source': 'solar_surplus'}
+    if not _shared_smart_handover_adopted(hass, entry, physical, current):
+        return None
+    return _optimizer_ev_ceiling_amps(
+        power_kw, voltage=params.get('voltage', 230), phases=params.get('phases', 1),
+        min_amps=params.get('min_charge_amps', 6), max_amps=params.get('max_charge_amps', 32),
+    ) or None
 
 
 def _optimizer_ev_ceiling_amps(

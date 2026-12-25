@@ -68,12 +68,13 @@ def test_no_soc_invalidates_prior_shared_smart_decision(monkeypatch):
 
 
 @pytest.mark.parametrize('backend,physical', [('generic', 'generic_ev'), ('sigenergy', 'sigenergy_charger')])
-@pytest.mark.parametrize('elapsed,flag,started,optimizer_pause,should_stop', [
-    (False, True, True, False, False), (True, True, True, False, True),
-    (False, False, True, False, False), (True, False, True, False, True),
-    (False, True, False, False, True), (False, True, False, True, False),
+@pytest.mark.parametrize('elapsed,flag,started,optimizer_pause,settled,should_stop', [
+    (False, True, True, False, False, False), (True, True, True, False, False, True),
+    (False, False, True, False, False, False), (True, False, True, False, False, True),
+    (False, True, False, False, False, True), (False, True, False, True, False, False),
+    (False, True, False, True, True, True),
 ])
-def test_smart_solar_live_policy_honours_real_controller_stop_grace(monkeypatch, elapsed, flag, started, optimizer_pause, should_stop, backend, physical):
+def test_smart_solar_live_policy_honours_real_controller_stop_grace(monkeypatch, elapsed, flag, started, optimizer_pause, settled, should_stop, backend, physical):
     from datetime import datetime, timezone
     from types import SimpleNamespace
     actions = importlib.import_module('power_sync.automations.actions')
@@ -89,13 +90,19 @@ def test_smart_solar_live_policy_honours_real_controller_stop_grace(monkeypatch,
         'shared_loadpoint_connected_vehicle_entity': 'sensor.connected_vehicle',
         'shared_loadpoint_profile_a_name': 'Tank', 'shared_loadpoint_profile_a_state': 'tank',
         'shared_loadpoint_profile_b_name': 'Future', 'shared_loadpoint_profile_b_state': 'future'}
-    assert ownership.acquire_shared_loadpoint_ownership(hass, entry, physical,
+    lease = ownership.acquire_shared_loadpoint_ownership(hass, entry, physical,
         active_profile_id='shared_ev_profile_a', owner_mode='smart_schedule_solar_surplus')
+    assert lease
     runtime = {'active': True, 'active_profile_id': 'shared_ev_profile_a', 'charging_started': started,
         'current_amps': 6 if started else 0, 'smart_solar_stop_delay_elapsed': elapsed,
         'smart_solar_optimizer_pause': optimizer_pause,
         'params': {'owner_mode': 'smart_schedule_solar_surplus', 'active_logical_vehicle_id': 'shared_ev_profile_a'}}
     monkeypatch.setitem(actions._dynamic_ev_state, entry.entry_id, {physical: runtime})
+    if settled:
+        hass.states.get('sensor.connected_vehicle').last_changed = now
+        lease['session_id'] = runtime['session_id'] = 'settled'
+        runtime['_shared_confirmed_pause'] = (now, lease, 'settled')
+        hass.data['power_sync'][entry.entry_id]['optimization_coordinator'] = SimpleNamespace(_enabled=True)
     planner = ev_planner.ChargingPlanner(hass, entry)
     planner.should_charge_now = AsyncMock(return_value=(True, 'planned', 'solar_surplus'))
     planner._is_grid_charging_blocked_at = lambda *args: False
@@ -113,7 +120,12 @@ def test_smart_solar_live_policy_honours_real_controller_stop_grace(monkeypatch,
     asyncio.run(executor._evaluate_vehicle('shared_ev_profile_a', settings,
         {'battery_soc': 80, 'solar_power': 0, 'load_power': 1000, 'grid_power': 1000}, 10))
     assert executor._stop_charging.await_count == int(should_stop), state.last_decision_reason
-    if optimizer_pause:
+    if settled:
+        assert actions._shared_smart_intent(hass, entry, physical, runtime['params']) is False
+        assert actions._shared_smart_intent(hass, entry, physical, runtime['params'], for_planning=True) is None
+        assert 'current Smart Solar allocation' in state.last_decision_reason
+        executor._start_charging.assert_not_awaited()
+    elif optimizer_pause:
         assert state.last_decision == 'waiting'
         assert 'Solar controller paused' in state.last_decision_reason
         assert state.is_charging is flag  # Keep ownership bookkeeping unchanged.

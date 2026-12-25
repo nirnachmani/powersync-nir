@@ -8646,7 +8646,7 @@ class AutoScheduleExecutor:
             # still checks live surplus, reserve and sustained-start timing.
             min_surplus = settings.get_min_surplus_kw()
             active_owner_mode = None
-            from .actions import _dynamic_ev_state
+            from .actions import _dynamic_ev_state, _shared_smart_pause_without_draw, _shared_smart_solar_current_cap
             runtime = (_dynamic_ev_state.get(self.config_entry.entry_id, {}).get(shared_owner_id, {})
                        if shared_owner_id else {})
             runtime_params = runtime.get("params") or {}
@@ -8659,6 +8659,19 @@ class AutoScheduleExecutor:
             active_runtime = matching_runtime and bool(
                 runtime.get("charging_started") or runtime.get("current_amps", 0) > 0
             )
+            # A settled optimizer pause is not a physically running session.
+            # Keep the future draft, but let the existing yield/stop path free
+            # live priority so independent Solar can try its own discovery.
+            if (matching_runtime and runtime.get("smart_solar_optimizer_pause") and not active_runtime
+                    and not (runtime.get("target_amps") or runtime.get("_shared_start_waiting")
+                             or runtime.get("pending_stop") or runtime.get("stop_outcome"))
+                    and getattr(coordinator, "_enabled", False)
+                    and _shared_smart_pause_without_draw(self.hass, self.config_entry, vehicle_id)
+                    and _shared_smart_solar_current_cap(
+                        self.hass, self.config_entry, shared_owner_id, runtime_params,
+                    ) is None):
+                should_charge, source = False, "waiting"
+                reason = "Waiting for a current Smart Solar allocation"
             preserve_smart_owner = (
                 active_runtime or bool(runtime.get("smart_solar_optimizer_pause"))
                 if matching_runtime else state.is_charging
@@ -8668,7 +8681,7 @@ class AutoScheduleExecutor:
 
                 active_owner_mode = get_active_ev_owner_mode(self.hass, self.config_entry, owner_lookup_id)
             stop_delay_elapsed = bool(matching_runtime and runtime.get("smart_solar_stop_delay_elapsed"))
-            if _should_block_smart_schedule_solar_start(
+            if should_charge and _should_block_smart_schedule_solar_start(
                 current_surplus_kw, min_surplus, active_owner_mode, stop_delay_elapsed=stop_delay_elapsed,
             ):
                 hidden_solar_trial = False
@@ -8688,7 +8701,7 @@ class AutoScheduleExecutor:
                 elif not _use_deadline_grid_fallback():
                     should_charge = False
                     reason = f"Surplus {current_surplus_kw:.1f}kW < min {min_surplus:.1f}kW"
-            elif current_surplus_kw < min_surplus:
+            elif should_charge and current_surplus_kw < min_surplus:
                 reason = (
                     f"Active Solar Surplus session controls low-surplus stop "
                     f"({current_surplus_kw:.1f}kW < {min_surplus:.1f}kW)"

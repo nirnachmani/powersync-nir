@@ -1903,6 +1903,82 @@ def test_paused_paid_smart_resume_requires_the_current_grant_but_rate_control_do
 
 
 @pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
+@pytest.mark.parametrize('case', ['forecast', 'missing', 'current', 'zero', 'running', 'trial'])
+def test_smart_solar_resume_requires_current_smart_allocation(monkeypatch, backend, case):
+    from test_shared_pause_evac_behavior import setup
+
+    hass, entry, _, physical, params, runtime, lease = setup(backend)
+    profile = 'shared_ev_profile_a'
+    entry.options = {**entry.options, 'shared_loadpoint_profile_a_soc_entity': 'sensor.tank_soc'}
+    original_get = hass.states.get
+    soc = _Hass(profile_a_soc='14').states.get('sensor.tank_soc')
+    hass.states.get = lambda entity: soc if entity == 'sensor.tank_soc' else original_get(entity)
+    params.update(owner_mode='smart_schedule_solar_surplus')
+    lease['owner_mode'] = params['owner_mode']
+    runtime.update(current_amps=6 if case == 'running' else 0, charging_started=case == 'running')
+    try:
+        core, adopted, _ = _adopt_solved_smart_overlap(monkeypatch, hass, entry, solar_only=True)
+        if case in ('current', 'zero'):
+            core._current_schedule.actions[:] = core._current_schedule.actions[1:]
+            core._get_current_action = lambda: core._current_schedule.actions[0]
+            core._last_ev_charge_by_vehicle_w[profile] = [2000. if case == 'current' else 0., 0.]
+            adopted['sources_by_slot'] = {0: 'solar_surplus'}
+        if case in ('missing', 'running', 'trial'):
+            core._adopted_smart_handover = {}
+        if case == 'trial':
+            params = {**params, '_shared_solar_load_trial': True, '_unmodeled_solar_write_ready': lambda: True}
+        checks = []
+        monkeypatch.setattr(actions, '_trace_ev_check', lambda *args, **kw: checks.append((args[3:], kw)))
+        check = actions._shared_positive_write_guard(hass, entry, params, amps=6, starting=case != 'running')
+        assert check() is (case in ('current', 'running', 'trial')), checks
+        if case == 'current':
+            assert not actions._shared_positive_write_guard(hass, entry, params, amps=12, starting=True)()
+            # An old Smart Start transaction cannot tie a later resume to the
+            # expired projection that created the controller.
+            params.update(_optimizer_smart_start=True, _smart_handover_plan_id=-1,
+                          _smart_handover_source='solar_surplus')
+            runtime['_shared_confirmed_pause'] = (actions.dt_util.now(), lease, runtime.get('session_id'))
+            assert check()
+            core._adopted_smart_handover = {}
+            assert not check()
+    finally:
+        actions._dynamic_ev_state.clear()
+
+
+@pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
+@pytest.mark.parametrize('policy', ['surplus', 'economic'])
+def test_solar_soc_refresh_uses_only_the_selected_standalone_input(backend, policy):
+    from test_ev_load_profile_bucketing import _extract_coordinator_method
+    from test_shared_pause_evac_behavior import setup
+    from power_sync.automations.ev_ownership import get_ev_ownerships
+
+    hass, entry, _, physical, _, _, lease = setup(backend)
+    entry.options = {**entry.options, 'solar_opportunistic_policy': policy,
+                     'shared_loadpoint_profile_a_soc_entity': 'sensor.tank_soc',
+                     'shared_loadpoint_profile_b_soc_entity': 'sensor.skoda_soc'}
+    selector = hass.states.get('sensor.connected_vehicle')
+    selector.last_changed = datetime.now(timezone.utc)
+    lease['owner_mode'] = 'solar_surplus'
+    classify = _extract_coordinator_method('_standalone_solar_soc_policy')
+    core = SimpleNamespace(hass=hass, _entry=entry)
+    try:
+        assert classify(core, 'sensor.tank_soc') == policy
+        assert classify(core, 'sensor.skoda_soc') is None
+        lease['owner_mode'] = 'smart_schedule_solar_surplus'
+        assert classify(core, 'sensor.tank_soc') is None
+        owners = get_ev_ownerships(hass, entry)
+        owners.pop(physical)
+        site = hass.data['power_sync'][entry.entry_id]
+        site['_shared_opportunity_request'] = dict(profile='shared_ev_profile_a', mode='solar_surplus',
+                                                  selection_changed=selector.last_changed)
+        assert classify(core, 'sensor.tank_soc') == policy
+        selector.last_changed += timedelta(seconds=1)
+        assert classify(core, 'sensor.tank_soc') is None
+    finally:
+        actions._dynamic_ev_state.clear()
+
+
+@pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
 def test_shared_zero_import_rate_credits_only_paired_draw(monkeypatch, backend):
     from test_shared_pause_evac_behavior import setup
 

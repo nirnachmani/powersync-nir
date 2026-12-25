@@ -22158,7 +22158,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except (TypeError, ValueError):
             return None
 
-    def _record_historical_ev_invalidation(self, event, old, new, *, keep_live_allocation: bool) -> None:
+    def _record_historical_ev_invalidation(self, event, old, new, *, keep_live_allocation: bool,
+                                          supersedes_plan: bool = True) -> None:
         """Record forecast invalidation separately from live allocation invalidation."""
         try:
             from ..decision_diagnostics import emit_decision_check
@@ -22170,9 +22171,41 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 trigger_plan_trace_id=getattr(self, '_last_diagnostic_plan_trace_id', None),
                 had_live_allocation=had_live, retained_live_allocation=had_live and keep_live_allocation,
                 previous_soc=self._historical_ev_numeric_soc(old), current_soc=self._historical_ev_numeric_soc(new),
-                generation=getattr(self, '_historical_ev_generation', 0) + 1)
+                generation=getattr(self, '_historical_ev_generation', 0) + int(supersedes_plan))
         except Exception:
             pass
+
+    def _standalone_solar_soc_policy(self, entity_id: str) -> str | None:
+        """Classify the selected standalone Solar input without changing live authority."""
+        from ..automations.ev_ownership import get_ev_ownership
+        from ..automations.shared_loadpoint import (
+            binding_for_entry, canonical_shared_loadpoint_id, resolve_active_shared_profile,
+        )
+
+        entry = self._entry
+        binding = binding_for_entry(entry) if entry is not None else None
+        if binding is None:
+            return None
+        profile = resolve_active_shared_profile(self.hass, entry)
+        if not profile or binding.profile_soc_entity(profile) != entity_id:
+            return None
+        physical = canonical_shared_loadpoint_id(entry, profile)
+        _, lease = get_ev_ownership(self.hass, entry, physical)
+        if lease is not None:
+            if (lease.get('owner') != 'powersync' or lease.get('owner_mode') != 'solar_surplus'
+                    or lease.get('active_profile_id') != profile or lease.get('stop_settling')):
+                return None
+        else:
+            site = self.hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+            request = site.get('_shared_opportunity_request') or {}
+            selector = self.hass.states.get(binding.connected_vehicle_entity)
+            changed = getattr(selector, 'last_changed', None)
+            if (not changed or request.get('profile') != profile
+                    or request.get('mode') != 'solar_surplus' or request.get('selection_changed') != changed):
+                return None
+        return 'economic' if entry.options.get(
+            'solar_opportunistic_policy', entry.data.get('solar_opportunistic_policy'),
+        ) == 'economic' else 'surplus'
 
     async def _refresh_historical_ev_forecasts(self) -> None:
         """Build detached, forecast-only EV inputs from local recorded trips."""
@@ -22243,11 +22276,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     # Live authority still depends on the exact selected profile
                     # and the physical charger, not the tracker.
                     entity_id = _event.data.get('entity_id')
-                    keep_live = entity_id in getattr(self, '_historical_ev_advisory_presence_entities', ()) or (
+                    numeric_soc = (
                         entity_id in self._historical_ev_soc_only_entities
                         and self._historical_ev_numeric_soc(old) is not None
                         and self._historical_ev_numeric_soc(new) is not None
                     )
+                    keep_live = numeric_soc or entity_id in getattr(self, '_historical_ev_advisory_presence_entities', ())
                     # A deferred numeric callback may trail a newer state whose
                     # own change has already retired the old snapshot. Compare HA
                     # state versions, not the vehicle clock or percentage delta.
@@ -22257,6 +22291,15 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 and getattr(current, 'last_updated', None) and getattr(new, 'last_updated', None)
                                 and current.last_updated > new.last_updated):
                             return
+                    policy = self._standalone_solar_soc_policy(entity_id) if numeric_soc else None
+                    if policy is not None:
+                        # Leave the running solve's snapshot and the committed
+                        # grant alone. The next solve already rebuilds its inputs.
+                        self._record_historical_ev_invalidation(_event, old, new,
+                            keep_live_allocation=True, supersedes_plan=False)
+                        if policy == 'economic' and getattr(self, '_enabled', False):
+                            self._schedule_settings_reoptimization()
+                        return
                     # Never infer charge from time elapsed or the size of a jump.
                     # The replacement reads current entity state, not the callback
                     # payload (which can already be behind another observation).

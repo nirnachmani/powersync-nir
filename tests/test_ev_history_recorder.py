@@ -223,23 +223,25 @@ def test_return_or_setting_change_during_solve_cannot_publish_old_visit(changed)
                           'owner_answer': ['smart_availability_changed']}[changed])
 
 
-@pytest.mark.parametrize('entity, value, retain', [
-    ('sensor.ev_soc', '40', True),
-    ('sensor.ev_soc', '41', True),
-    ('sensor.ev_soc', '43', True),
-    ('sensor.ev_soc', '45', True),
-    ('sensor.ev_soc', '50', True),
-    ('sensor.ev_soc', '34', True),
-    ('sensor.ev_soc', '39', True),  # older callback behind an already updated HA state
-    ('sensor.ev_soc', 'unavailable', False),
-    ('sensor.ev_soc', '101', False),
-    ('sensor.vehicle_selector', '41', False),
-    ('device_tracker.ev', 'away', False),
-    ('device_tracker.shared_ev', 'away', True),
-    ('device_tracker.shared_ev', 'unavailable', True),
-    ('sensor.ev_soc', 'nan', False),
+@pytest.mark.parametrize('entity, value, retain, policy', [
+    ('sensor.ev_soc', '40', True, None),
+    ('sensor.ev_soc', '41', True, None),
+    ('sensor.ev_soc', '43', True, 'economic'),
+    ('sensor.ev_soc', '41', True, 'economic'),
+    ('sensor.ev_soc', '45', True, 'surplus'),
+    ('sensor.ev_soc', '41', True, 'surplus'),
+    ('sensor.ev_soc', '50', True, None),
+    ('sensor.ev_soc', '34', True, 'economic'),
+    ('sensor.ev_soc', '39', True, 'economic'),  # old callback behind an already updated HA state
+    ('sensor.ev_soc', 'unavailable', False, 'surplus'),
+    ('sensor.ev_soc', '101', False, None),
+    ('sensor.vehicle_selector', '41', False, 'economic'),
+    ('device_tracker.ev', 'away', False, None),
+    ('device_tracker.shared_ev', 'away', True, None),
+    ('device_tracker.shared_ev', 'unavailable', True, None),
+    ('sensor.ev_soc', 'nan', False, None),
 ])
-def test_trip_listener_preserves_live_allocation_for_soc_and_advisory_presence(entity, value, retain):
+def test_trip_listener_preserves_live_allocation_for_soc_and_advisory_presence(entity, value, retain, policy):
     tree = ast.parse((ROOT / 'coordinator.py').read_text())
     callback = next(node for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef)
                     and node.name == '_history_input_changed')
@@ -251,6 +253,7 @@ def test_trip_listener_preserves_live_allocation_for_soc_and_advisory_presence(e
         _last_ev_charge_by_vehicle_w=allocation, _last_ev_charge_schedule_updated=published,
         _historical_ev_soc_only_entities=frozenset({'sensor.ev_soc'}),
         _historical_ev_advisory_presence_entities=frozenset({'device_tracker.shared_ev'}),
+        _standalone_solar_soc_policy=lambda entity: policy,
         _schedule_settings_reoptimization=lambda: queued.append(True))
     observed = []
     coordinator._record_historical_ev_invalidation = lambda event, old, new, **kw: observed.append(
@@ -273,10 +276,12 @@ def test_trip_listener_preserves_live_allocation_for_soc_and_advisory_presence(e
             get=lambda _: state('45', NOW + timedelta(seconds=1))))
     asyncio.run(namespace[callback.name](event))
     changed = value != old and value != '39'
-    assert active.superseded.is_set() == changed
-    assert coordinator._historical_ev_generation == int(changed)
-    assert bool(coordinator._historical_ev_plans) is (not changed)
-    assert queued == ([True] if changed else [])
+    advisory = changed and retain and entity == 'sensor.ev_soc' and policy is not None
+    discarded = changed and not advisory
+    assert active.superseded.is_set() == discarded
+    assert coordinator._historical_ev_generation == int(discarded)
+    assert bool(coordinator._historical_ev_plans) is (not discarded)
+    assert queued == ([True] if discarded or advisory and policy == 'economic' else [])
     assert observed == ([(old, value, retain)] if changed else [])
     assert coordinator._last_ev_charge_by_vehicle_w is (allocation if retain else None)
     assert coordinator._last_ev_charge_schedule_updated is (published if retain else None)
