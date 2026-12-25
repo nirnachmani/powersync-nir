@@ -1306,6 +1306,7 @@ _SOLAR_RUNTIME_FIX_GUARDS = {
 
 _EV_GRID_CHARGE_RESERVATION_BASE = '5bd5003b71f6ff1ae532415250a97b940748e1f6'
 _EV_GRID_CHARGE_RESERVATION_REVIEWED = '16b04ec6ad0a47ccaa54bcd37ec6d411cfd871ed'
+_MIXED_PRIORITY_REFILL_REVIEWED = 'bfcb37d4f442352d5294c691b0599a4ef39b7df0'
 
 
 def _before_ev_grid_charge_reservation(actual: str, path: Path) -> str:
@@ -1314,11 +1315,34 @@ def _before_ev_grid_charge_reservation(actual: str, path: Path) -> str:
     return actual
 
 
+def _before_mixed_priority_refill(actual: str, path: Path) -> str:
+    if path == BATTERY_OPTIMIZER and actual == _git_show(_MIXED_PRIORITY_REFILL_REVIEWED, path):
+        return _git_show(_MIXED_PRIORITY_REFILL_REVIEWED + '^', path)
+    return actual
+
+
 def _before_solar_runtime_fixes(actual: str, path: Path) -> str:
+    actual = _before_mixed_priority_refill(actual, path)
     actual = _before_ev_grid_charge_reservation(actual, path)
     if path in _SOLAR_RUNTIME_FIX_GUARDS and actual == _git_show(_SOLAR_RUNTIME_FIX_REVIEWED, path):
         return _git_show(_SOLAR_RUNTIME_FIX_BASE, path)
     return actual
+
+
+@pytest.mark.parametrize('guard', [
+    'or p_mode[future_idx] not in (None, "charge", "self_use")',
+    'or not p_grid_charge_allowed[future_idx]',
+    'or p_block_charge[future_idx]',
+    'paired_recharge_union.update(recharge_indices)',
+])
+def test_mixed_priority_refill_lineage_rejects_unreviewed_edits(guard):
+    actual = (ROOT / BATTERY_OPTIMIZER).read_text(encoding='utf-8')
+    assert _before_mixed_priority_refill(actual, BATTERY_OPTIMIZER) == _git_show(
+        _MIXED_PRIORITY_REFILL_REVIEWED + '^', BATTERY_OPTIMIZER,
+    )
+    assert guard in actual
+    mutated = actual.replace(guard, 'unreviewed', 1)
+    assert _before_mixed_priority_refill(mutated, BATTERY_OPTIMIZER) == mutated
 
 
 @pytest.mark.parametrize('guard', [
