@@ -1304,12 +1304,13 @@ _SOLAR_RUNTIME_FIX_GUARDS = {
     COORDINATOR: 'keep_live_allocation=True, supersedes_plan=False',
 }
 
-_EV_GRID_CHARGE_RESERVATION_REVIEWED = '538e8b05f930b81666bf89f7d5cbbac14426283b'
+_EV_GRID_CHARGE_RESERVATION_BASE = '5bd5003b71f6ff1ae532415250a97b940748e1f6'
+_EV_GRID_CHARGE_RESERVATION_REVIEWED = '16b04ec6ad0a47ccaa54bcd37ec6d411cfd871ed'
 
 
 def _before_ev_grid_charge_reservation(actual: str, path: Path) -> str:
     if path == _SOLAR_RETEST_ROLLBACK_ACTIONS and actual == _git_show(_EV_GRID_CHARGE_RESERVATION_REVIEWED, path):
-        return _git_show(_EV_GRID_CHARGE_RESERVATION_REVIEWED + '^', path)
+        return _git_show(_EV_GRID_CHARGE_RESERVATION_BASE, path)
     return actual
 
 
@@ -1324,12 +1325,14 @@ def _before_solar_runtime_fixes(actual: str, path: Path) -> str:
     'start <= changed <= now < expires',
     'allow_provisional_taper=initial_reservation_kw == initial_planned_kw',
     'if not battery_charge_ready():',
+    'return latest_force_kw == budgeted_force_kw',
+    'or not _ev_battery_charge_reservation_is_current(hass, config_entry, capped, planned_kw, reservation_kw)',
     'or get_ev_ownership(hass, config_entry, vehicle_id)[1] is not shared_lease',
 ])
 def test_ev_grid_charge_reservation_lineage_rejects_unreviewed_edits(guard):
     path = _SOLAR_RETEST_ROLLBACK_ACTIONS
     actual = (ROOT / path).read_text(encoding='utf-8')
-    assert _before_ev_grid_charge_reservation(actual, path) == _git_show(_EV_GRID_CHARGE_RESERVATION_REVIEWED + '^', path)
+    assert _before_ev_grid_charge_reservation(actual, path) == _git_show(_EV_GRID_CHARGE_RESERVATION_BASE, path)
     assert guard in actual
     mutated = actual.replace(guard, 'unreviewed', 1)
     assert _before_ev_grid_charge_reservation(mutated, path) == mutated
