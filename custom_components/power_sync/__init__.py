@@ -18169,10 +18169,25 @@ class VehicleChargingConfigView(HomeAssistantView):
 
             for i, config in enumerate(vehicle_configs):
                 if vehicle_ids_match(config.get("vehicle_id"), vehicle_id):
+                    # The app writes *_amps; a persisted legacy alias wins in
+                    # Smart Schedule unless we remove it for the edited axis.
+                    updated_config = {**config, **data}
+                    backend = str(updated_config.get("charger_type") or "").lower()
+                    if not backend:
+                        backend = {"generic_ev": "generic", "sigenergy_charger": "sigenergy"}.get(stable_id)
+                    options = {**entries[0].data, **entries[0].options} if entries else {}
+                    sigen_type = (data.get("sigenergy_charger_type") or config.get("sigenergy_charger_type")
+                                  or options.get("sigenergy_charger_type") or "evac")
+                    if not updated_config.get("provider_only") and (
+                        backend == "generic" or (backend == "sigenergy" and sigen_type == "evac")
+                    ):
+                        for limit in ("min", "max"):
+                            alias = f"{limit}_charge_amps"
+                            if f"{limit}_amps" in data and alias not in data:
+                                updated_config.pop(alias, None)
                     # Update existing config
                     vehicle_configs[i] = {
-                        **config,
-                        **data,
+                        **updated_config,
                         "vehicle_id": config.get("vehicle_id") or vehicle_id,
                     }
                     config_found = True

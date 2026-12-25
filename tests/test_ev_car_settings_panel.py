@@ -98,7 +98,7 @@ def test_dashboard_car_edit_updates_only_saved_profile_and_never_takes_lease(mon
 
 
 @pytest.mark.parametrize("backend", ["generic", "sigenergy"])
-@pytest.mark.parametrize("edit", [False, True], ids=["unchanged", "dashboard-edit"])
+@pytest.mark.parametrize("edit", [None, "dashboard", "android"], ids=["unchanged", "dashboard-edit", "android-edit"])
 def test_dashboard_car_limit_reaches_transport_only_after_selected_profile_handoff(monkeypatch, backend, edit):
     from test_ev_grid_charge_commitment import _RecordingEvac, _charger_writes
     from test_shared_pause_evac_behavior import setup
@@ -128,7 +128,8 @@ def test_dashboard_car_limit_reaches_transport_only_after_selected_profile_hando
     entry_data["amber_prices"] = {"import_cents": -5.}
     store._data["vehicle_charging_configs"] = [
         dict(vehicle_id=A, charger_type=backend, min_amps=6, max_amps=12, voltage=230, phases=1),
-        dict(vehicle_id=B, charger_type=backend, min_amps=6, max_amps=16, voltage=230, phases=1),
+        dict(vehicle_id=B, charger_type=backend, min_charge_amps=6, max_charge_amps=16,
+             voltage=230, phases=1, solar_charging_enabled=False),
     ]
     executor = planner.AutoScheduleExecutor(hass, entry, planner.ChargingPlanner(hass, entry))
     monkeypatch.setattr(planner, "get_auto_schedule_executor", lambda: executor)
@@ -180,14 +181,27 @@ def test_dashboard_car_limit_reaches_transport_only_after_selected_profile_hando
         nonlocal monotonic
         target = 10 if edit else 16
         if edit:
+            view = ps.VehicleChargingConfigView(hass)
+
             async def payload():
-                return dict(vehicle_id=B, max_amps=target, expected_car_settings=dict(
-                    min_amps=6, max_amps=16, min_charge_amps=None, max_charge_amps=None,
-                ))
-            status, _ = await ps.VehicleChargingConfigView(hass).post(SimpleNamespace(json=payload))
+                request = {"vehicle_id": B, "max_amps": target}
+                if edit == "dashboard":
+                    return {**request, "max_charge_amps": target, "expected_car_settings": {
+                        "min_amps": None, "max_amps": None, "min_charge_amps": 6, "max_charge_amps": 16,
+                    }}
+                return request
+
+            status, response = await view.post(SimpleNamespace(json=payload))
             assert status == 200
+            assert set(response) == {"success", "config"}
+            assert response["config"]["max_amps"] == target
+            status, readback = await view.get(None)
+            assert status == 200 and set(readback) == {"success", "configs"}
+            saved = next(config for config in readback["configs"] if config["vehicle_id"] == B)
+            assert saved["max_amps"] == target and saved["min_charge_amps"] == 6
+            assert saved["solar_charging_enabled"] is False
         assert not writes()
-        assert a_settings.max_charge_amps == 12 and b_settings.max_charge_amps == target
+        assert a_settings.max_charge_amps == 12
         assert state_b.current_plan is outstanding and executor.get_execution_plan(B, state_b) is None
         assert not await start_b()
         await executor._evaluate_vehicle(B, b_settings, live, -5.)
@@ -224,9 +238,41 @@ def test_dashboard_car_limit_reaches_transport_only_after_selected_profile_hando
         successor = actions._dynamic_ev_state[entry.entry_id][physical]
         assert writes() == [("set_value", 12), ("turn_off", None), ("set_value", target), ("turn_on", None)]
         assert successor["active_profile_id"] == B and successor["current_amps"] == target
+        assert b_settings.max_charge_amps == target
+        params = planner._get_vehicle_charger_params(hass, "power_sync", entry, B)
+        assert (params["min_charge_amps"], params["max_charge_amps"]) == (6, target)
+        if edit:
+            assert saved.get("max_charge_amps") == (target if edit == "dashboard" else None)
         assert ownership.get_ev_ownership(hass, entry, physical)[1]["active_profile_id"] == B
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("backend", ["generic", "sigenergy"])
+def test_android_minimum_edit_on_old_standalone_profile_keeps_legacy_maximum(monkeypatch, backend):
+    ps = _power_sync_module()
+    planner = importlib.import_module("power_sync.automations.ev_charging_planner")
+    entry = _shared_entry(backend=backend)
+    entry.options = {"generic_charger_enabled": backend == "generic",
+                     "sigenergy_charger_enabled": backend == "sigenergy", "sigenergy_charger_type": "evac"}
+    vehicle_id = "generic_ev" if backend == "generic" else "sigenergy_charger"
+    store = SimpleNamespace(_data={"vehicle_charging_configs": [dict(
+        vehicle_id=vehicle_id, charger_type=backend, min_charge_amps=8, max_charge_amps=20,
+        solar_charging_enabled=False,
+    )]}, async_save=AsyncMock())
+    hass = _Hass([], entry_data={"automation_store": store}, config_entries=[entry])
+    monkeypatch.setattr(planner, "get_auto_schedule_executor", lambda: None)
+    monkeypatch.setattr(ps.web, "json_response", lambda body, **kwargs: (kwargs.get("status", 200), body))
+
+    async def payload():
+        return {"vehicle_id": vehicle_id, "min_amps": 6}
+
+    status, response = asyncio.run(ps.VehicleChargingConfigView(hass).post(SimpleNamespace(json=payload)))
+    assert status == 200 and response["success"]
+    assert response["config"]["max_charge_amps"] == 20
+    assert "min_charge_amps" not in response["config"]
+    params = planner._get_vehicle_charger_params(hass, "power_sync", entry, vehicle_id)
+    assert (params["min_charge_amps"], params["max_charge_amps"]) == (6, 20)
 
 
 @pytest.mark.parametrize("backend,enabled", [("generic", True), ("sigenergy", True), ("evdc", False), ("disabled", False)])
