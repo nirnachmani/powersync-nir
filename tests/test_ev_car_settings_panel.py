@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from test_shared_logical_vehicle_api import _Hass, _power_sync_module, _shared_entry
+from test_shared_logical_vehicle_api import _Hass, _State, _power_sync_module, _shared_entry
 
 
 A, B = "shared_ev_profile_a", "shared_ev_profile_b"
@@ -249,30 +249,77 @@ def test_dashboard_car_limit_reaches_transport_only_after_selected_profile_hando
 
 
 @pytest.mark.parametrize("backend", ["generic", "sigenergy"])
-def test_android_minimum_edit_on_old_standalone_profile_keeps_legacy_maximum(monkeypatch, backend):
+@pytest.mark.parametrize("headroom_w,expected_amps", [
+    (1250, None), (1500, 6), (5000, 20),
+], ids=["six-amps-does-not-fit", "six-amps-fits", "legacy-max-binds"])
+def test_android_minimum_edit_on_old_standalone_profile_keeps_legacy_maximum(
+    monkeypatch, backend, headroom_w, expected_amps,
+):
+    from test_ev_grid_charge_commitment import _RecordingEvac, _charger_writes
+
     ps = _power_sync_module()
+    actions = importlib.import_module("power_sync.automations.actions")
     planner = importlib.import_module("power_sync.automations.ev_charging_planner")
     entry = _shared_entry(backend=backend)
-    entry.options = {"generic_charger_enabled": backend == "generic",
-                     "sigenergy_charger_enabled": backend == "sigenergy", "sigenergy_charger_type": "evac"}
+    entry.options = {
+        "generic_charger_enabled": backend == "generic", "generic_charger_switch_entity": "switch.ev",
+        "generic_charger_amps_entity": "number.ev_amps", "sigenergy_charger_enabled": backend == "sigenergy",
+        "sigenergy_charger_type": "evac", "sigenergy_charger_host": "charger.invalid",
+    }
     vehicle_id = "generic_ev" if backend == "generic" else "sigenergy_charger"
     store = SimpleNamespace(_data={"vehicle_charging_configs": [dict(
         vehicle_id=vehicle_id, charger_type=backend, min_charge_amps=8, max_charge_amps=20,
-        solar_charging_enabled=False,
+        voltage=230, phases=1, solar_charging_enabled=False,
     )]}, async_save=AsyncMock())
-    hass = _Hass([], entry_data={"automation_store": store}, config_entries=[entry])
-    monkeypatch.setattr(planner, "get_auto_schedule_executor", lambda: None)
+    hass = _Hass([
+        _State("switch.ev", "off"), _State("number.ev_amps", "32", {"min": 6, "max": 32}),
+    ], entry_data={"automation_store": store}, config_entries=[entry])
+    monkeypatch.setattr(hass, "services", SimpleNamespace(async_call=AsyncMock()), raising=False)
+    monkeypatch.setattr(actions, "_dynamic_ev_state", {})
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(planner.dt_util, "now", lambda: now, raising=False)
+    monkeypatch.setattr(actions.dt_util, "now", lambda: now, raising=False)
+    import_cap_kw = 12.5
+    grid_w = import_cap_kw * 1000 - headroom_w
+    live = dict(site_measured_at=now, battery_soc=60., grid_power=grid_w,
+                battery_power=0., solar_power=0., load_power=grid_w, ev_power=0.)
+    monkeypatch.setattr(actions, "_get_initial_smart_schedule_live_status", AsyncMock(return_value=live))
+    monkeypatch.setattr(actions, "_resolve_max_grid_import_kw", AsyncMock(return_value=import_cap_kw))
+    monkeypatch.setattr(actions, "_is_vehicle_charge_complete", AsyncMock(return_value=False))
+    monkeypatch.setattr(actions, "_wait_for_generic_physical_start", AsyncMock(return_value=(True, "meter")))
+    device = _RecordingEvac()
+    monkeypatch.setattr(actions, "_new_sigenergy_charger", lambda _: device)
     monkeypatch.setattr(ps.web, "json_response", lambda body, **kwargs: (kwargs.get("status", 200), body))
+    executor = planner.AutoScheduleExecutor(hass, entry, planner.ChargingPlanner(hass, entry))
+    monkeypatch.setattr(planner, "get_auto_schedule_executor", lambda: executor)
 
     async def payload():
         return {"vehicle_id": vehicle_id, "min_amps": 6}
 
-    status, response = asyncio.run(ps.VehicleChargingConfigView(hass).post(SimpleNamespace(json=payload)))
-    assert status == 200 and response["success"]
-    assert response["config"]["max_charge_amps"] == 20
-    assert "min_charge_amps" not in response["config"]
-    params = planner._get_vehicle_charger_params(hass, "power_sync", entry, vehicle_id)
-    assert (params["min_charge_amps"], params["max_charge_amps"]) == (6, 20)
+    async def scenario():
+        status, response = await ps.VehicleChargingConfigView(hass).post(SimpleNamespace(json=payload))
+        assert status == 200 and response["success"]
+        assert response["config"]["min_amps"] == 6 and response["config"]["max_charge_amps"] == 20
+        assert not _charger_writes(hass, device, backend)
+
+        # Start with settings loaded as on a new Smart Schedule evaluation.
+        # Neither the stored alias field nor a planned rate is hardware proof.
+        settings = executor.get_settings(vehicle_id)
+        executor._sync_charger_params_from_vehicle_configs(vehicle_id, settings)
+        state = executor.get_state(vehicle_id)
+        started = await executor._start_charging(vehicle_id, settings, state, "grid_free", force_max_rate=True)
+        writes = _charger_writes(hass, device, backend)
+        runtime = actions._dynamic_ev_state.get(entry.entry_id, {}).get(vehicle_id)
+        if expected_amps is None:
+            assert (started, writes, runtime) == (False, [], None)
+        else:
+            assert (started, writes) == (True, [("set_value", expected_amps), ("turn_on", None)])
+            assert runtime is not None and runtime["current_amps"] == expected_amps
+        assert "min_charge_amps" not in response["config"]
+        params = planner._get_vehicle_charger_params(hass, "power_sync", entry, vehicle_id)
+        assert (params["min_charge_amps"], params["max_charge_amps"]) == (6, 20)
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("backend,enabled", [("generic", True), ("sigenergy", True), ("evdc", False), ("disabled", False)])
