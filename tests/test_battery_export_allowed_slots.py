@@ -8,6 +8,7 @@ import importlib
 import logging
 import sys
 import types
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -328,8 +329,8 @@ def _install_power_sync_stubs() -> None:
     sys.modules["power_sync.optimization.ev_coordinator"] = ev_module
 
 
-@pytest.fixture()
-def opt_module():
+@contextmanager
+def _isolated_optimizer_module():
     saved_modules = {
         name: sys.modules.get(name, _SENTINEL)
         for name in _STUB_MODULE_NAMES
@@ -348,6 +349,12 @@ def opt_module():
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = saved_modules[name]
+
+
+@pytest.fixture()
+def opt_module():
+    with _isolated_optimizer_module() as module:
+        yield module
 
 
 def _coordinator(
@@ -8374,9 +8381,10 @@ def test_sigenergy_spread_import_keeps_scheduled_free_charge_target(opt_module):
     assert coordinator._optimizer_force_state["power_w"] == 5327
 
 
-def test_sigenergy_spread_import_clamps_to_lower_live_headroom(opt_module):
+@pytest.mark.parametrize("accepted", [True, False])
+def test_sigenergy_spread_import_clamps_to_lower_live_headroom(opt_module, accepted):
     """Spread Import still fails safely when live site headroom falls."""
-    battery = _FakeBattery()
+    battery = _FakeBattery(force_charge_result=accepted)
     coordinator = _execution_coordinator(opt_module, battery, soc=0.25)
     coordinator.battery_system = "sigenergy"
     coordinator._config.spread_import_enabled = True
@@ -8385,14 +8393,17 @@ def test_sigenergy_spread_import_clamps_to_lower_live_headroom(opt_module):
     coordinator._last_import_prices = [0.0]
     coordinator._live_site_import_charge_limit_w = lambda: 4000.0
 
-    asyncio.run(
-        coordinator._execute_optimizer_action(
-            SimpleNamespace(action="charge", power_w=5327)
-        )
-    )
+    slot = opt_module.dt_util.utcnow() - timedelta(minutes=1)
+    action = SimpleNamespace(action="charge", power_w=5327, timestamp=slot)
+    asyncio.run(coordinator._execute_optimizer_action(action))
 
     assert battery.force_charge_calls == [(10, 4000, False)]
-    assert coordinator._optimizer_force_state["power_w"] == 4000
+    assert coordinator._optimizer_force_state["active"] is accepted
+    if accepted:
+        assert coordinator._optimizer_force_state["power_w"] == 4000
+        assert coordinator._optimizer_force_state["charge_command_plan"] == (slot, 5327)
+    else:
+        assert "charge_command_plan" not in coordinator._optimizer_force_state
 
 
 def test_paid_import_charge_keeps_scheduled_optimizer_power(opt_module):

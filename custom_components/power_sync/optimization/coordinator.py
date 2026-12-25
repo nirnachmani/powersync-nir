@@ -13718,6 +13718,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         grid_export_limit_w: float | None = None,
         *,
         reserve_recheck_at: datetime | None = None,
+        charge_action: Any | None = None,
     ) -> None:
         """Record an optimizer-owned hardware force command."""
         now = dt_util.utcnow()
@@ -13750,6 +13751,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         }
         if force_type == "charge" and getattr(self, "battery_system", None) == "sigenergy":
             self._optimizer_force_state["charge_target_changed_at"] = charge_target_changed_at
+            # Attach the plan to the accepted command, not to a calculation
+            # that may be refused at the demand, ownership, or hardware boundary.
+            slot = self._as_utc_datetime(getattr(charge_action, "timestamp", None))
+            if slot is not None:
+                self._optimizer_force_state["charge_command_plan"] = (
+                    slot, getattr(charge_action, "power_w", None),
+                )
         if reserve_recheck_at is not None:
             self._optimizer_force_state["reserve_recheck_at"] = reserve_recheck_at
 
@@ -15958,6 +15966,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                         else None
                                     ),
                                     reserve_recheck_at=reserve_recheck_at,
+                                    charge_action=force_window_action if force_type == "charge" else None,
                                 )
                             else:
                                 _ext_state["power_w"] = force_power_w
@@ -16700,6 +16709,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 "charge",
                                 charge_duration,
                                 charge_power_w,
+                                charge_action=action,
                             )
                         _LOGGER.info(
                             "Optimizer: Charge command accepted (requested %.0fW) for %dmin "
@@ -16726,6 +16736,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 "charge",
                                 charge_duration,
                                 charge_power_w,
+                                charge_action=action,
                             )
                         _LOGGER.info("Optimizer: Charge command accepted (requested %.0fW)", charge_power_w)
             elif effective_action == "solar_export":

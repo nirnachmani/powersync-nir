@@ -511,6 +511,17 @@ canonical identity and ownership checks; they are not API payload bypasses.
 
 ## Unified EV and site energy planning
 
+- Upstream `d75b6347`: a Sigenergy grid-charge command reduced by the site
+  import cap no longer trains the EV controller to treat the reduction as
+  battery taper. Use the accepted command for the current battery slot and
+  reserve its planned rate without changing the adopted EV allocation. In the
+  14.2 kW offline replay with an 8 kW battery plan, both shared Generic and EVAC
+  went from retaining 32 A to requesting 9 A after a 2.4 kW battery command;
+  the next simulated battery command rose to 7.89 kW. An in-flight Start or
+  idle handover rechecks new clamp evidence. Near-full taper, genuine taper,
+  EV priority and manual ownership retain their separate behavior. No device
+  delivery was measured.
+
 - Upstream `bc200e13`: ordinary Scheduled Charging still requests battery
   preservation before the first Generic/EVAC Start. Repeated refusals before
   a charger write no longer toggle the hold for that loadpoint and selection

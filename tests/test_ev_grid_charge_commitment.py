@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from test_battery_export_allowed_slots import _FakeBattery, _execution_coordinator, _isolated_optimizer_module
 from test_shared_loadpoint_action_guard import _Entry, _Hass, actions, ownership
 from test_shared_pause_evac_behavior import FakeEvac, setup
 
@@ -220,7 +221,7 @@ def test_running_shared_charger_sheds_actual_current_to_protect_battery(monkeypa
 
 @pytest.mark.parametrize("backend", ["generic", "sigenergy"])
 @pytest.mark.parametrize("stage", ["first_start", "idle_handover"])
-@pytest.mark.parametrize("change", ["replace_plan", "lose_force_owner"])
+@pytest.mark.parametrize("change", ["replace_plan", "lose_force_owner", "acknowledge_clamp"])
 def test_changed_battery_commitment_requires_a_fresh_start_budget(monkeypatch, backend, stage, change):
     monkeypatch.setattr(actions, "_dynamic_ev_state", {})
     hass, entry, _, physical, params, runtime, lease = setup(backend)
@@ -234,6 +235,9 @@ def test_changed_battery_commitment_requires_a_fresh_start_budget(monkeypatch, b
     site = hass.data["power_sync"][entry.entry_id]
     snapshot = _sigenergy_force(hass, entry, now, watts=4000. if change == "replace_plan" else 6400.)
     coordinator = site["optimization_coordinator"]
+    if change == "acknowledge_clamp":
+        row = coordinator._get_current_action()
+        row.power_w = row.battery_charge_w = snapshot["power_w"] = 8400.
     site["amber_prices"] = {"import_cents": -5}
     runtime.update(current_amps=0, charging_started=False)
     if stage == "first_start":
@@ -265,6 +269,9 @@ def test_changed_battery_commitment_requires_a_fresh_start_budget(monkeypatch, b
                 coordinator._get_current_action = lambda: new_row
                 coordinator._get_active_force_state = lambda: {**snapshot, "power_w": 7700.,
                                                                  "charge_target_changed_at": now}
+            elif change == "acknowledge_clamp":
+                row = coordinator._get_current_action()
+                snapshot.update(power_w=5400., charge_command_plan=(row.timestamp, row.power_w))
             else:
                 coordinator._get_active_force_state = lambda: {**snapshot, "scope": "external", "source": "manual",
                                                                  "power_w": 5400.}
@@ -291,8 +298,9 @@ def test_changed_battery_commitment_requires_a_fresh_start_budget(monkeypatch, b
         assert ownership.get_ev_ownership(hass, entry, physical)[1] is lease
     else:
         assert physical not in actions._dynamic_ev_state.get(entry.entry_id, {})
-    if change == "replace_plan":
-        # The new 7.7 kW command still consumes too much of the 2.4 kW headroom.
+    if change != "lose_force_owner":
+        # Neither a larger commitment nor a newly clamped battery grants
+        # enough headroom for a fresh Start at the charger's minimum.
         assert not asyncio.run(actions._action_start_ev_charging_dynamic(hass, entry, incoming))
         assert not _charger_writes(hass, device, backend)
     else:
@@ -301,3 +309,85 @@ def test_changed_battery_commitment_requires_a_fresh_start_budget(monkeypatch, b
         assert asyncio.run(actions._action_start_ev_charging_dynamic(hass, entry, incoming))
         assert _charger_writes(hass, device, backend) == [("set_value", 10), ("turn_on", None)]
         assert actions._dynamic_ev_state[entry.entry_id][physical]["current_amps"] == 10
+
+
+@pytest.mark.parametrize("backend", ["generic", "sigenergy"])
+@pytest.mark.parametrize("case", ["limited", "taper", "failed", "manual", "replanned", "expired", "priority", "near_full"])
+def test_acknowledged_site_clamp_does_not_look_like_taper(monkeypatch, backend, case):
+    """Replay one adopted battery row and the actual shared charger write path."""
+    monkeypatch.setattr(actions, "_dynamic_ev_state", {})
+    hass, entry, _, physical, params, runtime, lease = setup(backend)
+    now = datetime.now(timezone.utc)
+    hass.states.get("sensor.connected_vehicle").last_changed = now - timedelta(minutes=1)
+    hass.states.get("number.shared_ev_amps").state = "32"
+    params.update(owner_mode="scheduled", dynamic_mode="battery_target", reserve_battery_charge=case != "priority",
+                  sigenergy_charger_type="evac" if backend == "sigenergy" else None,
+                  min_charge_amps=6, max_charge_amps=32, voltage=230, phases=1)
+    lease.update(owner_mode="scheduled", last_commanded_amps=32)
+    runtime.update(charging_started=True, current_amps=32, target_amps=32)
+    runtime["_battery_acceptance_learner"] = {"target_kw": 8., "last_soc": 50., "learned_kw": 2.4}
+
+    battery = _FakeBattery(force_charge_result=case != "failed")
+
+    # Site load includes the car. In the taper counterexample the battery was
+    # commanded with room for 8 kW, but only drew 2.4 kW when the car was sampled.
+    battery_command_load = 6.2 if case == "taper" else 11.8
+    action = SimpleNamespace(action="charge", timestamp=now - timedelta(minutes=1),
+                             power_w=8000., battery_charge_w=8000.)
+    command = 8000. if case == "taper" else 2400.
+    # Scope the optimizer fixture's module stubs to battery dispatch; the EV
+    # dispatch below needs the real shared-loadpoint and integration constants.
+    with _isolated_optimizer_module() as optimizer_module, monkeypatch.context() as battery_fixture:
+        battery_fixture.setattr(optimizer_module.dt_util, "utcnow", lambda: now)
+        battery_fixture.setattr(optimizer_module.dt_util, "now", lambda: now)
+        coordinator = _execution_coordinator(optimizer_module, battery, soc=.5)
+        coordinator.battery_system = "sigenergy"
+        coordinator._enabled = True
+        coordinator._config.max_grid_import_w = 14200
+        coordinator._config.max_charge_w = 15000
+        coordinator._last_import_prices = [0.]
+        coordinator.energy_coordinator = SimpleNamespace(data={
+            "solar_power": 0., "load_power": battery_command_load,
+            "grid_power": battery_command_load, "battery_power": 0.,
+        })
+        coordinator._current_schedule = SimpleNamespace(actions=[action])
+        coordinator._get_current_action = lambda: coordinator._current_schedule.actions[0]
+        asyncio.run(coordinator._execute_optimizer_action(action))
+    assert [watts for _, watts, _ in battery.force_charge_calls] == [pytest.approx(command)]
+    if case == "manual":
+        coordinator._force_state_getter = lambda: {"active": True, "source": "manual", "type": "charge"}
+    elif case == "replanned":
+        coordinator._current_schedule.actions[0] = SimpleNamespace(
+            **{**vars(action), "timestamp": now - timedelta(seconds=20)},
+        )
+    elif case == "expired":
+        coordinator._optimizer_force_state["expires_at"] = now - timedelta(seconds=1)
+    hass.data["power_sync"][entry.entry_id]["optimization_coordinator"] = coordinator
+    monkeypatch.setattr(actions, "_get_tesla_live_status", AsyncMock(return_value={
+        "site_measured_at": now, "solar_power": 0., "battery_power": -2400.,
+        "grid_power": 14000., "load_power": 11600., "ev_power": 7360.,
+        "battery_soc": 96. if case == "near_full" else 50.,
+    }))
+    monkeypatch.setattr(actions, "_resolve_max_grid_import_kw", AsyncMock(return_value=14.2))
+    device = _RecordingEvac()
+    monkeypatch.setattr(actions, "_new_sigenergy_charger", lambda _: device)
+
+    asyncio.run(actions._dynamic_ev_update(hass, entry, entry.entry_id, physical))
+
+    actual = _charger_writes(hass, device, backend), runtime["current_amps"]
+    expected = ([("set_value", 9)], 9) if case == "limited" else ([], 32)
+    assert actual == expected, f"charge command {command:.0f} W; actual charger writes and A: {actual}"
+    assert ownership.get_ev_ownership(hass, entry, physical)[1] is lease
+
+    if case == "limited":
+        # Replay the next optimizer refresh with house load unchanged and the
+        # site meter settled after the observed EV command. No live devices.
+        ev_w = runtime["current_amps"] * params["voltage"]
+        next_load_kw = (11600. - 7360. + ev_w) / 1000.
+        coordinator.energy_coordinator.data.update(load_power=next_load_kw, grid_power=next_load_kw + 2.4,
+                                                   battery_power=-2.4)
+        with _isolated_optimizer_module(), monkeypatch.context() as battery_fixture:
+            battery_fixture.setattr(optimizer_module.dt_util, "utcnow", lambda: now)
+            battery_fixture.setattr(optimizer_module.dt_util, "now", lambda: now)
+            asyncio.run(coordinator._execute_optimizer_action(action))
+        assert [watts for _, watts, _ in battery.force_charge_calls] == [2400., pytest.approx(7890.)]
