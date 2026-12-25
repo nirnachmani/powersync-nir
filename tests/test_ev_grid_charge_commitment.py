@@ -317,7 +317,15 @@ def test_acknowledged_site_clamp_does_not_look_like_taper(monkeypatch, backend, 
     """Replay one adopted battery row and the actual shared charger write path."""
     monkeypatch.setattr(actions, "_dynamic_ev_state", {})
     hass, entry, _, physical, params, runtime, lease = setup(backend)
-    now = datetime.now(timezone.utc)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return instant if tz is not None else instant.replace(tzinfo=None)
+
+    now = instant = Clock.fromtimestamp(datetime.now(timezone.utc).timestamp(), timezone.utc)
+    monkeypatch.setattr(actions, "datetime", Clock)
+    monkeypatch.setattr(actions.dt_util, "utcnow", lambda: instant)
     hass.states.get("sensor.connected_vehicle").last_changed = now - timedelta(minutes=1)
     hass.states.get("number.shared_ev_amps").state = "32"
     params.update(owner_mode="scheduled", dynamic_mode="battery_target", reserve_battery_charge=case != "priority",
@@ -363,11 +371,12 @@ def test_acknowledged_site_clamp_does_not_look_like_taper(monkeypatch, backend, 
     elif case == "expired":
         coordinator._optimizer_force_state["expires_at"] = now - timedelta(seconds=1)
     hass.data["power_sync"][entry.entry_id]["optimization_coordinator"] = coordinator
-    monkeypatch.setattr(actions, "_get_tesla_live_status", AsyncMock(return_value={
+    live = {
         "site_measured_at": now, "solar_power": 0., "battery_power": -2400.,
         "grid_power": 14000., "load_power": 11600., "ev_power": 7360.,
         "battery_soc": 96. if case == "near_full" else 50.,
-    }))
+    }
+    monkeypatch.setattr(actions, "_get_tesla_live_status", AsyncMock(return_value=live))
     monkeypatch.setattr(actions, "_resolve_max_grid_import_kw", AsyncMock(return_value=14.2))
     device = _RecordingEvac()
     monkeypatch.setattr(actions, "_new_sigenergy_charger", lambda _: device)
@@ -386,8 +395,38 @@ def test_acknowledged_site_clamp_does_not_look_like_taper(monkeypatch, backend, 
         next_load_kw = (11600. - 7360. + ev_w) / 1000.
         coordinator.energy_coordinator.data.update(load_power=next_load_kw, grid_power=next_load_kw + 2.4,
                                                    battery_power=-2.4)
+        instant += timedelta(seconds=20)
         with _isolated_optimizer_module(), monkeypatch.context() as battery_fixture:
-            battery_fixture.setattr(optimizer_module.dt_util, "utcnow", lambda: now)
-            battery_fixture.setattr(optimizer_module.dt_util, "now", lambda: now)
+            battery_fixture.setattr(optimizer_module.dt_util, "utcnow", lambda: instant)
+            battery_fixture.setattr(optimizer_module.dt_util, "now", lambda: instant)
             asyncio.run(coordinator._execute_optimizer_action(action))
         assert [watts for _, watts, _ in battery.force_charge_calls] == [2400., pytest.approx(7890.)]
+        deadline = instant + timedelta(seconds=60)
+        assert coordinator._optimizer_force_state["charge_recovery_until"] == deadline
+
+        # The car's reduction has settled but the battery is still reporting
+        # its old draw. The next EV update must not take the released room back.
+        hass.states.get("number.shared_ev_amps").state = "9"
+        live.update(site_measured_at=instant, grid_power=(next_load_kw + 2.4) * 1000,
+                    load_power=next_load_kw * 1000, ev_power=ev_w)
+        for delay in (0, 35, 30):
+            instant += timedelta(seconds=delay)
+            if delay == 35:
+                # An acknowledgment of the same battery target cannot extend
+                # the original hold, even if it renews the force expiry.
+                with monkeypatch.context() as clock:
+                    clock.setattr(optimizer_module.dt_util, "utcnow", lambda: instant)
+                    coordinator._set_optimizer_force_state("charge", 10, 7890., charge_action=action)
+                assert coordinator._optimizer_force_state["charge_recovery_until"] == deadline
+            live["site_measured_at"] = instant
+            asyncio.run(actions._dynamic_ev_update(hass, entry, entry.entry_id, physical))
+            actual = _charger_writes(hass, device, backend)
+            assert actual == [("set_value", 9)], f"premature EV writes: {actual}"
+
+        # Stable low intake with spare grid headroom after the ramp window is
+        # genuine taper for allocator purposes. It can earn room again.
+        instant += timedelta(seconds=30)
+        live["site_measured_at"] = instant
+        asyncio.run(actions._dynamic_ev_update(hass, entry, entry.entry_id, physical))
+        actual = _charger_writes(hass, device, backend)
+        assert actual == [("set_value", 9), ("set_value", 32)], actual

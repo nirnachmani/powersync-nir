@@ -12081,7 +12081,7 @@ def _ev_battery_charge_reservation_plan_kw(hass, entry, params, planned_kw):
 
 
 def _ev_battery_charge_is_import_limited(hass, entry, params):
-    """An accepted Sigenergy command below this slot's plan is not BMS taper."""
+    """Reserve an accepted Sigenergy clamp and the short ramp after release."""
     if not _ev_can_reserve_sigenergy_grid_charge(hass, entry, params):
         return False
     coordinator = hass.data[DOMAIN][entry.entry_id]["optimization_coordinator"]
@@ -12105,10 +12105,13 @@ def _ev_battery_charge_is_import_limited(hass, entry, params):
     command_w = _coerce_positive_float(force.get("power_w"))
     now = datetime.now(dt_timezone.utc)
     interval = getattr(coordinator._config, "interval_minutes", 5) or 5
+    recovery_until = force.get("charge_recovery_until")
+    recovering = (isinstance(recovery_until, datetime) and recovery_until.utcoffset() is not None
+                  and now < recovery_until)
     return (scheduled_w is not None and command_w is not None
             and force.get("charge_command_plan") == (start, scheduled_w)
             and start <= now < min(expires, start + timedelta(minutes=interval))
-            and command_w < scheduled_w - _BATTERY_TARGET_SHORTFALL_KW * 1000)
+            and (recovering or command_w < scheduled_w - _BATTERY_TARGET_SHORTFALL_KW * 1000))
 
 
 def _ev_battery_charge_reservation_is_current(
@@ -14410,6 +14413,7 @@ def _effective_battery_charge_reserve_kw(
         # optimizer refresh without treating our own lower command as taper.
         learner.pop("candidate_kw", None)
         learner.pop("candidate_samples", None)
+        learner.pop("learned_kw", None)
         return target_battery_charge_kw, False
 
     learned_kw = learner.get("learned_kw")

@@ -30,6 +30,8 @@ These actions change the mode's saved eligibility, not the physical charger dire
 
 In the EV dashboard, open **Smart Schedule → Charging rules** for the logical vehicle you want to edit. Set its default strategy, import price limit, and battery or grid protections. A blank weekday override inherits that vehicle's default. Strategy and price use the Home Assistant weekday of the next departure (or today if none is set); battery and grid protections use the local weekday when charging runs. **Meet Deadline** can use grid energy above the price limit. Saving the rules does not select another vehicle or start a charge.
 
+When the home battery has priority during a free-grid Smart Schedule window, PowerSync can slow or pause a Generic or Sigenergy EVAC charger to give a Sigenergy home battery room for its planned grid charge. A battery command reduced by the site import limit is not treated as battery taper. Once the battery command recovers, PowerSync briefly keeps that room available while the battery ramps up. If fresh readings still show lower battery intake and spare import capacity afterward, the EV can use the spare room. The vehicle's charging rules and the site's import limit still apply.
+
 **Learn from my trips** treats the target saved for each logical vehicle as its floor. For example, a week of short trips won't lower a saved 80% target; a learned target must be at least 10 percentage points higher to be suggested. To lower the target, edit it under **Advanced** or explicitly accept the lower target offered for a no-grid conflict. See [Smart Schedule trip learning](wiki/Smart-Optimization.md#smart-schedule-setup-in-home-assistant) for how PowerSync uses local trip history.
 
 ## Keep the home battery during a manual charge

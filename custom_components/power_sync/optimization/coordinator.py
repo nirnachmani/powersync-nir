@@ -13755,9 +13755,22 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # that may be refused at the demand, ownership, or hardware boundary.
             slot = self._as_utc_datetime(getattr(charge_action, "timestamp", None))
             if slot is not None:
-                self._optimizer_force_state["charge_command_plan"] = (
-                    slot, getattr(charge_action, "power_w", None),
-                )
+                plan = (slot, _positive_finite_number(getattr(charge_action, "power_w", None)))
+                self._optimizer_force_state["charge_command_plan"] = plan
+                previous = existing_state if isinstance(existing_state, dict) else {}
+                previous_end = self._as_utc_datetime(previous.get("expires_at"))
+                if (previous.get("active") and previous.get("type") == "charge"
+                        and previous.get("charge_command_plan") == plan
+                        and previous_end is not None and now < previous_end):
+                    previous_w = _positive_finite_number(previous.get("power_w"))
+                    recovery_until = self._as_utc_datetime(previous.get("charge_recovery_until"))
+                    # Leave room for telemetry to catch up after releasing a
+                    # clamp. Reissuing identical watts does not renew the hold.
+                    if (plan[1] is not None and previous_w is not None
+                            and previous_w < plan[1] - 200 and power_w >= plan[1] - 200):
+                        recovery_until = now + timedelta(seconds=60)
+                    if recovery_until is not None and now < recovery_until:
+                        self._optimizer_force_state["charge_recovery_until"] = recovery_until
         if reserve_recheck_at is not None:
             self._optimizer_force_state["reserve_recheck_at"] = reserve_recheck_at
 
