@@ -224,32 +224,40 @@ def test_running_shared_charger_sheds_actual_current_to_protect_battery(monkeypa
     ("noise", 14), ("smart_noise", 14), ("real_overshoot", 11), ("near_reserve", 13), ("shortfall", 10),
     ("stale_site", 13), ("skewed_charger_meter", 13), ("no_charger_readback", 13), ("adopted_ceiling", 10),
     ("no_grid", 0),
+    ("boundary_100w", 14), ("above_101w", 13), ("stale_charger_meter", 13),
+    ("binding_phase_limit", 10), ("idle", 0),
 ])
 def test_running_shared_ev_holds_beside_battery_only_for_meter_noise(monkeypatch, backend, case, expected):
     monkeypatch.setattr(actions, "_dynamic_ev_state", {})
+    monkeypatch.setattr(actions, "_phase_load_management_targets", {})
     hass, entry, _, physical, params, runtime, lease = setup(backend)
     now = datetime.now(timezone.utc)
     monkeypatch.setattr(actions.dt_util, "utcnow", lambda: now)
     monkeypatch.setattr(actions.dt_util, "now", lambda: now)
     hass.states.get("sensor.connected_vehicle").last_changed = now - timedelta(minutes=2)
-    hass.states.get("number.shared_ev_amps").state = "14"
+    initial_amps = 0 if case == "idle" else 14
+    hass.states.get("switch.shared_ev").state = "on" if initial_amps else "off"
+    hass.states.get("number.shared_ev_amps").state = str(initial_amps)
     mode = "smart_schedule" if case == "smart_noise" else "scheduled"
     params.update(owner_mode=mode, dynamic_mode="battery_target", reserve_battery_charge=True,
                   no_grid_import=case == "no_grid",
                   sigenergy_charger_type="evac" if backend == "sigenergy" else None,
                   min_charge_amps=6, max_charge_amps=32, voltage=230, phases=1)
-    lease.update(owner_mode=mode, last_commanded_amps=14)
-    runtime.update(charging_started=True, current_amps=14, target_amps=14)
+    lease.update(owner_mode=mode, last_commanded_amps=initial_amps)
+    runtime.update(charging_started=bool(initial_amps), current_amps=initial_amps, target_amps=initial_amps)
     _sigenergy_force(hass, entry, now, watts=4000.)
     site_data = hass.data["power_sync"][entry.entry_id]
     coordinator = site_data["optimization_coordinator"]
     slot = coordinator._get_current_action()
+    # Leave planned room up to 32 A in the hold cases so the EV ceiling cannot
+    # explain the lack of a rate increase (or an idle Start).
     allocation = 2300. if case == "adopted_ceiling" else 7360.
     coordinator._current_schedule = SimpleNamespace(actions=[slot], last_updated=now)
     coordinator._last_ev_charge_schedule_updated = now
     coordinator._last_ev_charge_by_vehicle_w = {"shared_ev_profile_a": [allocation]}
 
-    grid_w = 10120. if case == "real_overshoot" else 9520.
+    import_limit_kw = 14.2 if case in {"boundary_100w", "above_101w"} else 9.5
+    grid_w = {"boundary_100w": 14300., "above_101w": 14301., "real_overshoot": 10120.}.get(case, 9520.)
     battery_w = {"near_reserve": 4100., "shortfall": 3000.}.get(case, 5400.)
     site = {
         "site_measured_at": now - timedelta(minutes=2) if case == "stale_site" else now,
@@ -260,8 +268,20 @@ def test_running_shared_ev_holds_beside_battery_only_for_meter_noise(monkeypatch
     entry.options = {**entry.options, "shared_loadpoint_profile_a_soc_entity": "sensor.tank_soc"}
     readings = {"sensor.tank_soc": SimpleNamespace(state="50", last_updated=now)}
     hass.states.get = lambda entity: readings.get(entity) or original(entity)
+    if case == "binding_phase_limit":
+        params.update(phase_assignment="l1", observed_charge_current_entity="sensor.ev_current")
+        site_data["automation_store"]._data["home_power_settings"] = {
+            "phase_type": "three", "max_grid_import_amps": 32,
+            "phase_load_management_enabled": True, "phase_current_safety_margin_amps": 2,
+            **{f"phase_current_entity_l{i}": f"sensor.l{i}_current" for i in range(1, 4)},
+        }
+        for entity, amps in {"sensor.l1_current": 34, "sensor.l2_current": 4,
+                             "sensor.l3_current": 3, "sensor.ev_current": 14}.items():
+            readings[entity] = SimpleNamespace(
+                state=str(amps), attributes={"unit_of_measurement": "A"}, last_reported=now,
+            )
     if case != "no_charger_readback":
-        meter_at = now - timedelta(seconds=6) if case == "skewed_charger_meter" else now
+        meter_at = now - timedelta(seconds={"skewed_charger_meter": 6, "stale_charger_meter": 31}.get(case, 0))
         if backend == "generic":
             readings["sensor.shared_ev_power"] = SimpleNamespace(
                 state="3220", attributes={"unit_of_measurement": "W"}, last_reported=meter_at,
@@ -271,16 +291,24 @@ def test_running_shared_ev_holds_beside_battery_only_for_meter_noise(monkeypatch
                              observed_sigenergy_charger_state=SimpleNamespace(
                                  charger_type="evac", status="c2", is_charging=True, power_kw=3.22))
     monkeypatch.setattr(actions, "_get_tesla_live_status", AsyncMock(return_value=site))
-    monkeypatch.setattr(actions, "_resolve_max_grid_import_kw", AsyncMock(return_value=9.5))
+    monkeypatch.setattr(actions, "_resolve_max_grid_import_kw", AsyncMock(return_value=import_limit_kw))
     device = _RecordingEvac()
     monkeypatch.setattr(actions, "_new_sigenergy_charger", lambda _: device)
 
     asyncio.run(actions._dynamic_ev_update(hass, entry, entry.entry_id, physical))
 
     actual = _charger_writes(hass, device, backend), runtime["current_amps"]
-    if case == "no_grid":
+    if case == "binding_phase_limit":
+        phase = site_data.get("phase_load_management_status", {})
+        assert (phase.get("limiting_phase"), phase.get("allocated_amps")) == ("l1", 10), repr(phase)
+        assert actual[0] == [("set_value", 10)]
+    elif case == "no_grid":
         # A dispatched Stop is not physical settlement; the last applied rate stays visible.
         assert actual == ([("turn_off", None)], 14)
+    elif case == "idle":
+        # Even positive charger feedback from the last interval cannot Start an idle EV.
+        assert actual == ([], 0)
+        assert runtime["charging_started"] is False
     else:
         assert actual == ([] if expected == 14 else [("set_value", expected)], expected)
     assert ownership.get_ev_ownership(hass, entry, physical)[1] is lease

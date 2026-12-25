@@ -20545,7 +20545,8 @@ async def _dynamic_ev_update(
     # Convert to kW for cleaner math (matching HA automation)
     # battery_power: Positive = discharging, Negative = charging
     battery_power_kw = (live_status.get("battery_power", 0) or 0) / 1000
-    grid_power_kw = (live_status.get("grid_power", 0) or 0) / 1000
+    grid_power_w = live_status.get("grid_power", 0) or 0
+    grid_power_kw = grid_power_w / 1000
     site_at = live_status.get("site_measured_at") or live_status.get("site_observed_at")
     rate_meter = _dynamic_ev_rate_meter(hass, config_entry, vehicle_id, params)
     cut = state.get("_ev_rate_cut")
@@ -20660,7 +20661,9 @@ async def _dynamic_ev_update(
     # Do not turn the tolerance into extra capacity or change the raw inputs
     # for acceptance learning, source budgets, or any other dispatch path.
     retain_at_import_limit = (
-        -_SITE_HEADROOM_EPSILON_KW <= grid_headroom_kw < 0
+        # Compare in meter units; allow only floating-point conversion noise
+        # at the inclusive boundary, not another watt of import.
+        0 < grid_power_w - max_grid_import_kw * 1000 <= _SITE_HEADROOM_EPSILON_KW * 1000 + 1e-6
         and max_grid_import_kw > 0 and cut_credit_kw <= 0
         and (params.get("charger_type") == "generic" or native_evac)
         and not (prioritise_ev or no_grid_import or physical_restart_required or bridge_slot or boost)
