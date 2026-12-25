@@ -1,3 +1,17 @@
+<!-- release: v2.12.2211-nir.1 -->
+
+## Per-car charging settings and steadier charging alongside a Sigenergy battery
+
+- In the Home Assistant EV panel, **Car settings** now lets you edit Solar Charging, priority, minimum and maximum current, phases and voltage for saved Generic and Sigenergy EVAC profiles. Saving does not switch vehicles, start charging or transfer control. On an older profile, a minimum or maximum current edit from Android now takes effect even if an older saved value was overriding it. Editing one limit leaves the other unchanged.
+- With **Yield** selected, Scheduled and Price Level charging leave a verified external charge alone on the shared charger. While a previous Stop awaits confirmation, an eligible retry keeps the original lease and issues no new command.
+- On a standalone Generic charger, grid-eligible Price Level can take over an already-running charge without replaying Start. It needs consistent charging feedback from the current switch-on period, at most one hour old; a previous Stop requires a later switch-on and corresponding feedback. Shared charger and new Start checks are unchanged.
+- When the optimizer has already committed more grid power to the Sigenergy home battery than the planned reserve, managed Generic and EVAC charging can slow to protect that commitment. A pending Start or idle handover waits for a fresh budget if the commitment changes. Conversely, if the site import limit temporarily reduces the battery command below its plan, the EV no longer treats that as taper. After the command recovers, PowerSync holds the space briefly for the battery to ramp up before letting fresh readings show whether spare power is available.
+- A running managed EV can hold its rate through up to 100 W of import meter noise when fresh, matched readings show that the home battery is charging more than 200 W above its reserve. This cannot start or speed up the car. Larger overruns, no-grid and per-phase rules, lower EV allocations and battery shortfalls keep their existing protections.
+- Priority battery export can account for a later solar refill already in the optimizer plan even when a separate grid refill is scheduled. Reserve, tariff, export permission and live device checks still apply.
+- The Battery Health card no longer claims every pack contributed to the source-reported capacity when individual readings are incomplete. Capacity and health calculations are unchanged.
+
+No settings migration is required. Verified offline; publishing does not install or restart Home Assistant.
+
 <!-- release: v2.12.2187-nir.5 -->
 
 ## Smart Solar restarts, idle handoff, and Solar planning refreshes
