@@ -1309,6 +1309,7 @@ _EV_GRID_CHARGE_RESERVATION_REVIEWED = '16b04ec6ad0a47ccaa54bcd37ec6d411cfd871ed
 _MIXED_PRIORITY_REFILL_REVIEWED = 'bfcb37d4f442352d5294c691b0599a4ef39b7df0'
 _ACKNOWLEDGED_BATTERY_CLAMP_BASE = '1e231c6dc642e0319cd96b1e40d8ae2214149407'
 _ACKNOWLEDGED_BATTERY_CLAMP_REVIEWED = '151d295f7ed36c98dff6d85aaf46b713d5516346'
+_COORDINATED_EXTERNAL_YIELD_REVIEWED = '66b1239256f024519d363534df18b488aac959f9'
 _STANDALONE_GENERIC_ADOPTION_REVIEWED = '8a84c21e04bc699a11dbaf55d57ab6552ce894b6'
 _ABOVE_RESERVE_RATE_RETENTION_BASE = '3533b878d0ca079373784b670d9f16dc935004ce'
 _ABOVE_RESERVE_RATE_RETENTION_REVIEWED = '35908fb2d3786ec549097be93beb58d971afd1ce'
@@ -1346,8 +1347,15 @@ def _before_standalone_generic_adoption(actual: str, path: Path) -> str:
     return actual
 
 
+def _before_coordinated_external_yield(actual: str, path: Path) -> str:
+    if path == _EV_PLANNER and actual == _git_show(_COORDINATED_EXTERNAL_YIELD_REVIEWED, path):
+        return _git_show(_COORDINATED_EXTERNAL_YIELD_REVIEWED + '^', path)
+    return actual
+
+
 def _before_solar_runtime_fixes(actual: str, path: Path) -> str:
     actual = _before_standalone_generic_adoption(actual, path)
+    actual = _before_coordinated_external_yield(actual, path)
     actual = _before_acknowledged_battery_clamp(actual, path)
     actual = _before_mixed_priority_refill(actual, path)
     actual = _before_ev_grid_charge_reservation(actual, path)
@@ -1408,6 +1416,23 @@ def test_acknowledged_battery_clamp_lineage_rejects_unreviewed_edits(path, guard
     assert guard in actual
     mutated = actual.replace(guard, 'unreviewed', 1)
     assert _before_acknowledged_battery_clamp(mutated, path) == mutated
+
+
+@pytest.mark.parametrize('guard', [
+    'if is_shared_stop_fenced(hass, config_entry, loadpoint_id):',
+    'get_external_control_policy(hass, config_entry, profile) == EXTERNAL_CONTROL_POLICY_YIELD',
+    'lease.get("owner") == "external" and lease.get("active_profile_id") == profile',
+    'or is_fresh_external_shared_observation(',
+])
+def test_coordinated_external_yield_lineage_rejects_unreviewed_edits(guard):
+    path = _EV_PLANNER
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_coordinated_external_yield(actual, path) == _git_show(
+        _COORDINATED_EXTERNAL_YIELD_REVIEWED + '^', path,
+    )
+    assert guard in actual
+    mutated = actual.replace(guard, 'unreviewed', 1)
+    assert _before_coordinated_external_yield(mutated, path) == mutated
 
 
 @pytest.mark.parametrize('guard', [
