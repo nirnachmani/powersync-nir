@@ -518,6 +518,14 @@ canonical identity and ownership checks; they are not API payload bypasses.
 
 ## Unified EV and site energy planning
 
+- Upstream `0a07f972`: an already-running grid-eligible Generic or Sigenergy
+  EVAC can retain its current rate with paired fresh charger and site readings,
+  a battery already above its reserve and at most 100 W of import-limit noise.
+  No additional capacity is granted. The current allocation, genuine battery
+  shortfall, site overshoot, no-grid and phase limits still take precedence.
+  Starts and optimizer battery dispatch are unchanged. The Tesla-only group
+  update and BLE restart/Stop workaround are not ported.
+
 - Upstream `d75b6347`: a Sigenergy grid-charge command reduced by the site
   import cap no longer trains the EV controller to treat the reduction as
   battery taper. Use the accepted command for the current battery slot and

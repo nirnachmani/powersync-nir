@@ -20655,12 +20655,34 @@ async def _dynamic_ev_update(
     ev_relevant_grid_kw = grid_power_kw - battery_charging_kw
     if cut_credit_kw > 0 and ev_relevant_grid_kw > grid_import_tolerance_kw:
         ev_relevant_grid_kw = max(0.0, ev_relevant_grid_kw - cut_credit_kw)
+    # Only retain a measured running rate when the battery is already above
+    # its reserve and site import is within meter noise of the positive limit.
+    # Do not turn the tolerance into extra capacity or change the raw inputs
+    # for acceptance learning, source budgets, or any other dispatch path.
+    retain_at_import_limit = (
+        -_SITE_HEADROOM_EPSILON_KW <= grid_headroom_kw < 0
+        and max_grid_import_kw > 0 and cut_credit_kw <= 0
+        and (params.get("charger_type") == "generic" or native_evac)
+        and not (prioritise_ev or no_grid_import or physical_restart_required or bridge_slot or boost)
+        and not state.get("paused") and state.get("charging_started") and current_amps >= min_amps
+        and not _has_pending_sigen_limit(state) and not _phase_load_management_applies(hass, config_entry, params)
+        and effective_battery_target_kw > 0
+        and math.isfinite(battery_charging_kw)
+        and battery_charging_kw > (
+            max(target_battery_charge_kw, effective_battery_target_kw) + _BATTERY_TARGET_SHORTFALL_KW
+        )
+        and isinstance(site_at, datetime) and site_at.utcoffset() is not None
+        and is_current_ev_power_observation(site_at, at=dt_util.utcnow(), max_age=timedelta(seconds=30))
+        and not _site_sample_predates_ev_rate_change(live_status, state)
+        and rate_meter is not None and abs(site_at - rate_meter[1]) <= timedelta(seconds=5)
+    )
+    rate_headroom_kw = 0.0 if retain_at_import_limit else grid_headroom_kw
     if prioritise_ev:
         # Leave battery taper to the inverter and budget only measured grid headroom.
         available_power_kw = grid_headroom_kw
     elif effective_battery_target_kw > 0:
         available_power_kw = _battery_target_available_kw(
-            grid_headroom_kw,
+            rate_headroom_kw,
             effective_battery_target_kw,
             battery_charging_kw,
             acceptance_learned=acceptance_learned,
@@ -20690,11 +20712,9 @@ async def _dynamic_ev_update(
     else:
         available_power_kw = grid_headroom_kw
 
-    # Hard ceiling for every branch above: never command EV load that pushes
-    # site import past the meter limit. The battery-surplus branch spends the
-    # battery's own grid-charging draw, which is not spare capacity. The
-    # scheduled minimum-rate floor below still overrides this at amp level.
-    available_power_kw = min(available_power_kw, grid_headroom_kw)
+    # Battery surplus is not extra import headroom. The retention exception
+    # permits zero additional power, never a higher EV rate.
+    available_power_kw = min(available_power_kw, rate_headroom_kw)
     battery_ramp = False
     if no_grid_import:
         # An idle ESS does not authorize grid use. Apply the ceiling even when
@@ -20976,7 +20996,7 @@ async def _dynamic_ev_update(
         if params.get("charger_type") in ("generic", "sigenergy"):
             # Rounding must not grant an extra amp beyond live site headroom.
             site_ceiling_amps = max(0, math.floor(
-                current_amps + grid_headroom_kw * 1000 / (voltage * phases) + 1e-9
+                current_amps + rate_headroom_kw * 1000 / (voltage * phases) + 1e-9
             ))
             new_amps = min(new_amps, site_ceiling_amps)
             if 0 < new_amps < min_amps:

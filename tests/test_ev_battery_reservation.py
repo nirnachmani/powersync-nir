@@ -364,7 +364,8 @@ def test_available_power_is_clamped_to_grid_headroom():
     # which is not spare capacity. Guards the clamp that bounds every branch.
     source = (ROOT / "automations" / "actions.py").read_text()
 
-    assert "available_power_kw = min(available_power_kw, grid_headroom_kw)" in source
+    assert "rate_headroom_kw = 0.0 if retain_at_import_limit else grid_headroom_kw" in source
+    assert "available_power_kw = min(available_power_kw, rate_headroom_kw)" in source
 
 
 def _extract_planner_function(name: str):

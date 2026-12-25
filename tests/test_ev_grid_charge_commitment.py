@@ -220,6 +220,73 @@ def test_running_shared_charger_sheds_actual_current_to_protect_battery(monkeypa
 
 
 @pytest.mark.parametrize("backend", ["generic", "sigenergy"])
+@pytest.mark.parametrize("case, expected", [
+    ("noise", 14), ("smart_noise", 14), ("real_overshoot", 11), ("near_reserve", 13), ("shortfall", 10),
+    ("stale_site", 13), ("skewed_charger_meter", 13), ("no_charger_readback", 13), ("adopted_ceiling", 10),
+    ("no_grid", 0),
+])
+def test_running_shared_ev_holds_beside_battery_only_for_meter_noise(monkeypatch, backend, case, expected):
+    monkeypatch.setattr(actions, "_dynamic_ev_state", {})
+    hass, entry, _, physical, params, runtime, lease = setup(backend)
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(actions.dt_util, "utcnow", lambda: now)
+    monkeypatch.setattr(actions.dt_util, "now", lambda: now)
+    hass.states.get("sensor.connected_vehicle").last_changed = now - timedelta(minutes=2)
+    hass.states.get("number.shared_ev_amps").state = "14"
+    mode = "smart_schedule" if case == "smart_noise" else "scheduled"
+    params.update(owner_mode=mode, dynamic_mode="battery_target", reserve_battery_charge=True,
+                  no_grid_import=case == "no_grid",
+                  sigenergy_charger_type="evac" if backend == "sigenergy" else None,
+                  min_charge_amps=6, max_charge_amps=32, voltage=230, phases=1)
+    lease.update(owner_mode=mode, last_commanded_amps=14)
+    runtime.update(charging_started=True, current_amps=14, target_amps=14)
+    _sigenergy_force(hass, entry, now, watts=4000.)
+    site_data = hass.data["power_sync"][entry.entry_id]
+    coordinator = site_data["optimization_coordinator"]
+    slot = coordinator._get_current_action()
+    allocation = 2300. if case == "adopted_ceiling" else 7360.
+    coordinator._current_schedule = SimpleNamespace(actions=[slot], last_updated=now)
+    coordinator._last_ev_charge_schedule_updated = now
+    coordinator._last_ev_charge_by_vehicle_w = {"shared_ev_profile_a": [allocation]}
+
+    grid_w = 10120. if case == "real_overshoot" else 9520.
+    battery_w = {"near_reserve": 4100., "shortfall": 3000.}.get(case, 5400.)
+    site = {
+        "site_measured_at": now - timedelta(minutes=2) if case == "stale_site" else now,
+        "solar_power": 0., "battery_power": -battery_w, "grid_power": grid_w,
+        "load_power": grid_w - battery_w, "ev_power": 3220., "battery_soc": 50.,
+    }
+    original = hass.states.get
+    entry.options = {**entry.options, "shared_loadpoint_profile_a_soc_entity": "sensor.tank_soc"}
+    readings = {"sensor.tank_soc": SimpleNamespace(state="50", last_updated=now)}
+    hass.states.get = lambda entity: readings.get(entity) or original(entity)
+    if case != "no_charger_readback":
+        meter_at = now - timedelta(seconds=6) if case == "skewed_charger_meter" else now
+        if backend == "generic":
+            readings["sensor.shared_ev_power"] = SimpleNamespace(
+                state="3220", attributes={"unit_of_measurement": "W"}, last_reported=meter_at,
+            )
+        else:
+            site_data.update(observed_sigenergy_charger_state_at=meter_at,
+                             observed_sigenergy_charger_state=SimpleNamespace(
+                                 charger_type="evac", status="c2", is_charging=True, power_kw=3.22))
+    monkeypatch.setattr(actions, "_get_tesla_live_status", AsyncMock(return_value=site))
+    monkeypatch.setattr(actions, "_resolve_max_grid_import_kw", AsyncMock(return_value=9.5))
+    device = _RecordingEvac()
+    monkeypatch.setattr(actions, "_new_sigenergy_charger", lambda _: device)
+
+    asyncio.run(actions._dynamic_ev_update(hass, entry, entry.entry_id, physical))
+
+    actual = _charger_writes(hass, device, backend), runtime["current_amps"]
+    if case == "no_grid":
+        # A dispatched Stop is not physical settlement; the last applied rate stays visible.
+        assert actual == ([("turn_off", None)], 14)
+    else:
+        assert actual == ([] if expected == 14 else [("set_value", expected)], expected)
+    assert ownership.get_ev_ownership(hass, entry, physical)[1] is lease
+
+
+@pytest.mark.parametrize("backend", ["generic", "sigenergy"])
 @pytest.mark.parametrize("stage", ["first_start", "idle_handover"])
 @pytest.mark.parametrize("change", ["replace_plan", "lose_force_owner", "acknowledge_clamp"])
 def test_changed_battery_commitment_requires_a_fresh_start_budget(monkeypatch, backend, stage, change):

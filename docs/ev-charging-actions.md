@@ -38,6 +38,8 @@ When the home battery has priority during a free-grid Smart Schedule window, Pow
 
 **Learn from my trips** treats the target saved for each logical vehicle as its floor. For example, a week of short trips won't lower a saved 80% target; a learned target must be at least 10 percentage points higher to be suggested. To lower the target, edit it under **Advanced** or explicitly accept the lower target offered for a no-grid conflict. See [Smart Schedule trip learning](wiki/Smart-Optimization.md#smart-schedule-setup-in-home-assistant) for how PowerSync uses local trip history.
 
+During managed grid charging, a running Generic or Sigenergy EVAC charger can keep its current rate if the home battery is already charging above its reserved rate and fresh site and charger measurements show grid import no more than 100 W above its limit. This does not start or speed up the car. A larger overrun, a battery charge shortfall, or a lower adopted EV allocation still reduces the rate. No-grid and per-phase limits keep their existing behavior.
+
 ## Keep the home battery during a manual charge
 
 In the EV dashboard, **Limited Grid + Solar** and **Full Grid + Solar** manual Start offer **Keep home battery for the house**. It is off by default. When PowerSync controls the inverter and confirms the selected charger is drawing power, it can hold home-battery discharge while continuing to allow battery charging. The hold is site-wide: household demand can also move to the grid while it applies. It does not override a manual inverter command or remove EV site limits.
