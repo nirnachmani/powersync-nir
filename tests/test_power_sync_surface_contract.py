@@ -1304,11 +1304,35 @@ _SOLAR_RUNTIME_FIX_GUARDS = {
     COORDINATOR: 'keep_live_allocation=True, supersedes_plan=False',
 }
 
+_EV_GRID_CHARGE_RESERVATION_REVIEWED = '538e8b05f930b81666bf89f7d5cbbac14426283b'
+
+
+def _before_ev_grid_charge_reservation(actual: str, path: Path) -> str:
+    if path == _SOLAR_RETEST_ROLLBACK_ACTIONS and actual == _git_show(_EV_GRID_CHARGE_RESERVATION_REVIEWED, path):
+        return _git_show(_EV_GRID_CHARGE_RESERVATION_REVIEWED + '^', path)
+    return actual
+
 
 def _before_solar_runtime_fixes(actual: str, path: Path) -> str:
+    actual = _before_ev_grid_charge_reservation(actual, path)
     if path in _SOLAR_RUNTIME_FIX_GUARDS and actual == _git_show(_SOLAR_RUNTIME_FIX_REVIEWED, path):
         return _git_show(_SOLAR_RUNTIME_FIX_BASE, path)
     return actual
+
+
+@pytest.mark.parametrize('guard', [
+    'start <= changed <= now < expires',
+    'allow_provisional_taper=initial_reservation_kw == initial_planned_kw',
+    'if not battery_charge_ready():',
+    'or get_ev_ownership(hass, config_entry, vehicle_id)[1] is not shared_lease',
+])
+def test_ev_grid_charge_reservation_lineage_rejects_unreviewed_edits(guard):
+    path = _SOLAR_RETEST_ROLLBACK_ACTIONS
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_ev_grid_charge_reservation(actual, path) == _git_show(_EV_GRID_CHARGE_RESERVATION_REVIEWED + '^', path)
+    assert guard in actual
+    mutated = actual.replace(guard, 'unreviewed', 1)
+    assert _before_ev_grid_charge_reservation(mutated, path) == mutated
 
 
 @pytest.mark.parametrize('path,guard', _SOLAR_RUNTIME_FIX_GUARDS.items())
