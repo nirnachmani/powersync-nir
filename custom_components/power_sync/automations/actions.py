@@ -3839,6 +3839,7 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None, start
     price_reduce_ready = params.get('_price_rollover_reduce_ready')
     price_probe_ready = params.get('_price_solar_probe_ready')
     solar_ready = params.get("_unmodeled_solar_write_ready", lambda: True)
+    battery_charge_ready = params.get("_ev_battery_charge_reservation_ready", lambda: True)
     boost_ready = params.get("_evac_smart_boost_start_ready", lambda: True)
     physical = str(params.get("vehicle_id") or "")
     smart_sigenergy = _smart_sigenergy_command(params)
@@ -3857,7 +3858,8 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None, start
                     and (runtime.get("params") or {}).get("owner_mode") == params.get("owner_mode"))
 
     if not params.get("shared_loadpoint_binding"):
-        return lambda: charger_enabled() and preserve_ready() and solar_ready() and policy_data_ready()
+        return lambda: (charger_enabled() and preserve_ready() and solar_ready()
+                        and policy_data_ready() and battery_charge_ready())
     from .ev_ownership import get_ev_ownership
     from .shared_loadpoint import resolve_shared_loadpoint_command, resolve_shared_profile_soc
     from .shared_start_receipt import generic_start_waiting
@@ -3897,6 +3899,8 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None, start
             return denied('solar_trial_not_authorized')
         if not solar_ready():
             return denied('solar_trial_not_authorized')
+        if not battery_charge_ready():
+            return denied('battery_charge_reservation_changed')
         if not boost_ready():
             return denied('boost_not_authorized')
         if not policy_data_ready():
@@ -4072,7 +4076,7 @@ async def _start_sigenergy_charger(
         start_guard = authorize_start_write
     if (params.get("shared_loadpoint_binding") or _smart_sigenergy_command(params)
             or "_price_preserve_ready" in params or "_unmodeled_solar_write_ready" in params
-            or "_scheduled_start_ready" in params):
+            or "_scheduled_start_ready" in params or "_ev_battery_charge_reservation_ready" in params):
         controller._shared_write_authorized = start_guard
     try:
         success = await controller.start_charging(amps=start_amps)
@@ -4235,7 +4239,7 @@ async def _set_sigenergy_charger_amps(
     guard = None
     if (params.get("shared_loadpoint_binding") or _smart_sigenergy_command(params)
             or "_price_preserve_ready" in params or "_unmodeled_solar_write_ready" in params
-            or "_scheduled_start_ready" in params):
+            or "_scheduled_start_ready" in params or "_ev_battery_charge_reservation_ready" in params):
         guard = _shared_positive_write_guard(hass, config_entry, params, amps=amps)
         if not guard():
             return False
@@ -11221,7 +11225,9 @@ async def _set_vehicle_amps_unchecked(
                         return False
                 elif params.get("shared_loadpoint_binding"):
                     return False
-                local_guarded = "_price_preserve_ready" in params or "_unmodeled_solar_write_ready" in params
+                battery_charge_ready = params.get("_ev_battery_charge_reservation_ready")
+                local_guarded = ("_price_preserve_ready" in params or "_unmodeled_solar_write_ready" in params
+                                 or battery_charge_ready is not None)
                 if local_guarded and not shared_guard():
                     return False
                 if confirmation_started_at is not None:
@@ -11300,6 +11306,10 @@ async def _set_vehicle_amps_unchecked(
                         dispatch_kw = {"on_dispatch": mark_initial_current_dispatch} if automatic_start else {}
                         if (scheduled_ready := params.get("_scheduled_start_ready")) is not None:
                             dispatch_kw["authorize_write"] = scheduled_ready
+                        if battery_charge_ready is not None:
+                            dispatch_kw["authorize_write"] = lambda: shared_guard() and (
+                                scheduled_ready is None or scheduled_ready()
+                            )
                         rate_set = await _set_generic_charger_amps_entity(
                             hass, amps_entity, applied_amps, manual_failure, **dispatch_kw,
                         )
@@ -12023,6 +12033,57 @@ def _optimizer_planned_battery_charge_kw(hass, config_entry) -> Optional[float]:
     except Exception as err:
         _LOGGER.debug("Could not read planned battery charge power: %s", err)
         return None
+
+
+def _ev_can_reserve_sigenergy_grid_charge(hass, entry, params):
+    coordinator = hass.data.get(DOMAIN, {}).get(entry.entry_id, {}).get("optimization_coordinator")
+    return (not params.get("no_grid_import") and params.get("reserve_battery_charge", True)
+            and (params.get("charger_type") == "generic" or (
+                params.get("charger_type") == "sigenergy"
+                and params.get("sigenergy_charger_type", "evac") == "evac"))
+            and getattr(coordinator, "_enabled", False)
+            and getattr(coordinator, "battery_system", None) == "sigenergy"
+            and getattr(getattr(coordinator, "_config", None), "allow_grid_charge", False))
+
+
+def _ev_battery_charge_reservation_plan_kw(hass, entry, params, planned_kw):
+    """Protect this slot's accepted Sigenergy grid charge, not its nameplate.
+
+    On a free import interval the optimizer can send a higher target than the
+    adopted row. Reserve that target while the battery ramps without rewriting
+    the plan or changing solar-only and EV-priority policy.
+    """
+    if planned_kw is None or planned_kw <= 0 or not _ev_can_reserve_sigenergy_grid_charge(hass, entry, params):
+        return planned_kw
+    coordinator = hass.data.get(DOMAIN, {}).get(entry.entry_id, {}).get("optimization_coordinator")
+    current_action = getattr(coordinator, "_get_current_action", None)
+    active_force = getattr(coordinator, "_get_active_force_state", None)
+    if not callable(current_action) or not callable(active_force):
+        return planned_kw
+    action = current_action()
+    if getattr(action, "action", None) != "charge":
+        return planned_kw
+    force = active_force()
+    if (not force.get("active") or force.get("type") != "charge"
+            or force.get("source") != "optimizer" or force.get("scope") != "optimizer"):
+        return planned_kw
+    start = getattr(action, "timestamp", None)
+    changed, expires = force.get("charge_target_changed_at"), force.get("expires_at")
+    if (not isinstance(start, datetime) or not isinstance(changed, datetime) or not isinstance(expires, datetime)
+            or any(stamp.utcoffset() is None for stamp in (start, changed, expires))):
+        return planned_kw
+    now = datetime.now(dt_timezone.utc)
+    interval = getattr(coordinator._config, "interval_minutes", 5) or 5
+    if not (start <= changed <= now < expires and now < start + timedelta(minutes=interval)):
+        return planned_kw
+    watts = _coerce_positive_float(force.get("power_w"))
+    return max(planned_kw, watts / 1000) if watts is not None else planned_kw
+
+
+def _ev_battery_charge_reservation_still_fits(hass, entry, params, budgeted_kw):
+    planned_kw = _optimizer_planned_battery_charge_kw(hass, entry)
+    latest_kw = _ev_battery_charge_reservation_plan_kw(hass, entry, params, planned_kw)
+    return latest_kw is None or latest_kw == planned_kw or latest_kw <= (budgeted_kw or 0)
 
 
 def _running_price_continuation(hass, config_entry, physical, request):
@@ -13188,16 +13249,19 @@ async def _shared_idle_free_grid_ready(hass, config_entry, vehicle_id, params):
         return False
     grid_limit = await _resolve_max_grid_import_kw(hass, config_entry, capped)
     live = await _get_initial_smart_schedule_live_status(hass, config_entry)
+    planned_kw = _optimizer_planned_battery_charge_kw(hass, config_entry)
+    reservation_kw = _ev_battery_charge_reservation_plan_kw(hass, config_entry, capped, planned_kw)
     reserve = _resolve_battery_reservation_kw(
         session_target_kw=capped.get('target_battery_charge_kw', capped.get('max_battery_discharge_kw', 5.0)),
         reserve_battery_charge=capped.get('reserve_battery_charge', True),
-        planned_charge_kw=_optimizer_planned_battery_charge_kw(hass, config_entry),
+        planned_charge_kw=reservation_kw,
         max_battery_charge_rate_kw=capped.get('max_battery_charge_rate_kw'),
     )
     available = _initial_smart_schedule_battery_target_amps(
         live or {}, max_grid_import_kw=grid_limit if grid_limit is not None else 12.5,
         target_battery_charge_kw=reserve, min_amps=minimum, max_amps=maximum,
         voltage=capped.get('voltage', 240), phases=_get_phases_from_config(hass, config_entry, capped),
+        allow_provisional_taper=reservation_kw == planned_kw,
     )
     if (available is None or available < minimum or (_phase_load_management_applies(hass, config_entry, capped)
             and await _phase_load_managed_target_amps(hass, config_entry, vehicle_id, minimum, capped) < minimum)):
@@ -13251,16 +13315,18 @@ async def _evac_battery_only_handover_ready(hass, config_entry, vehicle_id, para
         return False
     # Do not assume any current import will disappear when the other mode
     # stops. A later attempt checks actual idle site headroom again.
+    planned_kw = _optimizer_planned_battery_charge_kw(hass, config_entry)
+    reservation_kw = _ev_battery_charge_reservation_plan_kw(hass, config_entry, params, planned_kw)
     target_kw = _resolve_battery_reservation_kw(
         session_target_kw=params.get("target_battery_charge_kw", params.get("max_battery_discharge_kw", 5.0)),
         reserve_battery_charge=params.get("reserve_battery_charge", True),
-        planned_charge_kw=_optimizer_planned_battery_charge_kw(hass, config_entry),
+        planned_charge_kw=reservation_kw,
         max_battery_charge_rate_kw=params.get("max_battery_charge_rate_kw"),
     )
     capped_amps = _initial_smart_schedule_battery_target_amps(
         live_status, max_grid_import_kw=12.5 if grid_limit_kw is None else grid_limit_kw,
         target_battery_charge_kw=target_kw, min_amps=minimum, max_amps=maximum,
-        voltage=voltage, phases=phases,
+        voltage=voltage, phases=phases, allow_provisional_taper=reservation_kw == planned_kw,
     )
     # Bind eligibility to the still-current allocation after awaited telemetry.
     current_share = _smart_paid_grid_share(hass, config_entry, vehicle_id, dict(params), starting=True)
@@ -14126,6 +14192,7 @@ def _initial_smart_schedule_battery_target_amps(
     voltage: float,
     phases: int,
     acceptance_learner: Optional[Dict[str, Any]] = None,
+    allow_provisional_taper: bool = True,
 ) -> Optional[int]:
     """Return a safe first Tesla rate from one usable live site sample."""
     if not isinstance(live_status, dict):
@@ -14185,7 +14252,7 @@ def _initial_smart_schedule_battery_target_amps(
             battery_soc=battery_soc,
             target_battery_charge_kw=target_battery_charge_kw,
             grid_headroom_kw=site_budget_kw,
-            allow_provisional=True,
+            allow_provisional=allow_provisional_taper,
         )
     )
     budget_kw = site_budget_kw
@@ -20082,12 +20149,13 @@ async def _dynamic_ev_update(
         )
 
     home_battery_window = battery_window_is_current()
+    reservation_plan_kw = _ev_battery_charge_reservation_plan_kw(hass, config_entry, params, planned_battery_charge_kw)
     target_battery_charge_kw = _resolve_battery_reservation_kw(
         session_target_kw=params.get("target_battery_charge_kw", 5.0),
         reserve_battery_charge=(
             not prioritise_ev and not home_battery_window and params.get("reserve_battery_charge", True)
         ),
-        planned_charge_kw=planned_battery_charge_kw,
+        planned_charge_kw=reservation_plan_kw,
         max_battery_charge_rate_kw=params.get("max_battery_charge_rate_kw"),
     )
     import_limit = await _resolve_max_grid_import_kw(hass, config_entry, params)
@@ -21114,6 +21182,15 @@ async def _dynamic_ev_update(
                 return
             write_params = {**write_params, '_exact_runtime_rate_params': params,
                             '_price_source_ready': paid_increase_current}
+        if (new_amps > current_amps and not prioritise_ev and not home_battery_window
+                and _ev_can_reserve_sigenergy_grid_charge(hass, config_entry, params)):
+            def battery_charge_ready():
+                return _ev_battery_charge_reservation_still_fits(hass, config_entry, params, reservation_plan_kw)
+
+            if not battery_charge_ready():
+                return  # A higher battery command needs a fresh EV budget.
+            write_params = {**write_params, '_exact_runtime_rate_params': params,
+                            '_ev_battery_charge_reservation_ready': battery_charge_ready}
         amps_set = await _set_vehicle_amps(
             hass,
             config_entry,
@@ -23012,6 +23089,7 @@ async def _action_start_ev_charging_dynamic_locked(
     initial_battery_acceptance_learner: Dict[str, Any] = {}
     initial_amps_pre_set = False
     deferred_observed_amps: Optional[int] = None
+    check_battery_reservation = None
 
     # The first physical command must respect the same measured site budget
     # as periodic dynamic updates.  Tesla needs a separate rate write before
@@ -23043,10 +23121,16 @@ async def _action_start_ev_charging_dynamic_locked(
         if grid_after_floor and not _smart_grid_after_floor_current(params, live_status):
             _explain_start_refusal("grid_after_floor")
             return False
+        initial_planned_kw = _optimizer_planned_battery_charge_kw(hass, config_entry)
+        initial_reservation_kw = _ev_battery_charge_reservation_plan_kw(hass, config_entry, params, initial_planned_kw)
+        if not standalone_battery and _ev_can_reserve_sigenergy_grid_charge(hass, config_entry, params):
+            def check_battery_reservation():
+                return _ev_battery_charge_reservation_still_fits(hass, config_entry, params, initial_reservation_kw)
+
         initial_reserve_kw = _resolve_battery_reservation_kw(
             session_target_kw=mode_params.get("target_battery_charge_kw", 0.0),
             reserve_battery_charge=not standalone_battery and params.get("reserve_battery_charge", True),
-            planned_charge_kw=_optimizer_planned_battery_charge_kw(hass, config_entry),
+            planned_charge_kw=initial_reservation_kw,
             max_battery_charge_rate_kw=params.get("max_battery_charge_rate_kw"),
         )
         initial_amps = _initial_smart_schedule_battery_target_amps(
@@ -23058,6 +23142,7 @@ async def _action_start_ev_charging_dynamic_locked(
             voltage=voltage,
             phases=resolved_phases,
             acceptance_learner=initial_battery_acceptance_learner,
+            allow_provisional_taper=initial_reservation_kw == initial_planned_kw,
         )
         if initial_amps is not None and optimizer_start_ceiling_amps is not None:
             initial_amps = min(initial_amps, optimizer_start_ceiling_amps)
@@ -23303,6 +23388,8 @@ async def _action_start_ev_charging_dynamic_locked(
             if scheduled_start_ready is not None:
                 start_params["_scheduled_start_ready"] = scheduled_start_ready
             priority_switch = _prioritise_switch_only_price_level(hass, config_entry, params)
+            if check_battery_reservation is not None and not priority_switch:
+                start_params['_ev_battery_charge_reservation_ready'] = check_battery_reservation
             if priority_switch:
                 start_amps = max_charge_amps
                 start_params["max_charge_amps"] = max_charge_amps
