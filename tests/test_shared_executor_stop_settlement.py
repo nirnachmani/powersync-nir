@@ -1905,7 +1905,7 @@ def test_paused_paid_smart_resume_requires_the_current_grant_but_rate_control_do
 @pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
 @pytest.mark.parametrize('case', ['forecast', 'missing', 'current', 'zero', 'running', 'trial'])
 def test_smart_solar_resume_requires_current_smart_allocation(monkeypatch, backend, case):
-    from test_shared_pause_evac_behavior import setup
+    from test_shared_pause_evac_behavior import FakeEvac, setup
 
     hass, entry, _, physical, params, runtime, lease = setup(backend)
     profile = 'shared_ev_profile_a'
@@ -1915,7 +1915,8 @@ def test_smart_solar_resume_requires_current_smart_allocation(monkeypatch, backe
     hass.states.get = lambda entity: soc if entity == 'sensor.tank_soc' else original_get(entity)
     params.update(owner_mode='smart_schedule_solar_surplus')
     lease['owner_mode'] = params['owner_mode']
-    runtime.update(current_amps=6 if case == 'running' else 0, charging_started=case == 'running')
+    runtime.update(current_amps=6 if case == 'running' else 0, charging_started=case == 'running',
+                   smart_solar_optimizer_pause=case != 'running')
     try:
         core, adopted, _ = _adopt_solved_smart_overlap(monkeypatch, hass, entry, solar_only=True)
         if case in ('current', 'zero'):
@@ -1931,6 +1932,12 @@ def test_smart_solar_resume_requires_current_smart_allocation(monkeypatch, backe
         monkeypatch.setattr(actions, '_trace_ev_check', lambda *args, **kw: checks.append((args[3:], kw)))
         check = actions._shared_positive_write_guard(hass, entry, params, amps=6, starting=case != 'running')
         assert check() is (case in ('current', 'running', 'trial')), checks
+        if backend == 'sigenergy' and case == 'forecast':
+            controller = FakeEvac()
+            monkeypatch.setattr(actions, '_new_sigenergy_charger', lambda config: controller)
+            assert not asyncio.run(actions._set_vehicle_amps(hass, entry, physical, 6, params))
+            controller.set_charging_amps.assert_not_awaited()
+            controller.start_charging.assert_not_awaited()
         if case == 'current':
             assert not actions._shared_positive_write_guard(hass, entry, params, amps=12, starting=True)()
             # An old Smart Start transaction cannot tie a later resume to the

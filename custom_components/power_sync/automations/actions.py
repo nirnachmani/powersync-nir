@@ -3933,11 +3933,13 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None, start
             return denied('grid_only_battery_hold_unconfirmed')
         if not (params.get('_shared_idle_free_grid') is not _SHARED_IDLE_FREE_GRID or _shared_free_grid_authorized(hass, config_entry, physical, params)):
             return denied('free_grid_authority_lost')
-        solar_resume = (starting and current is not None and params.get('owner_mode') == 'smart_schedule_solar_surplus'
-                and (not params.get('_optimizer_smart_start') or current.get('_shared_confirmed_pause') is not None)
-                and getattr(coordinator, '_enabled', False)
-                and not (params.get('_shared_solar_load_trial') is True
-                         and callable(params.get('_unmodeled_solar_write_ready'))))
+        solar_resume = (
+            starting and params.get('owner_mode') == 'smart_schedule_solar_surplus'
+            and _smart_solar_resume_after_pause(current)
+            and getattr(coordinator, '_enabled', False)
+            and not (params.get('_shared_solar_load_trial') is True
+                     and callable(params.get('_unmodeled_solar_write_ready')))
+        )
         if solar_resume:
             cap = _shared_smart_solar_current_cap(hass, config_entry, physical, params)
             if cap is None or requested_rate is None or not 0 < requested_rate <= cap:
@@ -11019,8 +11021,10 @@ async def _set_vehicle_amps_unchecked(
             if params.get("_sigenergy_start_after_rate_limit"):
                 return await _start_sigenergy_charger(hass, config_entry, params)
             return True
-        shared_guard = _shared_positive_write_guard(hass, config_entry, params, amps=amps)
-        if state is not None and _active_shared_sigen_limit(hass, params, state):
+        active_limit = state is not None and _active_shared_sigen_limit(hass, params, state)
+        solar_resume = not active_limit and params.get('owner_mode') == 'smart_schedule_solar_surplus' and _smart_solar_resume_after_pause(state)
+        shared_guard = _shared_positive_write_guard(hass, config_entry, params, amps=amps, starting=solar_resume)
+        if active_limit:
             if not config["host"] or not shared_guard():
                 return False
             from .shared_loadpoint import shared_physical_charger_fields
@@ -11054,6 +11058,8 @@ async def _set_vehicle_amps_unchecked(
             return True
         if params.get("_solar_reduction_only") or params.get('_solar_rate_only'):
             return False  # An active rate reduction must never fall through to Start.
+        if solar_resume and not shared_guard():
+            return False  # Refuse a restart before changing the native current limit.
         if not await _set_sigenergy_charger_amps(hass, config_entry, params, amps):
             return False
         if not shared_guard():
@@ -13998,6 +14004,11 @@ def _shared_smart_handover_adopted(hass, config_entry, vehicle_id, params):
         return denied(reason, planned_kw=planned_kw, granted_amps=ceiling,
                       min_amps=params.get('min_charge_amps', 6), max_amps=params.get('max_charge_amps', 32), **join)
     return True
+
+
+def _smart_solar_resume_after_pause(runtime):
+    """Leave initial Smart Solar admission and its separate protected trials alone."""
+    return bool(runtime and (runtime.get('_shared_confirmed_pause') or runtime.get('smart_solar_optimizer_pause')))
 
 
 def _shared_smart_solar_current_cap(hass, entry, physical, params):
