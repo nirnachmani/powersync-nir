@@ -18,12 +18,15 @@ from test_shared_stop_storage import Store
 @pytest.mark.parametrize('case', [
     'override', 'both-deny', 'yield', 'yield-both-deny', 'yield-idle', 'pending-stop',
     'price-level-demand-blocked', 'readback-unknown', 'standalone',
+    'yield-price-level-external', 'yield-price-level-idle',
 ])
 def test_scheduled_external_arbitration(monkeypatch, backend, case):
     monkeypatch.setitem(sys.modules, 'power_sync.automations.actions', actions)
     monkeypatch.setitem(sys.modules, planner.__name__, planner)
     monkeypatch.setattr(actions, '_dynamic_ev_state', {})
-    now = datetime.now(timezone.utc).replace(hour=5, minute=30)
+    price_level_only = case.startswith('yield-price-level-')
+    idle = case.endswith('-idle')
+    now = datetime.now(timezone.utc).replace(hour=7 if price_level_only else 5, minute=30)
     shared = case != 'standalone'
     yields = case.startswith('yield')
     price = 20. if case.endswith('both-deny') else 5.
@@ -43,7 +46,8 @@ def test_scheduled_external_arbitration(monkeypatch, backend, case):
     site['automation_store'] = Store({
         'automations': [], 'vehicle_charging_configs': [params],
         'scheduled_charging': {'enabled': True, 'start_time': '00:00', 'end_time': '06:00', 'max_price_cents': 8},
-        'price_level_charging': {'enabled': True, 'home_battery_minimum': 90, 'opportunity_price_cents': 10},
+        'price_level_charging': {'enabled': True, 'home_battery_minimum': 50 if price_level_only else 90,
+                                 'opportunity_price_cents': 10},
         'solar_surplus_config': {'enabled': False},
     })
     site['battery_energy_coordinator'] = SimpleNamespace(data={'battery_level': 71})
@@ -53,7 +57,7 @@ def test_scheduled_external_arbitration(monkeypatch, backend, case):
     # Keep the observation timestamp tied to the test run, independently of
     # the local wall-clock tariff window used by the two executors.
     observed_at = datetime.now(timezone.utc)
-    ev_watts = 0 if case == 'yield-idle' else 6600
+    ev_watts = 0 if idle else 6600
     measured = SimpleNamespace(state=str(ev_watts), attributes={'unit_of_measurement': 'W'}, last_reported=observed_at)
     get = hass.states.get
     states = {'sensor.shared_ev_power': measured}
@@ -83,6 +87,10 @@ def test_scheduled_external_arbitration(monkeypatch, backend, case):
     monkeypatch.setattr(ev_pricing, 'get_automation_import_price', lambda *args, **kwargs: price)
     price_executor = planner.PriceLevelChargingExecutor(hass, entry)
     scheduled_executor = planner.ScheduledChargingExecutor(hass, entry)
+    if price_level_only:
+        # Observe the real preclaim, not just the price policy's allowed vote.
+        preclaim = AsyncMock(wraps=planner._start_coordinated_charging)
+        monkeypatch.setattr(planner, '_start_coordinated_charging', preclaim)
     monkeypatch.setattr(planner, '_price_level_executor', price_executor)
     monkeypatch.setattr(planner, '_scheduled_charging_executor', scheduled_executor)
     coordinator = planner.EVChargingModeCoordinator(hass, entry)
@@ -112,15 +120,22 @@ def test_scheduled_external_arbitration(monkeypatch, backend, case):
             meter.return_value = None
         await cycle(observed_at)
         reason = price_executor._state.last_decision_reason
-        assert ('demand peak' if case == 'price-level-demand-blocked' else 'minimum') in reason
+        if price_level_only:
+            assert price_executor._state.last_decision == 'wants_charge'
+            assert scheduled_executor._state.last_decision_reason.startswith('Outside schedule')
+            (call,) = preclaim.await_args_list
+            assert call.kwargs['owner_mode'] == 'price_level_opportunity'
+            assert call.kwargs['vehicle_vin'] == PROFILE
+        else:
+            assert ('demand peak' if case == 'price-level-demand-blocked' else 'minimum') in reason
 
         if case == 'pending-stop':
             assert writes() == [('turn_off', None)] and actions.is_shared_stop_fenced(hass, entry, physical)
             assert lease() is prior_lease and prior_lease['owner'] == 'external'
             assert not scheduled_executor._state.is_charging
-        elif yields and case != 'yield-idle':
-            assert writes() == []
+        elif yields and not idle:
             external = lease()
+            assert writes() == [], f"owner_mode={(external or {}).get('owner_mode')}"
             assert external and external['owner'] == 'external' and external['active_profile_id'] == PROFILE
             if case == 'yield':
                 assert not scheduled_executor._state.is_charging
@@ -135,8 +150,8 @@ def test_scheduled_external_arbitration(monkeypatch, backend, case):
                 context = site['_shared_loadpoint_cycle_context']
                 assert context['physical_active'] is None and context['origin'] == 'unknown'
             assert [kind for kind, _ in writes()] == (
-                ['set_value'] if backend == 'generic' and case != 'yield-idle' else ['set_value', 'turn_on']
+                ['set_value'] if backend == 'generic' and not idle else ['set_value', 'turn_on']
             )
-            assert lease() and lease()['owner_mode'] == 'scheduled'
+            assert lease() and lease()['owner_mode'] == ('price_level_opportunity' if price_level_only else 'scheduled')
 
     asyncio.run(run())
