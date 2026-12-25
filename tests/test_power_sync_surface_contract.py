@@ -1296,7 +1296,32 @@ _CURRENT_SOLAR_GUARDS = {
 }
 
 
+_SOLAR_RUNTIME_FIX_BASE = '7e70c2f4193dc9d947d86d1c0dff30f1519bfc76'
+_SOLAR_RUNTIME_FIX_REVIEWED = '045e5f86834b92b977affe1a449739c2b89532f4'
+_SOLAR_RUNTIME_FIX_GUARDS = {
+    _SOLAR_RETEST_ROLLBACK_ACTIONS: 'slot is None or slot[2] != 0',
+    _EV_PLANNER: 'and _shared_smart_pause_without_draw(self.hass, self.config_entry, vehicle_id)',
+    COORDINATOR: 'keep_live_allocation=True, supersedes_plan=False',
+}
+
+
+def _before_solar_runtime_fixes(actual: str, path: Path) -> str:
+    if path in _SOLAR_RUNTIME_FIX_GUARDS and actual == _git_show(_SOLAR_RUNTIME_FIX_REVIEWED, path):
+        return _git_show(_SOLAR_RUNTIME_FIX_BASE, path)
+    return actual
+
+
+@pytest.mark.parametrize('path,guard', _SOLAR_RUNTIME_FIX_GUARDS.items())
+def test_solar_runtime_fixes_reject_unreviewed_edits(path, guard):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_solar_runtime_fixes(actual, path) == _git_show(_SOLAR_RUNTIME_FIX_BASE, path)
+    assert guard in actual
+    mutated = actual.replace(guard, 'False', 1)
+    assert _before_solar_runtime_fixes(mutated, path) == mutated
+
+
 def _before_current_solar_fixes(actual: str, path: Path) -> str:
+    actual = _before_solar_runtime_fixes(actual, path)
     if path in _CURRENT_SOLAR_GUARDS and actual == _git_show(_CURRENT_SOLAR_REVIEWED, path):
         return _git_show(_CURRENT_SOLAR_BASE, path)
     return actual
@@ -1308,7 +1333,7 @@ def _read_before_current_solar_fixes(path: Path) -> str:
 
 @pytest.mark.parametrize('path,guard', _CURRENT_SOLAR_GUARDS.items())
 def test_current_solar_fixes_admit_only_exact_reviewed_sources(path, guard):
-    actual = (ROOT / path).read_text(encoding='utf-8')
+    actual = _before_solar_runtime_fixes((ROOT / path).read_text(encoding='utf-8'), path)
     assert guard in actual
     assert _before_current_solar_fixes(actual, path) == _git_show(_CURRENT_SOLAR_BASE, path)
     mutated = actual.replace(guard, 'unreviewed', 1)

@@ -1,3 +1,13 @@
+<!-- release: v2.12.2187-nir.5 -->
+
+## Smart Solar restarts, idle handoff, and Solar planning refreshes
+
+- A paused Smart Solar controller needs an approved allocation for the current interval before it can restart. A later forecast row cannot restart the charger just because its time has arrived.
+- When Smart Solar is confirmed idle after an optimizer pause and has no executable allocation, it yields live priority. Standalone Solar Surplus can qualify under its existing rules while Smart still plans for the departure.
+- A valid battery-percentage update alone no longer discards an in-flight plan for the selected standalone Solar Surplus EV. Optimize economically queues a refresh using the latest reading; Use available surplus uses it at the next normal solve. Existing charge-continuation and safety rules are unchanged.
+
+No settings migration is required.
+
 <!-- release: v2.12.2187-nir.4 -->
 
 ## Solar Surplus charging and session history
