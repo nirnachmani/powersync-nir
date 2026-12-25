@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from test_shared_loadpoint_action_guard import _Entry, _Hass, actions
+from test_shared_loadpoint_action_guard import _Entry, _Hass, actions, ownership
 from test_shared_pause_evac_behavior import FakeEvac, setup
 
 
@@ -147,3 +147,157 @@ def test_shared_first_start_respects_current_grid_charge_without_granting_author
         controller.stop_charging.assert_not_awaited()
     if case != "superseded":
         assert (actions._dynamic_ev_state[entry.entry_id][physical] is not runtime) is permitted
+
+
+def _charger_writes(hass, controller, backend):
+    if backend == "sigenergy":
+        return controller.writes
+    return [(service, data.get("value")) for _, service, data in
+            (call.args for call in hass.services.async_call.await_args_list)
+            if service in {"set_value", "turn_on", "turn_off"}]
+
+
+class _RecordingEvac(FakeEvac):
+    def __init__(self, before_limit=None):
+        super().__init__()
+        self.writes = []
+        self.before_limit = before_limit
+
+    async def set_amps(self, amps):
+        if self.before_limit:
+            await self.before_limit()
+        if not self._shared_write_authorized():
+            return False
+        self.writes.append(("set_value", amps))
+        return True
+
+    async def start(self, amps=None):
+        if not self._shared_write_authorized():
+            return False
+        self.writes.append(("turn_on", None))
+        return True
+
+    async def stop(self):
+        if not self._shared_write_authorized():
+            return False
+        self.writes.append(("turn_off", None))
+        return True
+
+
+@pytest.mark.parametrize("backend", ["generic", "sigenergy"])
+def test_running_shared_charger_sheds_actual_current_to_protect_battery(monkeypatch, backend):
+    monkeypatch.setattr(actions, "_dynamic_ev_state", {})
+    hass, entry, _, physical, params, runtime, lease = setup(backend)
+    now = datetime.now(timezone.utc)
+    hass.states.get("sensor.connected_vehicle").last_changed = now - timedelta(minutes=1)
+    hass.states.get("number.shared_ev_amps").state = "14"
+    params.update(owner_mode="scheduled", dynamic_mode="battery_target", reserve_battery_charge=True,
+                  sigenergy_charger_type="evac" if backend == "sigenergy" else None,
+                  min_charge_amps=6, max_charge_amps=32, voltage=230, phases=1)
+    lease.update(owner_mode="scheduled", last_commanded_amps=14)
+    runtime.update(charging_started=True, current_amps=14, target_amps=14)
+    force = _sigenergy_force(hass, entry, now, watts=4000.)
+    monkeypatch.setattr(actions, "_get_tesla_live_status", AsyncMock(return_value={
+        "site_measured_at": now, "solar_power": 0., "battery_power": -5400., "grid_power": 9420.,
+        "load_power": 4020., "ev_power": 3220., "battery_soc": 50.,
+    }))
+    monkeypatch.setattr(actions, "_resolve_max_grid_import_kw", AsyncMock(return_value=9.5))
+    device = _RecordingEvac()
+    monkeypatch.setattr(actions, "_new_sigenergy_charger", lambda _: device)
+
+    async def update_twice():
+        await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
+        assert (_charger_writes(hass, device, backend), runtime["current_amps"]) == ([], 14)
+        force["power_w"] = 6400.
+        await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
+
+    asyncio.run(update_twice())
+
+    writes_and_rate = (_charger_writes(hass, device, backend), runtime["current_amps"])
+    assert writes_and_rate == ([("set_value", 10)], 10), f"actual writes and rate: {writes_and_rate}"
+    assert ownership.get_ev_ownership(hass, entry, physical)[1] is lease
+
+
+@pytest.mark.parametrize("backend", ["generic", "sigenergy"])
+@pytest.mark.parametrize("stage", ["first_start", "idle_handover"])
+@pytest.mark.parametrize("change", ["replace_plan", "lose_force_owner"])
+def test_changed_battery_commitment_requires_a_fresh_start_budget(monkeypatch, backend, stage, change):
+    monkeypatch.setattr(actions, "_dynamic_ev_state", {})
+    hass, entry, _, physical, params, runtime, lease = setup(backend)
+    profile = "shared_ev_profile_a"
+    entry.options = {**entry.options, "shared_loadpoint_profile_a_soc_entity": "sensor.tank_soc"}
+    original_state = hass.states.get
+    hass.states.get = lambda key: SimpleNamespace(state="14") if key == "sensor.tank_soc" else original_state(key)
+    hass.states.get("switch.shared_ev").state = "off"
+    now = datetime.now(timezone.utc)
+    hass.states.get("sensor.connected_vehicle").last_changed = now - timedelta(minutes=1)
+    site = hass.data["power_sync"][entry.entry_id]
+    snapshot = _sigenergy_force(hass, entry, now, watts=4000. if change == "replace_plan" else 6400.)
+    coordinator = site["optimization_coordinator"]
+    site["amber_prices"] = {"import_cents": -5}
+    runtime.update(current_amps=0, charging_started=False)
+    if stage == "first_start":
+        actions._dynamic_ev_state[entry.entry_id].clear()
+        assert ownership.release_ev_ownership(hass, entry, physical, command=None) is lease
+    incoming = {**params, "owner_mode": "smart_schedule", "_smart_handover_source": "grid_free",
+                "dynamic_mode": "battery_target", "_optimizer_smart_start": False,
+                "sigenergy_charger_type": "evac" if backend == "sigenergy" else None,
+                "charger_power_entity": "sensor.shared_ev_power", "voltage": 230,
+                "allow_ownership_takeover": True, "no_grid_import": False,
+                "reserve_battery_charge": True, "notify_on_start": False}
+    monkeypatch.setattr(actions, "_smart_schedule_effective_authorizations", {})
+    actions.record_smart_schedule_effective_authorization(entry, profile, allowed=True, source="grid_free", hass=hass)
+    monkeypatch.setattr(actions, "_resolve_max_grid_import_kw", AsyncMock(return_value=12.5))
+    readings = {"battery_soc": 50., "grid_power": 10100., "battery_power": -5400., "solar_power": 0.,
+                "load_power": 4700., "site_measured_at": now}
+    monkeypatch.setattr(actions, "_get_initial_smart_schedule_live_status", AsyncMock(return_value=readings))
+    monkeypatch.setattr(actions, "_wait_for_generic_physical_start", AsyncMock(return_value=(True, "meter")))
+    changed = False
+
+    async def change_commitment(*_):
+        nonlocal changed
+        if not changed:
+            await asyncio.sleep(0)
+            if change == "replace_plan":
+                row = coordinator._get_current_action()
+                new_row = SimpleNamespace(action="charge", battery_charge_w=4000., power_w=4000.,
+                                          timestamp=row.timestamp + timedelta(seconds=30))
+                coordinator._get_current_action = lambda: new_row
+                coordinator._get_active_force_state = lambda: {**snapshot, "power_w": 7700.,
+                                                                 "charge_target_changed_at": now}
+            else:
+                coordinator._get_active_force_state = lambda: {**snapshot, "scope": "external", "source": "manual",
+                                                                 "power_w": 5400.}
+            changed = True
+        return True
+
+    async def observe_idle(*_):
+        if stage == "idle_handover":
+            await change_commitment()
+        return SimpleNamespace(binding_id=physical, fresh=True, charging=False)
+
+    monkeypatch.setattr(actions, "_observe_shared_loadpoint_for_direct_lease", observe_idle)
+    if stage == "first_start" and backend == "generic":
+        monkeypatch.setattr(actions, "_run_pre_charge_wake_sequence", change_commitment)
+    device = _RecordingEvac(change_commitment if stage == "first_start" and backend == "sigenergy" else None)
+    monkeypatch.setattr(actions, "_new_sigenergy_charger", lambda _: device)
+
+    admitted = asyncio.run(actions._action_start_ev_charging_dynamic(hass, entry, incoming))
+    assert changed
+    admission_and_writes = (admitted, _charger_writes(hass, device, backend))
+    assert admission_and_writes == (False, []), f"actual admission and writes: {admission_and_writes}"
+    if stage == "idle_handover":
+        assert actions._dynamic_ev_state[entry.entry_id][physical] is runtime
+        assert ownership.get_ev_ownership(hass, entry, physical)[1] is lease
+    else:
+        assert physical not in actions._dynamic_ev_state.get(entry.entry_id, {})
+    if change == "replace_plan":
+        # The new 7.7 kW command still consumes too much of the 2.4 kW headroom.
+        assert not asyncio.run(actions._action_start_ev_charging_dynamic(hass, entry, incoming))
+        assert not _charger_writes(hass, device, backend)
+    else:
+        # Once the extra optimizer reservation has gone, budget from the current
+        # ordinary plan and measured site load, not the previous 6.4 kW command.
+        assert asyncio.run(actions._action_start_ev_charging_dynamic(hass, entry, incoming))
+        assert _charger_writes(hass, device, backend) == [("set_value", 10), ("turn_on", None)]
+        assert actions._dynamic_ev_state[entry.entry_id][physical]["current_amps"] == 10

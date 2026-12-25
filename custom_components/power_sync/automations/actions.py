@@ -12080,10 +12080,13 @@ def _ev_battery_charge_reservation_plan_kw(hass, entry, params, planned_kw):
     return max(planned_kw, watts / 1000) if watts is not None else planned_kw
 
 
-def _ev_battery_charge_reservation_still_fits(hass, entry, params, budgeted_kw):
+def _ev_battery_charge_reservation_is_current(hass, entry, params, budgeted_plan_kw, budgeted_kw):
+    """Re-budget an in-flight start or increase if the extra commitment changes."""
     planned_kw = _optimizer_planned_battery_charge_kw(hass, entry)
     latest_kw = _ev_battery_charge_reservation_plan_kw(hass, entry, params, planned_kw)
-    return latest_kw is None or latest_kw == planned_kw or latest_kw <= (budgeted_kw or 0)
+    budgeted_force_kw = budgeted_kw if budgeted_kw != budgeted_plan_kw else None
+    latest_force_kw = latest_kw if latest_kw != planned_kw else None
+    return latest_force_kw == budgeted_force_kw
 
 
 def _running_price_continuation(hass, config_entry, physical, request):
@@ -13273,6 +13276,7 @@ async def _shared_idle_free_grid_ready(hass, config_entry, vehicle_id, params):
             or runtime.get('pending_stop') or runtime.get('current_amps') or runtime.get('charging_started')
             or is_shared_stop_fenced(hass, config_entry, vehicle_id)
             or resolve_shared_profile_soc(hass, config_entry, runtime['active_profile_id']) is None
+            or not _ev_battery_charge_reservation_is_current(hass, config_entry, capped, planned_kw, reservation_kw)
             or not _shared_free_grid_authorized(hass, config_entry, vehicle_id, params)):
         return False
     params['_shared_idle_free_grid'] = _SHARED_IDLE_FREE_GRID
@@ -21185,10 +21189,12 @@ async def _dynamic_ev_update(
         if (new_amps > current_amps and not prioritise_ev and not home_battery_window
                 and _ev_can_reserve_sigenergy_grid_charge(hass, config_entry, params)):
             def battery_charge_ready():
-                return _ev_battery_charge_reservation_still_fits(hass, config_entry, params, reservation_plan_kw)
+                return _ev_battery_charge_reservation_is_current(
+                    hass, config_entry, params, planned_battery_charge_kw, reservation_plan_kw,
+                )
 
             if not battery_charge_ready():
-                return  # A higher battery command needs a fresh EV budget.
+                return  # Recompute before increasing the charger limit.
             write_params = {**write_params, '_exact_runtime_rate_params': params,
                             '_ev_battery_charge_reservation_ready': battery_charge_ready}
         amps_set = await _set_vehicle_amps(
@@ -23125,7 +23131,9 @@ async def _action_start_ev_charging_dynamic_locked(
         initial_reservation_kw = _ev_battery_charge_reservation_plan_kw(hass, config_entry, params, initial_planned_kw)
         if not standalone_battery and _ev_can_reserve_sigenergy_grid_charge(hass, config_entry, params):
             def check_battery_reservation():
-                return _ev_battery_charge_reservation_still_fits(hass, config_entry, params, initial_reservation_kw)
+                return _ev_battery_charge_reservation_is_current(
+                    hass, config_entry, params, initial_planned_kw, initial_reservation_kw,
+                )
 
         initial_reserve_kw = _resolve_battery_reservation_kw(
             session_target_kw=mode_params.get("target_battery_charge_kw", 0.0),
