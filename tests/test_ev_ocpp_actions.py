@@ -5752,6 +5752,72 @@ def test_standalone_price_level_adopts_already_on_generic_without_a_start(monkey
     assert bool(runtime and runtime.get("charging_started")) is result
 
 
+@pytest.mark.parametrize("owner_mode", ["manual", "scheduled"])
+@pytest.mark.parametrize("claim_during_rate", [False, True], ids=["before-admission", "during-rate"])
+def test_standalone_price_level_adoption_preserves_competing_owner(monkeypatch, owner_mode, claim_during_rate):
+    ownership = importlib.import_module("power_sync.automations.ev_ownership")
+
+    now = datetime.now(timezone.utc)
+    measured = now - timedelta(minutes=25)
+    monkeypatch.setattr(actions.dt_util, "utcnow", lambda: now)
+    switch = _State("switch.standalone_ev", "on", last_changed=now - timedelta(minutes=30))
+    status = _State("sensor.standalone_status", "Charging", last_updated=measured)
+    power = _State("sensor.standalone_power", "3.4", {"unit_of_measurement": "kW"}, last_updated=measured)
+    rate = _State("number.standalone_current", "10", {"min": 6, "max": 32})
+    hass = _Hass([switch, status, power, rate])
+    entry = _Entry()
+    vehicle_id = "generic_ev"
+    params = {
+        "dynamic_mode": "battery_target", "owner_mode": "price_level_opportunity",
+        "vehicle_id": vehicle_id, "charger_type": "generic",
+        "charger_switch_entity": switch.entity_id, "charger_status_entity": status.entity_id,
+        "charger_power_entity": power.entity_id, "charger_amps_entity": rate.entity_id,
+        "start_amps": 16, "allow_ownership_takeover": True,
+        "require_physical_start_confirmation": True,
+        "_generic_start_confirmation_timeout_seconds": 0,
+    }
+    rate_write = ("number", "set_value", {"entity_id": rate.entity_id, "value": 16})
+
+    async def exercise():
+        rate_dispatched = asyncio.Event()
+        ownership_changed = asyncio.Event()
+        original = hass.services.async_call
+
+        async def service_call(domain, service, data, blocking=True):
+            await original(domain, service, data, blocking=blocking)
+            if (domain, service, data) == rate_write:
+                rate_dispatched.set()
+                await ownership_changed.wait()
+
+        def claim():
+            return ownership.claim_ev_ownership(
+                hass, entry, vehicle_id, owner_mode=owner_mode, session_id="competing-session",
+            )
+
+        if claim_during_rate:
+            hass.services.async_call = service_call
+            start = asyncio.create_task(actions._action_start_ev_charging_dynamic(hass, entry, params))
+            try:
+                await asyncio.wait_for(rate_dispatched.wait(), timeout=2)
+                assert ownership.get_ev_ownership(hass, entry, vehicle_id)[1] is None
+                competing = claim()
+            finally:
+                ownership_changed.set()
+            started = await start
+        else:
+            competing = claim()
+            started = await actions._action_start_ev_charging_dynamic(hass, entry, params)
+
+        assert started is False
+        assert ownership.get_ev_ownership(hass, entry, vehicle_id)[1] is competing
+        assert competing["owner_mode"] == owner_mode and competing["session_id"] == "competing-session"
+        assert vehicle_id not in actions._dynamic_ev_state.get(entry.entry_id, {})
+        assert hass.services.calls == ([rate_write] if claim_during_rate else [])
+        assert switch.state == "on" and status.state == "Charging" and power.state == "3.4"
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("readback", [
     "status", "power", "stale", "none", "cancel", "stop", "stop_all",
     "stop_other", "ownership",
