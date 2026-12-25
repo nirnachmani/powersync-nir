@@ -4567,6 +4567,12 @@ def fake_actions(monkeypatch):
     actions.DEFAULT_VEHICLE_ID = "_default"
     actions._canonical_dynamic_tesla_vehicle_id = lambda h, e, vin: vin
     actions._dynamic_ev_state = {}
+
+    def unexpected_shared_solar_pause(*args):
+        pytest.fail('This stub has no confirmed shared Smart Solar pause')
+
+    vars(actions)["_shared_smart_pause_without_draw"] = unexpected_shared_solar_pause
+    vars(actions)["_shared_smart_solar_current_cap"] = unexpected_shared_solar_pause
     vars(actions)["is_shared_stop_fenced"] = lambda h, e, vid: bool(
         h.data["power_sync"][e.entry_id].get("_shared_stop_fences", {}).get(vid)
         or actions._dynamic_ev_state.get(e.entry_id, {}).get(vid, {}).get("pending_stop")
