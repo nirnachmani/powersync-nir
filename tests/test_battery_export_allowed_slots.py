@@ -12824,10 +12824,12 @@ def test_sigenergy_export_cap_keeps_separate_battery_target_for_home_load(
     assert battery.force_discharge_calls[0]["battery_discharge_w"] == 7000
 
 
-@pytest.mark.parametrize("operator_blocked", [False, True])
+@pytest.mark.parametrize("revoke_after_adoption", [False, True], ids=["allowed", "revoked"])
 def test_solar_backed_priority_slice_reaches_sigenergy_only_when_export_allowed(
-    opt_module, monkeypatch, operator_blocked,
+    opt_module, monkeypatch, revoke_after_adoption,
 ):
+    from unittest.mock import AsyncMock
+
     from test_battery_optimizer_export_guard import _solve_mixed_priority_refill
 
     class Battery(_FakeBattery):
@@ -12857,19 +12859,34 @@ def test_solar_backed_priority_slice_reaches_sigenergy_only_when_export_allowed(
     coordinator._config.interval_minutes = 60
     coordinator._config.battery_capacity_wh = 20000
     coordinator._config.max_grid_export_w = 3000
-    coordinator._config.block_battery_export = operator_blocked
+    coordinator._config.block_battery_export = False
     coordinator._current_schedule = result.schedule
     coordinator._last_optimizer_result = result
     now = start + timedelta(hours=2, minutes=1)
     monkeypatch.setattr(opt_module.dt_util, "utcnow", lambda: now)
     monkeypatch.setattr(opt_module.dt_util, "now", lambda: now)
+    no_resolve = AsyncMock(side_effect=AssertionError("dispatch must not re-solve"))
+    monkeypatch.setattr(coordinator, "_run_optimization", no_resolve)
+
+    assert coordinator._get_current_action() is action
+    assert action.action == "export" and result.grid_export_w[2] == pytest.approx(3000)
+    assert not coordinator._user_blocks_battery_export()
+
+    # Revoke write permission on the already adopted export slot, not on the
+    # solver input. Pass that same still-current action to the executor.
+    if revoke_after_adoption:
+        coordinator._config.block_battery_export = True
 
     asyncio.run(coordinator._execute_optimizer_action(action))
 
-    if operator_blocked:
+    no_resolve.assert_not_called()
+    assert coordinator._current_schedule is result.schedule
+    assert coordinator._last_optimizer_result is result
+    assert coordinator._get_current_action() is action and action.action == "export"
+    if revoke_after_adoption:
+        assert coordinator._user_blocks_battery_export()
         assert not battery.force_discharge_calls
     else:
-        assert action.action == "export"
         [dispatch] = battery.force_discharge_calls
         assert dispatch == pytest.approx((3000, 3500))
 
