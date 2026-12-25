@@ -44,6 +44,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import pytest
 
 ROOT = Path(__file__).resolve().parent.parent / "custom_components" / "power_sync"
 
@@ -126,6 +127,12 @@ if not hasattr(sys.modules.get("power_sync.const"), "CONF_EV_PROVIDER"):
 sys.modules.pop("power_sync.automations.actions", None)
 actions = importlib.import_module("power_sync.automations.actions")
 ev_ownership = importlib.import_module("power_sync.automations.ev_ownership")
+
+
+@pytest.fixture(autouse=True)
+def _isolate_dynamic_sessions(monkeypatch):
+    """Keep this test's simulated entry-1 sessions out of later tests."""
+    monkeypatch.setattr(actions, "_dynamic_ev_state", {})
 
 
 class _State:
