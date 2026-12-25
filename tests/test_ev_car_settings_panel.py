@@ -1,10 +1,12 @@
 """Car settings share the Android profile without borrowing control authority."""
 import asyncio
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 import importlib
 import json
 from pathlib import Path
 import subprocess
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -93,6 +95,138 @@ def test_dashboard_car_edit_updates_only_saved_profile_and_never_takes_lease(mon
         assert store._data["vehicle_charging_configs"] is updated and "priority" not in updated[1]
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("backend", ["generic", "sigenergy"])
+@pytest.mark.parametrize("edit", [False, True], ids=["unchanged", "dashboard-edit"])
+def test_dashboard_car_limit_reaches_transport_only_after_selected_profile_handoff(monkeypatch, backend, edit):
+    from test_ev_grid_charge_commitment import _RecordingEvac, _charger_writes
+    from test_shared_pause_evac_behavior import setup
+
+    ps = _power_sync_module()
+    actions = importlib.import_module("power_sync.automations.actions")
+    ownership = importlib.import_module("power_sync.automations.ev_ownership")
+    planner = importlib.import_module("power_sync.automations.ev_charging_planner")
+    monkeypatch.setattr(actions, "_dynamic_ev_state", {})
+    monkeypatch.setattr(actions, "_smart_schedule_effective_authorizations", {})
+    hass, entry, store, physical, outgoing, runtime, lease = setup(backend)
+    monkeypatch.setattr(hass, "config_entries", SimpleNamespace(async_entries=lambda _: [entry]), raising=False)
+    monkeypatch.setattr(hass, "device_registry", SimpleNamespace(devices={}), raising=False)
+    monkeypatch.setattr(hass, "entity_registry", SimpleNamespace(entities={}), raising=False)
+    monkeypatch.setattr(ps.web, "json_response", lambda body, **kwargs: (kwargs.get("status", 200), body))
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(planner.dt_util, "now", lambda: now, raising=False)
+    monkeypatch.setattr(actions.dt_util, "now", lambda: now, raising=False)
+    selector = hass.states.get("sensor.connected_vehicle")
+    selector.last_changed = now - timedelta(minutes=1)
+    entry.options = {**entry.options, "shared_loadpoint_profile_a_soc_entity": "sensor.a_soc",
+                     "shared_loadpoint_profile_b_soc_entity": "sensor.b_soc"}
+    observed = {"sensor.a_soc": SimpleNamespace(state="40"), "sensor.b_soc": SimpleNamespace(state="55")}
+    get_state = hass.states.get
+    hass.states.get = lambda key: observed.get(key) or get_state(key)
+    entry_data = hass.data["power_sync"][entry.entry_id]
+    entry_data["amber_prices"] = {"import_cents": -5.}
+    store._data["vehicle_charging_configs"] = [
+        dict(vehicle_id=A, charger_type=backend, min_amps=6, max_amps=12, voltage=230, phases=1),
+        dict(vehicle_id=B, charger_type=backend, min_amps=6, max_amps=16, voltage=230, phases=1),
+    ]
+    executor = planner.AutoScheduleExecutor(hass, entry, planner.ChargingPlanner(hass, entry))
+    monkeypatch.setattr(planner, "get_auto_schedule_executor", lambda: executor)
+    for profile in (A, B):
+        settings = executor.get_settings(profile)
+        settings.enabled, settings.target_soc = True, 80
+        settings.priority = planner.ChargingPriority.COST_OPTIMIZED
+        executor._sync_charger_params_from_vehicle_configs(profile, settings)
+    a_settings, b_settings = executor.get_settings(A), executor.get_settings(B)
+    state_b = executor.get_state(B)
+    ends = (now + timedelta(hours=1)).isoformat()
+    outstanding = planner.ChargingPlan(B, 55, 80, ends, 2., windows=[
+        planner.PlannedChargingWindow(now.isoformat(), ends, "grid_free", 3.68, 2., -5., "pending request"),
+    ])
+    state_b.current_plan = outstanding
+
+    async def refresh_forecast_only(vehicle, settings, state, **_):
+        assert vehicle == B and settings is b_settings and state is state_b
+        # Keep a valid pending request present even when B is not executable.
+        state.current_plan = outstanding
+    monkeypatch.setattr(executor, "_regenerate_plan", refresh_forecast_only)
+    outgoing.update(owner_mode="scheduled", dynamic_mode="battery_target", min_charge_amps=6,
+                    max_charge_amps=a_settings.max_charge_amps, voltage=230, phases=1,
+                    sigenergy_charger_type="evac", charger_power_entity="sensor.shared_ev_power")
+    runtime.update(charging_started=True, current_amps=14, target_amps=14)
+    assert lease is not None
+    lease.update(owner_mode="scheduled", last_commanded_amps=14)
+    hass.states.get("number.shared_ev_amps").state = "14"
+    device = _RecordingEvac()
+    monkeypatch.setattr(actions, "_new_sigenergy_charger", lambda _: device)
+    live = dict(site_measured_at=now, battery_soc=60., grid_power=4000., battery_power=0., solar_power=0.,
+                load_power=4000., ev_power=3220.)
+    monkeypatch.setattr(actions, "_get_tesla_live_status", AsyncMock(return_value=live))
+    monkeypatch.setattr(actions, "_resolve_max_grid_import_kw", AsyncMock(return_value=12.5))
+    monkeypatch.setattr(actions, "_get_initial_smart_schedule_live_status", AsyncMock(return_value=live))
+    monkeypatch.setattr(actions, "_wait_for_generic_physical_start", AsyncMock(return_value=(True, "meter")))
+    monkeypatch.setattr(actions, "_is_vehicle_charge_complete", AsyncMock(return_value=False))
+    monotonic = time.monotonic()
+    planner_clock = SimpleNamespace(monotonic=lambda: monotonic)
+    monkeypatch.setattr(planner, "time", planner_clock)
+
+    def writes():
+        return _charger_writes(hass, device, backend)
+
+    async def start_b():
+        return await executor._start_charging(B, b_settings, state_b, "grid_free", force_max_rate=True)
+
+    async def run():
+        nonlocal monotonic
+        target = 10 if edit else 16
+        if edit:
+            async def payload():
+                return dict(vehicle_id=B, max_amps=target, expected_car_settings=dict(
+                    min_amps=6, max_amps=16, min_charge_amps=None, max_charge_amps=None,
+                ))
+            status, _ = await ps.VehicleChargingConfigView(hass).post(SimpleNamespace(json=payload))
+            assert status == 200
+        assert not writes()
+        assert a_settings.max_charge_amps == 12 and b_settings.max_charge_amps == target
+        assert state_b.current_plan is outstanding and executor.get_execution_plan(B, state_b) is None
+        assert not await start_b()
+        await executor._evaluate_vehicle(B, b_settings, live, -5.)
+        assert state_b.current_plan is None and state_b.last_decision == "unselected_shared_profile"
+        assert not writes()
+        await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
+        assert (writes(), runtime["current_amps"]) == ([("set_value", 12)], 12)
+        assert ownership.get_ev_ownership(hass, entry, physical)[1] is lease
+
+        # The outgoing A stops first. Selecting B cannot bypass pending Stop
+        # settlement, even with a ready Smart Schedule request for B.
+        await actions._action_stop_ev_charging_dynamic(hass, entry, outgoing)
+        assert actions.is_shared_stop_fenced(hass, entry, physical)
+        assert writes() == [("set_value", 12), ("turn_off", None)]
+        selector.state, selector.last_changed = "tesla", now
+        hass.states.get("switch.shared_ev").state = "off"
+        assert not await start_b()
+        assert writes() == [("set_value", 12), ("turn_off", None)]
+        observed["sensor.shared_ev_power"] = SimpleNamespace(
+            state="0", attributes={"unit_of_measurement": "W"}, last_reported=datetime.now(timezone.utc),
+        )
+        device._read_input_registers.return_value = [2] + [0] * 11
+        live.update(grid_power=800., load_power=800., ev_power=0.)
+        await actions.async_reconcile_pending_shared_stops(hass, entry)
+        assert not actions.is_shared_stop_fenced(hass, entry, physical)
+        assert physical not in actions._dynamic_ev_state.get(entry.entry_id, {})
+
+        monotonic += 31  # Let the refused Start's normal retry backoff elapse.
+        actions._begin_automated_shared_loadpoint_cycle(hass, entry)
+        state_b.current_plan = deepcopy(outstanding)
+        assert executor.get_execution_plan(B, state_b) is state_b.current_plan
+        actions.record_smart_schedule_effective_authorization(entry, B, allowed=True, source="grid_free", hass=hass)
+        assert await start_b()
+        successor = actions._dynamic_ev_state[entry.entry_id][physical]
+        assert writes() == [("set_value", 12), ("turn_off", None), ("set_value", target), ("turn_on", None)]
+        assert successor["active_profile_id"] == B and successor["current_amps"] == target
+        assert ownership.get_ev_ownership(hass, entry, physical)[1]["active_profile_id"] == B
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("backend,enabled", [("generic", True), ("sigenergy", True), ("evdc", False), ("disabled", False)])

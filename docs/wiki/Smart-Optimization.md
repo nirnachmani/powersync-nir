@@ -556,6 +556,12 @@ source rules and their weekday overrides, not the departure schedule or price
 caps. Set the charge target, capacity override, departure times and detailed
 weekday rules under **Advanced**.
 
+For a saved EV on Generic or Sigenergy EVAC, open **Car settings** on the
+Home Assistant EV panel to edit Solar Charging, priority or charging limits.
+These are also available under **Your EVs & Chargers** in the mobile app.
+On a shared charger, editing a car does not select it or grant it control.
+See [Solar Surplus EV Charging](Solar-Surplus-EV-Charging.md#per-car-settings).
+
 **Learn from my trips** uses the selected EV's already opted-in local
 history. It is on for a new Smart Schedule; an existing saved schedule keeps
 its choice. With learning off, review and apply suggestions manually. Three

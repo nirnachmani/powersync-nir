@@ -30,14 +30,22 @@ off by default on installations without a saved Solar Surplus setting and is
 unavailable while automation storage is not ready. Configure your EVs and
 chargers before enabling it.
 
-On the Home Assistant EV panel, open **Car settings** to edit a saved EV on
-a Generic or Sigenergy EVAC charger. The Solar Charging switch, priority,
-minimum and maximum charge rates, phases and voltage use the same profile as
-the mobile app. Each car on a shared charger keeps its own settings. Saving
-another car's preferences does not select it or send a charger command.
-
 ```yaml
 action: switch.turn_on
 target:
   entity_id: switch.power_sync_solar_surplus_ev_charging
 ```
+
+## Per-car settings
+
+On the Home Assistant EV panel, open **Car settings** for a saved EV on a
+Generic or Sigenergy EVAC charger. You can edit Solar Charging, priority,
+minimum and maximum charge rates, phases and voltage. The mobile app's
+**Your EVs & Chargers** reads the same saved profile. Solar Charging opts
+that car into automatic Solar Surplus; the site-wide mode must also be on.
+Turning it off is handled on the next control update. Use charger power to
+confirm that a running charge has stopped.
+
+On a shared charger, saving an inactive car's settings does not start it or
+change the active car's settings. The saved limits apply when that profile is
+selected and the charger is available after any outstanding handover.
