@@ -6629,7 +6629,10 @@ class BatteryOptimizer:
                     not allow_grid_charge
                     or not p_grid_charge_allowed[future_idx]
                     or p_block_charge[future_idx]
-                    or p_mode[future_idx] not in (None, "charge")
+                    # Command-mode passes label ordinary solar charging
+                    # self_use. Its charge variable is still solar-bounded;
+                    # do not drop that solved refill from the pairing rows.
+                    or p_mode[future_idx] not in (None, "charge", "self_use")
                 ):
                     continue
                 net_import_price = max(

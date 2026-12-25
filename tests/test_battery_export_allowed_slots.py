@@ -12824,6 +12824,56 @@ def test_sigenergy_export_cap_keeps_separate_battery_target_for_home_load(
     assert battery.force_discharge_calls[0]["battery_discharge_w"] == 7000
 
 
+@pytest.mark.parametrize("operator_blocked", [False, True])
+def test_solar_backed_priority_slice_reaches_sigenergy_only_when_export_allowed(
+    opt_module, monkeypatch, operator_blocked,
+):
+    from test_battery_optimizer_export_guard import _solve_mixed_priority_refill
+
+    class Battery(_FakeBattery):
+        async def force_discharge(self, duration_minutes=60, power_w=5000, _extend_hardware=False,
+                                  _tariff_duration=None, *, battery_discharge_w=None):
+            self.force_discharge_calls.append((power_w, battery_discharge_w))
+            return True
+
+    start = datetime(2026, 5, 4, tzinfo=timezone.utc)
+    optimizer_module_name = "power_sync.optimization.battery_optimizer"
+    # The dispatcher fixture stubs the optimizer elsewhere; solve this plan
+    # using the shipped implementation, then restore the dispatcher fixture.
+    with monkeypatch.context() as m:
+        m.delitem(sys.modules, optimizer_module_name)
+        m.delitem(sys.modules, "power_sync.optimization.schedule_reader")
+        result = _solve_mixed_priority_refill(
+            importlib.import_module(optimizer_module_name), 0.3,
+            schedule_timestamps=[start + timedelta(hours=slot) for slot in range(24)],
+        )
+    assert result.feasible
+    action = result.schedule.actions[2]
+    battery = Battery()
+    coordinator = _execution_coordinator(opt_module, battery, soc=0.55)
+    coordinator._entry.options.update(electricity_provider="amber")
+    coordinator.battery_system = "sigenergy"
+    coordinator._enabled = True
+    coordinator._config.interval_minutes = 60
+    coordinator._config.battery_capacity_wh = 20000
+    coordinator._config.max_grid_export_w = 3000
+    coordinator._config.block_battery_export = operator_blocked
+    coordinator._current_schedule = result.schedule
+    coordinator._last_optimizer_result = result
+    now = start + timedelta(hours=2, minutes=1)
+    monkeypatch.setattr(opt_module.dt_util, "utcnow", lambda: now)
+    monkeypatch.setattr(opt_module.dt_util, "now", lambda: now)
+
+    asyncio.run(coordinator._execute_optimizer_action(action))
+
+    if operator_blocked:
+        assert not battery.force_discharge_calls
+    else:
+        assert action.action == "export"
+        [dispatch] = battery.force_discharge_calls
+        assert dispatch == pytest.approx((3000, 3500))
+
+
 def test_goodwe_export_command_uses_site_export_target_for_ems_limit(opt_module):
     battery = _FakeBattery()
     coordinator = _execution_coordinator(opt_module, battery, soc=0.80)

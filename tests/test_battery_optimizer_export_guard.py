@@ -6738,3 +6738,55 @@ def test_full_battery_with_curtailed_midday_solar_keeps_evening_export(
     before_window = range(window[0])
     assert all(actions[i].action != "export" for i in before_window)
     assert min(actions[i].soc for i in before_window) > 0.95
+
+
+def _solve_mixed_priority_refill(module, terminal_weight, *, refill_by_window=True, **changes):
+    hours = 24
+    priority = [slot < 6 for slot in range(hours)]
+    inputs = dict(
+        import_prices=[0.25] * 6 + [0.05] * 6 + [0.30] * 8 + [0.05] + [0.30] * 3,
+        export_prices=[0.15] * 6 + [0.0] * 18,
+        solar_forecast=[0.0] * 6 + [6.0] * 6 + [0.0] * 12,
+        load_forecast=[0.5] * hours, current_soc=0.80, acquisition_cost_kwh=0.24,
+        allow_battery_export=priority, priority_export_slots=priority,
+        allow_grid_charge=True, priority_export_enabled=True, disable_idle=True,
+    )
+    optimizer = module.BatteryOptimizer(
+        capacity_wh=20000, max_charge_w=5000, max_discharge_w=5000,
+        max_grid_import_w=10000, max_grid_export_w=3000, backup_reserve=0.10,
+        hardware_reserve=0.0, interval_minutes=60, horizon_hours=hours,
+        terminal_weight=terminal_weight, allow_greedy_fallback=False,
+    )
+    if refill_by_window:
+        optimizer.pre_window_slot = 21
+        optimizer.pre_window_soc_target = 1.0
+    return optimizer.optimize(**(inputs | changes))
+
+
+@pytest.mark.parametrize("terminal_weight", [1.0, 0.3])
+def test_priority_export_keeps_solved_solar_refill_with_later_grid_charge(
+    battery_optimizer_module, terminal_weight,
+):
+    """A late grid refill cannot replace earlier solar in the command-mode budget."""
+    def night_export(result):
+        assert result.feasible and result.solver_used == "highs"
+        return sum(result.battery_to_grid_w[:6]) / 1000
+
+    def solve(**changes):
+        return _solve_mixed_priority_refill(battery_optimizer_module, terminal_weight, **changes)
+
+    no_grid_refill = solve(refill_by_window=False)
+    mixed_refill = solve()
+    assert mixed_refill.schedule.actions[20].action == "charge"
+    assert all(action.action == "self_consumption" for action in mixed_refill.schedule.actions[6:12])
+    assert sum(mixed_refill.grid_import_w[6:12]) == pytest.approx(0, abs=1)
+    assert night_export(no_grid_refill) > 8.0
+    assert night_export(mixed_refill) == pytest.approx(night_export(no_grid_refill), abs=0.2)
+    assert mixed_refill.schedule.actions[5].soc == pytest.approx(no_grid_refill.schedule.actions[5].soc, abs=0.01)
+    # Forecast PV cannot back export if battery charging is blocked. All
+    # night slots combined may spend the one eligible grid refill only once.
+    blocked = solve(block_battery_charge=[False] * 6 + [True] * 6 + [False] * 12)
+    assert night_export(blocked) <= 5.0 * 0.92**2 + 0.001
+    # The pairing also grants no authority over a disabled export or higher floor.
+    assert night_export(solve(allow_battery_export=False)) == pytest.approx(0, abs=0.001)
+    assert night_export(solve(export_reserve_floor=0.5)) <= (0.8 - 0.5) * 20 * 0.92 + 0.001
