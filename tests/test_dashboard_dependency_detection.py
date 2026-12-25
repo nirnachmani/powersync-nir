@@ -1895,7 +1895,7 @@ def test_battery_health_uses_authoritative_count_when_relay_omits_pack_row():
       if (!html.includes('<div class="pill">5 packs</div>')) {
         throw new Error('authoritative five-pack count was not rendered');
       }
-      if (!html.includes('4 of 5 packs reported individually; aggregate capacity includes all 5.')) {
+      if (!html.includes('4 of 5 packs reported individually; capacity is the site total from the source and can leave out a pack that has dropped out.')) {
         throw new Error('partial relay detail was not explained');
       }
       const renderedRows = (html.match(/class="pack"/g) || []).length;
@@ -1932,6 +1932,20 @@ def test_battery_health_uses_authoritative_count_when_relay_omits_pack_row():
       }
       if ((aggregateOnlyHtml.match(/class="pack"/g) || []).length !== 0) {
         throw new Error('aggregate-only data fabricated a detailed row');
+      }
+      if (!aggregateOnlyHtml.includes('0 of 5 packs reported individually; capacity is the site total from the source and can leave out a pack that has dropped out.') || aggregateOnlyHtml.includes('includes all')) {
+        throw new Error('source-independent aggregate total implied full pack coverage');
+      }
+
+      const inverterCard = new PowerSyncBatteryHealth();
+      inverterCard.setConfig({ entity: 'sensor.power_sync_battery_health' });
+      inverterCard.hass = { states: { 'sensor.power_sync_battery_health': {
+        state: '96.5',
+        attributes: { source: 'inverter_modbus', state_of_health_percent: 96.5 },
+      } } };
+      const inverterHtml = inverterCard.shadowRoot.innerHTML;
+      if (!inverterHtml.includes('96.5<small>%</small>') || !inverterHtml.includes('State of health') || inverterHtml.includes('reported individually')) {
+        throw new Error('Modbus SOH without capacity data was relabelled');
       }
 
       const ninePackCard = new PowerSyncBatteryHealth();
