@@ -5547,6 +5547,7 @@ def test_generic_dynamic_start_promotes_only_fresh_physical_readback():
         (False, "fits", ["charger-on"], True),
         (False, "already-on", [], True),
         (False, "refresh-not-readback", ["charger-on", "charger-off"], False),
+        (True, "already-on-stale", [], False),
         (True, "plan-short", [], False),
         (True, "fits", ["charger-on"], True),
         (True, "adopted-fits", ["charger-on"], True),
@@ -5560,7 +5561,8 @@ def test_price_level_switch_only_admits_full_draw_at_write(
     now = datetime.now(timezone.utc)
     monkeypatch.setattr(actions.dt_util, "now", lambda: now, raising=False)
     monkeypatch.setattr(actions.dt_util, "utcnow", lambda: now, raising=False)
-    charger = _State("switch.garage_ev", "on" if scenario == "already-on" else "off")
+    already_on = scenario in {"already-on", "already-on-stale"}
+    charger = _State("switch.garage_ev", "on" if already_on else "off")
     wake = _State("switch.vehicle_wake", "off")
     selector = _State("sensor.connected_vehicle", "tank", last_changed=now)
     power = _State("sensor.garage_ev_power", "0", {"unit_of_measurement": "W"})
@@ -5628,10 +5630,10 @@ def test_price_level_switch_only_admits_full_draw_at_write(
                 "shared_ev_profile_b": [9000],
             },
         )
-    if scenario == "already-on":
-        async def confirm_existing(_hass, _params, _started_at, **_kwargs):
-            return True, "already-on observation"
-        monkeypatch.setattr(actions, "_wait_for_generic_physical_start", confirm_existing)
+    if already_on:
+        charger.last_changed = now - timedelta(minutes=30)
+        power.state = "7680"
+        power.last_reported = now - timedelta(minutes=25)
     params = {
         "vehicle_id": logical, "owner_mode": "price_level_recovery", "dynamic_mode": "battery_target",
         "charger_type": "generic", "charger_switch_entity": charger.entity_id,
@@ -5662,7 +5664,7 @@ def test_price_level_switch_only_admits_full_draw_at_write(
         params["_opportunity_generation"] = request["generation"]
 
     result = asyncio.run(actions._action_start_ev_charging_dynamic(hass, entry, params))
-    assert refreshed is (scenario != "already-on")
+    assert refreshed is not already_on
     assert calls == expected_calls
     assert result is started
     runtime = actions._dynamic_ev_state.get(entry.entry_id, {}).get("generic_ev")
@@ -5672,6 +5674,82 @@ def test_price_level_switch_only_admits_full_draw_at_write(
             assert runtime["active_profile_id"] == logical
     else:
         assert runtime is None
+
+
+@pytest.mark.parametrize("case", [
+    "power", "status", "variable", "variable_loses_evidence", "stale", "future", "zero", "contradicted",
+    "stopped", "stop_failed", "restarted", "restarted_old_feedback", "new_start",
+])
+def test_standalone_price_level_adopts_already_on_generic_without_a_start(monkeypatch, case):
+    """Only a dispatched Start should require post-command readback and cleanup."""
+    now = datetime.now(timezone.utc)
+    measured = now - timedelta(minutes=25)
+    if case == "stale":
+        measured = now - timedelta(minutes=61)
+    elif case == "future":
+        measured = now + timedelta(minutes=5)
+    switch = _State("switch.standalone_ev", "off" if case == "new_start" else "on",
+                    last_changed=now - timedelta(minutes=90))
+    status = _State("sensor.standalone_status", {
+        "contradicted": "SuspendedEV", "status": "Charging",
+    }.get(case, "unknown"), last_updated=measured)
+    power = _State("sensor.standalone_power", {"status": "unavailable", "zero": "0"}.get(case, "3.4"),
+                   {"unit_of_measurement": "kW"}, last_updated=measured)
+    rate = _State("number.standalone_current", "16", {"min": 6, "max": 32})
+    hass = _Hass([switch, status, power, rate])
+    entry = _Entry()
+    params = {
+        "dynamic_mode": "battery_target", "owner_mode": "price_level_opportunity",
+        "vehicle_id": "generic_ev", "charger_type": "generic",
+        "charger_switch_entity": switch.entity_id,
+        "charger_status_entity": status.entity_id,
+        "charger_power_entity": power.entity_id,
+        "require_physical_start_confirmation": True,
+        "_generic_start_confirmation_timeout_seconds": 0,
+    }
+    if case in {"variable", "variable_loses_evidence"}:
+        params.update(charger_amps_entity=rate.entity_id, start_amps=16)
+        if case == "variable_loses_evidence":
+            original = hass.services.async_call
+
+            async def rate_write(domain, service, data, blocking=True):
+                await original(domain, service, data, blocking=blocking)
+                if domain == "number":
+                    power.state = "0"
+
+            hass.services.async_call = rate_write
+    if case in {"stopped", "stop_failed", "restarted", "restarted_old_feedback"}:
+        original = hass.services.async_call
+
+        async def stop_switch(domain, service, data, blocking=True):
+            await original(domain, service, data, blocking=blocking)
+            if case == "stop_failed":
+                raise TimeoutError("Stop may still reach the switch")
+
+        hass.services.async_call = stop_switch
+        monkeypatch.setattr(actions.dt_util, "utcnow", lambda: now - timedelta(minutes=3))
+        asyncio.run(actions._action_stop_ev_charging(hass, entry, params))
+        assert hass.services.calls == [("switch", "turn_off", {"entity_id": switch.entity_id})]
+        hass.services.calls.clear()
+        restarted_at = now - timedelta(minutes=2)
+        if case in {"restarted", "restarted_old_feedback"}:
+            switch.last_changed = restarted_at
+        if case != "restarted_old_feedback":
+            power.last_updated = power.last_reported = now - timedelta(minutes=1)
+    monkeypatch.setattr(actions.dt_util, "utcnow", lambda: now)
+
+    result = asyncio.run(actions._action_start_ev_charging_dynamic(hass, entry, params))
+    if case == "new_start":
+        expected_writes = [("switch", command, {"entity_id": switch.entity_id})
+                           for command in ("turn_on", "turn_off")]
+    elif case in {"variable", "variable_loses_evidence"}:
+        expected_writes = [("number", "set_value", {"entity_id": rate.entity_id, "value": 16})]
+    else:
+        expected_writes = []
+    assert hass.services.calls == expected_writes
+    assert result is (case in {"power", "status", "variable", "restarted"})
+    runtime = actions._dynamic_ev_state.get(entry.entry_id, {}).get("generic_ev")
+    assert bool(runtime and runtime.get("charging_started")) is result
 
 
 @pytest.mark.parametrize("readback", [

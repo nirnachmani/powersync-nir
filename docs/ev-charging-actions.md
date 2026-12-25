@@ -26,6 +26,10 @@ Re-enable it with the same action and `enabled: true`. Check battery charge both
 
 These actions change the mode's saved eligibility, not the physical charger directly. Scheduled Charging, Price Level and Smart Schedule apply changes on the normal EV evaluation cycle. Solar Surplus also uses its existing disable cleanup. Enabling a mode does not force a charging start, and disabling one mode does not disable other eligible charging modes. A successful action confirms the setting was saved, not that the charger physically stopped. Monitoring Mode and existing ownership and provider safeguards still apply.
 
+## Price Level on an already-running Generic charger
+
+For a standalone Generic charger, grid-eligible Price Level can take over an already-running charge without sending another Start. It needs an on switch and a charging status or positive power reading no more than an hour old, with no contradictory reading. If PowerSync recently asked the switch to turn off, it needs a later switch-on report and charging feedback from that new on period. If evidence is missing, it does not take over or send a compensating Stop. A new Start still requires post-command confirmation, and a shared charger still needs fresh physical evidence for the selected logical vehicle.
+
 ## Smart Schedule charging rules
 
 In the EV dashboard, open **Smart Schedule → Charging rules** for the logical vehicle you want to edit. Set its default strategy, import price limit, and battery or grid protections. A blank weekday override inherits that vehicle's default. Strategy and price use the Home Assistant weekday of the next departure (or today if none is set); battery and grid protections use the local weekday when charging runs. **Meet Deadline** can use grid energy above the price limit. Saving the rules does not select another vehicle or start a charge.

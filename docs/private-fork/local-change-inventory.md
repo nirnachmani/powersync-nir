@@ -422,6 +422,13 @@ canonical identity and ownership checks; they are not API payload bypasses.
   still pass the selected logical-profile, canonical loadpoint, physical lease,
   and replacement-session fences. An adopted external Generic session settles
   only from a usable power sample whose own timestamp follows the stop request.
+- Upstream `1b3b91e3`: grid-eligible Price Level on standalone Generic can adopt
+  a running charge from consistent feedback from the current switch-on period
+  (at most one hour old). Record Generic switch Stops before dispatch even if
+  they fail; a later switch-on and its own feedback are required to adopt again.
+  Do not stop an external charge just because a no-write adoption lacks proof.
+  Actual starts retain post-command confirmation and shared chargers retain
+  the selected profile, freshly observed draw, exact lease, and plan checks.
 - Upstream `2ff8c9d2` is ported verbatim at the vendor-neutral Disable Idle
   projection seam: charge-by-time feasibility now includes the effective
   self-consumption action that runtime will execute. The exact optimizer source

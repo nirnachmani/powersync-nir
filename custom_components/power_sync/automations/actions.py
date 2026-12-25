@@ -541,6 +541,15 @@ def _generic_switch_needs_reset(hass: HomeAssistant, entity_id: str) -> bool:
     return connector is not None and str(connector.state).lower() == "finishing"
 
 
+_GENERIC_SWITCH_STOP_REQUESTS = "power_sync_generic_switch_stop_requests"
+
+
+async def _turn_off_generic_charger_switch(hass: HomeAssistant, domain: str, entity_id: str) -> None:
+    # Even an unsuccessful or cancelled service call may reach the charger.
+    hass.data.setdefault(_GENERIC_SWITCH_STOP_REQUESTS, {})[entity_id] = dt_util.utcnow()
+    await hass.services.async_call(domain, "turn_off", {"entity_id": entity_id}, blocking=True)
+
+
 async def _start_generic_charger_switch(
     hass: HomeAssistant,
     entity_id: str,
@@ -590,12 +599,7 @@ async def _start_generic_charger_switch(
         if needs_reset and switch_state and str(switch_state.state).lower() == "on":
             if authorize_write is not None and not authorize_write():
                 return False
-            await hass.services.async_call(
-                "switch",
-                "turn_off",
-                {"entity_id": entity_id},
-                blocking=True,
-            )
+            await _turn_off_generic_charger_switch(hass, domain, entity_id)
             await asyncio.sleep(1)
         if before_turn_on is not None and not await before_turn_on():
             return False
@@ -621,6 +625,49 @@ async def _start_generic_charger_switch(
 _GENERIC_START_CONFIRMATION_TIMEOUT_SECONDS = 60
 _GENERIC_START_CONFIRMATION_POLL_SECONDS = 1
 _GENERIC_ACTIVE_POWER_EPSILON_KW = 0.05
+_GENERIC_RUNNING_ADOPTION_MAX_AGE = timedelta(hours=1)
+_GENERIC_NONCHARGING_STATUS = frozenset({
+    "available", "preparing", "finishing", "faulted", "idle", "stopped",
+    "suspendedev", "suspendedevse", "suspended", "disconnected", "unplugged",
+    "notpluggedin", "notcharging", "complete", "completed",
+})
+
+
+def _generic_running_switch_observation(
+    hass: HomeAssistant, params: Mapping[str, Any], switch_entity: str,
+) -> tuple[datetime, datetime | None] | None:
+    """Optional standalone adoption evidence; never a Start or shared receipt."""
+    switch = hass.states.get(switch_entity)
+    if (getattr(switch, "state", None) != "on" or _generic_switch_needs_reset(hass, switch_entity)
+            or (params.get("_generic_pending_start") or {}).get("cancelled")):
+        return None
+    changed = getattr(switch, "last_changed", None)
+    now = dt_util.utcnow()
+    if not isinstance(changed, datetime) or changed.utcoffset() is None or changed > now:
+        return None
+    stopped = hass.data.get(_GENERIC_SWITCH_STOP_REQUESTS, {}).get(switch_entity)
+    if stopped is not None and changed <= stopped:
+        return None
+
+    def feedback(key):
+        entity_id = str(params.get(key) or "").strip()
+        return hass.states.get(entity_id) if entity_id.startswith("sensor.") else None
+
+    def current(state):
+        stamp = (getattr(state, "last_reported", None) or getattr(state, "last_updated", None)
+                 or getattr(state, "last_changed", None))
+        return (isinstance(stamp, datetime) and stamp.utcoffset() is not None
+                and max(changed, now - _GENERIC_RUNNING_ADOPTION_MAX_AGE) <= stamp <= now)
+
+    status = feedback("charger_status_entity")
+    value = re.sub(r"[\s_-]+", "", str(getattr(status, "state", "")).strip().lower())
+    power = feedback("charger_power_entity")
+    power_kw, available = _power_state_kw_reading(power)
+    if value in _GENERIC_NONCHARGING_STATUS or (available and power_kw <= _GENERIC_ACTIVE_POWER_EPSILON_KW):
+        return None
+    if (available and current(power)) or (value == "charging" and current(status)):
+        return changed, stopped
+    return None
 
 
 def _shared_generic_automatic_start(params: Mapping[str, Any]) -> bool:
@@ -6885,7 +6932,7 @@ async def _action_stop_ev_charging_locked_impl(
             return False
         try:
             _log_ev_stop_request("generic", params, hass=hass, entry=config_entry)
-            await hass.services.async_call(domain, "turn_off", {"entity_id": switch_entity}, blocking=True)
+            await _turn_off_generic_charger_switch(hass, domain, switch_entity)
             _LOGGER.info("Generic charger stopped via %s", switch_entity)
             return True
         except Exception as e:
@@ -11190,11 +11237,7 @@ async def _set_vehicle_amps_unchecked(
                     _log_ev_stop_request("generic", params, hass=hass, entry=config_entry, rate_reason=rate_stop_reason)
                 if switch_domain:
                     _mark_shared_stop_dispatch()
-                    await hass.services.async_call(
-                        switch_domain, "turn_off",
-                        {"entity_id": switch_entity},
-                        blocking=True
-                    )
+                    await _turn_off_generic_charger_switch(hass, switch_domain, switch_entity)
                 elif amps_entity and not await _set_generic_charger_amps_entity(
                     hass, amps_entity, 0, manual_failure
                 ):
@@ -11230,6 +11273,21 @@ async def _set_vehicle_amps_unchecked(
                                  or battery_charge_ready is not None)
                 if local_guarded and not shared_guard():
                     return False
+                from .ev_ownership import owner_family
+                from .shared_loadpoint import binding_for_entry
+
+                standalone_price = (config_entry is not None and binding_for_entry(config_entry) is None
+                                    and not params.get("shared_loadpoint_binding") and not solar_rate_only
+                                    and not params.get("no_grid_import") and confirmation_started_at is not None
+                                    and owner_family(params.get("owner_mode")) == "price_level")
+                running_switch = None
+                if (standalone_price and switch_domain
+                        and getattr(hass.states.get(switch_entity), "state", None) == "on"
+                        and not _generic_switch_needs_reset(hass, switch_entity)):
+                    running_switch = _generic_running_switch_observation(hass, params, switch_entity)
+                    if running_switch is None:
+                        return False  # Nothing was started; do not stop an unproven external charge.
+                running_lease = get_ev_ownership(hass, config_entry, vehicle_id)[1] if running_switch else None
                 if confirmation_started_at is not None:
                     confirmation_started_at = datetime.now(dt_timezone.utc)
                 if amps_entity:
@@ -11422,7 +11480,16 @@ async def _set_vehicle_amps_unchecked(
                         return False
                 if boost_pilot and not start_dispatched:
                     return False
-                if confirmation_started_at is not None:
+                if standalone_price and switch_domain and not start_dispatched:
+                    # Recheck after the optional rate write. A real switch-on
+                    # (including Finishing reset) still needs its own readback.
+                    if (running_switch is None
+                            or _generic_running_switch_observation(hass, params, switch_entity) != running_switch
+                            or get_ev_ownership(hass, config_entry, vehicle_id)[1] is not running_lease
+                            or (local_guarded and not shared_guard())):
+                        return False
+                    _LOGGER.info("Price Level adopted already-charging Generic switch %s", switch_entity)
+                elif confirmation_started_at is not None:
                     confirmed = False
                     try:
                         if boost_pilot:
@@ -24447,7 +24514,7 @@ async def _retry_pending_evac_stop(hass, config_entry, vid, state, vehicles, pen
                     result = False
                 elif domain and hass.states.get(switch):
                     _mark_shared_stop_dispatch()
-                    await hass.services.async_call(domain, "turn_off", {"entity_id": switch}, blocking=True)
+                    await _turn_off_generic_charger_switch(hass, domain, switch)
                     result = True
                 elif switch or not amps_entity:
                     result = _GENERIC_VALIDATION_REJECTED
@@ -25157,7 +25224,7 @@ async def _action_stop_ev_charging_dynamic_locked(
                         success = _GENERIC_VALIDATION_REJECTED
                     elif domain:
                         _mark_shared_stop_dispatch()
-                        await hass.services.async_call(domain, "turn_off", {"entity_id": switch}, blocking=True)
+                        await _turn_off_generic_charger_switch(hass, domain, switch)
                         success = True
                     else:
                         success = await _set_generic_charger_amps_entity(hass, amps_entity, 0)
