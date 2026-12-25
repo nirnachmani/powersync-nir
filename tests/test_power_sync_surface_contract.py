@@ -1307,7 +1307,8 @@ _SOLAR_RUNTIME_FIX_GUARDS = {
 _EV_GRID_CHARGE_RESERVATION_BASE = '5bd5003b71f6ff1ae532415250a97b940748e1f6'
 _EV_GRID_CHARGE_RESERVATION_REVIEWED = '16b04ec6ad0a47ccaa54bcd37ec6d411cfd871ed'
 _MIXED_PRIORITY_REFILL_REVIEWED = 'bfcb37d4f442352d5294c691b0599a4ef39b7df0'
-_ACKNOWLEDGED_BATTERY_CLAMP_REVIEWED = '9c5089339fe42826d5e6ae658dc42349691a02e6'
+_ACKNOWLEDGED_BATTERY_CLAMP_BASE = '1e231c6dc642e0319cd96b1e40d8ae2214149407'
+_ACKNOWLEDGED_BATTERY_CLAMP_REVIEWED = '151d295f7ed36c98dff6d85aaf46b713d5516346'
 
 
 def _before_ev_grid_charge_reservation(actual: str, path: Path) -> str:
@@ -1325,7 +1326,7 @@ def _before_mixed_priority_refill(actual: str, path: Path) -> str:
 def _before_acknowledged_battery_clamp(actual: str, path: Path) -> str:
     if path in (_SOLAR_RETEST_ROLLBACK_ACTIONS, COORDINATOR):
         if actual == _git_show(_ACKNOWLEDGED_BATTERY_CLAMP_REVIEWED, path):
-            return _git_show(_ACKNOWLEDGED_BATTERY_CLAMP_REVIEWED + '^', path)
+            return _git_show(_ACKNOWLEDGED_BATTERY_CLAMP_BASE, path)
     return actual
 
 
@@ -1374,14 +1375,17 @@ def test_ev_grid_charge_reservation_lineage_rejects_unreviewed_edits(guard):
 @pytest.mark.parametrize('path,guard', [
     (COORDINATOR, 'charge_action=force_window_action if force_type == "charge" else None'),
     (COORDINATOR, 'charge_action=action,'),
+    (COORDINATOR, 'previous.get("charge_command_plan") == plan'),
+    (COORDINATOR, 'recovery_until = now + timedelta(seconds=60)'),
     (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'force.get("charge_command_plan") == (start, scheduled_w)'),
     (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'start <= now < min(expires, start + timedelta(minutes=interval))'),
+    (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'and now < recovery_until)'),
     (_SOLAR_RETEST_ROLLBACK_ACTIONS, '_ev_battery_charge_is_import_limited(hass, entry, params) == import_limited'),
 ])
 def test_acknowledged_battery_clamp_lineage_rejects_unreviewed_edits(path, guard):
     actual = (ROOT / path).read_text(encoding='utf-8')
     assert _before_acknowledged_battery_clamp(actual, path) == _git_show(
-        _ACKNOWLEDGED_BATTERY_CLAMP_REVIEWED + '^', path,
+        _ACKNOWLEDGED_BATTERY_CLAMP_BASE, path,
     )
     assert guard in actual
     mutated = actual.replace(guard, 'unreviewed', 1)
