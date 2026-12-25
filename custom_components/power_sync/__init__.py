@@ -17582,6 +17582,67 @@ class VehicleChargingConfigView(HomeAssistantView):
     name = "api:power_sync:ev:vehicle_config"
     requires_auth = True
 
+    _CAR_CONTROLS = {
+        "solar_charging_enabled", "priority", "min_amps", "max_amps",
+        "min_charge_amps", "max_charge_amps", "voltage", "phases",
+    }
+
+    def _dashboard_car_editable(self, entry, config: dict) -> bool:
+        """Offer a settings editor only for saved profiles on supported controls."""
+        from .automations.shared_loadpoint import PROFILE_A_ID, PROFILE_B_ID, shared_profile_configs
+        from .const import CONF_GENERIC_CHARGER_ENABLED, CONF_SIGENERGY_CHARGER_ENABLED, CONF_SIGENERGY_CHARGER_TYPE
+
+        vehicle_id = str(config.get("vehicle_id") or "")
+        if not vehicle_id or config.get("provider_only") or vehicle_id.lower().startswith(("ble_", "byd_", "geely_")):
+            return False
+        if vehicle_id in (PROFILE_A_ID, PROFILE_B_ID):
+            return any(row["vehicle_id"] == vehicle_id for row in shared_profile_configs(entry))
+        options = {**entry.data, **entry.options}
+        charger_type = config.get("charger_type") or {"generic_ev": "generic", "sigenergy_charger": "sigenergy"}.get(vehicle_id)
+        return bool(
+            (charger_type == "generic" and options.get(CONF_GENERIC_CHARGER_ENABLED))
+            or (charger_type == "sigenergy" and options.get(CONF_SIGENERGY_CHARGER_ENABLED)
+                and options.get(CONF_SIGENERGY_CHARGER_TYPE, "evac") == "evac"
+                and config.get("sigenergy_charger_type") in (None, "", "evac"))
+        )
+
+    @classmethod
+    def _validate_dashboard_car_patch(cls, fields, expected, existing):
+        """Validate only dashboard edits; legacy mobile requests keep their contract."""
+        if not fields or not fields.keys() <= cls._CAR_CONTROLS:
+            raise ValueError("Edit only the car's charging settings")
+        required = set(fields)
+        rates = {"min_amps", "max_amps", "min_charge_amps", "max_charge_amps"}
+        if required & rates:
+            required |= rates
+            for key in ("min", "max"):
+                amp, alias = f"{key}_amps", f"{key}_charge_amps"
+                if ((alias in fields and fields[alias] != fields.get(amp))
+                        or (amp in fields and existing.get(alias) is not None and fields.get(alias) != fields[amp])):
+                    raise ValueError("Charge rate aliases must agree")
+        if not isinstance(expected, dict) or expected.keys() != required:
+            raise ValueError("Reopen the car settings before saving")
+        for key in sorted(required):
+            if expected[key] != existing.get(key):
+                return key
+        for key, value in fields.items():
+            if key == "solar_charging_enabled":
+                valid = type(value) is bool
+            elif key == "phases":
+                valid = type(value) is int and value in (1, 3)
+            else:
+                low, high = (100, 500) if key == "voltage" else (1, 100)
+                valid = type(value) is int and low <= value <= high
+            if not valid:
+                raise ValueError(f"Invalid car setting: {key}")
+        if fields.keys() & rates:
+            after = {**existing, **fields}
+            minimum = after.get("min_amps") or after.get("min_charge_amps")
+            maximum = after.get("max_amps") or after.get("max_charge_amps")
+            if isinstance(minimum, (int, float)) and isinstance(maximum, (int, float)) and minimum > maximum:
+                raise ValueError("Minimum charge rate cannot exceed maximum")
+        return None
+
     def __init__(self, hass: HomeAssistant):
         """Initialize the view."""
         self._hass = hass
@@ -17840,6 +17901,14 @@ class VehicleChargingConfigView(HomeAssistantView):
                 for config in vehicle_configs
             ]
 
+            if getattr(request, "query", {}).get("car_settings") == "1":
+                return web.json_response({
+                    "success": True,
+                    "car_settings_precondition_supported": True,
+                    "configs": [{**config, "car_settings_editable": bool(
+                        entries and self._dashboard_car_editable(entries[0], config)
+                    )} for config in resolved_configs],
+                })
             return web.json_response({
                 "success": True,
                 "configs": resolved_configs
@@ -17860,6 +17929,8 @@ class VehicleChargingConfigView(HomeAssistantView):
         entry_data = next((entry for entry in self._hass.data.get(DOMAIN, {}).values()
                            if isinstance(entry, dict) and entry.get("automation_store") is profile_store), None)
         settings_store = entry_data.get("store") if entry_data else None
+        if settings_store is None:
+            settings_store = profile_store
         if settings_store is None:
             return await self._post_locked(request)
         return await run_ev_store_transaction(settings_store, lambda: self._post_locked(request))
@@ -17952,9 +18023,26 @@ class VehicleChargingConfigView(HomeAssistantView):
                 ),
                 {},
             )
-            # Classify the request before the shared-charger normalization
-            # adds charger_type. Existing hands-off policy writes do not
-            # change plan inputs or need to wait for a forecast rebuild.
+            dashboard_car_edit = "expected_car_settings" in data
+            if dashboard_car_edit:
+                if (not existing_config or not entries or existing_config.get("vehicle_id") != vehicle_id
+                        or not self._dashboard_car_editable(entries[0], existing_config)):
+                    return web.json_response({"success": False, "error": "The saved car is no longer editable"}, status=409)
+                expected = data.pop("expected_car_settings")
+                try:
+                    conflict = self._validate_dashboard_car_patch(
+                        {k: v for k, v in data.items() if k != "vehicle_id"}, expected, existing_config,
+                    )
+                except ValueError as err:
+                    return web.json_response({"success": False, "error": str(err)}, status=400)
+                if conflict:
+                    return web.json_response({"success": False, "code": "settings_conflict", "field": conflict,
+                                              "error": "Car settings changed. Reopen the car settings and try again."}, status=409)
+                original_configs = vehicle_configs
+                vehicle_configs = [dict(config) for config in original_configs]
+                existing_config = next(config for config in vehicle_configs if config.get("vehicle_id") == vehicle_id)
+            # Classify before shared normalization adds charger_type. Hands-off
+            # policy writes do not change plan inputs or need to rebuild it.
             policy_only = bool(existing_config) and set(data) == {
                 "vehicle_id", "external_control_policy",
             }
@@ -18151,10 +18239,16 @@ class VehicleChargingConfigView(HomeAssistantView):
                             config.pop(key, None)
 
             # Save updated configs (update key in existing _data, don't overwrite)
-            vehicle_configs = self._canonicalize_vehicle_configs(vehicle_configs)
+            if not dashboard_car_edit:
+                vehicle_configs = self._canonicalize_vehicle_configs(vehicle_configs)
             if hasattr(store, '_data') and hasattr(store, 'async_save'):
                 store._data["vehicle_charging_configs"] = vehicle_configs
-                await store.async_save()
+                try:
+                    await store.async_save()
+                except Exception:
+                    if dashboard_car_edit:
+                        store._data["vehicle_charging_configs"] = original_configs
+                    raise
 
             # Sync charger params to AutoScheduleSettings so planner uses correct values
             try:
@@ -18301,7 +18395,7 @@ class VehicleChargingConfigView(HomeAssistantView):
             saved_policy = normalize_external_control_policy(
                 saved.get("external_control_policy")
             )
-            if saved_policy == EXTERNAL_CONTROL_POLICY_OVERRIDE:
+            if not dashboard_car_edit and saved_policy == EXTERNAL_CONTROL_POLICY_OVERRIDE:
                 for entry in self._hass.config_entries.async_entries(DOMAIN):
                     for lease_id, lease in list(
                         get_ev_ownerships(self._hass, entry).items()

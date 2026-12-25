@@ -5281,6 +5281,16 @@ const EV_SMART_RULES = {
   limit_grid_import: ['departure_limit_grid_import', 'boolean', 'Limit grid import'],
 };
 
+const EV_CAR_SETTINGS = {
+  solar_charging_enabled: {label: 'Solar Charging', initial: true},
+  priority: {label: 'Priority', initial: 1},
+  min_amps: {label: 'Minimum charge rate (A)', initial: 5, min: 1, max: 100, alias: 'min_charge_amps'},
+  max_amps: {label: 'Maximum charge rate (A)', initial: 32, min: 1, max: 100, alias: 'max_charge_amps'},
+  phases: {label: 'Phases', initial: 1},
+  voltage: {label: 'Voltage (V)', initial: 240, min: 100, max: 500},
+};
+const EV_CAR_SETTINGS_READ = `${EV_PANEL_PATHS.vehicleConfig}?car_settings=1`;
+
 class PowerSyncEVPanel extends HTMLElement {
   constructor() {
     super();
@@ -5306,6 +5316,7 @@ class PowerSyncEVPanel extends HTMLElement {
     this._modesExpanded = true;
     this._settingDrafts = new Map();
     this._openChargingRules = new Set();
+    this._openCarSettings = new Set();
     this._loadGeneration = 0;
   }
 
@@ -5478,7 +5489,7 @@ class PowerSyncEVPanel extends HTMLElement {
       this._hass.callApi('GET', EV_PANEL_PATHS.price),
       this._hass.callApi('GET', EV_PANEL_PATHS.scheduled),
       this._hass.callApi('GET', `${EV_PANEL_PATHS.autoStatus}?trip_suggestions=1`),
-      this._hass.callApi('GET', EV_PANEL_PATHS.vehicleConfig),
+      this._hass.callApi('GET', EV_CAR_SETTINGS_READ),
       this._hass.callApi('GET', EV_PANEL_PATHS.vehicles),
       this._hass.callApi('GET', EV_PANEL_PATHS.autoSettings),
       this._hass.callApi('GET', EV_PANEL_PATHS.optimization),
@@ -6217,6 +6228,7 @@ class PowerSyncEVPanel extends HTMLElement {
         ${conflict ? this._noticeHtml('warn', `${this._title(selected.owner_mode)} currently controls this loadpoint. Manual Start will take over.`) : ''}
         ${this._awayCarsHtml()}
         ${this._bydVehiclesHtml()}
+        ${this._carSettingsHtml()}
         ${this._modeSectionsHtml()}
       </ha-card>
     `;
@@ -6327,6 +6339,91 @@ class PowerSyncEVPanel extends HTMLElement {
       this._savingKey = null;
       this._scheduleRender();
     }
+  }
+
+  _carSettingsRows() {
+    return (this._data?.vehicleConfigs || []).filter(row => row?.car_settings_editable === true);
+  }
+
+  _carSettingValues(row, fallback = this._smartSettings(row.vehicle_id)) {
+    return Object.fromEntries(Object.entries(EV_CAR_SETTINGS).map(([key, field]) => {
+      const value = row[key] ?? (field.alias ? row[field.alias] ?? fallback?.[field.alias]
+        : key === 'phases' || key === 'voltage' ? fallback?.[key] : undefined) ?? field.initial;
+      return [key, key === 'solar_charging_enabled' ? value !== false : Number(value)];
+    }));
+  }
+
+  _carSettingsHtml() {
+    const rows = this._carSettingsRows();
+    if (!rows.length) return '';
+    const disabled = this._savingKey ? 'disabled' : '';
+    return `<section class="byd-vehicles" data-car-settings>
+      <div class="byd-title">Car settings</div>
+      <p class="smart-meta">These are the same saved settings as in the mobile app. Solar Charging also requires Solar Surplus mode. Keep rates within your charger and circuit ratings.</p>
+      ${rows.map(row => {
+        const id = row.vehicle_id;
+        const values = this._carSettingValues(row);
+        const escaped = this._escAttr(id);
+        const options = (items, current, label) => [...new Set([...items, current])].filter(Number.isInteger)
+          .map(value => `<option value="${value}" ${value === current ? 'selected' : ''}>${this._escHtml(label(value))}</option>`).join('');
+        return `<details class="charging-rules" data-car-details="${escaped}" ${this._openCarSettings.has(id) ? 'open' : ''}>
+          <summary>${this._escHtml(row.display_name || id)}</summary>
+          <div class="rule-fields">${Object.entries(EV_CAR_SETTINGS).map(([key, field]) => {
+            const attrs = `data-car-input="${escaped}" data-car-field="${key}" ${disabled}`;
+            const value = values[key];
+            let control;
+            if (key === 'solar_charging_enabled') control = `<input type="checkbox" ${attrs} ${value ? 'checked' : ''}>`;
+            else if (key === 'priority') control = `<select ${attrs}>${options([1, 2], value, v => v === 1 ? 'Primary' : v === 2 ? 'Secondary' : `Priority ${v}`)}</select>`;
+            else if (key === 'phases') control = `<select ${attrs}>${options([1, 3], value, v => v === 1 ? 'Single' : v === 3 ? 'Three' : `${v}`)}</select>`;
+            else control = `<input type="number" ${attrs} min="${field.min}" max="${field.max}" step="1" value="${this._escAttr(value)}">`;
+            return `<label class="field">${field.label}${control}</label>`;
+          }).join('')}</div>
+          <button class="command" data-car-save="${escaped}" ${disabled}>Save car settings</button>
+        </details>`;
+      }).join('')}
+    </section>`;
+  }
+
+  async _saveCarSettings(vehicleId) {
+    const drafts = [...this._settingDrafts].filter(([, draft]) => draft.scope === `car:${vehicleId}`);
+    if (!drafts.length || !this._carSettingsRows().some(row => row.vehicle_id === vehicleId)) return false;
+    return this._settingsWrite(`car:${vehicleId}`, 'Car settings saved', async request => {
+      const read = async () => {
+        const response = await request('GET', EV_CAR_SETTINGS_READ);
+        const row = response.car_settings_precondition_supported === true &&
+          response.configs?.find(item => item.vehicle_id === vehicleId && item.car_settings_editable === true);
+        if (!row) throw new Error('The saved car is no longer editable. Refresh the EV panel.');
+        return row;
+      };
+      const row = await read();
+      const current = this._carSettingValues(row);
+      const patch = {}, keys = new Set();
+      for (const [, draft] of drafts) {
+        const {field, opened} = draft;
+        const rule = EV_CAR_SETTINGS[field];
+        const value = field === 'solar_charging_enabled' ? draft.value : Number(draft.value);
+        const valid = rule && (field === 'solar_charging_enabled' ? typeof value === 'boolean'
+          : field === 'phases' ? [1, 3].includes(value)
+          : Number.isInteger(value) && value >= (rule.min ?? 1) && value <= (rule.max ?? 100));
+        if (draft.invalid || !valid) throw new Error(`Enter a valid ${rule?.label ?? 'car setting'}.`);
+        this._checkSetting(opened.values[field], current[field], value, field);
+        patch[field] = value;
+        keys.add(field);
+        if (rule.alias && row[rule.alias] != null) patch[rule.alias] = value;
+        if (rule.alias) for (const key of ['min_amps', 'max_amps', 'min_charge_amps', 'max_charge_amps']) keys.add(key);
+      }
+      const effective = {...current, ...patch};
+      if ((keys.has('min_amps') || keys.has('max_amps')) && effective.min_amps > effective.max_amps) {
+        throw new Error('The minimum charge rate cannot be higher than the maximum.');
+      }
+      const expected = Object.fromEntries([...keys].map(key => [key, row[key] ?? null]));
+      const ack = (await request('POST', EV_PANEL_PATHS.vehicleConfig,
+        {vehicle_id: vehicleId, ...patch, expected_car_settings: expected})).config;
+      this._requirePatch(ack, {vehicle_id: vehicleId, ...patch});
+      const confirmed = await read();
+      this._requirePatch(confirmed, patch);
+      return {values: this._carSettingValues(confirmed)};
+    }, drafts);
   }
 
   _bydVehiclesHtml() {
@@ -7049,11 +7146,15 @@ class PowerSyncEVPanel extends HTMLElement {
       return { scope: `capacity:${d.capacityInput}`, field: 'battery_capacity_kwh',
         opened: this._data?.vehicleConfigs?.find(record => record.vehicle_id === d.capacityInput) };
     }
+    if (d.carInput && Object.hasOwn(EV_CAR_SETTINGS, d.carField)) {
+      const row = this._carSettingsRows().find(record => record.vehicle_id === d.carInput);
+      if (row) return {scope: `car:${d.carInput}`, field: d.carField, opened: {values: this._carSettingValues(row)}};
+    }
     return null;
   }
 
   _bindSettingDrafts(focus) {
-    const selector = '[data-setting], [data-target-input], [data-departure-time], [data-capacity-input], [data-smart-policy], [data-smart-input]';
+    const selector = '[data-setting], [data-target-input], [data-departure-time], [data-capacity-input], [data-smart-policy], [data-smart-input], [data-car-input]';
     for (const input of this.shadowRoot.querySelectorAll(selector)) {
       const context = this._fieldContext(input);
       if (!context) continue;
@@ -7311,6 +7412,16 @@ class PowerSyncEVPanel extends HTMLElement {
     this.shadowRoot.querySelectorAll('[data-capacity-clear]').forEach((button) => {
       const opened = this._data?.vehicleConfigs?.find(row => row.vehicle_id === button.dataset.capacityClear);
       button.addEventListener('click', () => this._saveVehicleCapacity(button.dataset.capacityClear, true, opened));
+    });
+    this.shadowRoot.querySelectorAll('[data-car-details]').forEach(details => {
+      details.addEventListener('toggle', () => {
+        const id = details.dataset.carDetails;
+        if (details.open) this._openCarSettings.add(id);
+        else this._openCarSettings.delete(id);
+      });
+    });
+    this.shadowRoot.querySelectorAll('[data-car-save]').forEach(button => {
+      button.addEventListener('click', () => this._saveCarSettings(button.dataset.carSave));
     });
     this.shadowRoot.querySelectorAll('[data-departure-save]').forEach((button) => {
       const opened = this._smartSettings(button.dataset.departureSave);
