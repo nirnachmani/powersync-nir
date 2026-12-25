@@ -1297,7 +1297,7 @@ _CURRENT_SOLAR_GUARDS = {
 
 
 _SOLAR_RUNTIME_FIX_BASE = '7e70c2f4193dc9d947d86d1c0dff30f1519bfc76'
-_SOLAR_RUNTIME_FIX_REVIEWED = '045e5f86834b92b977affe1a449739c2b89532f4'
+_SOLAR_RUNTIME_FIX_REVIEWED = '5eef1f00df9a8d46cc60e174c9c9f0fdce576c7b'
 _SOLAR_RUNTIME_FIX_GUARDS = {
     _SOLAR_RETEST_ROLLBACK_ACTIONS: 'slot is None or slot[2] != 0',
     _EV_PLANNER: 'and _shared_smart_pause_without_draw(self.hass, self.config_entry, vehicle_id)',
