@@ -23,9 +23,12 @@ from test_shared_pause_evac_behavior import FakeEvac
     'adopted_no_grid_at_start',
     'unshared', 'unshared_owner_at_write', 'unshared_no_grid_at_write',
     'adopted_zero_unshared', 'adopted_current_unshared',
+    'adopted_manual_hold', 'adopted_manual_hold_unshared',
+    'adopted_manual_hold_at_write', 'unshared_manual_hold_at_write', 'adopted_manual_hold_at_start',
+    'adopted_expired_hold',
 ])
 def test_deadline_solar_grid_residual_uses_one_adopted_allocation(monkeypatch, backend, scenario):
-    from power_sync.automations.ev_ownership import claim_ev_ownership, get_ev_ownership
+    from power_sync.automations.ev_ownership import claim_ev_ownership, get_ev_ownership, record_manual_stop_hold
     from power_sync.optimization.battery_optimizer import BatteryOptimizer
 
     unshared = scenario.startswith('unshared') or scenario.endswith('_unshared')
@@ -200,6 +203,8 @@ def test_deadline_solar_grid_residual_uses_one_adopted_allocation(monkeypatch, b
             elif policy == 'owner':
                 claim_ev_ownership(hass, entry, physical, owner_mode='manual', session_id='replacement',
                                    extra={'active_profile_id': profile})
+            elif policy == 'manual_hold':
+                record_manual_stop_hold(hass, entry, physical)
             else:
                 raise AssertionError(f'unhandled dispatch mutation: {policy}')
             mutation_applied = True
@@ -237,6 +242,10 @@ def test_deadline_solar_grid_residual_uses_one_adopted_allocation(monkeypatch, b
             monkeypatch.setattr(actions, '_start_generic_charger_switch', start)
 
         async def dispatch():
+            if scenario in {'adopted_manual_hold', 'adopted_manual_hold_unshared'}:
+                record_manual_stop_hold(hass, entry, physical)
+            elif scenario == 'adopted_expired_hold':
+                record_manual_stop_hold(hass, entry, physical)['expires_at'] = now.isoformat()
             actions._begin_automated_shared_loadpoint_cycle(hass, entry)
             await executor._evaluate_vehicle(profile, settings, live, 31.)
         try:
@@ -251,9 +260,13 @@ def test_deadline_solar_grid_residual_uses_one_adopted_allocation(monkeypatch, b
         rejected_at_write = scenario.endswith('_at_write')
         rejected_at_start = scenario.endswith('_at_start')
         assert mutation_applied == (rejected_at_write or rejected_at_start), state.last_decision_reason
-        expected = ([] if rejected_at_write or adopted_zero or scenario == 'live_demand'
+        expected = ([] if rejected_at_write or adopted_zero or scenario in {
+                        'live_demand', 'adopted_manual_hold', 'adopted_manual_hold_unshared',
+                    }
                     else [{'limited_headroom': 7, 'adopted_current_unshared': 16}.get(scenario, 32)])
         assert rate_writes == expected, state.last_decision_reason
         assert len(start_writes) == bool(expected and not rejected_at_start), state.last_decision_reason
         if scenario.endswith('_owner_at_write'):
             assert get_ev_ownership(hass, entry, physical)[1]['session_id'] == 'replacement'
+        if 'manual_hold' in scenario:
+            assert profile not in executor._start_failure_state

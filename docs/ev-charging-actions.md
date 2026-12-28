@@ -32,6 +32,8 @@ For a standalone Generic charger, grid-eligible Price Level can take over an alr
 
 ## Smart Schedule charging rules
 
+After you press Stop on a Generic or Sigenergy EVAC charger, Smart Schedule waits 15 minutes before starting that charger again, even in a planned grid window. An explicit Start or Boost still works immediately if the charger is otherwise ready and any previous Stop has been confirmed.
+
 In the EV dashboard, open **Smart Schedule → Charging rules** for the logical vehicle you want to edit. Set its default strategy, import price limit, and battery or grid protections. A blank weekday override inherits that vehicle's default. Strategy and price use the Home Assistant weekday of the next departure (or today if none is set); battery and grid protections use the local weekday when charging runs. **Meet Deadline** can use grid energy above the price limit. Saving the rules does not select another vehicle or start a charge.
 
 If the planned solar and ordinary grid windows together fall short of a **Meet Deadline** target, Smart Schedule can plan to use spare solar first and buy only the missing energy in those solar windows, even above **Maximum grid price**. It does not bypass no-grid settings, demand windows that block grid charging, or the site's import and charger limits. If the charging strategy, selected vehicle, or active plan changes before the charger command, the old top-up cannot authorize a paid start.

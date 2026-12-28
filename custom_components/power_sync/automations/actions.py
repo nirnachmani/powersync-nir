@@ -3879,6 +3879,28 @@ async def async_retire_owned_shared_evac(hass, config_entry):
         })
 
 
+def _smart_start_uses_manual_hold(config_entry, params):
+    from .ev_ownership import owner_family
+
+    return config_entry is not None and owner_family(params.get("owner_mode")) == "smart_schedule" and (
+        params.get("charger_type") == "generic" or (
+            params.get("charger_type") == "sigenergy"
+            and _sigenergy_charger_config(config_entry, params)["charger_type"] == "evac"
+        )
+    )
+
+
+def _smart_start_manual_hold(hass, config_entry, vehicle_id, params):
+    from .ev_ownership import manual_stop_hold_reason
+
+    if hass is None or not _smart_start_uses_manual_hold(config_entry, params):
+        return False
+    if not manual_stop_hold_reason(hass, config_entry, vehicle_id):
+        return False
+    _explain_start_refusal("manual_stop_hold")
+    return True
+
+
 def _shared_positive_write_guard(hass, config_entry, params, *, amps=None, starting=False):
     """Capture exact shared authority for rechecking at each write boundary."""
     preserve_ready = params.get("_price_preserve_ready", lambda: True)
@@ -3892,6 +3914,8 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None, start
     smart_sigenergy = _smart_sigenergy_command(params)
 
     def charger_enabled():
+        if starting and _smart_start_manual_hold(hass, config_entry, physical, params):
+            return False
         if hass is not None and config_entry is not None:
             if params.get("charger_type") == "generic" and _retired_evac_unresolved(hass, config_entry):
                 return False
@@ -22412,6 +22436,8 @@ async def _action_start_ev_charging_dynamic_locked(
         "dynamic_mode",
         "battery_target",
     )
+    if _smart_start_manual_hold(hass, config_entry, vehicle_id, params):
+        return False
     if _owner_family(requested_owner_mode) != "manual":
         away_location = await _tesla_vehicle_away_location(
             hass,
@@ -23851,7 +23877,13 @@ async def _action_start_ev_charging_dynamic_locked(
                 )
         elif charger_type in ("ocpp", "generic", "zaptec", "sigenergy") or _is_ha_native_charger_type(charger_type):
             start_params = dict(params)
-            if scheduled_start_ready is not None:
+            if _smart_start_uses_manual_hold(config_entry, params):
+                def smart_start_ready():
+                    return (not _smart_start_manual_hold(hass, config_entry, vehicle_id, params)
+                            and (scheduled_start_ready is None or scheduled_start_ready()))
+
+                start_params["_scheduled_start_ready"] = smart_start_ready
+            elif scheduled_start_ready is not None:
                 start_params["_scheduled_start_ready"] = scheduled_start_ready
             priority_switch = _prioritise_switch_only_price_level(hass, config_entry, params)
             if check_battery_reservation is not None and not priority_switch:
