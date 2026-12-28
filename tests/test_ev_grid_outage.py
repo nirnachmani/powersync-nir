@@ -59,6 +59,35 @@ def test_outage_only_covers_supported_automatic_modes(backend, owner):
     )
 
 
+@pytest.mark.parametrize('backend', ['generic', 'sigenergy', 'evdc', 'tesla'])
+@pytest.mark.parametrize('owner', ['scheduled', 'manual', 'manual_solar_surplus', 'solar_surplus', 'boost', 'external'])
+@pytest.mark.parametrize('activation', ['enabled', 'disabled', 'monitoring', 'on-grid'])
+def test_outage_stop_all_opt_in_includes_supported_positive_writes(backend, owner, activation):
+    from power_sync.automations.ev_grid_outage import ev_outage_blocks_automatic_control
+    from test_shared_loadpoint_action_guard import actions
+
+    hass, entry = _Hass(), _Entry()
+    entry.options = {**entry.options, 'ev_stop_all_during_grid_outage': activation != 'disabled',
+                     'ev_pause_during_grid_outage': False, 'monitoring_mode': activation == 'monitoring'}
+    site = hass.data['power_sync'][entry.entry_id]
+    plant = site['sigenergy_coordinator'] = SimpleNamespace(last_update_success=True,
+        data={'on_off_grid_status': int(activation != 'on-grid')})
+    params = {'charger_type': 'sigenergy' if backend == 'evdc' else backend, 'owner_mode': owner}
+    if backend == 'evdc':
+        params['sigenergy_charger_type'] = 'evdc'
+    supported = backend in {'generic', 'sigenergy'}
+    positive = actions._shared_positive_write_guard(hass, entry, params, amps=6)
+    zero = actions._shared_positive_write_guard(hass, entry, params, amps=0)
+    assert ev_outage_blocks_automatic_control(hass, entry, params) == (supported and activation == 'enabled')
+    assert positive() != (supported and activation == 'enabled')
+    assert zero()
+    # The adapter has already prepared the write when the bypassable status changes.
+    plant.data['on_off_grid_status'] = 2
+    assert positive() != (supported and activation in {'enabled', 'on-grid'})
+    plant.data['on_off_grid_status'] = 0
+    assert positive()
+
+
 @pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
 @pytest.mark.parametrize('case', ['scheduled', 'price_level_recovery', 'smart_schedule_solar_surplus',
                                  'solar_surplus', 'manual', 'boost', 'adopted', 'replaced', 'unowned',

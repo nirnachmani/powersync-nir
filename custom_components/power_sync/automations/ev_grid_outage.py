@@ -1,9 +1,26 @@
-"""Hold automatic EV charging on a confirmed Sigenergy plant island."""
+"""EV charging policy on a confirmed Sigenergy plant island."""
 
-from ..const import CONF_EV_PAUSE_DURING_GRID_OUTAGE, DOMAIN
+from ..const import (
+    CONF_EV_PAUSE_DURING_GRID_OUTAGE,
+    CONF_EV_STOP_ALL_DURING_GRID_OUTAGE,
+    CONF_MONITORING_MODE,
+    DOMAIN,
+)
 
 GRID_OUTAGE_REASON = "Sigenergy is off-grid; automatic EV charging is paused"
 GRID_OUTAGE_OWNER_FAMILIES = frozenset({"scheduled", "price_level", "smart_schedule"})
+
+
+def _options(entry):
+    return {**getattr(entry, "data", {}), **getattr(entry, "options", {})}
+
+
+def _stop_all_enabled(options):
+    return options.get(CONF_EV_STOP_ALL_DURING_GRID_OUTAGE) is True and not options.get(CONF_MONITORING_MODE, False)
+
+
+def ev_outage_stops_all_charging(hass, entry):
+    return _stop_all_enabled(_options(entry)) and ev_grid_outage_active(hass, entry)
 
 
 def ev_grid_outage_active(hass, entry):
@@ -14,8 +31,8 @@ def ev_grid_outage_active(hass, entry):
     plant = data.get("sigenergy_coordinator")
     if plant is None:
         return False
-    options = {**getattr(entry, "data", {}), **getattr(entry, "options", {})}
-    if options.get(CONF_EV_PAUSE_DURING_GRID_OUTAGE, True) is not True:
+    options = _options(entry)
+    if options.get(CONF_EV_PAUSE_DURING_GRID_OUTAGE, True) is not True and not _stop_all_enabled(options):
         return False
     previous_plant, islanded = data.get("_ev_grid_outage_hold", (None, False))
     if previous_plant is not plant:
@@ -29,20 +46,20 @@ def ev_grid_outage_active(hass, entry):
     return islanded
 
 
-def outage_protected_ev_control(entry, params):
-    """Protect only scheduled/price/Smart control of Generic and Sigenergy EVAC."""
-    from .ev_ownership import owner_family
-
-    if owner_family(params.get("owner_mode")) not in GRID_OUTAGE_OWNER_FAMILIES:
-        return False
+def supported_outage_charger(entry, params):
     charger = params.get("charger_type")
     if charger == "sigenergy":
-        opts = {**getattr(entry, "data", {}), **getattr(entry, "options", {})}
-        if (params.get("sigenergy_charger_type") or opts.get("sigenergy_charger_type") or "evac") != "evac":
-            return False
-    elif charger != "generic":
-        return False
-    return True
+        return (params.get("sigenergy_charger_type") or _options(entry).get("sigenergy_charger_type") or "evac") == "evac"
+    return charger == "generic"
+
+
+def outage_protected_ev_control(entry, params):
+    """Install the write guard even if the plant is currently grid-connected."""
+    from .ev_ownership import owner_family
+
+    return supported_outage_charger(entry, params) and (
+        _stop_all_enabled(_options(entry)) or owner_family(params.get("owner_mode")) in GRID_OUTAGE_OWNER_FAMILIES
+    )
 
 
 def ev_outage_blocks_automatic_control(hass, entry, params):
@@ -53,7 +70,7 @@ def configured_ev_outage_hold(hass, entry):
     """Hold normal mode evaluation for the supported charger on this site."""
     from .ev_charging_planner import _configured_charger_type
 
-    opts = {**getattr(entry, "data", {}), **getattr(entry, "options", {})}
+    opts = _options(entry)
     return ev_outage_blocks_automatic_control(hass, entry, {
         "owner_mode": "scheduled", "charger_type": _configured_charger_type(opts),
     })

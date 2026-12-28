@@ -566,8 +566,8 @@ def test_ev_opportunistic_mode_options_round_trip_and_keep_existing_on_partial_s
     assert {key: saved_again[key] for key in values} == values
 
 
-def test_ev_sigenergy_outage_option_round_trips_and_preserves_opt_out():
-    key = 'ev_pause_during_grid_outage'
+@pytest.mark.parametrize('key', ['ev_pause_during_grid_outage', 'ev_stop_all_during_grid_outage'])
+def test_ev_sigenergy_outage_option_round_trips_and_preserves_opt_out(key):
     assert key not in _save_ev_options({}, {})
     saved = _save_ev_options({}, {key: False})
     assert saved[key] is False and _save_ev_options(saved, {})[key] is False

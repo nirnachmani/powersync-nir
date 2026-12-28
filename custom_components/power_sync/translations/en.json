@@ -2956,6 +2956,7 @@
           "solar_opportunistic_policy": "Solar Surplus charging policy",
           "smart_solar_preference_cents": "Smart Schedule Solar Preferred bonus (c/kWh)",
           "ev_pause_during_grid_outage": "Pause automatic EV charging while Sigenergy is off-grid",
+          "ev_stop_all_during_grid_outage": "Stop all EV charging while Sigenergy is off-grid",
           "ev_charging_enabled": "Enable Tesla EV charging",
           "ev_provider": "Tesla control method",
           "tesla_ble_entity_prefix": "Tesla BLE entity prefix",
