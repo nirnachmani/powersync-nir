@@ -1974,6 +1974,46 @@ def test_limit_grid_import_uses_battery_then_grid_after_its_floor(
     )
 
 
+@pytest.mark.parametrize("preserve", [False, True])
+def test_deadline_paid_window_respects_home_battery_reserve(optimizer_module, preserve):
+    """In a paid window the solver can use the battery, but not below reserve."""
+    times = _solve_timestamps(48)
+    hours = [(7 + i * .5) % 24 for i in range(len(times))]
+    window = tuple(i < 8 for i in range(len(times)))
+    car = optimizer_module.EVChargePlan(
+        vehicle_id="car",
+        max_power_kw=tuple(7.4 if available else 0. for available in window),
+        energy_needed_kwh=29.5,
+        charge_efficiency=1.,
+        allow_grid=window,
+        allow_solar=window,
+        allow_battery=window if not preserve else (False,) * len(times),
+        window_source=tuple("grid_peak" if available else "" for available in window),
+    )
+    result = optimizer_module.BatteryOptimizer(
+        capacity_wh=54_000, max_charge_w=15_000, max_discharge_w=8_100,
+        backup_reserve=.20, interval_minutes=30, horizon_hours=24, max_grid_import_w=14_500,
+    ).optimize(
+        import_prices=[0. if 10 <= hour < 14 else .51 if 18 <= hour < 21 else .31 for hour in hours],
+        export_prices=[0.] * len(times),
+        solar_forecast=[1. if 7 <= hour < 17 else 0. for hour in hours],
+        load_forecast=[.8] * len(times), current_soc=.38, schedule_timestamps=times, ev_plan=car,
+    )
+    assert result.feasible and not result.degraded and result.solver_used == "highs"
+    sources = result.ev_source_by_vehicle_w["car"]
+    assert sum(result.ev_charge_by_vehicle_w["car"]) * .5 / 1000 == pytest.approx(29.5, abs=.01)
+    assert min(action.soc for action in result.schedule.actions[:6]) >= .199
+    assert sum(sources["solar"][:6]) > 0
+    assert sum(sources["grid"][:6]) > 0
+    if preserve:
+        assert max(sources["battery"]) < 1.
+    else:
+        assert sum(sources["battery"][:6]) * .5 / 1000 > 7.
+        # Equal-priced intervals may spread paid energy; the ordinary paid
+        # policy does not impose battery-first ordering on each slot.
+        assert min(action.soc for action in result.schedule.actions[:6]) == pytest.approx(.20, abs=.001)
+
+
 def test_strict_solar_can_start_below_minimum_only_after_battery_reserve(
     optimizer_module,
 ):
