@@ -47,3 +47,13 @@ def outage_protected_ev_control(entry, params):
 
 def ev_outage_blocks_automatic_control(hass, entry, params):
     return outage_protected_ev_control(entry, params) and ev_grid_outage_active(hass, entry)
+
+
+def configured_ev_outage_hold(hass, entry):
+    """Hold normal mode evaluation for the supported charger on this site."""
+    from .ev_charging_planner import _configured_charger_type
+
+    opts = {**getattr(entry, "data", {}), **getattr(entry, "options", {})}
+    return ev_outage_blocks_automatic_control(hass, entry, {
+        "owner_mode": "scheduled", "charger_type": _configured_charger_type(opts),
+    })

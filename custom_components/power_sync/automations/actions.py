@@ -25245,6 +25245,43 @@ async def _settle_pending_shared_stop(hass, config_entry, vid, state, vehicles):
 _dynamic_stop_lock_owner: ContextVar[Any] = ContextVar("dynamic_stop_lock_owner", default=None)
 
 
+async def async_stop_owned_ev_charging_for_outage(hass, config_entry):
+    """End running automatic episodes without inferring ownership from a power reading."""
+    from .ev_grid_outage import GRID_OUTAGE_REASON, ev_grid_outage_active, outage_protected_ev_control
+    from .ev_ownership import ev_boost_dispatch_in_flight, get_ev_ownership, owner_family
+
+    if not ev_grid_outage_active(hass, config_entry):
+        return
+    async with _start_dynamic_lock:
+        for physical, runtime in list(_dynamic_ev_state.get(config_entry.entry_id, {}).items()):
+            if not ev_grid_outage_active(hass, config_entry):
+                return
+            params = runtime.get("params") or {}
+            if (not runtime.get("active") or runtime.get("pending_stop")
+                    or runtime.get("external_generic_session") or params.get("adoption_provenance")
+                    or not (runtime.get("charging_started") or runtime.get("current_amps"))
+                    or not outage_protected_ev_control(config_entry, params)
+                    or ev_boost_dispatch_in_flight(hass, config_entry, physical)):
+                continue
+            lease_id, lease = get_ev_ownership(hass, config_entry, physical)
+            if (lease_id != physical or not lease or lease.get("owner") != "powersync"
+                    or runtime.get("ownership") is not lease or lease.get("adoption_provenance")
+                    or owner_family(lease.get("owner_mode")) != owner_family(params.get("owner_mode"))
+                    or lease.get("session_id") != runtime.get("session_id")):
+                continue
+            snapshot = None
+            if not params.get("shared_loadpoint_binding"):
+                from .ev_charging_planner import _capture_shared_executor_stop
+
+                snapshot = _capture_shared_executor_stop(config_entry, lease, standalone_loadpoint=physical)
+            stopped = await _stop_dynamic_under_transition_lock(hass, config_entry, {
+                **params, "vehicle_id": physical, "stop_charging": True, "stop_reason": GRID_OUTAGE_REASON,
+                "_expected_state": runtime, "_expected_pause_lease": lease,
+            })
+            if stopped and snapshot and get_ev_ownership(hass, config_entry, physical)[1] is None:
+                snapshot["complete"](config_entry, snapshot)
+
+
 async def _stop_dynamic_under_transition_lock(hass, config_entry, params):
     """Call the ordinary seam when this task already owns the start lock."""
     token = _dynamic_stop_lock_owner.set(asyncio.current_task())

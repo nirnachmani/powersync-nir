@@ -17120,13 +17120,13 @@ def _bind_shared_executor_runtime(executor: Any, state: Any, profile: str | None
     }
 
 
-def _capture_shared_executor_stop(config_entry: Any, lease: dict) -> dict | None:
+def _capture_shared_executor_stop(config_entry: Any, lease: dict, *, standalone_loadpoint: str | None = None) -> dict | None:
     """Capture only the outgoing executor generation named by the fenced lease."""
     from .ev_ownership import owner_family
 
     if lease.get("owner") != "powersync":
         return None
-    profile = lease.get("active_profile_id")
+    profile = lease.get("active_profile_id") or standalone_loadpoint
     family = owner_family(lease.get("owner_mode"))
     if not profile:
         return None
@@ -17136,7 +17136,7 @@ def _capture_shared_executor_stop(config_entry: Any, lease: dict) -> dict | None
     elif family == "scheduled":
         executor = get_scheduled_charging_executor()
         state = getattr(executor, "_state", None) if executor else None
-        if getattr(executor, "_active_shared_profile_id", None) != profile:
+        if getattr(executor, "_active_shared_profile_id", None) != (None if standalone_loadpoint else profile):
             return None
     elif family == "price_level":
         executor = get_price_level_executor()
@@ -17147,7 +17147,7 @@ def _capture_shared_executor_stop(config_entry: Any, lease: dict) -> dict | None
             or getattr(getattr(executor, "config_entry", None), "entry_id", None)
             != config_entry.entry_id):
         return None
-    return {"executor": executor, "state": state, "profile": profile,
+    return {"executor": executor, "state": state, "profile": profile, "standalone": standalone_loadpoint is not None,
             "family": family, "generation": state.charging_generation,
             "complete": _complete_shared_executor_stop}
 
@@ -17158,6 +17158,7 @@ def _complete_shared_executor_stop(config_entry: Any, snapshot: dict | None) -> 
         return
     executor, state = snapshot["executor"], snapshot["state"]
     profile, family = snapshot["profile"], snapshot["family"]
+    reason = "Off-grid Stop accepted" if snapshot.get("standalone") else "Shared stop confirmed"
     if (getattr(getattr(executor, "config_entry", None), "entry_id", None) != config_entry.entry_id
             or state.charging_generation != snapshot["generation"]):
         return
@@ -17167,16 +17168,16 @@ def _complete_shared_executor_stop(config_entry: Any, snapshot: dict | None) -> 
         state.is_charging = False
         state.started_at = None
         state.current_window = None
-        executor._clear_active_charging_preserve_intent(profile, "Shared stop confirmed")
+        executor._clear_active_charging_preserve_intent(profile, reason)
         if state.curtailment_override_active:
             executor.__dict__.setdefault("_settled_curtailment_cleanup", []).append(snapshot)
     elif family == "scheduled":
         if (get_scheduled_charging_executor() is not executor or executor._state is not state
-                or executor._active_shared_profile_id != profile):
+                or executor._active_shared_profile_id != (None if snapshot.get("standalone") else profile)):
             return
         state.is_charging = False
         executor._active_shared_profile_id = None
-        executor._clear_preserve_home_battery_intent("Shared stop confirmed")
+        executor._clear_preserve_home_battery_intent(reason)
         coordinator = get_ev_charging_coordinator()
         if (coordinator and getattr(coordinator.config_entry, "entry_id", None) == config_entry.entry_id
                 and "Scheduled" in coordinator._active_modes):

@@ -1261,6 +1261,7 @@ async def resolve_end_of_cycle_external_shared_session(
     adopt_scheduled_session: Callable[..., Awaitable[bool]] | None = None,
     adopt_smart_schedule_session: Callable[..., Awaitable[bool]] | None = None,
     adopt_price_level_session: Callable[..., Awaitable[bool]] | None = None,
+    hold_non_solar_policy: Callable[[], bool] | None = None,
 ) -> bool:
     """Resolve one proven external selected shared session after a cycle.
 
@@ -1371,6 +1372,8 @@ async def resolve_end_of_cycle_external_shared_session(
             except Exception:
                 pass
         return False
+    if hold_non_solar_policy is not None and hold_non_solar_policy():
+        return False  # Keep Solar adoption and terminal idle cleanup above.
     if selected_scheduled_admission:
         # An allowed Scheduled decision owns this cycle even if its runtime
         # adapter declines: do not convert an adoption failure into a stop.

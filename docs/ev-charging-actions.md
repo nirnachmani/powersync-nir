@@ -46,6 +46,12 @@ When the home battery has priority during a free-grid Smart Schedule window, Pow
 
 During managed grid charging, a running Generic or Sigenergy EVAC charger can keep its current rate if the home battery is already charging more than 200 W above its reserve and fresh, matching site and charger measurements show grid import up to and including 100 W over its limit. This cannot start or speed up the car. If readings are stale or out of sync, or the overrun exceeds 100 W, the usual reductions apply. Battery reserve and lower EV plan limits still apply. The allowance does not apply to no-grid charging or when per-phase load management applies.
 
+### Off-grid charging on Sigenergy
+
+When the Sigenergy plant reports that it is off-grid, Scheduled Charging, Price Level, and Smart Schedule wait rather than start or increase automatic charging on a Generic or Sigenergy EVAC charger. PowerSync requests Stop for the automatic sessions it already owns. An unavailable grid reading does not release an active hold; the plant must report that it is back on-grid. A shared charger still needs a fresh idle reading to settle a Stop.
+
+This does not add an outage Stop for manual charging, Boost, ordinary Solar Surplus, or sessions started externally. This setting is on by default. To turn it off, open **EV charging** in PowerSync's integration options and switch off **Pause automatic EV charging while Sigenergy is off-grid**.
+
 ## Manual Starts
 
 If a manual Start on a Generic or Sigenergy EVAC takes more than 20 seconds, the dashboard or app may report that the request was accepted. This does not mean charging has started. Check the charger status. A Stop from the dashboard or app cancels a pending Start, and an old Start request cannot take over a replacement charger session.

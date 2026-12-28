@@ -1154,8 +1154,10 @@ def test_end_of_cycle_does_not_stop_after_selector_changes_from_reconciled_conte
         ("sigenergy_charger", "sigenergy", "fresh_evac_state"),
     ],
 )
+@pytest.mark.parametrize('outage,mode,adoptions', [(False, 'solar_surplus', 1),
+                                                 (True, 'solar_surplus', 1), (True, 'scheduled', 0)])
 def test_end_of_cycle_adopts_only_selected_allowed_solar_external_session(
-    binding_id: str, charger_type: str, evidence: str
+    binding_id: str, charger_type: str, evidence: str, outage: bool, mode: str, adoptions: int,
 ) -> None:
     """Solar may adopt the fresh selected physical session without a stop."""
     adopted = []
@@ -1190,7 +1192,7 @@ def test_end_of_cycle_adopts_only_selected_allowed_solar_external_session(
                 binding_id: {
                     "shared_ev_profile_a": {
                         "allowed": True,
-                        "responsible_mode": "solar_surplus",
+                        "responsible_mode": mode,
                     }
                 }
             },
@@ -1198,12 +1200,15 @@ def test_end_of_cycle_adopts_only_selected_allowed_solar_external_session(
             ensure_external_ownership=lambda _profile: None,
             stop_and_confirm=stop_and_confirm,
             adopt_solar_session=adopt,
+            adopt_scheduled_session=adopt,
+            hold_non_solar_policy=lambda: outage,
         )
     )
 
-    assert len(adopted) == 1
-    assert adopted[0]["binding_id"] == binding_id
-    assert adopted[0]["active_profile_id"] == "shared_ev_profile_a"
+    assert len(adopted) == adoptions
+    if adopted:
+        assert adopted[0]["binding_id"] == binding_id
+        assert adopted[0]["active_profile_id"] == "shared_ev_profile_a"
     assert stopped == []
 
 

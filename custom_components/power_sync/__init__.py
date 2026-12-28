@@ -44991,6 +44991,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 get_auto_schedule_executor,
                 get_ev_charging_coordinator,
             )
+            from .automations.ev_grid_outage import configured_ev_outage_hold
             from .automations.live_status import site_live_status
 
             entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
@@ -45006,12 +45007,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
             # Evaluate auto-schedule executor (handles Smart Schedule mode with per-vehicle settings)
             executor = get_auto_schedule_executor()
-            if executor:
+            outage_hold = configured_ev_outage_hold(hass, entry)
+            if executor and not outage_hold:
                 await executor.evaluate(live_status, current_price, stop_only=not bool(live_status))
 
             # Evaluate coordinated charging modes (Price-Level + Scheduled combined with OR logic)
             coordinator = get_ev_charging_coordinator()
-            if coordinator:
+            if coordinator and not outage_hold:
                 await coordinator.evaluate(live_status, current_price)
 
             # A waiting successor must reaffirm its own policy every cycle;
@@ -45220,9 +45222,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         async with auto_evaluation_lock:
             # This must precede even the final handoff in the try/finally below:
             # on failure no policy or actuator path may run in this cycle.
-            from .automations.actions import async_reconcile_pending_shared_stops
+            from .automations.actions import async_reconcile_pending_shared_stops, async_stop_owned_ev_charging_for_outage
 
             await async_reconcile_pending_shared_stops(hass, entry)
+            await async_stop_owned_ev_charging_for_outage(hass, entry)
             entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
             if entry_data.get("_evac_reload_deferred"):
                 from .automations.actions import evac_reload_requires_handback
@@ -45306,6 +45309,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     return True
 
                 async def stop_and_confirm(**kwargs):
+                    if configured_ev_outage_hold(hass, entry):
+                        return False
                     state = kwargs["state"]
                     mark_stop_pending(state)
                     state.active_profile_id = kwargs["active_profile_id"]
@@ -45435,6 +45440,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         await _try_recover_shared_evac_solar(hass, entry, params=selected_params)
                     except Exception:
                         _LOGGER.debug("Could not recover running EVAC Solar session", exc_info=True)
+                from .automations.ev_grid_outage import configured_ev_outage_hold
+
                 try:
                     resolve_external = await _prepare_idle_solar_monitor_for_external_policy(
                         hass, entry, params=selected_params,
@@ -45443,6 +45450,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     await resolve_end_of_cycle_external_shared_session(
                         binding_id=(binding_id if resolve_external and binding_id
                                     and not is_shared_stop_fenced(hass, entry, binding_id) else None),
+                        hold_non_solar_policy=lambda: configured_ev_outage_hold(hass, entry),
                         active_profile_id=active_profile_id,
                         selected_params=selected_params,
                         state=reconciliation_state,
