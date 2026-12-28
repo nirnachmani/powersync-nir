@@ -758,6 +758,87 @@ def test_active_away_mode_scales_forecast_to_current_low_load(monkeypatch):
     assert max(forecast) < 700.0
 
 
+def _replay_away_forecast(monkeypatch, *, days_away, start_hour=20, omit_hours=(), local_offset=0):
+    module = _load_estimator_module(monkeypatch)
+    zone = timezone(timedelta(hours=local_offset))
+    monkeypatch.setattr(module.dt_util, "as_local", lambda when: when.astimezone(zone))
+    start = datetime(2026, 6, 2, start_hour, tzinfo=zone).astimezone(timezone.utc)
+    monkeypatch.setattr(module.dt_util, "utcnow", lambda: start)
+    departure = start - timedelta(days=days_away)
+    history = []
+    for slot in range(30 * 48, 0, -1):
+        stamp = start - timedelta(minutes=30 * slot)
+        hour = stamp.astimezone(zone).hour
+        if stamp >= departure and hour in omit_hours:
+            continue
+        power = 300.0 if stamp >= departure or hour < 6 or hour >= 23 else 1500.0
+        history.append((stamp, power))
+
+    async def executor(fn):
+        return fn()
+
+    estimator = module.LoadEstimator(SimpleNamespace(async_add_executor_job=executor), "sensor.load", interval_minutes=30)
+    estimator.away_enabled_at = departure
+    estimator.cooling = SimpleNamespace(status=lambda status: {"mode": "on", "status": status})
+    history_source = estimator._history_source()
+    original_history = list(history)
+    component = {stamp: value / 2 for stamp, value in history}
+    snapshot = module._LoadHistorySnapshot(
+        generation=estimator._history_generation, source=history_source, as_of=start,
+        history=history, diagnostics={"history_source": "states"}, historical_temps=[],
+        bucket_temp_avgs=None, alpha=None, cooling_data=(component,),
+    )
+    monkeypatch.setattr(estimator, "request_history_refresh", lambda: snapshot)
+    forecast = _run(estimator.get_forecast(24, start))
+    assert estimator._history_diagnostics["history_source"] == "states"
+    assert estimator._history_diagnostics["cooling"]["status"] == "away"
+    assert snapshot.history == original_history  # Other readers still get the unmodified snapshot.
+    return forecast, estimator._recent_load_diagnostics
+
+
+@pytest.mark.parametrize("days_away,offset", [(2, 0), (10, 9.5), (20, 0), (40, 0)])
+def test_active_away_mode_uses_occupied_baseline_once_and_keeps_overnight_load(monkeypatch, days_away, offset):
+    forecast, diagnostics = _replay_away_forecast(monkeypatch, days_away=days_away, local_offset=offset)
+    assert forecast[8:20] == pytest.approx([300.0] * 12)  # 00:00–06:00 local
+    assert forecast == pytest.approx([300.0] * 48)
+    assert diagnostics["observed_slot_count"] == (48 if days_away < 30 else 0)
+
+
+def test_active_away_mode_leaves_unobserved_hours_at_occupied_load(monkeypatch):
+    forecast, diagnostics = _replay_away_forecast(monkeypatch, days_away=14 / 24, start_hour=21)
+    assert forecast[2] == pytest.approx(1500.0)   # 22:00, not observed while away.
+    assert forecast[36] == pytest.approx(300.0)   # 15:00 was observed while away.
+    assert diagnostics["observed_slot_count"] == 28
+
+
+def test_active_away_mode_does_not_treat_sparse_samples_as_hours_of_coverage(monkeypatch):
+    forecast, diagnostics = _replay_away_forecast(
+        monkeypatch, days_away=2, omit_hours=set(range(24)) - {1, 15},
+    )
+    assert forecast[38] == pytest.approx(1500.0)  # 15:00 has two samples per day, not a 12h profile.
+    assert diagnostics["observed_slot_count"] == 0
+
+
+def test_active_away_profile_excludes_departure_and_unfinished_forecast_buckets(monkeypatch):
+    module = _load_estimator_module(monkeypatch)
+    estimator = module.LoadEstimator(SimpleNamespace(), "sensor.load", interval_minutes=30)
+    start = datetime(2026, 6, 2, 20, 25, tzinfo=timezone.utc)
+    departure = start - timedelta(days=2)
+    estimator.away_enabled_at = departure
+    edge = timedelta(minutes=25)
+    history = []
+    for slot in range(30 * 48, 0, -1):
+        stamp = start - edge - timedelta(minutes=30 * slot)
+        history.append((stamp, 1500.0 if stamp < departure else 300.0))
+    # Recorder accepts a 25-minute current bucket, but neither this partial
+    # measurement nor the departure-straddling bucket should train the split.
+    unfinished = start - edge
+    history.append((unfinished, 30_000.0))
+    occupied, scales = estimator._active_away_profile(history, start)
+    assert occupied[-1][0] == departure - edge - timedelta(minutes=30)
+    assert scales[unfinished.hour * 2] == pytest.approx(0.2)
+
+
 def test_history_outlier_does_not_dominate_bucket(monkeypatch):
     module = _load_estimator_module(monkeypatch)
     estimator = module.LoadEstimator(SimpleNamespace(), "sensor.load", interval_minutes=5)
