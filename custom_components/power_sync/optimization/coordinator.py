@@ -14758,10 +14758,26 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._idle_ev_grid_hold_applied = True
         self._last_executed_planned_action = action.action
         self._last_executed_action = "idle"
+        _LOGGER.info("Optimizer: Home Power mains headroom exhausted; holding the battery without discharging")
         return True
 
     def _strict_zero_grid_import(self) -> bool:
         return getattr(self._config, "max_grid_import_w", None) == 0
+
+    def _zero_grid_charge_reason(self, command_w: float | None) -> str | None:
+        """Identify why a zero target takes the existing no-force path."""
+        if command_w != 0:
+            return None
+        if self._strict_zero_grid_import():
+            return "grid import is disabled"
+        if not self._supports_target_charge_power():
+            return None
+        mains_w = self._home_power_mains_charge_limit_w()
+        if mains_w is None:
+            return None
+        if mains_w == 0:
+            return "no usable charging headroom under the Home Power mains limit"
+        return "no grid charge to command at the current target"
 
     def _charge_command_power_w(self, action: Any) -> float:
         """Return a safe charge command power for the scheduled action."""
@@ -15631,19 +15647,18 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         return
 
                     force_charge_w = self._charge_command_power_w(force_window_action) if force_type == "charge" else None
-                    if (force_charge_w == 0 and (self._strict_zero_grid_import()
-                            or (self._supports_target_charge_power()
-                                and self._home_power_mains_charge_limit_w() is not None))):
+                    charge_block_reason = self._zero_grid_charge_reason(force_charge_w)
+                    if charge_block_reason is not None:
                         # A zero force-charge request can mean full power at
                         # the hardware boundary. Restore before releasing ownership.
-                        _LOGGER.info("Optimizer: Ending force charge at the site import limit")
+                        _LOGGER.info("Optimizer: Ending force charge — %s", charge_block_reason)
                         restored = False
                         if hasattr(battery, "restore_normal"):
                             restored = await battery.restore_normal()
                         elif hasattr(battery, "set_self_consumption_mode"):
                             restored = await battery.set_self_consumption_mode()
                         if restored is False:
-                            _LOGGER.warning("Optimizer: Mains charge restore failed; retaining force state for retry")
+                            _LOGGER.warning("Optimizer: Charge restore failed; retaining force state for retry")
                             return
                         if force_state.get("scope") == "optimizer":
                             self._clear_optimizer_force_state()
@@ -16588,20 +16603,20 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     return
                 if hasattr(battery, "force_charge"):
                     charge_power_w = self._charge_command_power_w(action)
-                    mains_blocked = (charge_power_w == 0 and (self._strict_zero_grid_import()
-                                     or (self._supports_target_charge_power()
-                                         and self._home_power_mains_charge_limit_w() is not None)))
-                    if mains_blocked and await self._hold_for_mains_limited_charge(battery, action):
-                        return
-                    if mains_blocked or self._tesla_force_charge_should_yield_to_live_solar(action):
+                    charge_block_reason = self._zero_grid_charge_reason(charge_power_w)
+                    if charge_block_reason is not None:
+                        _LOGGER.info("Optimizer: Not forcing charge — %s", charge_block_reason)
+                        if await self._hold_for_mains_limited_charge(battery, action):
+                            return
+                    if charge_block_reason is not None or self._tesla_force_charge_should_yield_to_live_solar(action):
                         effective_action = "self_consumption"
                         restored = False
                         if hasattr(battery, "set_self_consumption_mode"):
                             restored = await battery.set_self_consumption_mode()
                         elif hasattr(battery, "restore_normal"):
                             restored = await battery.restore_normal()
-                        if mains_blocked and restored is False:
-                            _LOGGER.warning("Optimizer: Unable to confirm self-consumption after a mains charge block")
+                        if charge_block_reason is not None and restored is False:
+                            _LOGGER.warning("Optimizer: Unable to confirm self-consumption after a charge block")
                             return
                     if effective_action != "charge":
                         self._last_executed_planned_action = action.action

@@ -8297,8 +8297,9 @@ def test_sigenergy_battery_charge_shares_home_power_mains_with_ev(opt_module, pr
     assert coordinator._optimizer_force_state["active"] is False
 
 
+@pytest.mark.parametrize("active", [False, True])
 @pytest.mark.parametrize("site_kw,expected", [(11.4, "idle"), (12.5, "self_consumption")])
-def test_sigenergy_mains_block_holds_only_when_site_load_fits(opt_module, site_kw, expected):
+def test_sigenergy_mains_block_holds_only_when_site_load_fits(opt_module, caplog, active, site_kw, expected):
     battery = _FakeBattery()
     coordinator = _execution_coordinator(opt_module, battery, soc=0.25)
     coordinator.battery_system = "sigenergy"
@@ -8322,15 +8323,61 @@ def test_sigenergy_mains_block_holds_only_when_site_load_fits(opt_module, site_k
               "last_update": opt_module.dt_util.utcnow()},
     )
     action = SimpleNamespace(action="charge", power_w=5000)
-    asyncio.run(coordinator._execute_optimizer_action(action))
-    asyncio.run(coordinator._execute_optimizer_action(action))
+    if active:
+        coordinator.energy_coordinator.data["grid_power"] = 2.0
+        asyncio.run(coordinator._execute_optimizer_action(action))
+        assert battery.force_charge_calls == [(10, 5000, False)]
+        battery.force_charge_calls.clear()
+        coordinator.energy_coordinator.data["grid_power"] = site_kw
+    with caplog.at_level("INFO"):
+        asyncio.run(coordinator._execute_optimizer_action(action))
+        asyncio.run(coordinator._execute_optimizer_action(action))
     assert coordinator._last_executed_action == expected
     assert holds == ([True] if expected == "idle" else [])
     assert battery.force_charge_calls == []
+    assert "no usable charging headroom under the Home Power mains limit" in caplog.text
+    assert ("holding the battery without discharging" in caplog.text) == (expected == "idle")
 
 
 @pytest.mark.parametrize("active", [False, True])
-def test_sigenergy_zero_grid_limit_never_starts_or_refreshes_a_grid_force(opt_module, active):
+@pytest.mark.parametrize("power_w", [0, 120])
+def test_sigenergy_small_spread_charge_does_not_blame_mains_headroom(opt_module, caplog, active, power_w):
+    battery = _FakeBattery()
+    coordinator = _execution_coordinator(opt_module, battery, soc=0.25)
+    coordinator.battery_system = "sigenergy"
+    coordinator._config.spread_import_enabled = True
+    coordinator._config.max_grid_import_w = 15000
+    coordinator._config.max_charge_w = 5000
+    coordinator._last_import_prices = [0.0]
+    site = coordinator.hass.data.setdefault(opt_module.DOMAIN, {}).setdefault(coordinator.entry_id, {})
+    site["automation_store"] = SimpleNamespace(_data={"home_power_settings": {
+        "phase_type": "single", "max_grid_import_amps": 63, "default_voltage": 230,
+    }})
+    coordinator.energy_coordinator = SimpleNamespace(last_update_success=True, data={
+        "solar_power": 7.4, "load_power": .5, "site_load_power": 10.5,
+        "grid_power": 4.3, "battery_power": -1.2, "last_update": opt_module.dt_util.utcnow(),
+    })
+    if active:
+        asyncio.run(coordinator._execute_optimizer_action(SimpleNamespace(action="charge", power_w=2400)))
+        assert battery.force_charge_calls == [(10, 2400, False)]
+        battery.force_charge_calls.clear()
+    caplog.clear()
+    with caplog.at_level("INFO"):
+        asyncio.run(coordinator._execute_optimizer_action(SimpleNamespace(action="charge", power_w=power_w)))
+    assert "at the site import limit" not in caplog.text
+    assert "no usable charging headroom under the Home Power mains limit" not in caplog.text
+    if power_w:
+        assert [call[1] for call in battery.force_charge_calls] == [120]
+        assert coordinator._optimizer_force_state["power_w"] == 120
+    else:
+        assert battery.force_charge_calls == []
+        assert not coordinator._optimizer_force_state.get("active")
+        assert coordinator._last_executed_action == "self_consumption"
+        assert "no grid charge to command at the current target" in caplog.text
+
+
+@pytest.mark.parametrize("active", [False, True])
+def test_sigenergy_zero_grid_limit_never_starts_or_refreshes_a_grid_force(opt_module, caplog, active):
     battery = _FakeBattery()
     coordinator = _execution_coordinator(opt_module, battery, soc=0.25)
     coordinator.battery_system = "sigenergy"
@@ -8343,8 +8390,10 @@ def test_sigenergy_zero_grid_limit_never_starts_or_refreshes_a_grid_force(opt_mo
         battery.force_charge_calls.clear()
         battery.restore_normal_result = False
     coordinator._config.max_grid_import_w = 0
-    asyncio.run(coordinator._execute_optimizer_action(action))
+    with caplog.at_level("INFO"):
+        asyncio.run(coordinator._execute_optimizer_action(action))
     assert battery.force_charge_calls == []
+    assert "grid import is disabled" in caplog.text
     if active:
         assert coordinator._optimizer_force_state["active"] is True
         battery.restore_normal_result = True
