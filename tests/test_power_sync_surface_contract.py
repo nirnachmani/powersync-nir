@@ -1310,6 +1310,12 @@ _MIXED_PRIORITY_REFILL_REVIEWED = 'bfcb37d4f442352d5294c691b0599a4ef39b7df0'
 _ACKNOWLEDGED_BATTERY_CLAMP_BASE = '1e231c6dc642e0319cd96b1e40d8ae2214149407'
 _ACKNOWLEDGED_BATTERY_CLAMP_REVIEWED = '151d295f7ed36c98dff6d85aaf46b713d5516346'
 _COORDINATED_EXTERNAL_YIELD_REVIEWED = '66b1239256f024519d363534df18b488aac959f9'
+_REGULAR_CYCLE_EV_PORTS = (
+    ('36bebb5564c100cabb499db49755aa39acbe340e', {COORDINATOR, _EV_PLANNER}),  # must-reach solar top-up
+    ('af545595585daef3d6df2708d0ab89b624441e1a', {_SOLAR_RETEST_ROLLBACK_ACTIONS}),  # optimizer takeover
+    ('91d57231aa66552468bfaeb4523db24fd2e65ba4', {_SOLAR_RETEST_ROLLBACK_ACTIONS}),  # standalone EVAC trial
+    ('d43ccfc0662c7eddf574e76be7359d2188810b23', {_EV_PLANNER}),  # custom preview limits
+)
 _STANDALONE_GENERIC_ADOPTION_REVIEWED = '8a84c21e04bc699a11dbaf55d57ab6552ce894b6'
 _ABOVE_RESERVE_RATE_RETENTION_BASE = '3533b878d0ca079373784b670d9f16dc935004ce'
 _ABOVE_RESERVE_RATE_RETENTION_REVIEWED = '35908fb2d3786ec549097be93beb58d971afd1ce'
@@ -1334,7 +1340,31 @@ def _before_acknowledged_battery_clamp(actual: str, path: Path) -> str:
     return actual
 
 
+def _before_regular_cycle_ev_ports(actual: str, path: Path) -> str:
+    for reviewed, paths in _REGULAR_CYCLE_EV_PORTS:
+        if path in paths and actual == _git_show(reviewed, path):
+            actual = _git_show(reviewed + '^', path)
+    return actual
+
+
+@pytest.mark.parametrize('path,guard', [
+    (COORDINATOR, '(deadline_top_up and strategy == "time_critical")'),
+    (COORDINATOR, 'and not _effective("get_effective_limit_grid_import", "limit_grid_import", False)'),
+    (_EV_PLANNER, 'if deadline_top_up and is_time_critical:'),
+    (_EV_PLANNER, 'grid_kw = combined_kw - solar_kw'),
+    (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'def yield_to_adopted_slot():'),
+    (_SOLAR_RETEST_ROLLBACK_ACTIONS, '_optimizer_ev_slot(hass, entry, physical, params) is None'),
+])
+def test_regular_cycle_ev_ports_reject_source_and_takeover_bypasses(path, guard):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_regular_cycle_ev_ports(actual, path) == _git_show('5c979812741850e38ef7a612f39fc5ed26b1b88b', path)
+    assert guard in actual
+    mutated = actual.replace(guard, 'unreviewed', 1)
+    assert _before_regular_cycle_ev_ports(mutated, path) == mutated
+
+
 def _before_above_reserve_rate_retention(actual: str, path: Path) -> str:
+    actual = _before_regular_cycle_ev_ports(actual, path)
     if path == _SOLAR_RETEST_ROLLBACK_ACTIONS and actual == _git_show(_ABOVE_RESERVE_RATE_RETENTION_REVIEWED, path):
         return _git_show(_ABOVE_RESERVE_RATE_RETENTION_BASE, path)
     return actual
@@ -1348,6 +1378,7 @@ def _before_standalone_generic_adoption(actual: str, path: Path) -> str:
 
 
 def _before_coordinated_external_yield(actual: str, path: Path) -> str:
+    actual = _before_regular_cycle_ev_ports(actual, path)
     if path == _EV_PLANNER and actual == _git_show(_COORDINATED_EXTERNAL_YIELD_REVIEWED, path):
         return _git_show(_COORDINATED_EXTERNAL_YIELD_REVIEWED + '^', path)
     return actual
