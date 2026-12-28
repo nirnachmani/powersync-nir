@@ -1311,6 +1311,7 @@ _ACKNOWLEDGED_BATTERY_CLAMP_BASE = '1e231c6dc642e0319cd96b1e40d8ae2214149407'
 _ACKNOWLEDGED_BATTERY_CLAMP_REVIEWED = '151d295f7ed36c98dff6d85aaf46b713d5516346'
 _COORDINATED_EXTERNAL_YIELD_REVIEWED = '66b1239256f024519d363534df18b488aac959f9'
 _REGULAR_CYCLE_EV_PORTS = (
+    ('a360bd1ff5fb2bd3bcd40d7b51cc25588b2fc04d', {_EV_PLANNER, _SOLAR_RETEST_ROLLBACK_ACTIONS}),  # deadline write authority
     ('36bebb5564c100cabb499db49755aa39acbe340e', {COORDINATOR, _EV_PLANNER}),  # must-reach solar top-up
     ('af545595585daef3d6df2708d0ab89b624441e1a', {_SOLAR_RETEST_ROLLBACK_ACTIONS}),  # optimizer takeover
     ('91d57231aa66552468bfaeb4523db24fd2e65ba4', {_SOLAR_RETEST_ROLLBACK_ACTIONS}),  # standalone EVAC trial
@@ -1352,6 +1353,10 @@ def _before_regular_cycle_ev_ports(actual: str, path: Path) -> str:
     (COORDINATOR, 'and not _effective("get_effective_limit_grid_import", "limit_grid_import", False)'),
     (_EV_PLANNER, 'if deadline_top_up and is_time_critical:'),
     (_EV_PLANNER, 'grid_kw = combined_kw - solar_kw'),
+    (_EV_PLANNER, 'and not live_settings.get_effective_limit_grid_import(now.weekday())'),
+    (_EV_PLANNER, 'or slot[1:] != original_slot[1:]'),
+    (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'battery_charge_ready() and owner_ready()'),
+    (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'dispatch_kw["authorize_write"] = lambda: shared_guard() and ('),
     (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'def yield_to_adopted_slot():'),
     (_SOLAR_RETEST_ROLLBACK_ACTIONS, '_optimizer_ev_slot(hass, entry, physical, params) is None'),
 ])
