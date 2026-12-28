@@ -961,6 +961,13 @@ caller and port only the missing outcome; don't copy a second planning path.
   solver-only methods; unknown or changed dynamic lookups still do. This is
   offline comparison only and does not alter capture, HA control or Android.
 
+- Upstream `66cb430a`: Away Mode pauses the saved Cost Neutral budget and
+  resumes it on return. Both transitions use the existing economic-plan
+  revision and replan guard, without reloading the entry or transferring
+  live battery/charger ownership. The optimizer still applies export and
+  reserve limits and uses the same joint EV planner. The dashboard separates
+  the saved goal from the temporary Standard policy.
+
 - Upstream `9bd15fbd` and `866a33daf`: the fail-closed HiGHS planner can retry an
   infeasible command-mode projection at the lower, projected Charge By Time
   charge level, including when Disable Idle is off.

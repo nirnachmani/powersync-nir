@@ -1851,6 +1851,7 @@ const PS_PROFIT_MAX_REASONS = {
   battery_limits_unknown: 'Check battery capacity and charge power in Smart Optimization settings.',
 };
 const PS_COST_NEUTRAL_REASONS = {
+  paused_for_away_mode: 'Cost Neutral is paused during Away Mode. Standard applies until you return.',
   pending_solve: 'Waiting for the next plan.',
   covered: 'Planned battery exports cover the rest of today’s costs.',
   already_covered_by_measured_or_natural_export: 'Today’s costs are already covered without planned battery export.',
@@ -1888,11 +1889,13 @@ class PsOptimizerCard extends PsSettingsCard {
     const enabled = psSwitchOn(hass, en.enabled) ?? data?.enabled;
     const monitoring = psSwitchOn(hass, en.monitoring) ?? data?.monitoring_mode;
     const active = psOptimizerGoal(hass, en, data);
+    const goalStatus = active.id === 'neutral' && data?.cost_neutral?.reason === 'paused_for_away_mode'
+      ? 'Standard (Cost Neutral saved)' : active.title;
     const status = enabled == null ? 'Checking optimiser status…'
       : !enabled ? 'Smart Optimization is off. The battery follows its own settings.'
       : monitoring ? 'Monitoring only. Smart Optimization plans but sends no battery commands.'
       : data?.optimizer_available === false ? 'The optimiser is unavailable.'
-      : `Smart Optimization is on. Battery goal: ${active.title}.${data?.optimization_status === 'stale' ? ' The plan is out of date.' : ''}`;
+      : `Smart Optimization is on. Battery goal: ${goalStatus}.${data?.optimization_status === 'stale' ? ' The plan is out of date.' : ''}`;
     const rows = group => (this._config.rows || []).filter(r => r.group === group && psState(hass, r.entity));
     const main = this._rowsHtml(rows('main'));
     const goals = this._goalHtml(active, data, enabled);

@@ -1361,6 +1361,9 @@ def test_optimizer_card_uses_live_goals_and_serializes_standard_behind_pending_g
     states[en.costNeutral].state = 'on';
     card._render();
     const liveNeutral = card.innerHTML;
+    data.cost_neutral = {reason: 'paused_for_away_mode', effective_mode: 'standard'};
+    card._render();
+    const awayNeutral = card.innerHTML;
     states[en.costNeutral].state = 'off';
     states[en.profitMax].state = 'unavailable';
     card._render();
@@ -1374,7 +1377,7 @@ def test_optimizer_card_uses_live_goals_and_serializes_standard_behind_pending_g
     const before = calls.slice();
     releaseFirst();
     await Promise.all([selecting, resetting]);
-    console.log(JSON.stringify({active: true, liveOff, liveNeutral, cachedProfit, before, calls}));
+    console.log(JSON.stringify({active: true, liveOff, liveNeutral, awayNeutral, cachedProfit, before, calls}));
   })().catch(err => { console.error(err); process.exit(1); });
 """)
     assert out["active"]
@@ -1384,6 +1387,9 @@ def test_optimizer_card_uses_live_goals_and_serializes_standard_behind_pending_g
     assert "Planned battery exports cover the rest of today’s costs." in out["liveNeutral"]
     assert "no battery commands" not in out["liveNeutral"].split('</p>', 1)[0]
     assert "Target: 80% by 14:00." in out["liveNeutral"]
+    assert 'aria-pressed="true" data-goal="neutral"' in out["awayNeutral"]
+    assert "Battery goal: Standard (Cost Neutral saved)." in out["awayNeutral"]
+    assert "Cost Neutral is paused during Away Mode." in out["awayNeutral"]
     assert 'aria-pressed="true" data-goal="profit" disabled' in out["cachedProfit"]
     assert "maximum grid export is 0 kW" in out["cachedProfit"]
     assert out["before"] == [["homeassistant", "turn_on", "switch.profit"]]

@@ -287,6 +287,14 @@ There is no writable network-limit, override or bypass endpoint. The certified
 controller remains authoritative and must continue enforcing the connection
 agreement when Home Assistant or PowerSync is offline.
 
+## Cost Neutral during Away Mode
+
+Away Mode temporarily uses Standard planning instead of limiting battery
+exports to the amount needed to cover daily costs. Exports must still be
+worthwhile and respect the optimizer reserve, Auto-Apply, site and network
+limits, and Block battery export. The saved Cost Neutral choice applies again
+when you turn Away Mode off.
+
 ## Cost Neutral solver timing
 
 Cost Neutral keeps the current settlement day's internal periods at the base

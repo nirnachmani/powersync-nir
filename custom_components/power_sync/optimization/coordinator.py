@@ -1742,7 +1742,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     @property
     def away_mode(self) -> bool:
         """Return whether away mode is active (user is currently away)."""
-        return self._load_estimator.away_mode if self._load_estimator else False
+        return bool(getattr(getattr(self, "_load_estimator", None), "away_mode", False))
 
     def set_away_mode(self, enabled: bool) -> None:
         """Enable or disable away mode.
@@ -1755,8 +1755,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not self._load_estimator:
             return
 
-        from ..const import CONF_AWAY_ENABLED_AT, CONF_AWAY_DISABLED_AT
+        from ..const import CONF_AWAY_ENABLED_AT, CONF_AWAY_DISABLED_AT, DOMAIN
 
+        was_away = self.away_mode
         now = dt_util.utcnow()
 
         if enabled:
@@ -1779,6 +1780,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
             self._load_estimator.invalidate_cache()
 
+        if self.cost_neutral_enabled and self.away_mode != was_away:
+            self._invalidate_economic_plan()
+
         # Persist timestamps to config entry so they survive HA restarts
         if self._entry:
             new_options = dict(self._entry.options)
@@ -1786,7 +1790,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             dis = self._load_estimator.away_disabled_at
             new_options[CONF_AWAY_ENABLED_AT] = en.isoformat() if en else None
             new_options[CONF_AWAY_DISABLED_AT] = dis.isoformat() if dis else None
-            self.hass.config_entries.async_update_entry(self._entry, options=new_options)
+            if new_options != self._entry.options:
+                if self.cost_neutral_enabled:
+                    # A replan is enough: an entry reload can retire a live EVAC
+                    # session even though only the optimizer's allocation changed.
+                    self.hass.data.setdefault(DOMAIN, {}).setdefault(self.entry_id, {})["_skip_reload"] = True
+                self.hass.config_entries.async_update_entry(self._entry, options=new_options)
 
     @property
     def profit_max_mode(self) -> bool:
@@ -1795,8 +1804,19 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     @property
     def cost_neutral_enabled(self) -> bool:
-        """Return whether the local-day Cost Neutral mode is active."""
+        """Return the saved local-day Cost Neutral preference."""
         return bool(self._config.cost_neutral_enabled)
+
+    def _away_cost_neutral_status(self) -> dict[str, Any] | None:
+        """Keep the saved goal distinct from the active Standard policy."""
+        if self.cost_neutral_enabled and self.away_mode:
+            return {
+                "enabled": True,
+                "effective_mode": "standard",
+                "reason": "paused_for_away_mode",
+                "paused_for_away_mode": True,
+            }
+        return None
 
     @property
     def charge_by_time_enabled(self) -> bool:
@@ -25107,6 +25127,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "reason": "disabled",
                 },
             )
+        if paused := self._away_cost_neutral_status():
+            return None, paused
 
         n = min(
             len(timestamps),
@@ -26284,7 +26306,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "profit_max_enabled": self.profit_max_mode,
             "profit_max_mode": self.profit_max_mode,
             "cost_neutral_enabled": self.cost_neutral_enabled,
-            "cost_neutral": dict(getattr(self, "_cost_neutral_status", {
+            "cost_neutral": self._away_cost_neutral_status() or dict(getattr(self, "_cost_neutral_status", {
                 "enabled": self.cost_neutral_enabled,
                 "effective_mode": (
                     "cost_neutral" if self.cost_neutral_enabled else "standard"
