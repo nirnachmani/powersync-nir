@@ -19264,7 +19264,14 @@ class ChargingScheduleView(HomeAssistantView):
                 anonymous_loadpoint=anonymous,
             )
 
-            # Generate plan
+            # Alternate targets are advisory, but must use the same charger
+            # step and competing site reservations as the saved schedule.
+            charger_inputs = {}
+            if (executor is not None and executor.hass is self._hass
+                    and entries and executor.config_entry.entry_id == entries[0].entry_id):
+                get_charger_inputs = getattr(executor, "custom_preview_charger_inputs", None)
+                if callable(get_charger_inputs):
+                    charger_inputs = get_charger_inputs(vehicle_id)
             plan = await planner.plan_charging(
                 vehicle_id=vehicle_id,
                 current_soc=current_soc,
@@ -19275,6 +19282,7 @@ class ChargingScheduleView(HomeAssistantView):
                 max_grid_price_cents=max_grid_price_cents,
                 resolved_capacity=resolved_capacity,
                 preview=True,
+                **charger_inputs,
             )
 
             return web.json_response({

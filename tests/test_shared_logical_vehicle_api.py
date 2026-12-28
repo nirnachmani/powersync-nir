@@ -599,6 +599,83 @@ def test_android_schedule_preview_reuses_exact_adopted_plan_without_mutating_dra
     assert fallback.call_args.kwargs["preview"] is True
 
 
+def _alternate_target_preview(monkeypatch, backend, *, shared, available_kw):
+    """Use the real GET, executor reservations and planner slot budget."""
+    power_sync = _power_sync_module()
+    smart = importlib.import_module("power_sync.automations.ev_charging_planner")
+    entry = _shared_entry(backend=backend) if shared else SimpleNamespace(
+        entry_id="entry-1", data={}, options={
+            "generic_charger_enabled": True, "sigenergy_charger_enabled": True,
+            "sigenergy_charger_type": "evac",
+        },
+    )
+    own, other = (("shared_ev_profile_a", "shared_ev_profile_b") if shared else
+                  (("generic_ev", "sigenergy_charger") if backend == "generic" else
+                   ("sigenergy_charger", "generic_ev")))
+    charger_type = "sigenergy" if backend == "evac" else "generic"
+    other_type = charger_type if shared else ("generic" if backend == "evac" else "sigenergy")
+    store = SimpleNamespace(_data={"vehicle_charging_configs": [
+        {"vehicle_id": own, "charger_type": charger_type, "voltage": 230, "phases": 3,
+         "min_amps": 6, "max_amps": 32},
+        {"vehicle_id": other, "charger_type": other_type},
+    ]})
+    hass = _Hass([_State("select.connected_ev", "tank")], entry_data={"automation_store": store},
+                 config_entries=[entry])
+    executor = smart.AutoScheduleExecutor(hass, entry, planner=SimpleNamespace())
+    for vehicle, kind in ((own, charger_type), (other, other_type)):
+        executor._settings[vehicle] = smart.AutoScheduleSettings(
+            vehicle_id=vehicle, enabled=True, target_soc=80, charger_type=kind,
+        )
+    other_state = executor.get_state(other)
+    other_plan = other_state.current_plan = SimpleNamespace(windows=[SimpleNamespace(
+        start_time="2026-12-29T14:00:00+00:00", end_time="2026-12-29T15:00:00+00:00",
+        estimated_power_kw=2.3,
+    )])
+    tested_hour = "2026-12-29T14:00:00+00:00"
+    captured = {}
+
+    async def evaluate_slot(**kwargs):
+        captured.update(kwargs)
+        inputs = {key: kwargs[key] for key in (
+            "reserved_ev_power_schedule", "charging_power_step_kw", "minimum_charging_power_kw",
+        ) if key in kwargs}
+        kw = smart.ChargingPlanner._get_available_ev_power(
+            SimpleNamespace(_get_grid_capacity_kw=lambda: available_kw), tested_hour,
+            kwargs["charger_power_kw"], {}, **inputs,
+        )
+        return SimpleNamespace(to_dict=lambda: {"preview_kw": kw})
+
+    executor.planner.plan_charging = evaluate_slot
+    monkeypatch.setattr(smart, "get_auto_schedule_executor", lambda: executor)
+    monkeypatch.setattr(power_sync.web, "json_response", lambda body, **_kwargs: body)
+    response = asyncio.run(power_sync.ChargingScheduleView(hass).get(SimpleNamespace(query={
+        "vehicle_id": own, "current_soc": "40", "target_soc": "90", "priority": "cost_optimized",
+    })))
+    assert response["success"] and captured["preview"] is True
+    assert captured["vehicle_id"] == own and captured["target_soc"] == 90
+    assert executor._settings[own].target_soc == 80
+    assert executor.get_state(own).current_plan is None and other_state.current_plan is other_plan
+    return captured, response["schedule"]["preview_kw"], smart.datetime.fromisoformat(tested_hour)
+
+
+@pytest.mark.parametrize("backend", ["generic", "evac"])
+@pytest.mark.parametrize("shared", [False, True])
+def test_custom_preview_reserves_only_distinct_loadpoints(monkeypatch, backend, shared):
+    captured, power, when = _alternate_target_preview(monkeypatch, backend, shared=shared, available_kw=8.0)
+    assert power == pytest.approx(7.59 if shared else 5.52)
+    reserved = captured["reserved_ev_power_schedule"]
+    assert reserved.power_at(when) == pytest.approx(0.0 if shared else 2.3)
+
+
+@pytest.mark.parametrize("backend", ["generic", "evac"])
+@pytest.mark.parametrize("available_kw,expected_kw", [(3.95, 0.0), (5.70, 5.52)])
+def test_custom_preview_uses_charger_current_step_and_floor(monkeypatch, backend, available_kw, expected_kw):
+    captured, power, _ = _alternate_target_preview(monkeypatch, backend, shared=True, available_kw=available_kw)
+    assert power == pytest.approx(expected_kw)
+    assert captured["charging_power_step_kw"] == pytest.approx(0.69)
+    assert captured["minimum_charging_power_kw"] == pytest.approx(4.14)
+
+
 @pytest.mark.parametrize("mode,view_name,executor_name,corrupt,price_field", [
     ("scheduled_charging", "ScheduledChargingSettingsView", "ScheduledChargingExecutor",
      {"start_time": "24:00"}, "max_price_cents"),

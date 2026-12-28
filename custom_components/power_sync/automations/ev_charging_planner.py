@@ -9096,6 +9096,41 @@ class AutoScheduleExecutor:
             reason,
         )
 
+    def custom_preview_charger_inputs(self, vehicle_id: str) -> dict[str, Any]:
+        """Reuse the supported charger's planning constraints for a custom preview."""
+        from copy import deepcopy
+        from ..const import (
+            CONF_GENERIC_CHARGER_ENABLED, CONF_SIGENERGY_CHARGER_ENABLED,
+            CONF_SIGENERGY_CHARGER_TYPE, SIGENERGY_CHARGER_EVAC,
+        )
+        from ..optimization.ev_load_plan import smart_schedule_min_amps
+
+        entry = self.config_entry
+        settings = self._settings.get(self._settings_vehicle_id(vehicle_id))
+        if entry is None or settings is None:
+            return {}
+        settings = deepcopy(settings)
+        self._sync_charger_params_from_vehicle_configs(vehicle_id, settings)
+        opts = {**entry.data, **entry.options}
+        backend = _effective_auto_schedule_charger_type(settings, opts)
+        if not (
+            (backend == "generic" and opts.get(CONF_GENERIC_CHARGER_ENABLED))
+            or (backend == "sigenergy" and opts.get(CONF_SIGENERGY_CHARGER_ENABLED)
+                and (opts.get(CONF_SIGENERGY_CHARGER_TYPE) or SIGENERGY_CHARGER_EVAC) == SIGENERGY_CHARGER_EVAC)
+        ):
+            return {}
+        step_kw = settings.voltage * settings.phases / 1000.0
+        if not math.isfinite(step_kw) or step_kw <= 0:
+            return {}
+        minimum_amps = smart_schedule_min_amps(
+            self.hass, entry, vehicle_id, settings.min_charge_amps, charger_type=backend,
+        )
+        return {
+            "reserved_ev_power_schedule": self._other_planned_ev_power_schedule(vehicle_id),
+            "charging_power_step_kw": step_kw,
+            "minimum_charging_power_kw": minimum_amps * step_kw,
+        }
+
     def _other_planned_ev_power_schedule(
         self,
         vehicle_id: str,

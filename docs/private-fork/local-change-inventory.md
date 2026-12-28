@@ -518,6 +518,16 @@ canonical identity and ownership checks; they are not API payload bypasses.
 
 ## Unified EV and site energy planning
 
+- Upstream `15e42444`: an alternate-target Smart Schedule preview for Generic
+  or Sigenergy EVAC now accounts for existing plan windows of separate EV
+  loadpoints, but never reserves the sibling profile on the same charger.
+  The preview also uses that charger's whole-amp step and minimum. In an
+  offline 8 kW slot, a separate 2.3 kW reservation left a 5.52 kW preview for
+  a three-phase charger; the same-port sibling left 7.59 kW. A 3.95 kW slot
+  fell below that charger's 4.14 kW minimum. This does not change saved or
+  adopted plans, dispatch, or the Android request/response shape. Tesla
+  Wall Connector group forecasting was not imported.
+
 - Upstream `0a07f972`: an already-running grid-eligible Generic or Sigenergy
   EVAC can retain its current rate with paired fresh charger and site readings,
   a battery already above its reserve and at most 100 W of import-limit noise.
