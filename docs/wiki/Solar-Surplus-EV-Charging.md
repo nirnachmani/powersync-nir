@@ -44,7 +44,8 @@ the site confirms zero export. This test does not change the inverter's export
 limit or start an idle charger. It keeps the higher rate only if fresh charger
 and site readings show solar covering the increase; otherwise it returns to a
 safe rate or stops charging if that rate cannot be verified. Configured charging
-and site limits still apply.
+and site limits still apply. If site optimisation takes over during a test,
+its current decision for that vehicle takes precedence.
 
 ## Per-car settings
 
