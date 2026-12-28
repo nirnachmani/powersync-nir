@@ -1328,6 +1328,7 @@ _ACKNOWLEDGED_BATTERY_CLAMP_BASE = '1e231c6dc642e0319cd96b1e40d8ae2214149407'
 _ACKNOWLEDGED_BATTERY_CLAMP_REVIEWED = '151d295f7ed36c98dff6d85aaf46b713d5516346'
 _COORDINATED_EXTERNAL_YIELD_REVIEWED = '66b1239256f024519d363534df18b488aac959f9'
 _REGULAR_CYCLE_EV_PORTS = (
+    ('eb17b87f081435819e069dd32ab2d83192df7937', {COORDINATOR}),  # Away pauses Cost Neutral without changing owners
     ('570e6807d169d4f378539fb271cf37e68b1f4ae8', {BATTERY_OPTIMIZER}),  # manual export reserve recovery only
     ('de0e21e2db16dff0bfeaf5c078cd14766cfa5260', {LOAD_ESTIMATOR}),  # elapsed Away horizon across DST
     ('c217cdd590370d9f6ed0c95b6f6b6d4da9d43222', {LOAD_ESTIMATOR}),  # active Away household forecast only
@@ -1396,6 +1397,21 @@ def test_away_clock_forecast_admits_only_reviewed_history_sources(guard):
     assert actual.count(guard) == 1
     edited = actual.replace(guard, 'unreviewed', 1)
     assert _before_regular_cycle_ev_ports(edited, LOAD_ESTIMATOR) == edited
+
+
+@pytest.mark.parametrize('guard', [
+    'if self.cost_neutral_enabled and self.away_mode != was_away:',
+    'if paused := self._away_cost_neutral_status():',
+])
+def test_away_cost_neutral_transition_accepts_only_the_reviewed_coordinator(guard):
+    reviewed = 'eb17b87f081435819e069dd32ab2d83192df7937'
+    actual = (ROOT / COORDINATOR).read_text(encoding='utf-8')
+    assert _before_regular_cycle_ev_ports(actual, COORDINATOR) == _before_regular_cycle_ev_ports(
+        _git_show(reviewed + '^', COORDINATOR), COORDINATOR,
+    )
+    assert actual.count(guard) == 1
+    edited = actual.replace(guard, 'if True:', 1)
+    assert _before_regular_cycle_ev_ports(edited, COORDINATOR) == edited
 
 
 @pytest.mark.parametrize('guard', [
