@@ -45222,10 +45222,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         async with auto_evaluation_lock:
             # This must precede even the final handoff in the try/finally below:
             # on failure no policy or actuator path may run in this cycle.
-            from .automations.actions import async_reconcile_pending_shared_stops, async_stop_owned_ev_charging_for_outage
+            from .automations.actions import (
+                async_reconcile_pending_shared_stops,
+                async_stop_observed_ev_charging_for_outage,
+                async_stop_owned_ev_charging_for_outage,
+            )
 
             await async_reconcile_pending_shared_stops(hass, entry)
             await async_stop_owned_ev_charging_for_outage(hass, entry)
+            await async_stop_observed_ev_charging_for_outage(hass, entry)
             entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
             if entry_data.get("_evac_reload_deferred"):
                 from .automations.actions import evac_reload_requires_handback

@@ -6566,6 +6566,8 @@ async def _action_start_ev_charging(
             return False
         if not await _run_pre_charge_wake_sequence(hass, params, "generic"):
             return False
+        if _automatic_outage_hold(hass, config_entry, params):
+            return False
         if _retired_evac_unresolved(hass, config_entry):
             _explain_start_refusal("stop_unconfirmed")
             return False
@@ -25281,9 +25283,26 @@ def _retire_dynamic_ev_stop_timers(state):
             state[timer_key] = None
 
 
+def _outage_stop_target(entry, params):
+    if params.get("charger_type") == "sigenergy":
+        return _sigenergy_charger_config(entry, params)
+    return (params.get("charger_switch_entity"), params.get("charger_amps_entity"))
+
+
+def _note_standalone_outage_stop(data, physical, target, accepted):
+    from .ev_grid_outage import STOP_ALL_CONFIRM_SECONDS, STOP_ALL_RETRY_SECONDS
+
+    data.setdefault("_ev_outage_observed_stops", {})[physical] = (
+        id(data.get("sigenergy_coordinator")), target,
+        time.monotonic() + (STOP_ALL_CONFIRM_SECONDS if accepted else STOP_ALL_RETRY_SECONDS),
+    )
+
+
 async def async_stop_owned_ev_charging_for_outage(hass, config_entry):
-    """End running automatic episodes without inferring ownership from a power reading."""
-    from .ev_grid_outage import GRID_OUTAGE_REASON, ev_grid_outage_active, outage_protected_ev_control
+    """End exact managed episodes without inferring ownership from a power reading."""
+    from .ev_grid_outage import (
+        GRID_OUTAGE_REASON, ev_grid_outage_active, ev_outage_blocks_automatic_control, ev_outage_stops_all_charging,
+    )
     from .ev_ownership import ev_boost_dispatch_in_flight, get_ev_ownership, owner_family
 
     if not ev_grid_outage_active(hass, config_entry):
@@ -25293,15 +25312,21 @@ async def async_stop_owned_ev_charging_for_outage(hass, config_entry):
             if not ev_grid_outage_active(hass, config_entry):
                 return
             params = runtime.get("params") or {}
+
+            def covered():
+                return (ev_outage_blocks_automatic_control(hass, config_entry, params)
+                        and (ev_outage_stops_all_charging(hass, config_entry)
+                             or not (runtime.get("external_generic_session") or params.get("adoption_provenance"))))
+
             if (not runtime.get("active") or runtime.get("pending_stop")
-                    or runtime.get("external_generic_session") or params.get("adoption_provenance")
                     or not (runtime.get("charging_started") or runtime.get("current_amps"))
-                    or not outage_protected_ev_control(config_entry, params)
+                    or not covered()
                     or ev_boost_dispatch_in_flight(hass, config_entry, physical)):
                 continue
             lease_id, lease = get_ev_ownership(hass, config_entry, physical)
             if (lease_id != physical or not lease or lease.get("owner") != "powersync"
-                    or runtime.get("ownership") is not lease or lease.get("adoption_provenance")
+                    or runtime.get("ownership") is not lease
+                    or (lease.get("adoption_provenance") and not ev_outage_stops_all_charging(hass, config_entry))
                     or owner_family(lease.get("owner_mode")) != owner_family(params.get("owner_mode"))
                     or lease.get("session_id") != runtime.get("session_id")):
                 continue
@@ -25311,6 +25336,9 @@ async def async_stop_owned_ev_charging_for_outage(hass, config_entry):
 
                 snapshot = _capture_shared_executor_stop(config_entry, lease, standalone_loadpoint=physical)
             identity = _generic_start_lease_identity(lease)
+            data = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {})
+            stop_target = _outage_stop_target(config_entry, params)
+            stop_all = ev_outage_stops_all_charging(hass, config_entry)
 
             def exact_session():
                 return (_dynamic_ev_state.get(config_entry.entry_id, {}).get(physical) is runtime
@@ -25319,7 +25347,8 @@ async def async_stop_owned_ev_charging_for_outage(hass, config_entry):
                         and not ev_boost_dispatch_in_flight(hass, config_entry, physical))
 
             dispatch = {"task": asyncio.current_task(), "dispatched": False, "current": exact_session,
-                        "ready": lambda: exact_session() and ev_grid_outage_active(hass, config_entry)}
+                        "ready": lambda: exact_session() and covered() and (
+                            not lease.get("adoption_provenance") or ev_outage_stops_all_charging(hass, config_entry))}
             token = _outage_stop_dispatch.set(dispatch)
             try:
                 stopped = await _stop_dynamic_under_transition_lock(hass, config_entry, {
@@ -25328,8 +25357,155 @@ async def async_stop_owned_ev_charging_for_outage(hass, config_entry):
                 })
             finally:
                 _outage_stop_dispatch.reset(token)
+            if stop_all and dispatch["dispatched"] and not params.get("shared_loadpoint_binding"):
+                _note_standalone_outage_stop(data, physical, stop_target, stopped)
             if stopped and snapshot and get_ev_ownership(hass, config_entry, physical)[1] is None:
                 snapshot["complete"](config_entry, snapshot)
+
+
+async def async_stop_observed_ev_charging_for_outage(hass, entry):
+    """Stop measured external charging at configured home loadpoints, not cars by VIN."""
+    from .ev_grid_outage import GRID_OUTAGE_REASON, ev_outage_stops_all_charging, supported_outage_charger
+    from .ev_charging_planner import _generic_charger_charge_state, _with_configured_charger_entities
+    from .ev_ownership import claim_ev_ownership, ev_boost_dispatch_in_flight, get_ev_ownership, release_ev_ownership
+    from .shared_loadpoint import binding_for_entry, resolve_active_shared_profile, resolve_shared_loadpoint_command
+
+    data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+    if not ev_outage_stops_all_charging(hass, entry):
+        data.pop("_ev_outage_observed_stops", None)
+        return
+
+    async with _start_dynamic_lock:
+        opts = {**entry.data, **entry.options}
+        binding = binding_for_entry(entry)
+        profile = resolve_active_shared_profile(hass, entry) if binding else None
+        if binding and not profile:
+            return
+        selected_at = getattr(hass.states.get(binding.connected_vehicle_entity), "last_changed", None) if binding else None
+        plant = data.get("sigenergy_coordinator")
+        history = data.setdefault("_ev_outage_observed_stops", {})
+        for backend, physical in (("generic", "generic_ev"), ("sigenergy", "sigenergy_charger")):
+            if not ev_outage_stops_all_charging(hass, entry) or not opts.get(f"{backend}_charger_enabled"):
+                continue
+            params = _with_configured_charger_entities(hass, {"vehicle_id": physical, "charger_type": backend}, opts, backend)
+            if not supported_outage_charger(entry, params):
+                continue
+            if binding:
+                params = resolve_shared_loadpoint_command(hass, entry, profile, params)
+                if not params:
+                    continue
+            tracked = _dynamic_ev_state.get(entry.entry_id, {}).get(physical)
+            if (is_shared_stop_fenced(hass, entry, physical)
+                    or ev_boost_dispatch_in_flight(hass, entry, physical)):
+                continue
+            lease_id, lease = get_ev_ownership(hass, entry, physical)
+            if lease and (lease_id != physical or (binding and lease.get("active_profile_id") != profile)):
+                continue
+            target = _outage_stop_target(entry, params)
+            if tracked is not None:
+                tracked_params = tracked.get("params") or {}
+                if (not lease or tracked.get("pending_stop") or tracked_params.get("charger_type") != backend
+                        or _outage_stop_target(entry, tracked_params) != target
+                        or tracked.get("ownership") is not lease or tracked.get("session_id") != lease.get("session_id")):
+                    continue
+            elif binding and lease and lease.get("owner") != "external":
+                continue
+            identity = _generic_start_lease_identity(lease) if lease else None
+            observed_at = datetime.now(dt_timezone.utc)
+
+            def still_current():
+                return (hass.data.get(DOMAIN, {}).get(entry.entry_id) is data
+                        and data.get("sigenergy_coordinator") is plant
+                        and {**entry.data, **entry.options} == opts
+                        and get_ev_ownership(hass, entry, physical)[1] is lease
+                        and (not lease or _generic_start_lease_identity(lease) == identity)
+                        and (not binding or (resolve_active_shared_profile(hass, entry) == profile
+                             and getattr(hass.states.get(binding.connected_vehicle_entity), "last_changed", None) == selected_at))
+                        and not ev_boost_dispatch_in_flight(hass, entry, physical))
+
+            def active_grid_hold():
+                return still_current() and ev_outage_stops_all_charging(hass, entry)
+
+            charging = None
+            if backend == "generic":
+                charging = _generic_charger_charge_state(hass, params)
+            else:
+                config = target
+                if not config.get("host"):
+                    continue
+                controller = _new_sigenergy_charger(config)
+                try:
+                    state = await controller.read_state()
+                    if getattr(state, "charger_type", None) == "evac":
+                        power = getattr(state, "power_kw", None)
+                        if getattr(state, "is_charging", False) or (
+                            type(power) in (int, float) and math.isfinite(power) and power > .05
+                        ):
+                            charging = True
+                        elif (
+                            getattr(state, "raw_state", None) in (1, 2, 3, 4)
+                            and type(power) in (int, float) and 0 <= power <= .05
+                        ):
+                            charging = False
+                except Exception:
+                    _LOGGER.debug("Off-grid EVAC observation unavailable", exc_info=True)
+                finally:
+                    await controller.disconnect()
+
+            if (not active_grid_hold() or not is_current_ev_power_observation(observed_at)
+                    or _dynamic_ev_state.get(entry.entry_id, {}).get(physical) is not tracked):
+                continue
+            if charging is False:
+                history.pop(physical, None)
+            last = history.get(physical)
+            if (charging is not True
+                    or (not binding and last and last[:2] == (id(plant), target) and time.monotonic() < last[2])):
+                continue
+
+            runtime = tracked
+            temporary = binding and lease is None
+            if temporary:
+                lease = claim_ev_ownership(hass, entry, physical, owner="external", owner_mode="external",
+                    reason="Off-grid EV charging observed", extra={"active_profile_id": profile, "observed": True})
+                identity = _generic_start_lease_identity(lease)
+            synthetic = bool(binding and runtime is None)
+            if synthetic:
+                runtime = {"active": False, "params": params, "active_profile_id": profile,
+                           "session_id": None, "direct_stop_only": True}
+                vehicles = _dynamic_ev_state.setdefault(entry.entry_id, {})
+                vehicles[physical] = runtime
+                data["dynamic_ev_state"] = vehicles
+
+            def ready():
+                return (active_grid_hold() and is_current_ev_power_observation(observed_at)
+                        and _dynamic_ev_state.get(entry.entry_id, {}).get(physical) is runtime
+                        and (backend != "generic" or _generic_charger_charge_state(hass, params) is True))
+
+            dispatch = {"task": asyncio.current_task(), "dispatched": False, "current": still_current, "ready": ready}
+            token = _outage_stop_dispatch.set(dispatch)
+            accepted = False
+            try:
+                if runtime is not None:
+                    accepted = await _stop_dynamic_under_transition_lock(hass, entry, {
+                        **params, "_expected_state": runtime, "stop_charging": True, "stop_reason": GRID_OUTAGE_REASON,
+                    })
+                elif ready():
+                    accepted = await _set_vehicle_amps(hass, entry, physical, 0, {**params, "stop_reason": GRID_OUTAGE_REASON})
+            except Exception:
+                _LOGGER.exception("Could not stop observed off-grid EV charging")
+            finally:
+                _outage_stop_dispatch.reset(token)
+                if not is_shared_stop_fenced(hass, entry, physical):
+                    if synthetic and vehicles.get(physical) is runtime:
+                        vehicles.pop(physical)
+                        if not vehicles and _dynamic_ev_state.get(entry.entry_id) is vehicles:
+                            _dynamic_ev_state.pop(entry.entry_id)
+                            if data.get("dynamic_ev_state") is vehicles:
+                                data.pop("dynamic_ev_state")
+                    if temporary and get_ev_ownership(hass, entry, physical)[1] is lease:
+                        release_ev_ownership(hass, entry, physical, reason="Off-grid stop did not acquire a fence")
+            if dispatch["dispatched"] and not binding:
+                _note_standalone_outage_stop(data, physical, target, accepted)
 
 
 async def _stop_dynamic_under_transition_lock(hass, config_entry, params):

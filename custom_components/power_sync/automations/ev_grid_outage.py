@@ -9,6 +9,8 @@ from ..const import (
 
 GRID_OUTAGE_REASON = "Sigenergy is off-grid; automatic EV charging is paused"
 GRID_OUTAGE_OWNER_FAMILIES = frozenset({"scheduled", "price_level", "smart_schedule"})
+STOP_ALL_RETRY_SECONDS = 60
+STOP_ALL_CONFIRM_SECONDS = 300
 
 
 def _options(entry):

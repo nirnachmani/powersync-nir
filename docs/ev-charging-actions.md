@@ -50,7 +50,11 @@ During managed grid charging, a running Generic or Sigenergy EVAC charger can ke
 
 When the Sigenergy plant reports that it is off-grid, Scheduled Charging, Price Level, and Smart Schedule wait rather than start or increase automatic charging on a Generic or Sigenergy EVAC charger. PowerSync requests Stop for automatic sessions it already owns. An unavailable grid reading does not release an active hold; the plant must report that it is back on-grid. If the grid returns or you turn the hold off before the Stop is sent, PowerSync skips that Stop. Once sent, a shared charger still needs a fresh idle reading to settle it.
 
-This does not add an outage Stop for manual charging, Boost, ordinary Solar Surplus, or sessions started externally. This setting is on by default. To turn it off, open **EV charging** in PowerSync's integration options and switch off **Pause automatic EV charging while Sigenergy is off-grid**.
+This setting is on by default. To turn it off, open **EV charging** in PowerSync's integration options and switch off **Pause automatic EV charging while Sigenergy is off-grid**. On its own it does not stop manual charging, Boost, ordinary Solar Surplus, or charging started outside PowerSync.
+
+To include those charges, turn on **Stop all EV charging while Sigenergy is off-grid** in the same menu. It is off by default and overrides the narrower pause while enabled. It blocks new PowerSync starts and positive rate changes during a confirmed island, and requests Stop for a managed session or fresh evidence of charging at a configured Generic or Sigenergy EVAC loadpoint. If a shared charger has no confirmed selected profile, PowerSync will not send an anonymous Stop.
+
+For a standalone charger that still reports charging, PowerSync retries after one minute if a sent Stop failed, or after five minutes if it was accepted. With no current charger evidence it does not send an untracked retry. Shared chargers keep their existing pending-Stop checks and require fresh evidence of idle before the fence is removed. The option does not control cars away from home, run in monitoring mode, or restart a manual or external charge when the grid returns. It is not a substitute for the inverter's own backup protection.
 
 ## Manual Starts
 
