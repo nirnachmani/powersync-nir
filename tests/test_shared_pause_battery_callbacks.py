@@ -1484,7 +1484,8 @@ def test_idle_solar_does_not_use_a_price_successor_directive(rig, monkeypatch):
 
 
 @pytest.mark.parametrize('fresh_sample', [True, False])
-def test_solar_successor_reuses_only_fresh_sustained_surplus_evidence(rig, monkeypatch, fresh_sample):
+@pytest.mark.parametrize('idle_seconds', [None, 30, 240])
+def test_solar_successor_reuses_only_fresh_sustained_surplus_evidence(rig, monkeypatch, fresh_sample, idle_seconds):
     _report_generic_on_positive_service(rig)
     from power_sync.automations.shared_opportunity import update_opportunity_request
     import time
@@ -1493,6 +1494,11 @@ def test_solar_successor_reuses_only_fresh_sustained_surplus_evidence(rig, monke
     rig.live.update(battery_soc=90, battery_power=0, grid_power=-5000, load_power=1000)
     rig.power.state = '0'
     rig.runtime.update(current_amps=0, target_amps=0, charging_started=False)
+    if idle_seconds is not None:
+        _, lease = ownership.get_ev_ownership(rig.hass, rig.entry, 'generic_ev')
+        rig.runtime['_shared_confirmed_pause'] = (
+            datetime.now(timezone.utc) - timedelta(seconds=idle_seconds), lease, rig.runtime['session_id'],
+        )
     entry = rig.hass.data['power_sync'][rig.entry.entry_id]
     entry['automation_store']._data['solar_surplus_config'] = {'enabled': True, 'min_battery_soc': 50,
         'sustained_surplus_minutes': 3}
@@ -1508,7 +1514,7 @@ def test_solar_successor_reuses_only_fresh_sustained_surplus_evidence(rig, monke
         'eligible': True, 'above': time.monotonic() - 181,
         'observed_at': time.monotonic() - (30 if fresh_sample else 120)}
     asyncio.run(rig.tick())
-    assert start.await_count == int(fresh_sample)
+    assert start.await_count == int(fresh_sample and idle_seconds != 30)
 
 
 def test_real_solar_policy_to_solver_and_guarded_rate(rig, monkeypatch):

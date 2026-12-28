@@ -6364,6 +6364,8 @@ def _shared_physical_io(function):
                 try:
                     if (function.__name__ != "_action_stop_ev_charging_dynamic_locked"
                             and is_shared_stop_fenced(hass, config_entry, physical)):
+                        if function.__name__ == "_action_start_ev_charging_dynamic_locked":
+                            _explain_start_refusal("stop_unconfirmed")
                         return False
                     if (function.__name__ in ("_action_start_ev_charging", "_set_vehicle_amps_io")
                             and (function.__name__ != "_set_vehicle_amps_io"
@@ -18726,6 +18728,9 @@ async def _dynamic_ev_update_surplus_impl(
                         and _shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, params)):
                     elapsed = now_monotonic - since
                     if math.isfinite(elapsed) and elapsed >= 0:
+                        if confirmed_pause := state.get('_shared_confirmed_pause'):
+                            since_idle = (datetime.now(dt_timezone.utc) - confirmed_pause[0]).total_seconds()
+                            elapsed = min(elapsed, max(0.0, since_idle))
                         high_surplus_start = datetime.now() - timedelta(seconds=elapsed)
                         state['high_surplus_start'] = high_surplus_start
             if high_surplus_start is None:
@@ -25224,6 +25229,9 @@ async def _settle_pending_shared_stop(hass, config_entry, vid, state, vehicles):
         state["current_amps"] = 0
         state["target_amps"] = 0
         state["charging_started"] = False
+        if (state.get("params") or {}).get("dynamic_mode") == "solar_surplus":
+            # A new physical Start cannot reuse the pre-Stop surplus timer.
+            state["high_surplus_start"] = None
         state["_shared_confirmed_pause"] = (observation.observed_at, pending["lease"], state.get("session_id"))
         state.pop("_zero_export_active_retest", None)
         waiting = state.pop("_shared_start_waiting", None)
