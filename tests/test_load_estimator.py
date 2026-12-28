@@ -11,6 +11,7 @@ import pytest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -774,26 +775,30 @@ def _replay_away_forecast(monkeypatch, *, days_away, start_hour=20, omit_hours=(
         power = 300.0 if stamp >= departure or hour < 6 or hour >= 23 else 1500.0
         history.append((stamp, power))
 
-    async def executor(fn):
-        return fn()
-
-    estimator = module.LoadEstimator(SimpleNamespace(async_add_executor_job=executor), "sensor.load", interval_minutes=30)
-    estimator.away_enabled_at = departure
-    estimator.cooling = SimpleNamespace(status=lambda status: {"mode": "on", "status": status})
-    history_source = estimator._history_source()
-    original_history = list(history)
-    component = {stamp: value / 2 for stamp, value in history}
-    snapshot = module._LoadHistorySnapshot(
-        generation=estimator._history_generation, source=history_source, as_of=start,
-        history=history, diagnostics={"history_source": "states"}, historical_temps=[],
-        bucket_temp_avgs=None, alpha=None, cooling_data=(component,),
-    )
-    monkeypatch.setattr(estimator, "request_history_refresh", lambda: snapshot)
+    estimator = _away_history_estimator(module, monkeypatch, start, departure, history)
     forecast = _run(estimator.get_forecast(24, start))
     assert estimator._history_diagnostics["history_source"] == "states"
     assert estimator._history_diagnostics["cooling"]["status"] == "away"
-    assert snapshot.history == original_history  # Other readers still get the unmodified snapshot.
+    assert estimator.request_history_refresh().history == history
     return forecast, estimator._recent_load_diagnostics
+
+
+def _away_history_estimator(module, monkeypatch, start, departure, history, *, interval=30):
+    async def executor(fn):
+        return fn()
+
+    estimator = module.LoadEstimator(SimpleNamespace(async_add_executor_job=executor), "sensor.load", interval_minutes=interval)
+    estimator.away_enabled_at = departure
+    estimator.cooling = SimpleNamespace(status=lambda status: {"mode": "on", "status": status})
+    history_source = estimator._history_source()
+    component = {stamp: value / 2 for stamp, value in history}
+    snapshot = module._LoadHistorySnapshot(
+        generation=estimator._history_generation, source=history_source, as_of=start,
+        history=list(history), diagnostics={"history_source": "states"}, historical_temps=[],
+        bucket_temp_avgs=None, alpha=None, cooling_data=(component,),
+    )
+    monkeypatch.setattr(estimator, "request_history_refresh", lambda: snapshot)
+    return estimator
 
 
 @pytest.mark.parametrize("days_away,offset", [(2, 0), (10, 9.5), (20, 0), (40, 0)])
@@ -837,6 +842,81 @@ def test_active_away_profile_excludes_departure_and_unfinished_forecast_buckets(
     occupied, scales = estimator._active_away_profile(history, start)
     assert occupied[-1][0] == departure - edge - timedelta(minutes=30)
     assert scales[unfinished.hour * 2] == pytest.approx(0.2)
+
+
+@pytest.mark.parametrize("month,day,clock_slots", [(4, 5, 22), (10, 4, 24)], ids=["fall", "spring"])
+@pytest.mark.parametrize("evidence", ["complete", "unfinished", "unmatched"])
+def test_away_dst_calibration_counts_only_complete_matched_instants(monkeypatch, caplog, month, day, clock_slots, evidence):
+    module = _load_estimator_module(monkeypatch)
+    zone = ZoneInfo("Australia/Adelaide")
+    monkeypatch.setattr(module.dt_util, "as_local", lambda when: when.astimezone(zone))
+    end = datetime(2026, month, day, 8, tzinfo=zone).astimezone(timezone.utc)
+    start = (end - timedelta(minutes=5 if evidence == "unfinished" else 0)).astimezone(zone)
+    departure = end - timedelta(hours=12)
+    monkeypatch.setattr(module.dt_util, "now", lambda: start)
+    monkeypatch.setattr(module.dt_util, "utcnow", lambda: start.astimezone(timezone.utc))
+    history = []
+    for slot in range(30 * 48, 0, -1):
+        stamp = end - timedelta(minutes=30 * slot)
+        local = stamp.astimezone(zone)
+        if evidence == "unmatched" and stamp < departure and (local.hour, local.minute) == (6, 30):
+            continue
+        # Wall times are intentionally used in the input so both folds must
+        # survive UTC deduplication even when local datetime equality collapses them.
+        history.append((local, 1500.0 if stamp < departure else 300.0))
+    estimator = _away_history_estimator(module, monkeypatch, start, departure, history, interval=5)
+    with caplog.at_level("INFO"):
+        forecast = _run(estimator.get_forecast(24))
+    assert estimator._history_diagnostics["history_source"] == "states"
+    assert estimator.request_history_refresh().history == history
+    diagnostics = estimator._recent_load_diagnostics
+    if evidence != "complete":
+        assert forecast == pytest.approx([1500.0] * 288)
+        assert diagnostics["observed_slot_count"] == 0
+        assert "Away mode load adjustment" not in caplog.text
+        return
+
+    assert "matched=12.0h" in caplog.text
+    assert diagnostics["observed_slot_count"] == clock_slots
+    assert forecast[210] == pytest.approx(300.0)  # Next 01:30 was measured on both transitions.
+    assert forecast[219] == pytest.approx(1500.0 if month == 10 else 300.0)  # Next 02:15.
+
+
+@pytest.mark.parametrize("month,day,expected_twos", [(4, 5, 4), (10, 4, 0)], ids=["fall", "spring"])
+def test_away_dst_horizon_keeps_optimizer_elapsed_slots(monkeypatch, month, day, expected_twos):
+    module = _load_estimator_module(monkeypatch)
+    zone = ZoneInfo("Australia/Adelaide")
+    monkeypatch.setattr(module.dt_util, "as_local", lambda when: when.astimezone(zone))
+    start = datetime(2026, month, day, tzinfo=zone)
+    instant = start.astimezone(timezone.utc)
+    departure = instant - timedelta(days=1)
+    monkeypatch.setattr(module.dt_util, "now", lambda: start)
+    monkeypatch.setattr(module.dt_util, "utcnow", lambda: instant)
+    history = []
+    for slot in range(30 * 48, 0, -1):
+        stamp = instant - timedelta(minutes=30 * slot)
+        history.append((stamp, 1500.0 if stamp < departure else 300.0))
+    estimator = _away_history_estimator(module, monkeypatch, start, departure, history)
+    original = estimator._history_bucket_forecast
+    seen = []
+
+    def observe(pattern, samples, dow, hour, half_hour, reference, *args):
+        utc = reference.astimezone(timezone.utc)
+        if utc >= instant:
+            seen.append((utc, hour, half_hour, reference.astimezone(zone).fold))
+        return original(pattern, samples, dow, hour, half_hour, reference, *args)
+
+    monkeypatch.setattr(estimator, "_history_bucket_forecast", observe)
+    forecast = _run(estimator.get_forecast(5))
+    # The optimizer's _interval_timestamps also steps in UTC, then renders local time.
+    expected = []
+    for slot in range(10):
+        utc = instant + timedelta(minutes=30 * slot)
+        local = utc.astimezone(zone)
+        expected.append((utc, local.hour, local.minute // 30, local.fold))
+    assert seen == expected
+    assert sum(hour == 2 for _, hour, _, _ in seen) == expected_twos
+    assert forecast == pytest.approx([300.0] * 10)
 
 
 def test_history_outlier_does_not_dominate_bucket(monkeypatch):

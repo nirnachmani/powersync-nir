@@ -956,7 +956,9 @@ class LoadEstimator:
         # Generate forecast
         forecast = []
         applied_away_scales = []
-        current_time = start_time
+        # The optimizer steps by elapsed intervals. Local arithmetic would
+        # skip the second fall-back hour or create a nonexistent spring hour.
+        current_time = start_time.astimezone(timezone.utc) if away and start_time.tzinfo else start_time
 
         for _ in range(n_intervals):
             local_cur = dt_util.as_local(current_time) if current_time.tzinfo else current_time
