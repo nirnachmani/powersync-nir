@@ -1311,6 +1311,7 @@ _ACKNOWLEDGED_BATTERY_CLAMP_BASE = '1e231c6dc642e0319cd96b1e40d8ae2214149407'
 _ACKNOWLEDGED_BATTERY_CLAMP_REVIEWED = '151d295f7ed36c98dff6d85aaf46b713d5516346'
 _COORDINATED_EXTERNAL_YIELD_REVIEWED = '66b1239256f024519d363534df18b488aac959f9'
 _REGULAR_CYCLE_EV_PORTS = (
+    ('ab39d92565ebfdcb115bba21d1463e7ffd752f2b', {_EV_PLANNER}),  # preview-only proportional battery reserve
     ('a360bd1ff5fb2bd3bcd40d7b51cc25588b2fc04d', {_EV_PLANNER, _SOLAR_RETEST_ROLLBACK_ACTIONS}),  # deadline write authority
     ('36bebb5564c100cabb499db49755aa39acbe340e', {COORDINATOR, _EV_PLANNER}),  # must-reach solar top-up
     ('af545595585daef3d6df2708d0ab89b624441e1a', {_SOLAR_RETEST_ROLLBACK_ACTIONS}),  # optimizer takeover
@@ -1355,6 +1356,8 @@ def _before_regular_cycle_ev_ports(actual: str, path: Path) -> str:
     (_EV_PLANNER, 'grid_kw = combined_kw - solar_kw'),
     (_EV_PLANNER, 'and not live_settings.get_effective_limit_grid_import(now.weekday())'),
     (_EV_PLANNER, 'or slot[1:] != original_slot[1:]'),
+    (_EV_PLANNER, 'self._planned_battery_preview(entry_data, config) if use_battery_plan else None'),
+    (_EV_PLANNER, 'forecast_options = {"use_battery_plan": True} if preview else {}'),
     (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'battery_charge_ready() and owner_ready()'),
     (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'dispatch_kw["authorize_write"] = lambda: shared_guard() and ('),
     (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'def yield_to_adopted_slot():'),

@@ -14,7 +14,7 @@ from test_shared_pause_evac_behavior import FakeEvac
 
 @pytest.mark.parametrize('backend', ['generic', 'evac'])
 @pytest.mark.parametrize('scenario', [
-    'shortfall', 'enough', 'demand', 'live_demand', 'no_grid', 'limited_headroom',
+    'shortfall', 'enough', 'demand', 'live_demand', 'no_grid', 'limited_headroom', 'adopted_zero',
     'standalone', 'standalone_no_grid_at_write', 'standalone_strategy_at_write',
     'standalone_demand_at_write', 'standalone_owner_at_write', 'standalone_selector_at_write',
     'adopted_no_grid_at_write', 'adopted_strategy_at_write', 'adopted_demand_at_write',
@@ -116,16 +116,21 @@ def test_deadline_solar_grid_residual_uses_one_adopted_allocation(monkeypatch, b
         if scenario == 'no_grid':
             assert not intent.allow_grid[2]
             return
+        solar, house = [0., 2.8, 2.8, 0., 0.], [.5] * 5
+        if scenario == 'adopted_zero':
+            # A fresh paid draft still covers the slot, but the adopted solve
+            # has no EV power there when the site's household load fills it.
+            solar[1], house[1] = 0., 8.
         solver = BatteryOptimizer(interval_minutes=60, horizon_hours=5, max_discharge_w=0, max_grid_import_w=8000)
         result = solver.optimize(import_prices=prices, export_prices=[0.] * 5,
-            solar_forecast=[0., 2.8, 2.8, 0., 0.], load_forecast=[.5] * 5, current_soc=1.,
+            solar_forecast=solar, load_forecast=house, current_soc=1.,
             allow_battery_export=False, allow_grid_charge=False, ev_plan=intent, schedule_timestamps=stamps)
         assert result.feasible and not result.degraded and result.solver_used == 'highs'
         sources = result.ev_source_by_vehicle_w[profile]
-        assert sources['grid'][1] == pytest.approx(5060. if paid_here else 0., abs=1.)
-        assert sources['solar'][1] == pytest.approx(2300., abs=1.)
+        assert sources['grid'][1] == pytest.approx(5060. if paid_here and scenario != 'adopted_zero' else 0., abs=1.)
+        assert sources['solar'][1] == pytest.approx(0. if scenario == 'adopted_zero' else 2300., abs=1.)
         assert sum(sum(v) for v in sources.values()) / 1000 == pytest.approx(
-            {'enough': 19.32, 'demand': 24.38}.get(scenario, 29.44), abs=.01,
+            {'enough': 19.32, 'demand': 24.38, 'adopted_zero': 22.08}.get(scenario, 29.44), abs=.01,
         )
         result.schedule.last_updated = now
         coordinator._current_schedule = result.schedule
@@ -232,7 +237,7 @@ def test_deadline_solar_grid_residual_uses_one_adopted_allocation(monkeypatch, b
         rejected_at_write = scenario.endswith('_at_write')
         rejected_at_start = scenario.endswith('_at_start')
         assert mutation_applied == (rejected_at_write or rejected_at_start), state.last_decision_reason
-        expected = [] if rejected_at_write or scenario == 'live_demand' else [7 if scenario == 'limited_headroom' else 32]
+        expected = [] if rejected_at_write or scenario in {'live_demand', 'adopted_zero'} else [7 if scenario == 'limited_headroom' else 32]
         assert rate_writes == expected, state.last_decision_reason
         assert len(start_writes) == bool(expected and not rejected_at_start), state.last_decision_reason
         if scenario.endswith('_owner_at_write'):
