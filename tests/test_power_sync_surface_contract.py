@@ -1311,6 +1311,7 @@ _ACKNOWLEDGED_BATTERY_CLAMP_BASE = '1e231c6dc642e0319cd96b1e40d8ae2214149407'
 _ACKNOWLEDGED_BATTERY_CLAMP_REVIEWED = '151d295f7ed36c98dff6d85aaf46b713d5516346'
 _COORDINATED_EXTERNAL_YIELD_REVIEWED = '66b1239256f024519d363534df18b488aac959f9'
 _REGULAR_CYCLE_EV_PORTS = (
+    ('c7ebac8fa1de903d6769158d5b91cae92db70fa8', {_SOLAR_RETEST_ROLLBACK_ACTIONS}),  # paired-evidence Solar discharge pause
     ('80c2a91b45fcb06c027b3fa771104929b7bfbf8e', {_SOLAR_RETEST_ROLLBACK_ACTIONS}),  # confirmed Solar pause requalification
     ('3ca7d2168001fceb8514c8ab07290e7712d90dce', {_SOLAR_RETEST_ROLLBACK_ACTIONS}),  # outage wake and recovery
     ('339e005667380e81651802adf3a4703d8475a399', {_SOLAR_RETEST_ROLLBACK_ACTIONS}),  # opt-in, exact home loadpoint Stop
@@ -1389,8 +1390,11 @@ def _before_regular_cycle_ev_ports(actual: str, path: Path) -> str:
     (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'if function.__name__ == "_action_start_ev_charging_dynamic_locked":\n                            _explain_start_refusal("stop_unconfirmed")'),
     (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'elapsed = min(elapsed, max(0.0, since_idle))'),
     (_SOLAR_RETEST_ROLLBACK_ACTIONS, '# A new physical Start cannot reuse the pre-Stop surplus timer.\n            state["high_surplus_start"] = None'),
-    (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'if outage_dispatch is not None and pending.get("dispatch_at") is None:'),
-    (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'controller._shared_write_authorized = outage_write_authorized'),
+    (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'if policy_dispatch is not None and pending.get("dispatch_at") is None:'),
+    (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'controller._shared_write_authorized = policy_stop_write_authorized'),
+    (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'or not is_current_ev_power_observation(at, at=now, max_age=age)):'),
+    (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'in_grace and available_amps + 1e-9 < min_amps and gap_reason is None'),
+    (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'and not pending["params"].get("_shared_runtime_pause")):'),
 ])
 def test_regular_cycle_ev_ports_reject_source_and_takeover_bypasses(path, guard):
     actual = (ROOT / path).read_text(encoding='utf-8')
