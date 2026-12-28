@@ -26,6 +26,7 @@ from test_shared_pause_evac_behavior import FakeEvac
     'adopted_manual_hold', 'adopted_manual_hold_unshared',
     'adopted_manual_hold_at_write', 'unshared_manual_hold_at_write', 'adopted_manual_hold_at_start',
     'adopted_expired_hold',
+    'adopted_outage', 'adopted_outage_at_start', 'unshared_outage_at_write',
 ])
 def test_deadline_solar_grid_residual_uses_one_adopted_allocation(monkeypatch, backend, scenario):
     from power_sync.automations.ev_ownership import claim_ev_ownership, get_ev_ownership, record_manual_stop_hold
@@ -205,6 +206,8 @@ def test_deadline_solar_grid_residual_uses_one_adopted_allocation(monkeypatch, b
                                    extra={'active_profile_id': profile})
             elif policy == 'manual_hold':
                 record_manual_stop_hold(hass, entry, physical)
+            elif policy == 'outage':
+                data['sigenergy_coordinator'].data['on_off_grid_status'] = 1
             else:
                 raise AssertionError(f'unhandled dispatch mutation: {policy}')
             mutation_applied = True
@@ -242,6 +245,9 @@ def test_deadline_solar_grid_residual_uses_one_adopted_allocation(monkeypatch, b
             monkeypatch.setattr(actions, '_start_generic_charger_switch', start)
 
         async def dispatch():
+            if 'outage' in scenario:
+                data['sigenergy_coordinator'] = SimpleNamespace(last_update_success=True,
+                    data={'on_off_grid_status': int(scenario == 'adopted_outage')})
             if scenario in {'adopted_manual_hold', 'adopted_manual_hold_unshared'}:
                 record_manual_stop_hold(hass, entry, physical)
             elif scenario == 'adopted_expired_hold':
@@ -262,11 +268,12 @@ def test_deadline_solar_grid_residual_uses_one_adopted_allocation(monkeypatch, b
         assert mutation_applied == (rejected_at_write or rejected_at_start), state.last_decision_reason
         expected = ([] if rejected_at_write or adopted_zero or scenario in {
                         'live_demand', 'adopted_manual_hold', 'adopted_manual_hold_unshared',
+                        'adopted_outage',
                     }
                     else [{'limited_headroom': 7, 'adopted_current_unshared': 16}.get(scenario, 32)])
         assert rate_writes == expected, state.last_decision_reason
         assert len(start_writes) == bool(expected and not rejected_at_start), state.last_decision_reason
         if scenario.endswith('_owner_at_write'):
             assert get_ev_ownership(hass, entry, physical)[1]['session_id'] == 'replacement'
-        if 'manual_hold' in scenario:
+        if 'manual_hold' in scenario or 'outage' in scenario:
             assert profile not in executor._start_failure_state

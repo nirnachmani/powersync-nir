@@ -29,7 +29,7 @@ def ev_grid_outage_active(hass, entry):
     return islanded
 
 
-def ev_outage_blocks_automatic_control(hass, entry, params):
+def outage_protected_ev_control(entry, params):
     """Protect only scheduled/price/Smart control of Generic and Sigenergy EVAC."""
     from .ev_ownership import owner_family
 
@@ -42,4 +42,8 @@ def ev_outage_blocks_automatic_control(hass, entry, params):
             return False
     elif charger != "generic":
         return False
-    return ev_grid_outage_active(hass, entry)
+    return True
+
+
+def ev_outage_blocks_automatic_control(hass, entry, params):
+    return outage_protected_ev_control(entry, params) and ev_grid_outage_active(hass, entry)

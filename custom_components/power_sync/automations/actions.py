@@ -3901,6 +3901,15 @@ def _smart_start_manual_hold(hass, config_entry, vehicle_id, params):
     return True
 
 
+def _automatic_outage_hold(hass, config_entry, params):
+    from .ev_grid_outage import ev_outage_blocks_automatic_control
+
+    if not ev_outage_blocks_automatic_control(hass, config_entry, params):
+        return False
+    _explain_start_refusal("grid_outage")
+    return True
+
+
 def _shared_positive_write_guard(hass, config_entry, params, *, amps=None, starting=False):
     """Capture exact shared authority for rechecking at each write boundary."""
     preserve_ready = params.get("_price_preserve_ready", lambda: True)
@@ -3915,6 +3924,9 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None, start
 
     def start_held():
         return starting and _smart_start_manual_hold(hass, config_entry, physical, params)
+
+    def outage_held():
+        return (amps is None or amps > 0) and _automatic_outage_hold(hass, config_entry, params)
 
     def charger_enabled():
         if hass is not None and config_entry is not None:
@@ -3941,7 +3953,7 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None, start
                 return (get_ev_ownership(hass, config_entry, physical)[1] is owner_at_start
                         and _dynamic_ev_state.get(config_entry.entry_id, {}).get(physical) is runtime_at_start)
 
-        return lambda: (not start_held() and charger_enabled() and preserve_ready() and solar_ready()
+        return lambda: (not outage_held() and not start_held() and charger_enabled() and preserve_ready() and solar_ready()
                         and policy_data_ready() and battery_charge_ready() and owner_ready())
     from .ev_ownership import get_ev_ownership
     from .shared_loadpoint import resolve_shared_loadpoint_command, resolve_shared_profile_soc
@@ -3963,6 +3975,8 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None, start
             _trace_ev_check(hass, config_entry, params, 'positive_ev_write', reason, requested_amps=amps)
             return False
 
+        if outage_held():
+            return denied('grid_outage')
         if start_held():
             return denied('manual_stop_hold')
         if not charger_enabled():
@@ -4159,9 +4173,11 @@ async def _start_sigenergy_charger(
         start_guard = authorize_observed_start
     else:
         start_guard = authorize_start_write
+    from .ev_grid_outage import outage_protected_ev_control
     if (params.get("shared_loadpoint_binding") or _smart_sigenergy_command(params)
             or "_price_preserve_ready" in params or "_unmodeled_solar_write_ready" in params
-            or "_scheduled_start_ready" in params or "_ev_battery_charge_reservation_ready" in params):
+            or "_scheduled_start_ready" in params or "_ev_battery_charge_reservation_ready" in params
+            or outage_protected_ev_control(config_entry, params)):
         controller._shared_write_authorized = start_guard
     try:
         success = await controller.start_charging(amps=start_amps)
@@ -4325,10 +4341,12 @@ async def _set_sigenergy_charger_amps(
         _LOGGER.error("Sigenergy charger set amps: no Modbus host configured")
         return False
 
+    from .ev_grid_outage import outage_protected_ev_control
     guard = None
     if (params.get("shared_loadpoint_binding") or _smart_sigenergy_command(params)
             or "_price_preserve_ready" in params or "_unmodeled_solar_write_ready" in params
-            or "_scheduled_start_ready" in params or "_ev_battery_charge_reservation_ready" in params):
+            or "_scheduled_start_ready" in params or "_ev_battery_charge_reservation_ready" in params
+            or outage_protected_ev_control(config_entry, params)):
         guard = _shared_positive_write_guard(hass, config_entry, params, amps=amps)
         if not guard():
             return False
@@ -6365,6 +6383,8 @@ async def _action_start_ev_charging(
         stop_outside_window: If True, schedule charging to stop at end of time window
     """
     charger_type = params.get("charger_type", "tesla")
+    if _automatic_outage_hold(hass, config_entry, params):
+        return False
     vehicle_id = params.get("vehicle_vin") or params.get("vehicle_id") or DEFAULT_VEHICLE_ID
     reason = await _solar_surplus_target_reason(hass, config_entry, vehicle_id, params)
     if reason:
@@ -6527,6 +6547,8 @@ async def _action_start_ev_charging(
                 return False
             from .ev_ownership import get_ev_ownership
             start_lease = get_ev_ownership(hass, config_entry, _physical_vehicle_id)[1]
+        if _automatic_outage_hold(hass, config_entry, params):
+            return False
         if not await _run_pre_charge_wake_sequence(hass, params, "generic"):
             return False
         if _retired_evac_unresolved(hass, config_entry):
@@ -6593,7 +6615,12 @@ async def _action_start_ev_charging(
             else:
                 started = await _start_generic_charger_switch(hass, switch_entity, authorize_write=authorize_shared_write)
         else:
-            started = await _start_generic_charger_switch(hass, switch_entity)
+            from .ev_grid_outage import outage_protected_ev_control
+
+            if outage_protected_ev_control(config_entry, params):
+                started = await _start_generic_charger_switch(hass, switch_entity, authorize_write=shared_guard)
+            else:
+                started = await _start_generic_charger_switch(hass, switch_entity)
         if started:
             _LOGGER.info("Generic charger started via %s", switch_entity)
             return True
@@ -10829,6 +10856,8 @@ async def _set_vehicle_amps_io(
         physical_id = canonical_shared_loadpoint_id(
             config_entry, profile_id, params.get("charger_type")
         ) or vehicle_id
+        if amps > 0 and _automatic_outage_hold(hass, config_entry, params):
+            return False
         if amps > 0 and not _http_ev_start_current(hass, config_entry, physical_id, allow_retired=True):
             return False
         pending_state = _dynamic_ev_state.get(config_entry.entry_id, {}).get(physical_id)
@@ -11384,6 +11413,8 @@ async def _set_vehicle_amps_unchecked(
                         manual_failure, "readiness", params.get("charger_status_entity")
                     )
                     return False
+                if _automatic_outage_hold(hass, config_entry, params):
+                    return False
                 if (not solar_rate_only
                         and not await _run_pre_charge_wake_sequence(hass, params, "generic")):
                     _record_manual_generic_failure(
@@ -11402,8 +11433,11 @@ async def _set_vehicle_amps_unchecked(
                 elif params.get("shared_loadpoint_binding"):
                     return False
                 battery_charge_ready = params.get("_ev_battery_charge_reservation_ready")
+                from .ev_grid_outage import outage_protected_ev_control
+
+                outage_guarded = outage_protected_ev_control(config_entry, params)
                 local_guarded = ("_price_preserve_ready" in params or "_unmodeled_solar_write_ready" in params
-                                 or battery_charge_ready is not None)
+                                 or battery_charge_ready is not None or outage_guarded)
                 if local_guarded and not shared_guard():
                     return False
                 from .ev_ownership import owner_family
@@ -11496,7 +11530,7 @@ async def _set_vehicle_amps_unchecked(
                     try:
                         dispatch_kw = {"on_dispatch": mark_initial_current_dispatch} if automatic_start else {}
                         scheduled_ready = params.get("_scheduled_start_ready")
-                        if scheduled_ready is not None or battery_charge_ready is not None:
+                        if scheduled_ready is not None or battery_charge_ready is not None or outage_guarded:
                             dispatch_kw["authorize_write"] = lambda: shared_guard() and (
                                 scheduled_ready is None or scheduled_ready()
                             )
@@ -20467,6 +20501,8 @@ async def _dynamic_ev_update(
                     and current_state.get("_shared_pause_generation", 0) == callback_generation)
 
     params = state.get("params", {})
+    if _automatic_outage_hold(hass, config_entry, params):
+        return  # The outage stop pass owns cleanup; do not wake or adjust.
     params = _with_sigenergy_charger_capabilities(config_entry, params, hass)
     state["params"] = params
 
@@ -22500,6 +22536,8 @@ async def _action_start_ev_charging_dynamic_locked(
         "dynamic_mode",
         "battery_target",
     )
+    if _automatic_outage_hold(hass, config_entry, params):
+        return False
     if not _http_ev_start_current(hass, config_entry, vehicle_id):
         return False
     if _smart_start_manual_hold(hass, config_entry, vehicle_id, params):
