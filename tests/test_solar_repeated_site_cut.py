@@ -3,7 +3,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import TypedDict
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -63,6 +63,60 @@ def test_same_site_deficit_cuts_only_once(rig, monkeypatch, charger_module, back
     publish(14, -4.32)
     tick()
     assert [value for value in writes if isinstance(value, int)] == [19, 14, 32]
+
+
+@pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
+def test_coordinator_drift_cannot_hide_a_new_battery_reserve_at_dispatch(rig, monkeypatch, charger_module, backend):
+    tick, publish, _, runtime, _, _ = _scenario(
+        rig, monkeypatch, charger_module, backend, True, 'grid_based', 'includes_ev', False,
+    )
+    reserve = [0.0]
+    # Supply the current adopted ESS budget at its existing boundary. The EV
+    # allocation still permits 19 A; it is the independent reserve that binds.
+    monkeypatch.setattr(actions, '_adopted_shared_solar_battery_reservation_kw', lambda *_: (reserve[0], ('slot',)))
+    calculate = Mock(wraps=actions._calculate_solar_surplus)
+    monkeypatch.setattr(actions, '_calculate_solar_surplus', calculate)
+    publish(32, 3.12)
+    rig.live.update(ev_power=7680, ev_power_at_site_sample=7680)
+    first_sample = rig.live['site_measured_at']
+    assert tick() == [19]
+    assert runtime['_solar_confirmed_cut']['draw_kw'] == pytest.approx(7.68)
+
+    rig.live['ev_power'] = 4560  # The coordinator already credits the same measured 3.12 kW drop.
+    reserve[0] = .72
+    calculate.reset_mock()
+    assert tick() == [19, 16]
+    assert runtime['current_amps'] == 16
+    assert rig.live['site_measured_at'] == first_sample
+    assert calculate.call_args.kwargs['confirmed_shed_kw'] == pytest.approx(3.12)
+    assert calculate.call_args.kwargs['planned_battery_charge_kw'] == pytest.approx(.72)
+
+
+@pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
+@pytest.mark.parametrize('method', ['grid_based', 'direct'])
+@pytest.mark.parametrize('session_id', ['running', 'replacement'])
+def test_replacement_lease_cannot_reuse_an_inherited_cut_proof(rig, monkeypatch, charger_module, backend, method, session_id):
+    tick, publish, _, runtime, _, _ = _scenario(
+        rig, monkeypatch, charger_module, backend, True, method, 'includes_ev', False,
+    )
+    publish(32, 3.12)
+    assert tick() == [19]
+    proof = runtime['_solar_confirmed_cut']
+    physical = runtime['params']['vehicle_id']
+    old_lease = ownership.get_ev_ownership(rig.hass, rig.entry, physical)[1]
+    replacement = ownership.claim_ev_ownership(
+        rig.hass, rig.entry, physical, owner_mode='solar_surplus', session_id=session_id,
+        extra={'active_profile_id': runtime['active_profile_id']},
+    )
+    assert replacement is not old_lease
+    # Keep runtime, params, profile, last pilot and site snapshot unchanged to
+    # exercise the proof boundary, not an unrelated Start/selector refusal.
+    runtime.update(ownership=replacement, session_id=session_id)
+    assert runtime['_solar_confirmed_cut'] is proof
+    assert rig.live['site_measured_at'] == proof['observation'][2]
+    assert tick() == [19, 6]
+    assert runtime['current_amps'] == 6
+    assert '_solar_confirmed_cut' not in runtime
 
 
 @pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
