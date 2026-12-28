@@ -517,6 +517,153 @@ def test_projected_manual_discharge_cannot_write_after_sigenergy_handoff(
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("handoff", ["expired_before_commit", "replacement_while_waiting_to_execute"])
+def test_below_reserve_manual_projection_adoption_never_grants_sigenergy_dispatch(
+    opt_module, sigenergy_module, battery_optimizer_module, monkeypatch, handoff,
+):
+    """Run the actual post-solve adoption and dispatch gates with an offline adapter."""
+    from test_run_optimization_atomicity import _publication_pipeline
+
+    module = battery_optimizer_module
+    assert module.HIGHS_AVAILABLE
+    start = datetime(2026, 12, 28, tzinfo=timezone.utc)
+    now = start
+    monkeypatch.setattr(opt_module.dt_util, "now", lambda: now)
+    monkeypatch.setattr(opt_module.dt_util, "utcnow", lambda: now)
+    inverter = sigenergy_module.SigenergyController("charger.invalid", max_export_limit_kw=5.0)
+    _stub_force_discharge_reads(inverter)
+    inverter.connect = AsyncMock(return_value=True)
+    inverter.get_status = AsyncMock(return_value=types.SimpleNamespace(attributes={"pv_power_kw": 0.0}))
+    inverter._write_holding_registers = AsyncMock(return_value=True)
+
+    class Battery(_FakeBattery):
+        async def force_discharge(self, duration_minutes=60, power_w=5000, _extend_hardware=False,
+                                  _tariff_duration=None, *, battery_discharge_w=None):
+            assert battery_discharge_w is not None
+            return await inverter.force_discharge(
+                power_kw=power_w / 1000, battery_discharge_kw=battery_discharge_w / 1000, optimizer_owned=True,
+            )
+
+    battery = Battery()
+    c = _execution_coordinator(opt_module, battery, soc=0.30)
+    c.battery_system = "sigenergy"
+    c._enabled = True
+    auto_floor = 0.50
+    c._config.backup_reserve = c._manual_backup_reserve = auto_floor
+    c._config.max_grid_export_w = 5000
+    manual = {"active": True, "type": "discharge", "source": "user", "power_w": 3000,
+              "expires_at": start + timedelta(minutes=6)}
+    c._force_state_getter = lambda: dict(manual)
+    optimizer = c._optimizer = module.BatteryOptimizer(
+        capacity_wh=13_500, max_charge_w=5000, max_discharge_w=6000,
+        max_grid_export_w=5000, backup_reserve=auto_floor, hardware_reserve=0.10,
+        efficiency=1.0, interval_minutes=5, horizon_hours=1, allow_greedy_fallback=False,
+    )
+    n = 12
+    import_prices, export_prices = [0.25] * n, [0.60] * n
+    solar, load = [0.0] * n, [1.0] * n
+
+    def timestamps(at):
+        return [at + timedelta(minutes=5 * i) for i in range(n)]
+
+    def solve(at, soc, projection=None):
+        result = optimizer.optimize(
+            import_prices=import_prices, export_prices=export_prices, solar_forecast=solar, load_forecast=load,
+            current_soc=soc, allow_battery_export=True, allow_grid_charge=False, schedule_timestamps=timestamps(at),
+            manual_control=projection.optimizer_payload() if projection else None,
+        )
+        assert result.feasible and result.solver_used == "highs", result.lp_stats
+        return result
+
+    projection = opt_module.build_manual_control_projection(
+        manual, timestamps(start), current_soc=0.30, capacity_wh=13_500, max_charge_w=5000,
+        max_discharge_w=6000, hardware_reserve=0.10, efficiency=1.0, interval_minutes=5,
+    )
+    assert projection is not None
+    result = solve(start, 0.30, projection)
+    assert result.grid_export_w == pytest.approx([2000.0, 2000.0] + [0.0] * (n - 2))
+    c._auto_apply_reserve_enabled = False
+    c._should_spread_import_schedule = lambda: False
+    c._should_spread_export_schedule = lambda: False
+    c._should_apply_offgrid_overlay = lambda: False
+    c._set_forecast_bridge_reserve_recommendation = lambda *_: None
+    c._record_export_buyback = lambda *_: None
+    c._last_display_import_prices = c._last_display_export_prices = None
+    published = []
+    c.get_api_data = lambda: c._current_schedule
+    c.async_set_updated_data = published.append
+
+    async def adopt(at, soc, solved, manual_projection=None):
+        plan = types.SimpleNamespace(check_current=lambda: None)
+        publish = _publication_pipeline(rerun=False, solve_inputs={
+            "soc": soc, "reference_reserve_floor": auto_floor, "manual_control_projection": manual_projection,
+            "import_prices": import_prices, "export_prices": export_prices,
+            "schedule_timestamps": timestamps(at), "battery_export_allowed": [True] * n,
+            "solar_forecast": solar, "load_forecast": load,
+            "raw_solar_forecast": solar, "adjusted_solar_forecast": solar, "solver_solar_forecast": solar,
+            "planning_run": plan, "dt_util": opt_module.dt_util,
+        })
+        await publish(c, solved, AsyncMock(side_effect=AssertionError("unexpected reserve rerun")), object())
+        assert plan.committed and c._current_schedule is c._last_optimizer_result.schedule
+        return c._get_current_action()
+
+    async def scenario():
+        nonlocal now
+        c._execute_lock = asyncio.Lock()
+        if handoff == "expired_before_commit":
+            now = start + timedelta(minutes=7)
+            manual.clear()  # The manual service timer has already restored the battery.
+        current = await adopt(start, 0.30, result, projection)
+        assert current.control_source == "manual" and current.action == "export"
+        if handoff == "replacement_while_waiting_to_execute":
+            async with c._execute_lock:
+                work = asyncio.create_task(c._execute_current_action_and_publish(current))
+                await asyncio.sleep(0)
+                assert not work.done()
+                manual.update(type="charge", power_w=1000, expires_at=start + timedelta(minutes=9))
+            await work
+            assert c._get_active_force_state()["type"] == "charge"
+        else:
+            await c._execute_current_action_and_publish(current)
+        assert published[-1] is c._current_schedule
+        inverter._write_holding_registers.assert_not_awaited()
+        assert not (battery.force_charge_calls or battery.restore_normal_calls
+                    or battery.self_consumption_calls or battery.backup_reserve_calls)
+
+        manual.clear()
+        now = start + timedelta(minutes=10)
+        successor = c._get_current_action()
+        assert successor.control_source is None and successor._manual_discharge_projection_only
+        await c._execute_cached_current_action_if_changed()
+        inverter._write_holding_registers.assert_not_awaited()
+
+        automatic = solve(now, 0.30)
+        assert automatic.grid_export_w == pytest.approx([0.0] * n)
+        current = await adopt(now, 0.30, automatic)
+        assert not getattr(current, "_manual_discharge_projection_only", False)
+        await c._execute_current_action_and_publish(current)
+        inverter._write_holding_registers.assert_not_awaited()
+
+        # Even an automatic export solved at high SOC cannot write once the
+        # live battery reading is below reserve. Then prove the recorder works.
+        current = await adopt(now, 0.90, solve(now, 0.90))
+        assert current.action == "export"
+        await c._execute_current_action_and_publish(current)
+        inverter._write_holding_registers.assert_not_awaited()
+        decision = c._export_reserve_decision["payload"]
+        assert (decision["status"], decision["current_soc_percent"], decision["software_floor_percent"]) == (
+            "blocked", 30.0, 50.0,
+        )
+        c._get_battery_state = AsyncMock(return_value=(0.90, 13_500))
+        await c._execute_current_action_and_publish(current)
+        assert [call.args[0] for call in inverter._write_holding_registers.await_args_list] == [
+            inverter.REG_GRID_EXPORT_LIMIT, inverter.REG_ESS_MAX_DISCHARGE_LIMIT,
+            inverter.REG_REMOTE_EMS_ENABLE, inverter.REG_REMOTE_EMS_CONTROL_MODE,
+        ]
+
+    asyncio.run(scenario())
+
+
 def test_manual_discharge_projection_only_releases_owned_sigenergy_export(
     opt_module, sigenergy_module, monkeypatch,
 ):
