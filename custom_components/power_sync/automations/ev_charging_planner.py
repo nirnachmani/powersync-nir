@@ -2288,7 +2288,7 @@ class SurplusForecaster:
         self.load_estimator = LoadProfileEstimator(hass, config_entry)
 
     @staticmethod
-    def _idle_battery_preview(entry_data, config):
+    def _planned_battery_preview(entry_data, config):
         """Read the current battery schedule, never feed it back into a solve."""
         coordinator = entry_data.get("optimization_coordinator")
         schedule = getattr(coordinator, "current_schedule", None)
@@ -2309,24 +2309,35 @@ class SurplusForecaster:
             if not isinstance(stamp, datetime) or stamp.tzinfo is None:
                 continue
             stamp = stamp.astimezone(timezone.utc)
-            idle = (isinstance(watts, (int, float)) and not isinstance(watts, bool) and 0 <= watts <= 50
-                    and isinstance(soc, (int, float)) and not isinstance(soc, bool) and floor <= soc <= 1)
-            readings[stamp] = idle and stamp not in readings
+            valid = (isinstance(watts, (int, float)) and not isinstance(watts, bool) and 0 <= watts < math.inf
+                     and isinstance(soc, (int, float)) and not isinstance(soc, bool) and floor <= soc <= 1)
+            readings[stamp] = watts if valid and stamp not in readings else None
         times = sorted(readings)
 
-        def covered_and_idle(hour):
+        def planned_charge_kw(hour):
             start = _forecast_instant(hour.isoformat())
             index = bisect_right(times, start) - 1
             if index < 0 or times[index] + slot <= start:
-                return False
+                return None
+            if index > 0 and times[index - 1] + slot > start:
+                return None
             cursor = times[index]
-            while cursor < start + timedelta(hours=1):
-                if not readings.get(cursor):
-                    return False
-                cursor += slot
-            return True
+            end = start + timedelta(hours=1)
+            watt_seconds = 0.0
+            while cursor < end:
+                watts = readings.get(cursor)
+                if watts is None or index >= len(times) or times[index] != cursor:
+                    return None
+                next_slot = cursor + slot
+                covered_until = min(end, next_slot)
+                index += 1
+                if index < len(times) and times[index] < covered_until:
+                    return None
+                watt_seconds += watts * (covered_until - max(start, cursor)).total_seconds()
+                cursor = next_slot
+            return watt_seconds / 3_600_000
 
-        return covered_and_idle
+        return planned_charge_kw
 
     async def forecast_surplus(
         self,
@@ -2343,7 +2354,7 @@ class SurplusForecaster:
 
         # Get solar forecast
         solar_forecast = await self.solar_forecaster.get_solar_forecast(hours)
-        idle = self._idle_battery_preview(entry_data, config) if use_battery_plan else None
+        planned_charge_kw = self._planned_battery_preview(entry_data, config) if use_battery_plan else None
 
         # Build surplus forecast
         forecasts = []
@@ -2359,7 +2370,10 @@ class SurplusForecaster:
             # Get load estimate
             load_kw, load_confidence = self.load_estimator.estimate_load_at_hour(hour_dt)
 
-            surplus_kw = forecast_ev_surplus_kw(pv_kw, load_kw, config, battery_idle=bool(idle and idle(hour_dt)))
+            surplus_kw = forecast_ev_surplus_kw(
+                pv_kw, load_kw, config,
+                planned_battery_charge_kw=planned_charge_kw(hour_dt) if planned_charge_kw else None,
+            )
 
             # Combined confidence
             confidence = (solar_confidence + load_confidence) / 2

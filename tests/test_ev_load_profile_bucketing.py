@@ -4390,9 +4390,9 @@ def test_adopted_ev_display_counts_fixed_and_solved_loadpoints_once():
 
 @pytest.mark.parametrize("preview, age, expected", [
     (False, 0, [0, 0, 0, 0, 0]), (True, 11, [0, 0, 0, 0, 0]),
-    (True, 0, [12, 0, 0, 0, 0]),
+    (True, 0, [12, 11.92, 0, 0, 0]),
 ])
-def test_smart_solar_preview_only_releases_fully_covered_idle_battery_reserve(monkeypatch, preview, age, expected):
+def test_smart_solar_preview_uses_only_fully_covered_battery_reserve(monkeypatch, preview, age, expected):
     from unittest.mock import AsyncMock
 
     now = datetime(2026, 12, 2, 11, tzinfo=timezone.utc)
@@ -4412,6 +4412,38 @@ def test_smart_solar_preview_only_releases_fully_covered_idle_battery_reserve(mo
     forecaster.solar_forecaster.get_solar_forecast = AsyncMock(return_value=[{"pv_estimate_kw": 14}] * 5)
     forecaster.load_estimator.update_from_history = AsyncMock()
     forecaster.load_estimator.estimate_load_at_hour = lambda _hour: (1.0, 1.0)
-    # Include the existing non-preview call unchanged, with no alternative allocation.
+    # Only the advisory preview can see the 1 kW five-minute slice; do not
+    # release the full reserve with a stale plan, a gap, low SoC or no coverage.
     kwargs = {"use_battery_plan": True} if preview else {}
     assert [row.surplus_kw for row in asyncio.run(forecaster.forecast_surplus(5, **kwargs))] == expected
+
+
+@pytest.mark.parametrize("first_w, middle_w, last_w, overlap, expected", [
+    (0, 0, 0, False, 12.0), (100, 100, 100, False, 11.9),
+    (17000, 17000, 17000, False, 8.0), (0, float('nan'), 0, False, 8.0),
+    (6000, 0, 1200, False, 11.66), (6000, 0, 1200, True, 8.0),
+])
+def test_smart_solar_preview_tracks_small_charges_and_caps_the_reserve(
+    monkeypatch, first_w, middle_w, last_w, overlap, expected,
+):
+    from unittest.mock import AsyncMock
+
+    now = datetime(2026, 12, 2, 11, 2, tzinfo=timezone.utc)
+    monkeypatch.setattr(ev_planner.dt_util, "now", lambda: now)
+    actions = [SimpleNamespace(timestamp=now + timedelta(minutes=5 * i - 2),
+                               battery_charge_w=watts, soc=.95)
+               for i, watts in enumerate([first_w] + [middle_w] * 11 + [last_w])]
+    if overlap:
+        actions.append(SimpleNamespace(timestamp=now + timedelta(minutes=1), battery_charge_w=0, soc=.95))
+    coordinator = SimpleNamespace(_enabled=True, _config=SimpleNamespace(interval_minutes=5),
+                                  current_schedule=SimpleNamespace(actions=actions, last_updated=now))
+    data = {"solar_surplus_config": {"household_buffer_kw": 1, "allow_parallel_charging": True,
+                                    "max_battery_charge_rate_kw": 4},
+            "optimization_coordinator": coordinator}
+    forecaster = ev_planner.SurplusForecaster(SimpleNamespace(data={"power_sync": {"entry-1": data}}),
+                                             SimpleNamespace(entry_id="entry-1"))
+    forecaster.solar_forecaster.get_solar_forecast = AsyncMock(return_value=[{"pv_estimate_kw": 14}])
+    forecaster.load_estimator.update_from_history = AsyncMock()
+    forecaster.load_estimator.estimate_load_at_hour = lambda _hour: (1.0, 1.0)
+    assert asyncio.run(forecaster.forecast_surplus(1, use_battery_plan=True))[0].surplus_kw == expected
+    assert asyncio.run(forecaster.forecast_surplus(1))[0].surplus_kw == 8.0
