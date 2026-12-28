@@ -37,6 +37,7 @@ core_tests=(
     tests/test_current_export_reserve_decision.py
     tests/test_custom_optimizer_telemetry.py
     tests/test_ev_plan_clock.py
+    tests/test_ev_must_reach_solar_top_up.py
     tests/test_money_event_manager_optimizer_gate.py
     tests/test_optimization_enabled_switch.py
     tests/test_optimizer_ev_cooptimization.py

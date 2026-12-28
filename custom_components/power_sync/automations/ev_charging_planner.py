@@ -4751,6 +4751,7 @@ class ChargingPlanner:
         diagnostic_by_hour = {_forecast_hour_key(row['hour']): row for row in diagnostic_rows}
         _smart_candidate_diagnostics.set(diagnostic_rows)
         combined.reverse()
+        solar_top_ups = []
 
         for rank, (surplus, price) in enumerate(combined, 1):
             if energy_allocated >= energy_needed_kwh:
@@ -4830,14 +4831,40 @@ class ChargingPlanner:
             energy_allocated += energy_this_hour
             if source == "solar_surplus":
                 solar_energy += energy_this_hour
+                if not self._is_grid_charging_blocked_at(hour_dt):
+                    solar_top_ups.append((planned_start, segment_end, window_power_kw, price, hour_key, power_args, surplus_kw, row))
             else:
                 grid_energy += energy_this_hour
             total_cost += energy_this_hour * cost
 
-        # Candidates are traversed backwards from the deadline. Reverse the
-        # selected list rather than sorting ISO strings, which misorders the
-        # two offset-bearing occurrences of a repeated DST hour.
-        windows.reverse()
+        # Only buy the marginal energy if the ordinary grid and solar windows
+        # together are short. The overlapping row is a source split, not a
+        # second charger; its energy/cost and other-EV reservation are residual.
+        for start, end, solar_kw, price, hour_key, power_args, surplus_kw, row in solar_top_ups:
+            remaining = energy_needed_kwh - energy_allocated
+            if remaining <= 1e-9:
+                break
+            combined_kw = self._get_available_ev_power(hour_key, charger_power_kw, {},
+                                                       solar_surplus_kw=surplus_kw, **power_args)
+            grid_kw = combined_kw - solar_kw
+            if grid_kw <= 1e-9:
+                continue
+            start = max(start, end - timedelta(hours=remaining / grid_kw))
+            energy = min(remaining, grid_kw * (end - start).total_seconds() / 3600)
+            if energy <= 0:
+                continue
+            display_start, display_end = _price_window_times(start, end, hour_key in repeated_price_hours)
+            windows.append(PlannedChargingWindow(
+                start_time=display_start, end_time=display_end, source=f"grid_{price.period}",
+                estimated_power_kw=grid_kw, estimated_energy_kwh=energy, price_cents_kwh=price.import_cents,
+                reason="target_deadline", solar_top_up=True,
+            ))
+            row.update(grid_eligible=True, grid_reason='eligible', grid_selected=True)
+            energy_allocated += energy
+            grid_energy += energy
+            total_cost += energy * price.import_cents
+
+        windows.sort(key=lambda window: (_forecast_instant(window.start_time), window.solar_top_up))
 
         plan = ChargingPlan(
             vehicle_id=vehicle_id,
@@ -4936,14 +4963,17 @@ class ChargingPlanner:
                 continue
 
         top_up = next((w for w in active_windows if getattr(w, "solar_top_up", False)), None)
-        if (top_up is not None and not no_grid and priority == ChargingPriority.COST_OPTIMIZED
-                and current_price_cents is not None and math.isfinite(current_price_cents)
-                and not self._is_grid_charging_blocked_at(now)
-                and is_smart_schedule_grid_price_allowed(
-                    source=top_up.source, price_cents=current_price_cents,
-                    max_grid_price_cents=getattr(plan, "max_grid_price_cents", None), priority=priority,
-                )):
-            return True, "Spare solar with grid top-up within the price limit", top_up.source
+        if top_up is not None and not no_grid and not self._is_grid_charging_blocked_at(now):
+            deadline_top_up = top_up.reason == "target_deadline"
+            if deadline_top_up and is_time_critical:
+                return True, "Spare solar with grid top-up to meet departure", top_up.source
+            if (not deadline_top_up and priority == ChargingPriority.COST_OPTIMIZED
+                    and current_price_cents is not None and math.isfinite(current_price_cents)
+                    and is_smart_schedule_grid_price_allowed(
+                        source=top_up.source, price_cents=current_price_cents,
+                        max_grid_price_cents=getattr(plan, "max_grid_price_cents", None), priority=priority,
+                    )):
+                return True, "Spare solar with grid top-up within the price limit", top_up.source
         for window in active_windows:
             if getattr(window, "solar_top_up", False):
                 continue

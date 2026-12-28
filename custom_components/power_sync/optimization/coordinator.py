@@ -12698,16 +12698,20 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         demand_blocked = getattr(planner, "_is_grid_charging_blocked_at", None)
                         top_up = next((window for window in active_windows
                                        if getattr(window, "solar_top_up", False)), None)
-                        if (top_up is not None and strategy == "cost_optimized"
+                        deadline_top_up = getattr(top_up, "reason", None) == "target_deadline"
+                        if (top_up is not None
+                                and ((deadline_top_up and strategy == "time_critical")
+                                     or (not deadline_top_up and strategy == "cost_optimized" and cents is not None))
                                 and not _effective("get_effective_limit_grid_import", "limit_grid_import", False)
-                                and cents is not None and callable(demand_blocked) and not demand_blocked(comparison)
+                                and callable(demand_blocked) and not demand_blocked(comparison)
                                 and is_smart_schedule_grid_price_allowed(
                                     source=top_up.source, price_cents=cents,
                                     max_grid_price_cents=max_price, priority=priority)):
                             # Expose one grid-capable EV envelope, not two
                             # loads. The adopted solver owns the source split.
                             active_window = top_up
-                            source = "grid_free" if cents <= FREE_GRID_PRICE_EPSILON_CENTS else top_up.source
+                            source = ("grid_free" if cents is not None and cents <= FREE_GRID_PRICE_EPSILON_CENTS
+                                      else top_up.source)
                             price_cents, reprice_grid, is_solar = cents, True, False
                         if (active_window is not None and source.startswith("grid")
                                 and strategy == "solar_only"
