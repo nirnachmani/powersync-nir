@@ -1328,6 +1328,7 @@ _ACKNOWLEDGED_BATTERY_CLAMP_BASE = '1e231c6dc642e0319cd96b1e40d8ae2214149407'
 _ACKNOWLEDGED_BATTERY_CLAMP_REVIEWED = '151d295f7ed36c98dff6d85aaf46b713d5516346'
 _COORDINATED_EXTERNAL_YIELD_REVIEWED = '66b1239256f024519d363534df18b488aac959f9'
 _REGULAR_CYCLE_EV_PORTS = (
+    ('a0dfd3565541f101c524b4277600328076284f29', {_SOLAR_RETEST_ROLLBACK_ACTIONS}),  # measured same-sample down-rate proof
     ('c7ebac8fa1de903d6769158d5b91cae92db70fa8', {_SOLAR_RETEST_ROLLBACK_ACTIONS}),  # paired-evidence Solar discharge pause
     ('80c2a91b45fcb06c027b3fa771104929b7bfbf8e', {_SOLAR_RETEST_ROLLBACK_ACTIONS}),  # confirmed Solar pause requalification
     ('3ca7d2168001fceb8514c8ab07290e7712d90dce', {_SOLAR_RETEST_ROLLBACK_ACTIONS}),  # outage wake and recovery
@@ -1412,6 +1413,10 @@ def _before_regular_cycle_ev_ports(actual: str, path: Path) -> str:
     (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'or not is_current_ev_power_observation(at, at=now, max_age=age)):'),
     (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'in_grace and available_amps + 1e-9 < min_amps and gap_reason is None'),
     (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'and not pending["params"].get("_shared_runtime_pause")):'),
+    (_SOLAR_RETEST_ROLLBACK_ACTIONS, "cut['observation'] == downrate_observation"),
+    (_SOLAR_RETEST_ROLLBACK_ACTIONS, "_datetime_is_after(downrate_meter[1], cut['changed_at'])"),
+    (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'shed_kw + grid_import_tolerance_kw + 1e-9 >= grid_power_kw'),
+    (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'not retained_open_export_rate and not retained_after_cut'),
 ])
 def test_regular_cycle_ev_ports_reject_source_and_takeover_bypasses(path, guard):
     actual = (ROOT / path).read_text(encoding='utf-8')
