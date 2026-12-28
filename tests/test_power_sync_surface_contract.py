@@ -1328,6 +1328,7 @@ _ACKNOWLEDGED_BATTERY_CLAMP_BASE = '1e231c6dc642e0319cd96b1e40d8ae2214149407'
 _ACKNOWLEDGED_BATTERY_CLAMP_REVIEWED = '151d295f7ed36c98dff6d85aaf46b713d5516346'
 _COORDINATED_EXTERNAL_YIELD_REVIEWED = '66b1239256f024519d363534df18b488aac959f9'
 _REGULAR_CYCLE_EV_PORTS = (
+    ('de0e21e2db16dff0bfeaf5c078cd14766cfa5260', {LOAD_ESTIMATOR}),  # elapsed Away horizon across DST
     ('c217cdd590370d9f6ed0c95b6f6b6d4da9d43222', {LOAD_ESTIMATOR}),  # active Away household forecast only
     ('78f4840d2c19bc7cfc2318671dbde0c94322c168', {COORDINATOR}),  # zero charge reason without changing dispatch
     ('a0dfd3565541f101c524b4277600328076284f29', {_SOLAR_RETEST_ROLLBACK_ACTIONS}),  # measured same-sample down-rate proof
@@ -1383,6 +1384,7 @@ def _before_regular_cycle_ev_ports(actual: str, path: Path) -> str:
     'if bucket + bucket_width <= departed:',
     'elif recent_start <= bucket and bucket + bucket_width <= end:',
     'if coverage < timedelta(hours=RECENT_LOAD_MIN_COVERAGE_HOURS):',
+    'current_time = start_time.astimezone(timezone.utc) if away and start_time.tzinfo else start_time',
 ])
 def test_away_clock_forecast_admits_only_reviewed_history_sources(guard):
     reviewed = 'c217cdd590370d9f6ed0c95b6f6b6d4da9d43222'
