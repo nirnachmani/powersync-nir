@@ -2069,3 +2069,16 @@ def test_all_four_daily_cost_sensors_publish_tolerant_coverage_values():
     assert attrs["coverage"] == "complete"
     # priced_energy_kwh stays the raw counter, not the metered total.
     assert attrs["priced_energy_kwh"] == 35.546
+
+
+def test_average_cost_sensors_expose_period_specific_home_load_coverage():
+    sensor = _sensor_module()
+    summary = {"home_load_coverage": "complete", "home_load_coverage_mtd": "partial"}
+    for key, expected in (("daily_avg_cost_per_kwh", "complete"), ("mtd_avg_cost_per_kwh", "partial")):
+        entity = sensor.TeslaEnergySensor(
+            SimpleNamespace(data={"energy_summary": summary}),
+            next(d for d in sensor.ENERGY_SENSORS if d.key == key),
+            _entry("agl"),
+        )
+        entity.hass = _hass("AUD")
+        assert entity.extra_state_attributes["home_load_coverage"] == expected

@@ -921,3 +921,114 @@ def test_hardware_coverage_latch_respects_daily_materiality(
         assert summary["avg_cost_per_kwh_mtd"] is None
     else:
         assert summary["avg_cost_per_kwh_mtd"] == pytest.approx(-0.071)
+
+
+def _advance_load_samples(accumulator, clock, minutes, *, load=1.0, grid=1.0, buy=0.30):
+    for _ in range(minutes):
+        clock.current += timedelta(minutes=1)
+        accumulator.update(0.0, grid, 0.0, load, buy, 0.05)
+
+
+def test_small_home_load_gap_keeps_average_visible_without_backfilling_energy():
+    clock = _Clock(datetime(2026, 12, 27, 0, 0, 30))
+    store = _Store()
+    acc = _new_accumulator(clock, store)
+    acc.update(0.0, 1.0, 0.0, 1.0, 0.30, 0.05)
+    _advance_load_samples(acc, clock, 320)
+    _advance_load_samples(acc, clock, 2, load=None)
+    _advance_load_samples(acc, clock, 5)
+
+    asyncio.run(acc.async_flush())
+    restored = _new_accumulator(clock, store)
+    asyncio.run(restored.async_restore())
+    for candidate in (acc, restored):
+        summary = candidate.as_dict()
+        assert summary["avg_cost_per_kwh_today"] == pytest.approx(0.3018)
+        assert summary["avg_cost_per_kwh_mtd"] == pytest.approx(0.3018)
+        assert summary["load_today_kwh"] == 5.417
+        assert summary["grid_import_today_kwh"] == 5.45
+        assert summary["home_load_coverage"] == "complete"
+        assert summary["home_load_coverage_mtd"] == "complete"
+    assert restored._load_gap_hours == pytest.approx(2 / 60)
+    assert restored._load_gap_kwh == pytest.approx(2 / 60)
+
+    # A separate, material pricing gap still withholds the average. It is not a Load gap.
+    restored.update(0.0, 1.0, 0.0, 1.0, 0.30, 0.05)
+    _advance_load_samples(restored, clock, 3, grid=12.0, buy=None)
+    summary = restored.as_dict()
+    assert summary["home_load_coverage"] == "complete"
+    assert summary["home_load_coverage_mtd"] == "complete"
+    assert summary["import_cost_coverage"] == "partial"
+    assert summary["avg_cost_per_kwh_today"] is None
+    assert summary["avg_cost_per_kwh_mtd"] is None
+
+
+def test_home_load_time_threshold_recovers_at_two_percent_including_after_restore():
+    clock = _Clock(datetime(2026, 12, 27, 0, 0, 30))
+    store = _Store()
+    acc = _new_accumulator(clock, store)
+    acc.update(0.0, 1.0, 0.0, 1.0, 0.30, 0.05)
+    _advance_load_samples(acc, clock, 1, load=None)
+    _advance_load_samples(acc, clock, 48)
+    assert acc.as_dict()["avg_cost_per_kwh_today"] is None
+    assert acc.as_dict()["avg_cost_per_kwh_mtd"] is None
+    _advance_load_samples(acc, clock, 1)
+    asyncio.run(acc.async_flush())
+    restored = _new_accumulator(clock, store)
+    asyncio.run(restored.async_restore())
+    for candidate in (acc, restored):
+        assert candidate.as_dict()["avg_cost_per_kwh_today"] is not None
+        assert candidate.as_dict()["avg_cost_per_kwh_mtd"] is not None
+
+
+@pytest.mark.parametrize(("gap_minutes", "gap_grid"), [(20, 0.0), (3, 12.0)])
+def test_material_home_load_gap_uses_time_or_energy_and_recovers(gap_minutes, gap_grid):
+    clock = _Clock(datetime(2026, 12, 27, 0, 0, 30))
+    store = _Store()
+    acc = _new_accumulator(clock, store)
+    acc.update(0.0, 1.0, 0.0, 1.0, 0.30, 0.05)
+    _advance_load_samples(acc, clock, 320)
+    _advance_load_samples(acc, clock, gap_minutes, load=None, grid=gap_grid)
+    asyncio.run(acc.async_flush())
+    restored = _new_accumulator(clock, store)
+    asyncio.run(restored.async_restore())
+    for candidate in (acc, restored):
+        summary = candidate.as_dict()
+        assert summary["avg_cost_per_kwh_today"] is None
+        assert summary["avg_cost_per_kwh_mtd"] is None
+        assert summary["home_load_coverage"] == "partial"
+        assert summary["home_load_coverage_mtd"] == "partial"
+
+    restored.update(0.0, 1.0, 0.0, 1.0, 0.30, 0.05)
+    _advance_load_samples(restored, clock, 36 * 60)
+    assert restored.as_dict()["avg_cost_per_kwh_today"] is not None
+    assert restored.as_dict()["avg_cost_per_kwh_mtd"] is not None
+
+
+def test_legacy_unsized_load_gap_survives_restart_and_resets_by_period():
+    clock = _Clock(datetime(2026, 12, 30, 12))
+    store = _Store({
+        "date": "2026-12-30", "month": "2026-12", "price_coverage_schema": _price_coverage_schema(),
+        "load_kwh": 10.0, "mtd_load_kwh": 300.0,
+        "load_accounting_partial_today": True, "load_accounting_partial_mtd": True,
+    })
+    for _ in range(2):
+        acc = _new_accumulator(clock, store)
+        asyncio.run(acc.async_restore())
+        acc.update(0.0, 1.0, 0.0, 1.0, 0.30, 0.05)
+        _advance_load_samples(acc, clock, 30)
+        assert acc.as_dict()["avg_cost_per_kwh_today"] is None
+        assert acc.as_dict()["avg_cost_per_kwh_mtd"] is None
+        asyncio.run(acc.async_flush())
+
+    clock.current = datetime(2026, 12, 31, 0, 0, 30)
+    acc.update(0.0, 1.0, 0.0, 1.0, 0.30, 0.05)
+    _advance_load_samples(acc, clock, 30)
+    assert acc.as_dict()["avg_cost_per_kwh_today"] is not None
+    assert acc.as_dict()["avg_cost_per_kwh_mtd"] is None
+
+    clock.current = datetime(2027, 1, 1, 0, 0, 30)
+    acc.update(0.0, 1.0, 0.0, 1.0, 0.30, 0.05)
+    _advance_load_samples(acc, clock, 30)
+    assert acc.as_dict()["avg_cost_per_kwh_today"] is not None
+    assert acc.as_dict()["avg_cost_per_kwh_mtd"] is not None

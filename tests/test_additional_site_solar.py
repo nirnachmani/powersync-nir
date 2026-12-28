@@ -112,6 +112,28 @@ def test_missing_solar_does_not_integrate_recovery_gap_or_drop_grid_accounting()
     assert acc.solar_kwh == pytest.approx(before + 5./60)
 
 
+def test_home_load_gap_estimate_does_not_use_invalid_or_recovering_solar():
+    clock, acc = accumulator()
+    policy, state, _ = policy_fixture(clock)
+
+    def update(valid, *, load=True):
+        state.last_reported = clock.current if valid else clock.current - timedelta(minutes=10)
+        solar_kw, raw_load_kw = policy.prepare(acc, 12., 1., -0.5, 12.5, load_basis="balance")
+        acc.update(solar_kw, 1., -0.5, raw_load_kw if load else None, .30, .05)
+        clock.current += timedelta(minutes=1)
+
+    update(True)
+    update(True)
+    update(False)
+    update(True)  # Don't credit restored PV to the preceding unavailable interval.
+    assert acc._load_gap_kwh == pytest.approx(1. / 60)
+    assert acc._load_gap_hours == pytest.approx(2. / 60)
+    update(True, load=False)  # A supported EV meter can still withhold Home Load.
+    assert acc._load_gap_kwh == pytest.approx((1. + 15.5) / 60)
+    assert acc.load_kwh == pytest.approx(15.5 / 60)
+    assert acc.as_dict()["home_load_coverage"] == "partial"
+
+
 def test_segment_switch_preserves_total_and_starts_new_interval():
     clock, acc = accumulator()
     feed(acc, clock)

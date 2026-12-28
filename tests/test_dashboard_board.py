@@ -2711,6 +2711,36 @@ def test_today_average_labels_net_home_energy_cost_not_battery_acquisition():
     assert 'Month to date 162.0 c' in out['html']
 
 
+def test_today_average_explains_only_unknown_values_with_partial_home_load():
+    out = _run_board(r"""
+  const render = (day, month) => {
+    const card = new T.PsTodayCard();
+    const state = (value, coverage) => ({ state: value, attributes: {
+      unit_of_measurement: 'AUD/kWh', home_load_coverage: coverage } });
+    card.config = { entities: { avgCost: 'sensor.avg', mtdAvgCost: 'sensor.mtd' } };
+    card.hass = {
+      states: { 'sensor.avg': state(...day), 'sensor.mtd': state(...month) },
+      config: { currency: 'AUD' }, locale: {}, callApi: async () => null,
+    };
+    card._render();
+    return card.innerHTML;
+  };
+  console.log(JSON.stringify({
+    both: render(['unknown', 'partial'], ['unknown', 'partial']),
+    month: render(['-0.2', 'complete'], ['unknown', 'partial']),
+    other: render(['unknown', 'complete'], ['unknown', 'complete']),
+    legacy: render(['unknown'], ['unknown']),
+  }));
+""")
+    assert 'Home usage data incomplete today' in out['both']
+    assert 'Month to date: home usage data incomplete' in out['both']
+    assert 'incomplete today' not in out['month']
+    assert '-20.0<small>c/kWh</small>' in out['month']
+    assert 'Month to date: home usage data incomplete' in out['month']
+    assert 'incomplete' not in out['other']
+    assert 'incomplete' not in out['legacy']
+
+
 def test_today_average_uses_sensor_unit_not_value_magnitude():
     out = _run_board(r"""
   const render = (avg, mtd, unit) => {
