@@ -10261,7 +10261,7 @@ class AutoScheduleExecutor:
         standalone_evac_soc_scope: tuple[tuple[str, ...], int] | None = None,
     ) -> bool:
         """Start dynamic charging after per-vehicle admission succeeds."""
-        from .actions import _action_start_ev_charging_dynamic
+        from .actions import _action_start_ev_charging_dynamic, _optimizer_ev_slot
 
         execution_plan = self.get_execution_plan(vehicle_id, state)
         failure = getattr(self, "_start_failure_state", {}).get(vehicle_id)
@@ -10468,6 +10468,63 @@ class AutoScheduleExecutor:
 
         if self.get_execution_plan(vehicle_id, state) is not execution_plan:
             return False
+        plan_priority = getattr(execution_plan, "priority", None)
+        if (execution_plan is not None and source.startswith("grid_") and source != "grid_free"
+                and params.get("charger_type") in ("generic", "sigenergy")
+                and (charger_type == "generic" or str(opts.get("sigenergy_charger_type") or "evac").lower() == "evac")
+                and grid_after_floor_pct is None
+                and getattr(plan_priority, "value", plan_priority) == ChargingPriority.TIME_CRITICAL.value):
+            # A paid deadline window is authority for this Start only. Keep
+            # the same plan, window and effective rules across adapter awaits.
+            # A standalone residual is marked explicitly; the adopted plan
+            # deliberately exposes only its executable source and rate.
+            def window_current(window):
+                try:
+                    start, end, now = _schedule_window_for_comparison(window.start_time, window.end_time)
+                    return start <= now < end
+                except (TypeError, ValueError):
+                    return False
+
+            adopted_start = params["_optimizer_smart_start"]
+            window = next((w for w in execution_plan.windows if w.source == source
+                           and (adopted_start or (w.solar_top_up and w.reason == "target_deadline"))
+                           and window_current(w)), None)
+            if window is not None:
+                revision = state.settings_revision
+                from .shared_loadpoint import binding_for_entry
+
+                binding = binding_for_entry(self.config_entry)
+                selector = self.hass.states.get(binding.connected_vehicle_entity) if binding else None
+                selection = getattr(selector, "last_changed", None)
+                physical = params["vehicle_id"]
+                original_slot = (_optimizer_ev_slot(self.hass, self.config_entry, physical, params)
+                                 if adopted_start else None)
+
+                def deadline_start_ready():
+                    now = dt_util.now()
+                    live_settings = self.get_settings(vehicle_id)
+                    if binding is not None:
+                        current_selector = self.hass.states.get(binding.connected_vehicle_entity)
+                        if selection is None or getattr(current_selector, "last_changed", None) != selection:
+                            return False
+                    if adopted_start:
+                        slot = _optimizer_ev_slot(self.hass, self.config_entry, physical, params)
+                        if (slot is None or original_slot is None or slot[0] is not original_slot[0]
+                                or slot[1:] != original_slot[1:]):
+                            return False
+                    return (self.get_state(vehicle_id) is state
+                            and state.settings_revision == revision and live_settings.enabled
+                            and self.get_execution_plan(vehicle_id, state) is execution_plan
+                            and window_current(window)
+                            and live_settings.get_effective_priority(_plan_policy_weekday(
+                                execution_plan, now.weekday(),
+                            )) == ChargingPriority.TIME_CRITICAL
+                            and not live_settings.get_effective_limit_grid_import(now.weekday())
+                            and not self.planner._is_grid_charging_blocked_at(now))
+
+                if not deadline_start_ready():
+                    return False
+                params["_scheduled_start_ready"] = deadline_start_ready
         if standalone_evac_soc_scope is not None:
             params["_standalone_evac_soc_scope"] = standalone_evac_soc_scope
         try:

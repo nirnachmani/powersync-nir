@@ -1,5 +1,6 @@
 """Must-reach residual grid power through the draft and adopted site allocation."""
 import asyncio
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -12,11 +13,24 @@ from test_shared_pause_evac_behavior import FakeEvac
 
 
 @pytest.mark.parametrize('backend', ['generic', 'evac'])
-@pytest.mark.parametrize('scenario', ['shortfall', 'enough', 'demand', 'live_demand', 'no_grid', 'limited_headroom'])
+@pytest.mark.parametrize('scenario', [
+    'shortfall', 'enough', 'demand', 'live_demand', 'no_grid', 'limited_headroom',
+    'standalone', 'standalone_no_grid_at_write', 'standalone_strategy_at_write',
+    'standalone_demand_at_write', 'standalone_owner_at_write', 'standalone_selector_at_write',
+    'adopted_no_grid_at_write', 'adopted_strategy_at_write', 'adopted_demand_at_write',
+    'adopted_slot_at_write', 'adopted_replaced_at_write', 'adopted_rolled_slot_at_write',
+    'adopted_selector_at_write', 'adopted_owner_at_write',
+    'adopted_no_grid_at_start',
+    'unshared', 'unshared_owner_at_write', 'unshared_no_grid_at_write',
+])
 def test_deadline_solar_grid_residual_uses_one_adopted_allocation(monkeypatch, backend, scenario):
+    from power_sync.automations.ev_ownership import claim_ev_ownership, get_ev_ownership
     from power_sync.optimization.battery_optimizer import BatteryOptimizer
 
-    profile = 'shared_ev_profile_a'
+    unshared = scenario.startswith('unshared')
+    standalone = unshared or scenario.startswith('standalone')
+    physical = 'sigenergy_charger' if backend == 'evac' else 'generic_ev'
+    profile = physical if unshared else 'shared_ev_profile_a'
     now = datetime(2026, 12, 27, 4, tzinfo=timezone.utc)
     clock = now
     monkeypatch.setattr(_ha_dt, 'now', lambda: clock)
@@ -28,6 +42,9 @@ def test_deadline_solar_grid_residual_uses_one_adopted_allocation(monkeypatch, b
     stamps = [now + timedelta(hours=i) for i in range(5)]
     hass, entry = _Hass(profile_a_soc='50'), _Entry()
     entry.options = {**entry.options, 'shared_loadpoint_profile_a_soc_entity': 'sensor.tank_soc'}
+    if unshared:
+        entry.options = {key: value for key, value in entry.options.items() if not key.startswith('shared_loadpoint_')}
+        entry.options['generic_charger_soc_entity'] = 'sensor.tank_soc'
     hass.states.async_all = lambda *_: []
     hass.states.get('sensor.connected_vehicle').last_changed = now - timedelta(minutes=1)
     hass.states.get('switch.shared_ev').state = 'off'
@@ -57,7 +74,7 @@ def test_deadline_solar_grid_residual_uses_one_adopted_allocation(monkeypatch, b
     clock = stamps[1]
     args = dict(vehicle_id=profile, plan=draft, current_surplus_kw=2.3, current_price_cents=31.,
                 battery_soc=100., current_export_price_cents=0.)
-    paid_here = scenario in {'shortfall', 'live_demand', 'no_grid', 'limited_headroom'}
+    paid_here = scenario not in {'enough', 'demand'}
     assert asyncio.run(planner.should_charge_now(
         **args, is_time_critical=True, priority=ev_planner.ChargingPriority.TIME_CRITICAL,
     ))[2] == ('grid_peak' if paid_here else 'solar_surplus')
@@ -83,42 +100,45 @@ def test_deadline_solar_grid_residual_uses_one_adopted_allocation(monkeypatch, b
     state = executor.get_state(profile)
     state.current_plan, state.last_plan_update = draft, now.replace(tzinfo=None)
     prices = [.31] * len(stamps)
-    coordinator = SimpleNamespace(hass=hass, config_entry=entry, _enabled=True, _ev_integration_enabled=True,
+    coordinator = SimpleNamespace(hass=hass, config_entry=entry, _enabled=not standalone, _ev_integration_enabled=True,
         _config=SimpleNamespace(interval_minutes=60, max_grid_import_w=8000),
         _last_display_import_prices=prices, _last_planned_ev_load_forecast_w=None,
         _last_effective_ev_load_forecast_w=None)
     data['optimization_coordinator'] = coordinator
     monkeypatch.setattr(ev_planner, 'get_auto_schedule_executor', lambda: executor)
-    [intent] = _extract_coordinator_method('_build_ev_charge_plan')(
-        coordinator, stamps, retail_import_prices=prices, priced_slots=[True] * len(stamps),
-    )
-    permit_residual = paid_here and scenario != 'no_grid'
-    assert intent.allow_grid[1] == permit_residual
-    assert intent.max_power_kw[1] == pytest.approx(7.36 if permit_residual else 2.30)
-    if scenario == 'no_grid':
-        assert not intent.allow_grid[2]
-        return
-    solver = BatteryOptimizer(interval_minutes=60, horizon_hours=5, max_discharge_w=0, max_grid_import_w=8000)
-    result = solver.optimize(import_prices=prices, export_prices=[0.] * 5,
-        solar_forecast=[0., 2.8, 2.8, 0., 0.], load_forecast=[.5] * 5, current_soc=1.,
-        allow_battery_export=False, allow_grid_charge=False, ev_plan=intent, schedule_timestamps=stamps)
-    assert result.feasible and not result.degraded and result.solver_used == 'highs'
-    sources = result.ev_source_by_vehicle_w[profile]
-    assert sources['grid'][1] == pytest.approx(5060. if paid_here else 0., abs=1.)
-    assert sources['solar'][1] == pytest.approx(2300., abs=1.)
-    assert sum(sum(v) for v in sources.values()) / 1000 == pytest.approx(
-        {'enough': 19.32, 'demand': 24.38}.get(scenario, 29.44), abs=.01,
-    )
-    result.schedule.last_updated = now
-    coordinator._current_schedule = result.schedule
-    coordinator._get_current_action = lambda: result.schedule.actions[1]
-    coordinator._pending_ev_charge_plan = (intent,)
-    _extract_coordinator_method('_adopt_solved_ev_series')(coordinator, result, inputs_at=now)
-    assert executor.get_execution_plan(profile, state) is not draft
+    if not standalone:
+        [intent] = _extract_coordinator_method('_build_ev_charge_plan')(
+            coordinator, stamps, retail_import_prices=prices, priced_slots=[True] * len(stamps),
+        )
+        permit_residual = paid_here and scenario != 'no_grid'
+        assert intent.allow_grid[1] == permit_residual
+        assert intent.max_power_kw[1] == pytest.approx(7.36 if permit_residual else 2.30)
+        if scenario == 'no_grid':
+            assert not intent.allow_grid[2]
+            return
+        solver = BatteryOptimizer(interval_minutes=60, horizon_hours=5, max_discharge_w=0, max_grid_import_w=8000)
+        result = solver.optimize(import_prices=prices, export_prices=[0.] * 5,
+            solar_forecast=[0., 2.8, 2.8, 0., 0.], load_forecast=[.5] * 5, current_soc=1.,
+            allow_battery_export=False, allow_grid_charge=False, ev_plan=intent, schedule_timestamps=stamps)
+        assert result.feasible and not result.degraded and result.solver_used == 'highs'
+        sources = result.ev_source_by_vehicle_w[profile]
+        assert sources['grid'][1] == pytest.approx(5060. if paid_here else 0., abs=1.)
+        assert sources['solar'][1] == pytest.approx(2300., abs=1.)
+        assert sum(sum(v) for v in sources.values()) / 1000 == pytest.approx(
+            {'enough': 19.32, 'demand': 24.38}.get(scenario, 29.44), abs=.01,
+        )
+        result.schedule.last_updated = now
+        coordinator._current_schedule = result.schedule
+        coordinator._get_current_action = lambda: result.schedule.actions[1]
+        coordinator._pending_ev_charge_plan = (intent,)
+        _extract_coordinator_method('_adopt_solved_ev_series')(coordinator, result, inputs_at=now)
+        assert executor.get_execution_plan(profile, state) is not draft
 
     if paid_here:
         clock = stamps[1]
         state.last_plan_update = clock.replace(tzinfo=None)
+        if standalone:
+            assert executor.get_execution_plan(profile, state) is draft
         if scenario == 'live_demand':
             data['demand_charge_coordinator'] = SimpleNamespace(enabled=True, _is_in_peak_period=lambda _: True)
         live = dict(load_power=500, grid_power=0, solar_power=2800, battery_power=0, battery_soc=100)
@@ -131,6 +151,72 @@ def test_deadline_solar_grid_residual_uses_one_adopted_allocation(monkeypatch, b
         monkeypatch.setattr(ev_planner, 'is_ev_plugged_in', AsyncMock(return_value=True))
         executor._get_vehicle_soc = AsyncMock(return_value=50)
         executor._resolve_effective_charger_capability = AsyncMock(return_value=None)
+        rate_writes, start_writes = [], []
+        mutation_applied = False
+
+        def change_policy(seam):
+            nonlocal clock, mutation_applied
+            if not scenario.endswith(f'_at_{seam}'):
+                return
+            policy = scenario.split('_', 1)[1].rsplit('_at_', 1)[0]
+            if policy == 'no_grid':
+                settings.departure_limit_grid_import[clock.weekday()] = True
+            elif policy == 'strategy':
+                settings.departure_priorities[stamps[-1].weekday()] = 'cost_optimized'
+            elif policy == 'demand':
+                data['demand_charge_coordinator'] = SimpleNamespace(enabled=True, _is_in_peak_period=lambda _: True)
+            elif policy == 'slot':
+                result.schedule.last_updated = clock
+            elif policy == 'replaced':
+                adopted = coordinator._adopted_smart_handover[profile]
+                adopted['plan'] = replace(adopted['plan'])
+            elif policy == 'rolled_slot':
+                adopted = coordinator._adopted_smart_handover[profile]
+                assert adopted['sources_by_slot'][1:3] == ('grid_peak', 'grid_peak')
+                clock = stamps[2]
+                coordinator._get_current_action = lambda: result.schedule.actions[2]
+            elif policy == 'selector':
+                selector = hass.states.get('sensor.connected_vehicle')
+                selector.state, selector.last_changed = 'tesla', clock
+            elif policy == 'owner':
+                claim_ev_ownership(hass, entry, physical, owner_mode='manual', session_id='replacement',
+                                   extra={'active_profile_id': profile})
+            else:
+                raise AssertionError(f'unhandled dispatch mutation: {policy}')
+            mutation_applied = True
+
+        if backend == 'evac':
+            async def set_limit(amps):
+                change_policy('write')
+                if not controller._shared_write_authorized():
+                    return False
+                rate_writes.append(amps)
+                return True
+
+            async def start(amps=None):
+                change_policy('start')
+                if not controller._shared_write_authorized():
+                    return False
+                start_writes.append(amps)
+                return True
+
+            controller.set_charging_amps.side_effect = set_limit
+            controller.start_charging.side_effect = start
+        else:
+            set_entity = actions._set_generic_charger_amps_entity
+            start_switch = actions._start_generic_charger_switch
+
+            async def set_limit(*args, **kwargs):
+                change_policy('write')
+                return await set_entity(*args, **kwargs)
+
+            async def start(*args, **kwargs):
+                change_policy('start')
+                return await start_switch(*args, **kwargs)
+
+            monkeypatch.setattr(actions, '_set_generic_charger_amps_entity', set_limit)
+            monkeypatch.setattr(actions, '_start_generic_charger_switch', start)
+
         async def dispatch():
             actions._begin_automated_shared_loadpoint_cycle(hass, entry)
             await executor._evaluate_vehicle(profile, settings, live, 31.)
@@ -138,9 +224,16 @@ def test_deadline_solar_grid_residual_uses_one_adopted_allocation(monkeypatch, b
             asyncio.run(dispatch())
         finally:
             actions._dynamic_ev_state.clear()
-        if backend == 'evac':
-            sent = [c.args[0] for c in controller.set_charging_amps.await_args_list]
-        else:
-            sent = [c.args[2]['value'] for c in hass.services.async_call.await_args_list
-                    if c.args[:2] == ('number', 'set_value')]
-        assert sent == {'live_demand': [], 'limited_headroom': [7]}.get(scenario, [32]), state.last_decision_reason
+        if backend == 'generic':
+            rate_writes = [c.args[2]['value'] for c in hass.services.async_call.await_args_list
+                           if c.args[:2] == ('number', 'set_value')]
+            start_writes = [c for c in hass.services.async_call.await_args_list
+                            if c.args[:2] == ('switch', 'turn_on')]
+        rejected_at_write = scenario.endswith('_at_write')
+        rejected_at_start = scenario.endswith('_at_start')
+        assert mutation_applied == (rejected_at_write or rejected_at_start), state.last_decision_reason
+        expected = [] if rejected_at_write or scenario == 'live_demand' else [7 if scenario == 'limited_headroom' else 32]
+        assert rate_writes == expected, state.last_decision_reason
+        assert len(start_writes) == bool(expected and not rejected_at_start), state.last_decision_reason
+        if scenario.endswith('_owner_at_write'):
+            assert get_ev_ownership(hass, entry, physical)[1]['session_id'] == 'replacement'

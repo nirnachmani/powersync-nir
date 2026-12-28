@@ -3905,8 +3905,19 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None, start
                     and (runtime.get("params") or {}).get("owner_mode") == params.get("owner_mode"))
 
     if not params.get("shared_loadpoint_binding"):
+        owner_ready = lambda: True
+        if params.get("owner_mode") == "smart_schedule" and "_scheduled_start_ready" in params:
+            from .ev_ownership import get_ev_ownership
+
+            owner_at_start = get_ev_ownership(hass, config_entry, physical)[1]
+            runtime_at_start = _dynamic_ev_state.get(config_entry.entry_id, {}).get(physical)
+
+            def owner_ready():
+                return (get_ev_ownership(hass, config_entry, physical)[1] is owner_at_start
+                        and _dynamic_ev_state.get(config_entry.entry_id, {}).get(physical) is runtime_at_start)
+
         return lambda: (charger_enabled() and preserve_ready() and solar_ready()
-                        and policy_data_ready() and battery_charge_ready())
+                        and policy_data_ready() and battery_charge_ready() and owner_ready())
     from .ev_ownership import get_ev_ownership
     from .shared_loadpoint import resolve_shared_loadpoint_command, resolve_shared_profile_soc
     from .shared_start_receipt import generic_start_waiting
@@ -11396,9 +11407,8 @@ async def _set_vehicle_amps_unchecked(
 
                     try:
                         dispatch_kw = {"on_dispatch": mark_initial_current_dispatch} if automatic_start else {}
-                        if (scheduled_ready := params.get("_scheduled_start_ready")) is not None:
-                            dispatch_kw["authorize_write"] = scheduled_ready
-                        if battery_charge_ready is not None:
+                        scheduled_ready = params.get("_scheduled_start_ready")
+                        if scheduled_ready is not None or battery_charge_ready is not None:
                             dispatch_kw["authorize_write"] = lambda: shared_guard() and (
                                 scheduled_ready is None or scheduled_ready()
                             )
