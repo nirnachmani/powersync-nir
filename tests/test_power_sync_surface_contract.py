@@ -737,6 +737,7 @@ _SIGENERGY_INVERTER = COORDINATOR.parent.parent / 'inverters/sigenergy.py'
 _SITE_COORDINATOR = COORDINATOR.parent.parent / 'coordinator.py'
 _SOLCAST_RESTART_REVIEWED = '5370ba860835d287264b04258d61868909b7a234'
 _SOLCAST_FORECAST_SUMMARY_REVIEWED = '7c575829c7ed5312ed42de1526e18784f795cb01'
+_HOME_LOAD_COVERAGE_REVIEWED = '2a2d2bf9d229d62ecdd710ea84496bb2ac76e672'
 _GRID_EV_HOLD_RELEASE_PATHS = _GRID_EV_HOLD_PATHS | {
     _SIGENERGY_INVERTER, _SITE_COORDINATOR,
 }
@@ -790,7 +791,9 @@ def _before_grid_ev_hold_release(actual: str, path: Path) -> str:
     actual = _before_amber_confidence_default(actual, path)
     actual = _before_ev_history_source_split(actual, path)
     if path == _SITE_COORDINATOR:
-        for revision in (_SOLCAST_FORECAST_SUMMARY_REVIEWED, _SOLCAST_RESTART_REVIEWED):
+        for revision in (
+            _HOME_LOAD_COVERAGE_REVIEWED, _SOLCAST_FORECAST_SUMMARY_REVIEWED, _SOLCAST_RESTART_REVIEWED,
+        ):
             if actual == _git_show(revision, path):
                 actual = _git_show(revision + '^', path)
     if path in _GRID_EV_HOLD_RELEASE_PATHS and actual == _git_show(_GRID_EV_HOLD_RELEASE, path):
@@ -809,6 +812,20 @@ def test_solcast_restart_only_admits_the_reviewed_source_delta(guard, replacemen
     )
     assert actual.count(guard) == 1
     changed = actual.replace(guard, replacement, 1)
+    assert _before_grid_ev_hold_release(changed, _SITE_COORDINATOR) == changed
+
+
+@pytest.mark.parametrize('guard', [
+    'if solar_interval_valid else 0.0',
+    'and not self._load_accounting_partial_mtd',
+])
+def test_home_load_coverage_only_admits_the_reviewed_source_delta(guard):
+    actual = (ROOT / _SITE_COORDINATOR).read_text(encoding='utf-8')
+    assert _before_grid_ev_hold_release(actual, _SITE_COORDINATOR) == _git_show(
+        _GRID_EV_HOLD_RELEASE + '^', _SITE_COORDINATOR,
+    )
+    assert actual.count(guard) == 1
+    changed = actual.replace(guard, '', 1)
     assert _before_grid_ev_hold_release(changed, _SITE_COORDINATOR) == changed
 
 
