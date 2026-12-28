@@ -1328,6 +1328,7 @@ _ACKNOWLEDGED_BATTERY_CLAMP_BASE = '1e231c6dc642e0319cd96b1e40d8ae2214149407'
 _ACKNOWLEDGED_BATTERY_CLAMP_REVIEWED = '151d295f7ed36c98dff6d85aaf46b713d5516346'
 _COORDINATED_EXTERNAL_YIELD_REVIEWED = '66b1239256f024519d363534df18b488aac959f9'
 _REGULAR_CYCLE_EV_PORTS = (
+    ('570e6807d169d4f378539fb271cf37e68b1f4ae8', {BATTERY_OPTIMIZER}),  # manual export reserve recovery only
     ('de0e21e2db16dff0bfeaf5c078cd14766cfa5260', {LOAD_ESTIMATOR}),  # elapsed Away horizon across DST
     ('c217cdd590370d9f6ed0c95b6f6b6d4da9d43222', {LOAD_ESTIMATOR}),  # active Away household forecast only
     ('78f4840d2c19bc7cfc2318671dbde0c94322c168', {COORDINATOR}),  # zero charge reason without changing dispatch
@@ -1462,6 +1463,18 @@ def test_regular_cycle_ev_ports_reject_source_and_takeover_bypasses(path, guard)
     assert _before_regular_cycle_ev_ports(mutated, path) == mutated
 
 
+def test_manual_export_recovery_admits_only_the_reviewed_optimizer_delta():
+    reviewed = '570e6807d169d4f378539fb271cf37e68b1f4ae8'
+    actual = (ROOT / BATTERY_OPTIMIZER).read_text(encoding='utf-8')
+    assert _before_regular_cycle_ev_ports(actual, BATTERY_OPTIMIZER) == _before_regular_cycle_ev_ports(
+        _git_show(reviewed + '^', BATTERY_OPTIMIZER), BATTERY_OPTIMIZER,
+    )
+    guard = 'for idx, mode in enumerate((manual_mode_slots or [])[:n]):\n                if mode == "export":'
+    assert actual.count(guard) == 1
+    edited = actual.replace(guard, 'for idx in range(n):\n                if True:', 1)
+    assert _before_regular_cycle_ev_ports(edited, BATTERY_OPTIMIZER) == edited
+
+
 def _before_above_reserve_rate_retention(actual: str, path: Path) -> str:
     actual = _before_regular_cycle_ev_ports(actual, path)
     if path == _SOLAR_RETEST_ROLLBACK_ACTIONS and actual == _git_show(_ABOVE_RESERVE_RATE_RETENTION_REVIEWED, path):
@@ -1501,7 +1514,9 @@ def _before_solar_runtime_fixes(actual: str, path: Path) -> str:
     'paired_recharge_union.update(recharge_indices)',
 ])
 def test_mixed_priority_refill_lineage_rejects_unreviewed_edits(guard):
-    actual = (ROOT / BATTERY_OPTIMIZER).read_text(encoding='utf-8')
+    actual = _before_regular_cycle_ev_ports(
+        (ROOT / BATTERY_OPTIMIZER).read_text(encoding='utf-8'), BATTERY_OPTIMIZER,
+    )
     assert _before_mixed_priority_refill(actual, BATTERY_OPTIMIZER) == _git_show(
         _MIXED_PRIORITY_REFILL_REVIEWED + '^', BATTERY_OPTIMIZER,
     )
