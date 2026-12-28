@@ -82,7 +82,7 @@ def test_startup_recovers_against_loaded_store_or_aborts(monkeypatch, failure):
             raise RuntimeError('recovery failed')
         hass_arg.data['power_sync']['entry']['_shared_stop_fences'] = {'generic_ev': True}
     monkeypatch.setitem(sys.modules, 'custom_components.power_sync.automations.actions',
-                        SimpleNamespace(async_load_pending_shared_stops=load))
+                        SimpleNamespace(async_load_pending_shared_stops=load, _shared_stop_binding_snapshot=lambda _: None))
     env = {'__name__': 'custom_components.power_sync', '__package__': 'custom_components.power_sync',
            'hass': hass, 'entry': entry, 'DOMAIN': 'power_sync', 'AutomationStore': Store}
     exec(compile(module, str(SOURCE), 'exec'), env)
@@ -105,13 +105,23 @@ def cycle_harness(monkeypatch, reconcile):
             item.finalbody = ast.parse('events.append("cleanup")').body
     module = ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[]))
     import sys
-    fake = SimpleNamespace(async_reconcile_pending_shared_stops=reconcile)
-    monkeypatch.setitem(sys.modules, 'custom_components.power_sync.automations.actions', fake)
     events = []
+
+    async def stop_owned(hass, entry):
+        events.append('stop-owned')
+
+    async def stop_observed(hass, entry):
+        events.append('stop-observed')
+
+    fake = SimpleNamespace(async_reconcile_pending_shared_stops=reconcile,
+                           async_stop_owned_ev_charging_for_outage=stop_owned,
+                           async_stop_observed_ev_charging_for_outage=stop_observed)
+    monkeypatch.setitem(sys.modules, 'custom_components.power_sync.automations.actions', fake)
     async def evaluate(now):
         events.append('evaluate')
     env = {'__name__': 'custom_components.power_sync', '__package__': 'custom_components.power_sync',
-           'auto_evaluation_lock': asyncio.Lock(), 'hass': object(), 'entry': object(),
+           'auto_evaluation_lock': asyncio.Lock(), 'hass': SimpleNamespace(data={}),
+           'entry': SimpleNamespace(entry_id='entry'), 'DOMAIN': 'power_sync',
            '_auto_evaluate_automations_unlocked': evaluate, 'events': events}
     exec(compile(module, str(SOURCE), 'exec'), env)
     return env['auto_evaluate_automations'], events
@@ -126,7 +136,7 @@ def test_settlement_precedes_cycle_even_without_enabled_modes(monkeypatch):
     # mode-dependent evaluation branches or the final handoff.
     asyncio.run(cycle(None))
     assert seen == ['settle']
-    assert events == ['evaluate', 'cleanup']
+    assert events == ['stop-owned', 'stop-observed', 'evaluate', 'cleanup']
     assert calls(nested('auto_evaluate_automations'), 'async_reconcile_pending_shared_stops')
 
 

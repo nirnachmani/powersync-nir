@@ -116,7 +116,7 @@ def test_shared_first_start_respects_current_grid_charge_without_granting_author
     controller = FakeEvac()
     monkeypatch.setattr(actions, "_new_sigenergy_charger", lambda _: controller)
     if case == "superseded":
-        async def wake(*_):
+        async def wake(*_, **__):
             await asyncio.sleep(0)
             snapshot["power_w"] = 6400.
             return True
@@ -353,7 +353,7 @@ def test_changed_battery_commitment_requires_a_fresh_start_budget(monkeypatch, b
     monkeypatch.setattr(actions, "_wait_for_generic_physical_start", AsyncMock(return_value=(True, "meter")))
     changed = False
 
-    async def change_commitment(*_):
+    async def change_commitment(*_, **__):
         nonlocal changed
         if not changed:
             await asyncio.sleep(0)

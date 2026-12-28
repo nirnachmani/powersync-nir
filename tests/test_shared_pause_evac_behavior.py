@@ -300,7 +300,7 @@ def test_running_shared_zero_import_writes_only_to_the_original_session(monkeypa
             monkeypatch.setattr(actions, '_set_vehicle_amps_io', replace_at_lock_handoff)
         elif loss == 'replacement_before_rate':
             if charger == 'generic':
-                async def replace_during_wake(*_args):
+                async def replace_during_wake(*_args, **_kwargs):
                     replace_lease()
                     return True
 

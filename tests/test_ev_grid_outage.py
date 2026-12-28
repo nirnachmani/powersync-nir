@@ -118,7 +118,7 @@ def test_manual_start_is_fenced_if_the_grid_fails_before_the_write(monkeypatch, 
             writes.append('evac')
             return True
 
-        async def wake(*_):
+        async def wake(*_, **__):
             if backend == 'generic':
                 plant.data['on_off_grid_status'] = 1
             return True
@@ -138,18 +138,117 @@ def test_manual_start_is_fenced_if_the_grid_fails_before_the_write(monkeypatch, 
         actions._dynamic_ev_state.clear()
 
 
+@pytest.mark.parametrize('enabled', [False, True])
+@pytest.mark.parametrize('owner', ['manual', 'boost', 'solar_surplus'])
+@pytest.mark.parametrize('backend,boundary', [
+    ('generic', 'wake'), ('generic', 'rate'), ('generic', 'start'),
+    ('sigenergy', 'rate'), ('sigenergy', 'start'),
+])
+def test_late_outage_at_actuator_boundary(monkeypatch, charger_module, backend, enabled, owner, boundary):
+    from test_shared_loadpoint_action_guard import actions, ownership
+    from test_shared_pause_evac_behavior import setup
+
+    async def run():
+        hass, entry, _, physical, params, _, _ = setup(backend)
+        entry.options = {k: v for k, v in entry.options.items() if not k.startswith('shared_loadpoint_')}
+        entry.options['ev_stop_all_during_grid_outage'] = enabled
+        for field in ('shared_loadpoint_binding', 'active_logical_vehicle_id', 'logical_vehicle_id'):
+            params.pop(field, None)
+        params.update(owner_mode=owner, dynamic_mode='solar_surplus' if owner == 'solar_surplus' else 'battery_target')
+        ownership.release_ev_ownership(hass, entry, physical)
+        actions._dynamic_ev_state.pop(entry.entry_id)
+        plant = hass.data['power_sync'][entry.entry_id]['sigenergy_coordinator'] = SimpleNamespace(
+            last_update_success=True, data={'on_off_grid_status': 0})
+        visited = []
+        writes = []
+
+        def island(stage):
+            if stage == boundary:
+                visited.append(stage)
+                plant.data['on_off_grid_status'] = 1
+
+        if backend == 'sigenergy':
+            controller = charger_module.SigenergyEVChargerController(host='charger.invalid', charger_type='evac')
+
+            async def write_registers(*, address, values, **_):
+                writes.append('rate' if address == controller.REG_EVAC_OUTPUT_CURRENT else 'start')
+                return SimpleNamespace(isError=lambda: False)
+
+            controller._client = SimpleNamespace(connected=True, write_registers=write_registers)
+            controller.connect = AsyncMock(return_value=True)
+            controller.disconnect = AsyncMock()
+            original_write = controller._write_holding_registers
+
+            async def write(address, values):
+                island('rate' if address == controller.REG_EVAC_OUTPUT_CURRENT else 'start')
+                return await original_write(address, values)
+
+            controller._write_holding_registers = write
+            monkeypatch.setattr(actions, '_new_sigenergy_charger', lambda _: controller)
+        else:
+            params.update(charger_power_entity='sensor.shared_ev_power', pre_charge_wake_entity='button.ev_wake',
+                          pre_charge_wake_duration_seconds=0)
+            hass.states.get('switch.shared_ev').state = 'off'
+            get = hass.states.get
+            hass.states.get = lambda entity: SimpleNamespace(state='unknown') if entity == 'button.ev_wake' else get(entity)
+            wake_duration = actions._pre_charge_wake_duration
+            set_rate = actions._set_generic_charger_amps_entity
+            start = actions._start_generic_charger_switch
+
+            def duration(config):
+                island('wake')
+                return wake_duration(config)
+
+            async def rate(*args, **kwargs):
+                island('rate')
+                return await set_rate(*args, **kwargs)
+
+            async def start_switch(*args, **kwargs):
+                island('start')
+                return await start(*args, **kwargs)
+
+            async def service(domain, action, *_args, **_kwargs):
+                event = {('button', 'press'): 'wake', ('number', 'set_value'): 'rate',
+                         ('switch', 'turn_on'): 'start'}.get((domain, action))
+                if event:
+                    writes.append(event)
+
+            monkeypatch.setattr(actions, '_pre_charge_wake_duration', duration)
+            monkeypatch.setattr(actions, '_set_generic_charger_amps_entity', rate)
+            monkeypatch.setattr(actions, '_start_generic_charger_switch', start_switch)
+            hass.services.async_call.side_effect = service
+
+        # Manual, Boost and Solar Surplus meet at this physical rate/Start
+        # command; keep the real adapter and vary the actual owner mode.
+        await actions._set_vehicle_amps(hass, entry, physical, 6, params)
+        sequence = ['wake', 'rate', 'start'] if backend == 'generic' else ['rate', 'start']
+        assert visited == [boundary]
+        assert writes == (sequence[:sequence.index(boundary)] if enabled else sequence)
+
+    actions._dynamic_ev_state.clear()
+    try:
+        asyncio.run(run())
+    finally:
+        actions._dynamic_ev_state.clear()
+
+
 @pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
 @pytest.mark.parametrize('case', ['scheduled', 'price_level_recovery', 'smart_schedule_solar_surplus',
                                  'solar_surplus', 'manual', 'boost', 'adopted', 'replaced', 'unowned',
-                                 'selector_changed', 'on_grid', 'opt_out_after_dispatch'])
+                                 'selector_changed', 'on_grid', 'opt_out_after_dispatch', 'stop_all_restored',
+                                 'stop_all_revoked'])
 def test_outage_stops_only_the_exact_managed_session(monkeypatch, backend, case):
     from test_shared_loadpoint_action_guard import actions, ownership
     from test_shared_pause_evac_behavior import FakeEvac, setup
 
     async def run():
         hass, entry, store, physical, params, runtime, lease = setup(backend)
+        if case.startswith('stop_all'):
+            entry.options = {**entry.options, 'ev_stop_all_during_grid_outage': True}
         owner = 'scheduled' if case in {'adopted', 'replaced', 'unowned', 'selector_changed', 'on_grid',
                                         'opt_out_after_dispatch'} else case
+        if case.startswith('stop_all'):
+            owner = 'boost'
         params['owner_mode'] = owner
         lease['owner_mode'] = owner
         runtime.update(ownership=lease, charging_started=True)
@@ -165,7 +264,8 @@ def test_outage_stops_only_the_exact_managed_session(monkeypatch, backend, case)
             ownership.release_ev_ownership(hass, entry, physical)
         elif case == 'selector_changed':
             hass.states.get('sensor.connected_vehicle').state = 'tesla'
-        expected = case in {'scheduled', 'price_level_recovery', 'smart_schedule_solar_surplus', 'opt_out_after_dispatch'}
+        expected = case in {'scheduled', 'price_level_recovery', 'smart_schedule_solar_surplus', 'opt_out_after_dispatch',
+                            'stop_all_restored', 'stop_all_revoked'}
         controller = FakeEvac()
         monkeypatch.setattr(actions, '_new_sigenergy_charger', lambda _config: controller)
         before = ownership.get_ev_ownership(hass, entry, physical)[1]
@@ -185,8 +285,11 @@ def test_outage_stops_only_the_exact_managed_session(monkeypatch, backend, case)
         # Restoring the grid or opting out does not abandon a dispatched Stop.
         if case == 'opt_out_after_dispatch':
             entry.options = {**entry.options, 'ev_pause_during_grid_outage': False}
+        elif case == 'stop_all_revoked':
+            entry.options = {**entry.options, 'ev_stop_all_during_grid_outage': False}
         else:
             site['sigenergy_coordinator'].data['on_off_grid_status'] = 0
+        await actions.async_stop_observed_ev_charging_for_outage(hass, entry)
         await actions.async_reconcile_pending_shared_stops(hass, entry)
         assert actions.is_shared_stop_fenced(hass, entry, physical)
         if backend == 'generic':
@@ -199,6 +302,11 @@ def test_outage_stops_only_the_exact_managed_session(monkeypatch, backend, case)
         await actions.async_reconcile_pending_shared_stops(hass, entry)
         assert not actions.is_shared_stop_fenced(hass, entry, physical)
         assert ownership.get_ev_ownership(hass, entry, physical)[1] is None
+        if backend == 'generic':
+            assert [call.args[:2] for call in hass.services.async_call.await_args_list] == [('switch', 'turn_off')]
+        else:
+            controller.stop_charging.assert_awaited_once()
+            controller.start_charging.assert_not_awaited()
 
     actions._dynamic_ev_state.clear()
     try:
@@ -348,7 +456,8 @@ def test_observed_outage_stop_tracks_the_exact_home_loadpoint(monkeypatch, backe
 
 @pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
 @pytest.mark.parametrize('accepted', [False, True])
-def test_standalone_observed_outage_retry_requires_fresh_draw(monkeypatch, backend, accepted):
+@pytest.mark.parametrize('revocation', [None, 'restore', 'opt_out'])
+def test_standalone_observed_outage_retry_requires_fresh_draw(monkeypatch, backend, accepted, revocation):
     from test_ev_load_profile_bucketing import ev_planner
     from test_shared_loadpoint_action_guard import actions, ownership
     from test_shared_pause_evac_behavior import FakeEvac, setup
@@ -360,12 +469,14 @@ def test_standalone_observed_outage_retry_requires_fresh_draw(monkeypatch, backe
         ownership.release_ev_ownership(hass, entry, physical)
         actions._dynamic_ev_state.pop(entry.entry_id)
         site = hass.data['power_sync'][entry.entry_id]
-        site['sigenergy_coordinator'] = SimpleNamespace(last_update_success=True, data={'on_off_grid_status': 1})
+        plant = site['sigenergy_coordinator'] = SimpleNamespace(last_update_success=True, data={'on_off_grid_status': 1})
         monotonic = 1000
         monkeypatch.setattr(actions, 'time', SimpleNamespace(monotonic=lambda: monotonic))
         evidence = True
         writes = []
         controller = FakeEvac()
+        queued, release = asyncio.Event(), asyncio.Event()
+        gate_retry = False
 
         async def read_state():
             if evidence is None:
@@ -374,7 +485,11 @@ def test_standalone_observed_outage_retry_requires_fresh_draw(monkeypatch, backe
                                    is_charging=evidence, power_kw=1.5 if evidence else 0.)
 
         async def stop():
-            assert controller._shared_write_authorized()
+            if gate_retry:
+                queued.set()
+                await release.wait()
+            if not controller._shared_write_authorized():
+                return False
             writes.append(monotonic)
             return accepted
 
@@ -385,6 +500,16 @@ def test_standalone_observed_outage_retry_requires_fresh_draw(monkeypatch, backe
                 raise RuntimeError('no Stop acknowledgement')
 
         monkeypatch.setattr(ev_planner, '_generic_charger_charge_state', lambda *_: evidence)
+        resolve = actions._resolve_shared_loadpoint_direct_command
+
+        async def resolve_before_write(*args, **kwargs):
+            result = await resolve(*args, **kwargs)
+            if gate_retry and kwargs.get('require_live_shared_profile_soc') is False:
+                queued.set()
+                await release.wait()
+            return result
+
+        monkeypatch.setattr(actions, '_resolve_shared_loadpoint_direct_command', resolve_before_write)
         monkeypatch.setattr(controller, 'read_state', AsyncMock(side_effect=read_state), raising=False)
         controller.stop_charging.side_effect = stop
         hass.services.async_call.side_effect = service
@@ -400,6 +525,22 @@ def test_standalone_observed_outage_retry_requires_fresh_draw(monkeypatch, backe
         await actions.async_stop_observed_ev_charging_for_outage(hass, entry)
         assert writes == [1000]
         evidence = True
+        if revocation:
+            gate_retry = True
+            task = asyncio.create_task(actions.async_stop_observed_ev_charging_for_outage(hass, entry))
+            await asyncio.wait_for(queued.wait(), 1)
+            if revocation == 'restore':
+                plant.data['on_off_grid_status'] = 0
+            else:
+                entry.options['ev_stop_all_during_grid_outage'] = False
+            release.set()
+            await asyncio.wait_for(task, 1)
+            gate_retry = False
+            await actions.async_stop_observed_ev_charging_for_outage(hass, entry)
+            assert writes == [1000] and not site.get('_ev_outage_observed_stops')
+            controller.start_charging.assert_not_awaited()
+            assert not actions._dynamic_ev_state.get(entry.entry_id)
+            return
         await actions.async_stop_observed_ev_charging_for_outage(hass, entry)
         assert writes == [1000, due]
         evidence = False
@@ -409,6 +550,66 @@ def test_standalone_observed_outage_retry_requires_fresh_draw(monkeypatch, backe
         monotonic += 1
         await actions.async_stop_observed_ev_charging_for_outage(hass, entry)
         assert writes == [1000, due, due + 2]  # A newly observed charge resets the interval.
+
+    actions._dynamic_ev_state.clear()
+    try:
+        asyncio.run(run())
+    finally:
+        actions._dynamic_ev_state.clear()
+
+
+@pytest.mark.parametrize('eligible', [False, True])
+def test_restored_grid_allows_a_new_scheduled_decision_not_an_external_restart(monkeypatch, eligible):
+    from power_sync.automations.ev_grid_outage import configured_ev_outage_hold
+    from test_ev_load_profile_bucketing import ev_planner
+    from test_shared_loadpoint_action_guard import actions, ownership
+    from test_shared_pause_evac_behavior import setup
+
+    async def run():
+        hass, entry, store, physical, params, _, _ = setup('generic')
+        entry.options = {k: v for k, v in entry.options.items() if not k.startswith('shared_loadpoint_')}
+        entry.options.update(ev_stop_all_during_grid_outage=True, ev_pause_during_grid_outage=False)
+        for field in ('shared_loadpoint_binding', 'active_logical_vehicle_id', 'logical_vehicle_id'):
+            params.pop(field, None)
+        ownership.release_ev_ownership(hass, entry, physical)
+        actions._dynamic_ev_state.pop(entry.entry_id)
+        now = datetime(2026, 11, 25, 12, tzinfo=timezone.utc)
+        monkeypatch.setattr(ev_planner.dt_util, 'now', lambda: now)
+        monkeypatch.setattr(ev_planner, 'get_ev_location', AsyncMock(return_value='home'))
+        monkeypatch.setattr(ev_planner, 'is_ev_plugged_in', AsyncMock(return_value=True))
+        store._data['scheduled_charging'] = {'enabled': True, 'start_time': '11:00', 'end_time': '14:00',
+                                            'max_price_cents': 20}
+        site = hass.data['power_sync'][entry.entry_id]
+        plant = site['sigenergy_coordinator'] = SimpleNamespace(last_update_success=True, data={'on_off_grid_status': 1})
+        switch = hass.states.get('switch.shared_ev')
+        meter = SimpleNamespace(state='1500', attributes={'unit_of_measurement': 'W'}, last_reported=datetime.now(timezone.utc))
+        get = hass.states.get
+        hass.states.get = lambda key: meter if key == 'sensor.shared_ev_power' else get(key)
+        commands = []
+
+        async def service(domain, command, *_args, **_kwargs):
+            if domain == 'switch':
+                commands.append(command)
+                switch.state = 'on' if command == 'turn_on' else 'off'
+                meter.state = '1500' if command == 'turn_on' else '0'
+
+        hass.services.async_call.side_effect = service
+        await actions.async_stop_observed_ev_charging_for_outage(hass, entry)
+        assert commands == ['turn_off'] and configured_ev_outage_hold(hass, entry)
+        plant.data['on_off_grid_status'] = None
+        assert configured_ev_outage_hold(hass, entry)
+        plant.data['on_off_grid_status'] = 0
+        await actions.async_stop_observed_ev_charging_for_outage(hass, entry)
+        assert commands == ['turn_off'] and not configured_ev_outage_hold(hass, entry)
+        assert not actions._dynamic_ev_state.get(entry.entry_id)
+
+        schedule = ev_planner.ScheduledChargingExecutor(hass, entry)
+        allowed, _, mode = await schedule.get_charging_decision(18 if eligible else 25)
+        assert allowed is eligible
+        if allowed:
+            assert mode == 'scheduled'
+            assert await actions._action_start_ev_charging(hass, entry, {**params, 'owner_mode': mode})
+        assert commands == (['turn_off', 'turn_on'] if eligible else ['turn_off'])
 
     actions._dynamic_ev_state.clear()
     try:

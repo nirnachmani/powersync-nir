@@ -427,7 +427,7 @@ def test_direct_start_waiting_in_wake_cannot_resume_after_stop(monkeypatch):
                 hass.states.get("switch.shared_ev").state = "off"
                 stopped.set()
         hass.services.async_call.side_effect = service
-        async def wait_wake(*args):
+        async def wait_wake(*args, **kwargs):
             entered.set()
             await resume.wait()
             return True
@@ -867,7 +867,7 @@ def test_dynamic_rate_wake_after_pending_stop(monkeypatch):
         assert await actions._action_start_ev_charging_dynamic(hass,entry,p)
         state=actions._dynamic_ev_state[entry.entry_id]['generic_ev']
         entered,resume=asyncio.Event(),asyncio.Event()
-        async def wake(*args):
+        async def wake(*args, **kwargs):
             entered.set(); await resume.wait(); return True
         monkeypatch.setattr(actions,'_run_pre_charge_wake_sequence',wake)
         hass.services.async_call.reset_mock()

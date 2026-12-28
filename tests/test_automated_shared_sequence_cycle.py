@@ -5,10 +5,10 @@ from __future__ import annotations
 import ast
 import asyncio
 import importlib
-import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -82,22 +82,25 @@ def test_solar_periodic_evaluation_does_not_depend_on_previous_cycle_ledger():
 
 
 @pytest.mark.parametrize("retained", [False, True])
-def test_periodic_ev_evaluation_uses_only_fresh_sigenergy_site_power(monkeypatch, retained):
+@pytest.mark.parametrize("outage", [False, True])
+def test_periodic_ev_evaluation_uses_only_fresh_sigenergy_site_power(monkeypatch, retained, outage):
+    from test_ev_load_profile_bucketing import ev_planner
     from test_shared_loadpoint_action_guard import _Entry, _Hass
 
     now = datetime(2026, 11, 25, 4, tzinfo=timezone.utc)
     hass, entry = _Hass(), _Entry()
-    site = {"grid_power": -2., "solar_power": 5., "battery_power": 0., "battery_level": 90,
+    entry.options = {**entry.options, "ev_stop_all_during_grid_outage": True,
+                     "ev_pause_during_grid_outage": False}
+    site: dict[str, Any] = {"grid_power": -2., "solar_power": 5., "battery_power": 0., "battery_level": 90,
+            "on_off_grid_status": 1 if outage else 0,
             "last_update": now - timedelta(minutes=3) if retained else now}
     hass.data["power_sync"][entry.entry_id]["sigenergy_coordinator"] = SimpleNamespace(
         data=site, last_update_success=True,
     )
-    planner = ModuleType("power_sync.automations.ev_charging_planner")
     pricing = importlib.import_module("power_sync.automations.ev_pricing")
     smart, coordinated = AsyncMock(), AsyncMock()
-    monkeypatch.setitem(sys.modules, planner.__name__, planner)
-    monkeypatch.setattr(planner, "get_auto_schedule_executor", lambda: SimpleNamespace(evaluate=smart), raising=False)
-    monkeypatch.setattr(planner, "get_ev_charging_coordinator", lambda: SimpleNamespace(evaluate=coordinated), raising=False)
+    monkeypatch.setattr(ev_planner, "get_auto_schedule_executor", lambda: SimpleNamespace(evaluate=smart))
+    monkeypatch.setattr(ev_planner, "get_ev_charging_coordinator", lambda: SimpleNamespace(evaluate=coordinated))
     monkeypatch.setattr(pricing, "get_automation_import_price", lambda *args, **kwargs: 19.)
 
     # Execute the production caller up to handover cleanup; no HA/charger operations.
@@ -110,11 +113,21 @@ def test_periodic_ev_evaluation_uses_only_fresh_sigenergy_site_power(monkeypatch
     fn = ast.parse("async def invoke():\n    pass").body[0]
     assert isinstance(fn, ast.AsyncFunctionDef)
     fn.body = block.body[:end]
-    namespace = {"__package__": "power_sync", "DOMAIN": "power_sync", "hass": hass, "entry": entry,
+    namespace: dict[str, Any] = {"__package__": "power_sync", "DOMAIN": "power_sync", "hass": hass, "entry": entry,
                  "dt_util": SimpleNamespace(utcnow=lambda: now),
                  "get_current_price_from_tariff_schedule": None}
     exec(compile(ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[])), str(SOURCE), "exec"), namespace)
-    asyncio.run(namespace["invoke"]())
+    async def replay():
+        if outage:
+            await namespace["invoke"]()
+            site['on_off_grid_status'] = None
+            await namespace["invoke"]()
+            smart.assert_not_awaited()
+            coordinated.assert_not_awaited()
+            site['on_off_grid_status'] = 0
+        await namespace["invoke"]()
+
+    asyncio.run(replay())
     smart.assert_awaited_once()
     call = smart.await_args
     assert call is not None

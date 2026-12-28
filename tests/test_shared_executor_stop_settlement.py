@@ -78,7 +78,7 @@ def test_scheduled_preserve_request_precedes_charger_write(monkeypatch, opt_modu
         preflight_ok = True
         appear_after_policy = False
 
-        async def generic_wake(*_args):
+        async def generic_wake(*_args, **_kwargs):
             if appear_after_policy:
                 force['active'] = True
             return preflight_ok

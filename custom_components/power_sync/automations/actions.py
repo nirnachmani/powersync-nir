@@ -5574,6 +5574,8 @@ async def _run_pre_charge_wake_sequence(
     hass: HomeAssistant,
     params: Dict[str, Any],
     charger_type: str,
+    *,
+    config_entry: ConfigEntry | None = None,
 ) -> bool:
     """Run an optional EV wake action before enabling a non-Tesla charger."""
     entity_id = _pre_charge_wake_entity(params)
@@ -5599,6 +5601,8 @@ async def _run_pre_charge_wake_sequence(
     try:
         on_data = {"entity_id": entity_id}
         on_data.update(_pre_charge_wake_service_data(params, "pre_charge_wake_on_service_data"))
+        if config_entry is not None and _automatic_outage_hold(hass, config_entry, params):
+            return False
         await hass.services.async_call(
             on_service[0],
             on_service[1],
@@ -6564,7 +6568,7 @@ async def _action_start_ev_charging(
             start_lease = get_ev_ownership(hass, config_entry, _physical_vehicle_id)[1]
         if _automatic_outage_hold(hass, config_entry, params):
             return False
-        if not await _run_pre_charge_wake_sequence(hass, params, "generic"):
+        if not await _run_pre_charge_wake_sequence(hass, params, "generic", config_entry=config_entry):
             return False
         if _automatic_outage_hold(hass, config_entry, params):
             return False
@@ -11435,7 +11439,7 @@ async def _set_vehicle_amps_unchecked(
                 if _automatic_outage_hold(hass, config_entry, params):
                     return False
                 if (not solar_rate_only
-                        and not await _run_pre_charge_wake_sequence(hass, params, "generic")):
+                        and not await _run_pre_charge_wake_sequence(hass, params, "generic", config_entry=config_entry)):
                     _record_manual_generic_failure(
                         manual_failure, "pre_charge_wake", params.get("pre_charge_wake_entity")
                     )
@@ -25366,14 +25370,15 @@ async def async_stop_owned_ev_charging_for_outage(hass, config_entry):
 async def async_stop_observed_ev_charging_for_outage(hass, entry):
     """Stop measured external charging at configured home loadpoints, not cars by VIN."""
     from .ev_grid_outage import GRID_OUTAGE_REASON, ev_outage_stops_all_charging, supported_outage_charger
-    from .ev_charging_planner import _generic_charger_charge_state, _with_configured_charger_entities
-    from .ev_ownership import claim_ev_ownership, ev_boost_dispatch_in_flight, get_ev_ownership, release_ev_ownership
-    from .shared_loadpoint import binding_for_entry, resolve_active_shared_profile, resolve_shared_loadpoint_command
 
     data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
     if not ev_outage_stops_all_charging(hass, entry):
         data.pop("_ev_outage_observed_stops", None)
         return
+
+    from .ev_charging_planner import _generic_charger_charge_state, _with_configured_charger_entities
+    from .ev_ownership import claim_ev_ownership, ev_boost_dispatch_in_flight, get_ev_ownership, release_ev_ownership
+    from .shared_loadpoint import binding_for_entry, resolve_active_shared_profile, resolve_shared_loadpoint_command
 
     async with _start_dynamic_lock:
         opts = {**entry.data, **entry.options}
