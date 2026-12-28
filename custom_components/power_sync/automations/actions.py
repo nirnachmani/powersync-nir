@@ -4242,7 +4242,11 @@ async def _stop_sigenergy_charger(
         controller._shared_write_authorized = write_authorized
     else:
         authorized = None
-        if smart:
+        if callable(ready := params.get("_unshared_evac_retest_ready")):
+            if not ready():
+                return False
+            controller._shared_write_authorized = ready
+        elif smart:
             controller._shared_write_authorized = lambda: _sigenergy_ev_charger_enabled(config_entry)
     try:
         if pending is not None:
@@ -10796,7 +10800,8 @@ async def _set_vehicle_amps_io(
             if switch_only or cap < _effective_min_charge_amps(params, hass):
                 return rate_pause if rate_pause and runtime.get("charging_started") else False
             amps = cap
-    confirm_limit = amps > 0 and _active_shared_sigen_limit(hass, params, runtime)
+    unshared_retest = callable(params.get("_unshared_evac_retest_ready"))
+    confirm_limit = amps > 0 and (unshared_retest or _active_shared_sigen_limit(hass, params, runtime))
     if not _phase_load_management_applies(hass, config_entry, params):
         if not confirm_limit:
             success = await _set_vehicle_amps_unchecked(hass, config_entry, vehicle_id, amps, params)
@@ -10820,6 +10825,8 @@ async def _set_vehicle_amps_io(
             amps,
             params,
         )
+        if unshared_retest and amps > 0 and applied_amps <= 0:
+            return False  # The trial's rate capability cannot be used for Stop.
         if amps > 0 and params.get("shared_loadpoint_binding") and not _shared_callback_authorized(config_entry, vehicle_id):
             return False
         params["_phase_load_management_applied_amps"] = applied_amps
@@ -11072,7 +11079,10 @@ async def _set_vehicle_amps_unchecked(
             if params.get("_sigenergy_start_after_rate_limit"):
                 return await _start_sigenergy_charger(hass, config_entry, params)
             return True
-        active_limit = state is not None and _active_shared_sigen_limit(hass, params, state)
+        unshared_retest = params.get("_unshared_evac_retest_ready")
+        active_limit = state is not None and (
+            _active_shared_sigen_limit(hass, params, state) or callable(unshared_retest)
+        )
         solar_resume = not active_limit and params.get('owner_mode') == 'smart_schedule_solar_surplus' and _smart_solar_resume_after_pause(state)
         shared_guard = _shared_positive_write_guard(hass, config_entry, params, amps=amps, starting=solar_resume)
         if active_limit:
@@ -11080,9 +11090,11 @@ async def _set_vehicle_amps_unchecked(
                 return False
             from .shared_loadpoint import shared_physical_charger_fields
 
-            binding = shared_physical_charger_fields(config_entry)
+            binding = config if callable(unshared_retest) else shared_physical_charger_fields(config_entry)
 
             def authorize_limit():
+                if callable(unshared_retest):
+                    return unshared_retest() and shared_guard()
                 return shared_guard() and shared_physical_charger_fields(config_entry) == binding
 
             controller = _new_sigenergy_charger(config)
@@ -11090,6 +11102,11 @@ async def _set_vehicle_amps_unchecked(
             pending_key = "_pending_native_limit_check"
             try:
                 verified = None
+                baseline = params.get('_unshared_evac_retest_baseline_amps')
+                if callable(unshared_retest) and baseline is not None and (
+                    await controller.read_evac_charging_amps() != baseline or not authorize_limit()
+                ):
+                    return False
                 if state.get(pending_key) == binding:
                     reported = await controller.read_evac_charging_amps()
                     if reported is None or not authorize_limit():
@@ -16263,10 +16280,193 @@ def _trace_smart_solar_step(hass, entry, params, reason, baseline, requested, sa
                     pv_kw=sample[2] / 1000 if sample else None, ev_kw=sample[1] / 1000 if sample else None)
 
 
+def _unshared_evac_solar_step_owned(hass, entry, physical, state, params, data, lease, config):
+    from .ev_ownership import get_ev_ownership, manual_stop_hold_reason
+    from .shared_loadpoint import binding_for_entry
+
+    return bool(lease and lease.get('owner') == 'powersync' and lease.get('owner_mode') == 'solar_surplus'
+                and lease.get('session_id') and lease['session_id'] == state.get('session_id')
+                and get_ev_ownership(hass, entry, physical)[1] is lease
+                and hass.data.get(DOMAIN, {}).get(entry.entry_id) is data
+                and _dynamic_ev_state.get(entry.entry_id, {}).get(physical) is state
+                and state.get('params') is params and state.get('active') and state.get('charging_started')
+                and not state.get('external_manual_override') and not state.get('paused')
+                and not state.get('pending_stop') and not state.get('stop_outcome')
+                and not lease.get('stop_settling') and not is_shared_stop_fenced(hass, entry, physical)
+                and not manual_stop_hold_reason(hass, entry, physical)
+                and not params.get('shared_loadpoint_binding') and binding_for_entry(entry) is None
+                and config == _sigenergy_charger_config(entry, params) == _sigenergy_charger_config(entry, {}))
+
+
+async def _restore_unshared_evac_solar_step(hass, entry, physical, state, params, data, trial, safe_amps):
+    from .ev_ownership import update_ev_ownership_details
+
+    def owned():
+        return (state.get('_zero_export_active_retest') is trial
+                and _unshared_evac_solar_step_owned(hass, entry, physical, state, params, data,
+                                                   trial['lease'], trial['evac_config']))
+
+    if not owned():
+        if state.get('_zero_export_active_retest') is trial:
+            state.pop('_zero_export_active_retest', None)
+        return
+    def restore_ready():
+        return owned() and not getattr(data.get('optimization_coordinator'), '_enabled', False)
+
+    command = {**params, '_solar_rate_only': True, '_unshared_evac_retest_ready': restore_ready}
+    safe_amps = min(safe_amps, _effective_max_charge_amps(params, hass))
+    if (safe_amps >= _effective_min_charge_amps(params, hass) and restore_ready()
+            and await _set_vehicle_amps(hass, entry, physical, safe_amps, command)):
+        applied = _phase_applied_amps(command, safe_amps)
+    elif owned() and await _set_vehicle_amps(hass, entry, physical, 0,
+                                           {**command, '_unshared_evac_retest_ready': owned}):
+        applied = 0
+    else:
+        return  # Retry cleanup, not the test, while the original owner remains.
+    if owned():
+        state.pop('_zero_export_active_retest', None)
+        state.pop('_pending_native_limit_check', None)
+        state['current_amps'] = state['target_amps'] = applied
+        state['_solar_rate_changed_at'] = datetime.now(dt_timezone.utc)
+        state['charging_started'] = applied > 0
+        update_ev_ownership_details(hass, entry, physical, last_commanded_amps=applied)
+
+
+async def _unshared_evac_solar_step(hass, entry, physical, state, params, data, live, *,
+                                   observed_kw, amps, minimum, maximum, watts_per_amp, gap_reason):
+    """Reuse the active Solar proof for one stand-alone EVAC, without any inverter command."""
+    from .ev_ownership import get_ev_ownership, update_ev_ownership_details
+    from ..solar_ev_headroom import active_load_retest_sample, active_load_retest_supported
+    from ..solar_surplus_config import get_stored_solar_surplus_config
+
+    trial = state.get('_zero_export_active_retest')
+    if trial and 'evac_config' not in trial:
+        return False
+    if not trial and (physical != 'sigenergy_charger' or params.get('charger_type') != 'sigenergy'
+            or params.get('sigenergy_charger_type') != 'evac' or params.get('shared_loadpoint_binding')
+            or params.get('owner_mode') != 'solar_surplus' or amps < minimum
+            or amps != state.get('current_amps') or observed_kw is None
+            or live.get('native_zero_export') is not True):
+        return False
+
+    lease = trial['lease'] if trial else get_ev_ownership(hass, entry, physical)[1]
+    config = trial['evac_config'] if trial else _sigenergy_charger_config(entry, params)
+
+    def policy():
+        headroom = data.get('solar_ev_headroom')
+        return (config['host'] and config['charger_type'] == 'evac' and _sigenergy_ev_charger_enabled(entry)
+                and _unshared_evac_solar_step_owned(hass, entry, physical, state, params, data, lease, config)
+                and get_stored_solar_surplus_config(data).get('enabled', False)
+                and not _solar_surplus_vehicle_opted_out(hass, entry, physical)
+                and not getattr(data.get('optimization_coordinator'), '_enabled', False)
+                and not gap_reason and not state.get('_policy_input_gaps')
+                and not getattr(headroom, 'lease', None) and not getattr(headroom, 'saved', {}).get('pending')
+                and not data.get('solar_ev_load_probe') and data.get('inverter_last_state') != 'curtailed'
+                and not (data.get('solar_production_stop') or {}).get('restore_required')
+                and not any((data.get(key) or {}).get('active') for key in ('force_charge_state', 'force_discharge_state'))
+                and not any(other is not state and other.get('active') and other.get('current_amps', 0) > 0
+                            for other in _dynamic_ev_state.get(entry.entry_id, {}).values()))
+
+    sample_at = live.get('evac_site_observed_at')
+    sample = active_load_retest_sample(live, sample_at, datetime.now(dt_timezone.utc),
+                                      live.get('evac_power_at_site_sample'), observed_kw)
+    grid_w, battery_w = live.get('grid_power'), live.get('battery_power')
+    paired = bool(sample and sample_at == live.get('evac_plant_observed_at')
+                  and live.get('native_zero_export') is True and not live.get('ac_production_curtailed')
+                  and _sigen_solar_sample_still_current(data, sample_at, zero_export=True)
+                  and all(type(v) in (int, float) and math.isfinite(v) for v in (grid_w, battery_w))
+                  and abs(sample[2] - sample[3] - sample[1] + grid_w + battery_w) <= 150)
+    safe_sources = paired and grid_w <= 100 and battery_w <= 50 and live.get('battery_soc') == 100
+
+    if trial:
+        if trial.get('dispatch_pending'):
+            return True
+        if policy() and time.monotonic() < trial['deadline'] and not trial.get('rollback'):
+            if not paired or sample[0] < trial['settled_after']:
+                return True  # Never bank stale/duplicate samples or stack another step.
+            if (safe_sources and amps == trial['amps'] + 1 <= maximum
+                    and battery_w <= 50 - 1000 * trial['battery_charge_kw']
+                    and active_load_retest_supported(trial['sample'], sample, deficit_kw=0.,
+                                                     household_adjusted=True)):
+                state.pop('_zero_export_active_retest', None)
+                state['_zero_export_last_retest_sample'] = sample[0]
+                data.pop('_active_solar_retest_after', None)
+                return True
+        trial['rollback'] = True
+        safe_amps = min(trial.get('rollback_ceiling', trial['amps']), maximum)
+        if paired and sample[0] >= trial['settled_after']:
+            # A deficit larger than the increment calls for more than returning one amp.
+            deficit = max(0., grid_w) + max(0., battery_w + 1000 * trial['battery_charge_kw'])
+            if deficit > 100 and watts_per_amp > 0:
+                draw_per_amp = min(watts_per_amp, sample[1] / max(amps, 1))
+                safe_amps = min(safe_amps, math.floor(amps - deficit / draw_per_amp + 1e-9))
+        trial['rollback_ceiling'] = safe_amps
+        await _restore_unshared_evac_solar_step(hass, entry, physical, state, params, data, trial, safe_amps)
+        return True
+
+    if (not policy() or not safe_sources or not minimum <= amps < maximum
+            or not math.isfinite(watts_per_amp) or watts_per_amp <= 0
+            or _has_pending_sigen_limit(state) or _site_sample_predates_ev_rate_change(live, state)
+            or _site_sample_predates_ev_rate_change(live, state, timestamp_key='_solar_rate_changed_at')
+            or (state.get('_zero_export_last_retest_sample') is not None
+                and sample_at <= state['_zero_export_last_retest_sample'])
+            or time.monotonic() < data.get('_active_solar_retest_after', 0)):
+        return False
+    grid_limit = await _resolve_max_grid_import_kw(hass, entry, params)
+    ac_ceiling = _solar_ac_ceiling(entry, live, state, observed_kw, amps, watts_per_amp, {})
+    if (grid_limit is None or grid_w + watts_per_amp > 1000 * grid_limit
+            or (ac_ceiling is not None and amps + 1 > ac_ceiling)):
+        return False
+    if not policy() or state.get('_zero_export_active_retest') or state.get('current_amps') != amps:
+        return True  # Another callback or policy change won during the limit read.
+    trial = _arm_active_solar_retest(data, state, lease, amps, sample, max(0., -battery_w / 1000), grid_w / 1000)
+    trial.update(evac_config=config, dispatch_pending=True)
+    state['_unshared_evac_load_only_lease'] = lease
+
+    def ready():
+        return (policy() and state.get('_zero_export_active_retest') is trial
+                and state.get('current_amps') == amps and time.monotonic() < trial['deadline']
+                and _effective_max_charge_amps(params, hass) >= amps + 1
+                and _sigen_solar_sample_still_current(data, sample_at, zero_export=True)
+                and is_current_ev_power_observation(sample_at, max_age=timedelta(seconds=30)))
+
+    command = {**params, '_solar_rate_only': True, '_unshared_evac_retest_ready': ready,
+               '_unshared_evac_retest_baseline_amps': amps}
+    try:
+        verified = ready() and await _set_vehicle_amps(hass, entry, physical, amps + 1, command)
+        if verified and _phase_applied_amps(command, amps + 1) == amps + 1 and ready():
+            state['current_amps'] = state['target_amps'] = amps + 1
+            state['_solar_rate_changed_at'] = datetime.now(dt_timezone.utc)
+            trial['settled_after'] = state['_solar_rate_changed_at'] + timedelta(seconds=15)
+            update_ev_ownership_details(hass, entry, physical, last_commanded_amps=amps + 1)
+        elif verified or _has_pending_sigen_limit(state):
+            trial['rollback'] = True  # A missing ACK is not proof that no write happened.
+            trial['rollback_ceiling'] = min(amps, _phase_applied_amps(command, amps + 1)) if verified else amps
+        else:
+            state.pop('_zero_export_active_retest', None)
+    finally:
+        trial['dispatch_pending'] = False
+    if trial.get('rollback'):
+        await _restore_unshared_evac_solar_step(
+            hass, entry, physical, state, params, data, trial, trial['rollback_ceiling'],
+        )
+    return True
+
+
 async def _expire_active_solar_retest_without_site_status(hass, entry, physical, state, params):
     """Close an expired experimental step even without a new site snapshot."""
     retest = state.get("_zero_export_active_retest")
     if not retest or time.monotonic() < retest["deadline"]:
+        return
+
+    if 'evac_config' in retest:
+        if retest.get('dispatch_pending'):
+            return
+        retest['rollback'] = True
+        data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+        await _restore_unshared_evac_solar_step(
+            hass, entry, physical, state, params, data, retest, retest.get('rollback_ceiling', retest['amps']),
+        )
         return
 
     from .ev_ownership import get_ev_ownership, manual_stop_hold_reason, update_ev_ownership_details
@@ -16363,7 +16563,7 @@ async def _dynamic_ev_update_surplus_impl(
         )
         return True
 
-    from .ev_ownership import owner_family
+    from .ev_ownership import get_ev_ownership, owner_family
 
     params = state.get("params", {})
     if (
@@ -17807,6 +18007,13 @@ async def _dynamic_ev_update_surplus_impl(
     # An active zero-export retest is a one-amp rate adjustment, not an
     # export-limit release. Leave legacy/Sungrow and pending restoration alone.
     owner = params.get("owner_mode")
+    if await _unshared_evac_solar_step(
+        hass, config_entry, vehicle_id, state, params, entry_data, live_status,
+        observed_kw=observed_current_power_kw if current_vehicle_power_available else None,
+        amps=effective_current_amps, minimum=min_amps, maximum=max_amps, watts_per_amp=voltage * phases,
+        gap_reason=gap_reason,
+    ):
+        return
     smart_retest = owner == "smart_schedule_solar_surplus"
     active_native_solar = bool(
         params.get("shared_loadpoint_binding") and owner in {"solar_surplus", "smart_schedule_solar_surplus"}
@@ -18106,7 +18313,12 @@ async def _dynamic_ev_update_surplus_impl(
                 if effective_current_amps == 0:
                     state["high_surplus_start"] = None
                 return  # Wait for a post-closure sample before another command.
+        # A running EVAC already using load-only discovery must not alternate
+        # with an export release while its next usable sample is pending.
         elif (not active_native_test and not (load_first and smart_retest) and not retest_rollback
+              and not (effective_current_amps > 0 and live_status.get('native_zero_export') is True
+                       and state.get('_unshared_evac_load_only_lease') is not None
+                       and state['_unshared_evac_load_only_lease'] is get_ev_ownership(hass, config_entry, vehicle_id)[1])
               and unmodeled_schedule is None and gap_reason is None and battery_soc is not None and not lease
               and (optimizer_ceiling_amps != 0 or (effective_current_amps == 0
                    and current_vehicle_power_available and observed_current_power_kw <= 0.05
@@ -20112,6 +20324,12 @@ async def _dynamic_ev_update(
             if not _session_is_current():
                 return
             try:
+                trial = state.get('_zero_export_active_retest') or {}
+                if 'evac_config' in trial and time.monotonic() >= trial['deadline']:
+                    await _expire_active_solar_retest_without_site_status(
+                        hass, config_entry, vehicle_id, state, state['params'],
+                    )
+                    return
                 await _dynamic_ev_update_surplus(hass, config_entry, entry_id, vehicle_id)
             finally:
                 headroom = hass.data.get("power_sync", {}).get(entry_id, {}).get("solar_ev_headroom")

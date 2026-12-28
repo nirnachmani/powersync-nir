@@ -36,6 +36,16 @@ target:
   entity_id: switch.power_sync_solar_surplus_ev_charging
 ```
 
+## Running Sigenergy EVAC at zero export
+
+With site optimisation disabled, Solar Surplus can test one extra amp on an
+already charging, non-shared Sigenergy EVAC when the home battery is full and
+the site confirms zero export. This test does not change the inverter's export
+limit or start an idle charger. It keeps the higher rate only if fresh charger
+and site readings show solar covering the increase; otherwise it returns to a
+safe rate or stops charging if that rate cannot be verified. Configured charging
+and site limits still apply.
+
 ## Per-car settings
 
 On the Home Assistant EV panel, open **Car settings** for a saved EV on a
