@@ -1006,6 +1006,14 @@ caller and port only the missing outcome; don't copy a second planning path.
   and EVAC fixtures changed the displayed surplus from 0 to 3.0 kW, without
   changing API fields or charging control.
 
+- Upstream `69efa4fc`: a running Solar charger can keep its already-reduced
+  rate while the same recent site reading still includes its prior draw. The
+  exact Generic or EVAC meter must confirm enough load was shed; the evidence
+  is limited to the same session and sample, and never authorizes a Start or
+  raise. A changed site reading, lower optimizer limit or zero, battery
+  discharge, phase control or a pending Stop still follows the existing rules.
+  The direct method leaves EV-exclusive Home Load untouched.
+
 - Upstream `873f3046`: a measured near-zero PV reading reports no solar
   generation in the existing export-price pause branch, while missing PV and
   daytime readings keep the real price reason. The pause, stop and retry

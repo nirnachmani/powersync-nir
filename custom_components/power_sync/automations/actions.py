@@ -9876,6 +9876,28 @@ def _ev_power_drift_since_site_sample_kw(live_status: dict) -> float:
         return 0.0
 
 
+def _solar_downrate_observation(hass, entry, physical, state, params, live, meter, meter_identity, now):
+    """Pair a real charger meter with the exact site deficit and running owner."""
+    from .ev_ownership import get_ev_ownership
+
+    scope = _running_ev_gap_scope(hass, entry, physical, params, state)
+    at = live.get('site_measured_at') or live.get('site_observed_at')
+    powers = tuple(live.get(key) for key in ('grid_power', 'battery_power', 'solar_power', 'load_power'))
+    if (not scope or not state.get('session_id') or meter is None or meter_identity is None
+            or not isinstance(at, datetime) or at.utcoffset() is None
+            or not isinstance(meter[1], datetime) or meter[1].utcoffset() is None
+            or not is_current_ev_power_observation(at, at=now, max_age=timedelta(seconds=30))
+            or not is_current_ev_power_observation(meter[1], at=now, max_age=timedelta(seconds=30))
+            or not all(type(value) in (int, float) and math.isfinite(value) for value in (*powers, meter[0]))
+            or meter[0] <= _ACTIVE_EV_POWER_EPSILON_KW or powers[1] > 50):
+        return None
+    _, lease = get_ev_ownership(hass, entry, physical)
+    if not lease or lease.get('session_id') != state['session_id']:
+        return None
+    return (scope, meter_identity, at, powers, live.get('site_load_power'), live.get('home_load_basis'),
+            live.get('native_zero_export'), live.get('ac_production_curtailed'))
+
+
 def _solar_parallel_start_available(*, allow_parallel, battery_soc, min_soc,
                                     battery_charge_kw, battery_discharge_kw,
                                     grid_power_kw, grid_import_tolerance_kw,
@@ -9900,6 +9922,7 @@ def _calculate_solar_surplus(
     learn_battery_acceptance: bool = False,
     planned_battery_charge_kw: Optional[float] = None,
     redirect_incidental_charge: bool = False,
+    confirmed_shed_kw: float = 0.0,
 ) -> float:
     """
     Calculate available solar surplus for EV charging.
@@ -9964,6 +9987,10 @@ def _calculate_solar_surplus(
         ev_drift_kw = _ev_power_drift_since_site_sample_kw(live_status)
         if ev_drift_kw:
             ev_term_kw = max(0.0, current_ev_power_kw - ev_drift_kw)
+        if confirmed_shed_kw > 0:
+            # The coordinator's drift may already describe this fall. Never
+            # add both or undo its discount for an increase in site EV draw.
+            ev_term_kw = max(ev_term_kw, current_ev_power_kw - max(ev_drift_kw, 0.0) + confirmed_shed_kw)
         # Subtract battery discharge: grid export from battery isn't solar surplus
         surplus = -grid_kw + ev_term_kw + battery_charge_kw - battery_discharge_kw
         available_kw = max(0, surplus - buffer_kw - battery_reserve_kw)
@@ -9982,7 +10009,7 @@ def _calculate_solar_surplus(
         real_household_load_kw = max(0.0, (
             load_kw
             if live_status.get("home_load_basis") == "excludes_ev"
-            else load_kw - current_ev_power_kw
+            else load_kw - current_ev_power_kw - confirmed_shed_kw
         ))
         protected_charge_kw = battery_charge_kw
         if planned_battery_charge_kw is not None and _valid_solar_battery_reservation(planned_battery_charge_kw):
@@ -17029,6 +17056,7 @@ async def _dynamic_ev_update_surplus_impl(
     # while the charger keeps delivering.
     sigenergy_charger_power_kw = None
     sigenergy_meter_at = None
+    sigenergy_meter_identity = None
     sigenergy_params = next(
         (
             v_state.get("params") or {}
@@ -17040,6 +17068,8 @@ async def _dynamic_ev_update_surplus_impl(
     )
     if sigenergy_params is not None:
         sigenergy_meter_at = datetime.now(dt_timezone.utc)
+        if sigenergy_params is params and params.get('sigenergy_charger_type') == 'evac':
+            sigenergy_meter_identity = _sigenergy_charger_config(config_entry, params)
         sigenergy_charger_power_kw = await _read_sigenergy_charger_power_kw(
             hass,
             config_entry,
@@ -18704,6 +18734,57 @@ async def _dynamic_ev_update_surplus_impl(
     )
     if retained_open_export_rate:
         executable_available_amps = current_amps  # No Start, retest or upward write.
+    downrate_observation = None
+    downrate_meter = None
+    retained_after_cut = False
+    if (owner in {'solar_surplus', 'smart_schedule_solar_surplus'}
+            and len(active_vehicles) == 1 and min_amps <= current_amps == effective_current_amps <= max_amps
+            and current_vehicle_power_available and battery_soc is not None and battery_soc >= min_soc
+            and gap_reason is None and not competing_fresh and unmodeled_schedule is None
+            and redirect_scope is None and not trial_active and not getattr(headroom, 'lease', None)
+            and not entry_data.get('solar_ev_load_probe') and not _has_pending_sigen_limit(state)
+            and not ev_boost_dispatch_in_flight(hass, config_entry, vehicle_id)
+            and not is_shared_stop_fenced(hass, config_entry, vehicle_id)
+            and not _phase_load_management_applies(hass, config_entry, params)):
+        meter_identity = None
+        if params.get('charger_type') == 'generic':
+            from ..const import CONF_GENERIC_CHARGER_POWER_ENTITY
+
+            meter_identity = config_entry.options.get(
+                CONF_GENERIC_CHARGER_POWER_ENTITY, config_entry.data.get(CONF_GENERIC_CHARGER_POWER_ENTITY),
+            )
+            if meter_identity == params.get('charger_power_entity'):
+                downrate_meter = _dynamic_ev_rate_meter(hass, config_entry, vehicle_id, params)
+        elif (sigenergy_meter_identity is not None and sigenergy_charger_power_kw is not None
+                and sigenergy_meter_identity == _sigenergy_charger_config(config_entry, params)):
+            meter_identity = sigenergy_meter_identity
+            downrate_meter = (sigenergy_charger_power_kw, sigenergy_meter_at)
+        if downrate_meter is not None and abs(downrate_meter[0] - observed_current_power_kw) <= .05:
+            downrate_observation = _solar_downrate_observation(
+                hass, config_entry, vehicle_id, state, params, live_status,
+                downrate_meter, meter_identity, datetime.now(dt_timezone.utc),
+            )
+        cut = state.get('_solar_confirmed_cut')
+        if (cut and downrate_meter is not None and downrate_observation is not None
+                and cut['observation'] == downrate_observation
+                and cut['params'] is params and cut['amps'] == current_amps
+                and _datetime_is_after(downrate_meter[1], cut['changed_at'])
+                and (optimizer_ceiling_amps is None or current_amps <= optimizer_ceiling_amps)
+                and current_amps <= ac_evidence.get('ac_ceiling_amps', current_amps)
+                and executable_available_amps < current_amps):
+            shed_kw = min(cut['cap_kw'], cut['draw_kw'] - downrate_meter[0])
+            if shed_kw > 0 and shed_kw + grid_import_tolerance_kw + 1e-9 >= grid_power_kw:
+                if zero_export_deficit_kw is not None and grid_power_kw >= -grid_import_tolerance_kw:
+                    retained_after_cut = shed_kw + 1e-9 >= zero_export_deficit_kw
+                else:
+                    corrected_kw = _calculate_solar_surplus(
+                        live_status, total_ev_power_kw, params, hass, site_data=entry_data,
+                        planned_battery_charge_kw=reservation_for_budget, confirmed_shed_kw=shed_kw,
+                    )
+                    retained_after_cut = corrected_kw + 1e-9 >= current_amps * voltage * phases / 1000
+                if retained_after_cut:
+                    # Do not feed this into planning, discovery, or a raise.
+                    executable_available_amps = current_amps
     new_amps = int(round(max(0, min(max_amps, executable_available_amps))))
     if available_amps + 1e-9 >= min_amps:
         state.pop("smart_solar_stop_delay_elapsed", None)
@@ -19054,6 +19135,8 @@ async def _dynamic_ev_update_surplus_impl(
         state["reason"] = "Holding Solar rate until the site meter catches up; " + state["reason"]
     if retained_open_export_rate:
         state["reason"] = "Holding the existing Solar rate on measured surplus; " + state["reason"]
+    if retained_after_cut:
+        state["reason"] = "The charger already shed load for this site reading; " + state["reason"]
 
     # Update charging session with current power reading
     if effective_current_amps > 0 and not _session_energy_tracked_by_charger_poll(params):
@@ -19074,8 +19157,10 @@ async def _dynamic_ev_update_surplus_impl(
             return
 
     # Only update if change is significant (>= 1 amp)
-    if not retained_open_export_rate and (abs(new_amps - effective_current_amps) >= 1 or load_probe_amps == 0
-                                         or (new_amps > 0 and _has_pending_sigen_limit(state))):
+    if (not retained_open_export_rate and not retained_after_cut
+            and (abs(new_amps - effective_current_amps) >= 1 or load_probe_amps == 0
+                 or (new_amps > 0 and _has_pending_sigen_limit(state)))):
+        state.pop('_solar_confirmed_cut', None)
         if not started_at_target and new_amps > 0 and headroom is not None and headroom.lease:
             trial = headroom.lease["candidate"]
             if trial[0] == vehicle_id and trial[1] is state:
@@ -19253,7 +19338,19 @@ async def _dynamic_ev_update_surplus_impl(
             if tracks_solar_rate and applied_amps != current_amps:
                 # This timestamp only fences raises. Do not let the new
                 # settling window suppress an existing deficit or trial stop.
+                previous_change = state.get('_solar_rate_changed_at')
                 state["_solar_rate_changed_at"] = dt_util.utcnow()
+                changed_at = state["_solar_rate_changed_at"]
+                if downrate_meter is not None and downrate_observation is not None and 0 < applied_amps < current_amps:
+                    site_at = downrate_observation[2]
+                    if (_datetime_is_after(changed_at, site_at)
+                            and abs(site_at - downrate_meter[1]) <= timedelta(seconds=5)
+                            and not _datetime_is_after(previous_change, site_at)):
+                        state['_solar_confirmed_cut'] = {
+                            'observation': downrate_observation, 'params': params, 'amps': applied_amps,
+                            'changed_at': changed_at, 'draw_kw': downrate_meter[0],
+                            'cap_kw': (current_amps - applied_amps) * voltage * phases / 1000,
+                        }
             state["current_amps"] = applied_amps
             state["target_amps"] = applied_amps
             if retest_rollback and applied_amps <= retest["amps"]:
