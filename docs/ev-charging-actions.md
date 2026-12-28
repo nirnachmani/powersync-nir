@@ -48,7 +48,7 @@ During managed grid charging, a running Generic or Sigenergy EVAC charger can ke
 
 ### Off-grid charging on Sigenergy
 
-When the Sigenergy plant reports that it is off-grid, Scheduled Charging, Price Level, and Smart Schedule wait rather than start or increase automatic charging on a Generic or Sigenergy EVAC charger. PowerSync requests Stop for the automatic sessions it already owns. An unavailable grid reading does not release an active hold; the plant must report that it is back on-grid. A shared charger still needs a fresh idle reading to settle a Stop.
+When the Sigenergy plant reports that it is off-grid, Scheduled Charging, Price Level, and Smart Schedule wait rather than start or increase automatic charging on a Generic or Sigenergy EVAC charger. PowerSync requests Stop for automatic sessions it already owns. An unavailable grid reading does not release an active hold; the plant must report that it is back on-grid. If the grid returns or you turn the hold off before the Stop is sent, PowerSync skips that Stop. Once sent, a shared charger still needs a fresh idle reading to settle it.
 
 This does not add an outage Stop for manual charging, Boost, ordinary Solar Surplus, or sessions started externally. This setting is on by default. To turn it off, open **EV charging** in PowerSync's integration options and switch off **Pause automatic EV charging while Sigenergy is off-grid**.
 

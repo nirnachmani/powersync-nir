@@ -83,6 +83,9 @@ def _mark_shared_stop_dispatch():
             backend = (pending.get("physical_params") or {}).get("charger_type") or "shared charger"
             _log_ev_stop_request(backend, pending.get("params") or {})
         pending["dispatch_at"] = datetime.now(dt_timezone.utc)
+    outage = _outage_stop_dispatch.get()
+    if outage is not None and outage["task"] is asyncio.current_task():
+        outage["dispatched"] = True
 
 from homeassistant.core import HomeAssistant
 from homeassistant.config_entries import ConfigEntry
@@ -4192,6 +4195,8 @@ async def _start_sigenergy_charger(
 
 def _shared_generic_stop_authorized(hass, config_entry, physical, params):
     """Revalidate the exact fenced episode synchronously at the write boundary."""
+    if not _outage_stop_write_ready():
+        return False
     pending = _shared_stop_dispatch.get()
     if pending is None:
         return not params.get("shared_loadpoint_binding")
@@ -4258,6 +4263,8 @@ async def _stop_sigenergy_charger(
         task = asyncio.current_task()
 
         def authorized():
+            if not _outage_stop_write_ready():
+                return False
             lease_id, current_lease = get_ev_ownership(hass, config_entry, physical)
             selected = resolve_active_shared_profile(hass, config_entry)
             handoff = bool(
@@ -4296,7 +4303,15 @@ async def _stop_sigenergy_charger(
         controller._shared_write_authorized = write_authorized
     else:
         authorized = None
-        if callable(ready := params.get("_unshared_evac_retest_ready")):
+        if _outage_stop_dispatch.get() is not None:
+            def outage_write_authorized():
+                if not _outage_stop_write_ready():
+                    return False
+                _mark_shared_stop_dispatch()
+                return True
+
+            controller._shared_write_authorized = outage_write_authorized
+        elif callable(ready := params.get("_unshared_evac_retest_ready")):
             if not ready():
                 return False
             controller._shared_write_authorized = ready
@@ -11391,6 +11406,8 @@ async def _set_vehicle_amps_unchecked(
         try:
             if amps == 0:
                 # Stop/pause charging; no await between authority check and dispatch.
+                if not _outage_stop_write_ready():
+                    return False
                 if params.get("shared_loadpoint_binding") and not _shared_generic_stop_authorized(
                     hass, config_entry, vehicle_id, params
                 ):
@@ -11401,7 +11418,7 @@ async def _set_vehicle_amps_unchecked(
                     _mark_shared_stop_dispatch()
                     await _turn_off_generic_charger_switch(hass, switch_domain, switch_entity)
                 elif amps_entity and not await _set_generic_charger_amps_entity(
-                    hass, amps_entity, 0, manual_failure
+                    hass, amps_entity, 0, manual_failure, **_outage_generic_stop_guard(),
                 ):
                     return False
             else:
@@ -25243,6 +25260,25 @@ async def _settle_pending_shared_stop(hass, config_entry, vid, state, vehicles):
 
 
 _dynamic_stop_lock_owner: ContextVar[Any] = ContextVar("dynamic_stop_lock_owner", default=None)
+_outage_stop_dispatch: ContextVar[Any] = ContextVar("outage_stop_dispatch", default=None)
+
+
+def _outage_stop_write_ready():
+    dispatch = _outage_stop_dispatch.get()
+    return dispatch is None or (dispatch["task"] is asyncio.current_task() and dispatch["ready"]())
+
+
+def _outage_generic_stop_guard():
+    return {"authorize_write": _outage_stop_write_ready} if _outage_stop_dispatch.get() is not None else {}
+
+
+def _retire_dynamic_ev_stop_timers(state):
+    state["active"] = False
+    for timer_key in ("cancel_timer", "quick_stop_timer"):
+        cancel = state.get(timer_key)
+        if cancel:
+            cancel()
+            state[timer_key] = None
 
 
 async def async_stop_owned_ev_charging_for_outage(hass, config_entry):
@@ -25274,10 +25310,24 @@ async def async_stop_owned_ev_charging_for_outage(hass, config_entry):
                 from .ev_charging_planner import _capture_shared_executor_stop
 
                 snapshot = _capture_shared_executor_stop(config_entry, lease, standalone_loadpoint=physical)
-            stopped = await _stop_dynamic_under_transition_lock(hass, config_entry, {
-                **params, "vehicle_id": physical, "stop_charging": True, "stop_reason": GRID_OUTAGE_REASON,
-                "_expected_state": runtime, "_expected_pause_lease": lease,
-            })
+            identity = _generic_start_lease_identity(lease)
+
+            def exact_session():
+                return (_dynamic_ev_state.get(config_entry.entry_id, {}).get(physical) is runtime
+                        and get_ev_ownership(hass, config_entry, physical)[1] is lease
+                        and _generic_start_lease_identity(lease) == identity
+                        and not ev_boost_dispatch_in_flight(hass, config_entry, physical))
+
+            dispatch = {"task": asyncio.current_task(), "dispatched": False, "current": exact_session,
+                        "ready": lambda: exact_session() and ev_grid_outage_active(hass, config_entry)}
+            token = _outage_stop_dispatch.set(dispatch)
+            try:
+                stopped = await _stop_dynamic_under_transition_lock(hass, config_entry, {
+                    **params, "vehicle_id": physical, "stop_charging": True, "stop_reason": GRID_OUTAGE_REASON,
+                    "_expected_state": runtime, "_expected_pause_lease": lease,
+                })
+            finally:
+                _outage_stop_dispatch.reset(token)
             if stopped and snapshot and get_ev_ownership(hass, config_entry, physical)[1] is None:
                 snapshot["complete"](config_entry, snapshot)
 
@@ -25551,12 +25601,17 @@ async def _action_stop_ev_charging_dynamic_locked(
                     or resolve_active_shared_profile(hass, config_entry) != profile))):
             return False
 
+    outage_dispatch = _outage_stop_dispatch.get()
+    if outage_dispatch is not None and not _outage_stop_write_ready():
+        return False
     pending_shared_stop = False
     remaining_vehicle_ids = []
     for vid in vehicle_ids_to_stop:
         state = vehicles.get(vid)
         state_params = state.get("params", {}) if state else {}
         if state and state.get("pending_stop"):
+            if outage_dispatch is not None:
+                return False  # Reconciliation, not a new hold, owns existing fences.
             pending = state["pending_stop"]
             if stop_charging and pending["params"].get("_shared_runtime_pause") and not params.get("_shared_runtime_pause"):
                 from .ev_ownership import owner_family
@@ -25639,17 +25694,12 @@ async def _action_stop_ev_charging_dynamic_locked(
                             if physical_params.get("charger_type") == "sigenergy" else None),
         }
         hass.data.setdefault(DOMAIN, {}).setdefault(entry_id, {}).setdefault("_shared_stop_fences", {})[vid] = state["pending_stop"]
-        if not params.get("_shared_runtime_pause"):
-            state["active"] = False
-            for timer_key in ("cancel_timer", "quick_stop_timer"):
-                cancel = state.get(timer_key)
-                if cancel:
-                    cancel()
-                    state[timer_key] = None
+        if not params.get("_shared_runtime_pause") and outage_dispatch is None:
+            _retire_dynamic_ev_stop_timers(state)
         pending_shared_stop = True
         from uuid import uuid4
         from .shared_stop_storage import (
-            PARAMETER_NAMES, MalformedPendingStop, PendingStopConflict, upsert_pending_stop,
+            PARAMETER_NAMES, MalformedPendingStop, PendingStopConflict, delete_pending_stop, upsert_pending_stop,
         )
         pending = state["pending_stop"]
         if not params.get("_shared_runtime_pause"):
@@ -25749,7 +25799,7 @@ async def _action_stop_ev_charging_dynamic_locked(
                         await _turn_off_generic_charger_switch(hass, domain, switch)
                         success = True
                     else:
-                        success = await _set_generic_charger_amps_entity(hass, amps_entity, 0)
+                        success = await _set_generic_charger_amps_entity(hass, amps_entity, 0, **_outage_generic_stop_guard())
                 else:
                     success = await _stop_sigenergy_charger(hass, config_entry, state_params)
             else:
@@ -25773,6 +25823,8 @@ async def _action_stop_ev_charging_dynamic_locked(
             _shared_stop_dispatch.reset(token)
             if direct_token is not None:
                 _direct_shared_stop_owner.reset(direct_token)
+            if outage_dispatch is not None and pending.get("dispatch_at") is not None:
+                _retire_dynamic_ev_stop_timers(state)
             # The transport marked the actual dispatch boundary, even if the
             # handler later raised. Do not infer dispatch from its return.
             try:
@@ -25787,6 +25839,25 @@ async def _action_stop_ev_charging_dynamic_locked(
                             'owner_mode': state_params.get('owner_mode'), **link})
             except Exception:
                 pass
+        if outage_dispatch is not None and pending.get("dispatch_at") is None:
+            # No command reached either transport. Preserve the active episode
+            # and remove only this unissued fence, never a dispatched Stop.
+            if record is None and store is not None:
+                pending["status"] = "storage_conflict"
+                continue  # A failed save does not tell us what is on disk.
+            if record is not None:
+                try:
+                    await delete_pending_stop(store, vid, expected_generation=record["generation"],
+                                              expected_revision=record["revision"])
+                except Exception:
+                    pending["status"] = "storage_conflict"
+                    _warn_shared_stop_storage_failure(hass, config_entry, vid, pending)
+                    continue
+            fences = hass.data.get(DOMAIN, {}).get(entry_id, {}).get("_shared_stop_fences", {})
+            if vehicles.get(vid) is state and state.get("pending_stop") is pending and fences.get(vid) is pending:
+                state.pop("pending_stop")
+                fences.pop(vid)
+            continue
         status = ("validation_rejected_before_dispatch" if success is _GENERIC_VALIDATION_REJECTED
                   else "connect_rejected_before_dispatch" if success is _EVAC_CONNECT_REJECTED
                   else "unconfirmed" if success else "unknown")
@@ -25812,6 +25883,14 @@ async def _action_stop_ev_charging_dynamic_locked(
         return False
 
     # Collect per-vehicle params before deleting state (needed for stop)
+    outage_stop_result = None
+    if outage_dispatch is not None and vehicle_ids_to_stop:
+        # A standalone outage Stop must keep its exact lease until the write
+        # is attempted. Revocation leaves the running controller untouched.
+        vid = vehicle_ids_to_stop[0]
+        outage_stop_result = bool(await _set_vehicle_amps(hass, config_entry, vid, 0, vehicles[vid]["params"]))
+        if not outage_dispatch["dispatched"] or not outage_dispatch["current"]():
+            return False
     vehicle_params: Dict[str, dict] = {}
     released_vehicle_ids: set[str] = set()
     passive_vehicle_ids: set[str] = set()
@@ -25831,6 +25910,7 @@ async def _action_stop_ev_charging_dynamic_locked(
         state_owner = state_params.get("owner_mode") or state_params.get("dynamic_mode")
         if (
             stop_charging
+            and outage_stop_result is None
             and state_owner
             and (state or params.get("stop_untracked"))
             and owner_family(state_owner) != "manual"
@@ -25921,7 +26001,8 @@ async def _action_stop_ev_charging_dynamic_locked(
             if params.get("manual_stop") or not no_draw_to_announce:
                 notify_after_physical_stop[vid] = state.get("params", {})
 
-            if vehicles.get(vid) is not state:
+            if (vehicles.get(vid) is not state
+                    or (outage_dispatch is not None and not outage_dispatch["current"]())):
                 replaced_vehicle_ids.add(vid)
                 _LOGGER.debug(
                     "Dynamic EV: Session for %s was replaced during teardown; "
@@ -25991,7 +26072,9 @@ async def _action_stop_ev_charging_dynamic_locked(
                 continue
             v_params = vehicle_params.get(vid_to_stop, {})
             charger_type = v_params.get("charger_type", "tesla")
-            if charger_type in ("generic", "ocpp", "zaptec", "sigenergy"):
+            if outage_stop_result is not None:
+                stop_success = outage_stop_result
+            elif charger_type in ("generic", "ocpp", "zaptec", "sigenergy"):
                 # Use _set_vehicle_amps which handles all charger types
                 stop_success = await _set_vehicle_amps(hass, config_entry, vid_to_stop, 0, v_params)
             else:

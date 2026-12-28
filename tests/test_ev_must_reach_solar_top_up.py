@@ -27,6 +27,7 @@ from test_shared_pause_evac_behavior import FakeEvac
     'adopted_manual_hold_at_write', 'unshared_manual_hold_at_write', 'adopted_manual_hold_at_start',
     'adopted_expired_hold',
     'adopted_outage', 'adopted_outage_at_start', 'unshared_outage_at_write',
+    'adopted_wake_control', 'unshared_wake_control', 'unshared_outage',
 ])
 def test_deadline_solar_grid_residual_uses_one_adopted_allocation(monkeypatch, backend, scenario):
     from power_sync.automations.ev_ownership import claim_ev_ownership, get_ev_ownership, record_manual_stop_hold
@@ -104,6 +105,13 @@ def test_deadline_solar_grid_residual_uses_one_adopted_allocation(monkeypatch, b
         settings.limit_grid_import = True
     settings.min_charge_amps, settings.max_charge_amps = 6, 32
     settings.voltage, settings.phases = 230, 1
+    wake_probe = scenario in {'adopted_wake_control', 'unshared_wake_control', 'adopted_outage', 'unshared_outage'}
+    off_grid_at_admission = scenario in {'adopted_outage', 'unshared_outage'}
+    if wake_probe:
+        settings.pre_charge_wake_entity = 'button.wake_ev'
+        settings.pre_charge_wake_duration_seconds = 0
+        get = hass.states.get
+        hass.states.get = lambda entity: SimpleNamespace(state='unknown') if entity == 'button.wake_ev' else get(entity)
     state = executor.get_state(profile)
     state.current_plan, state.last_plan_update = draft, now.replace(tzinfo=None)
     prices = [.31] * len(stamps)
@@ -245,9 +253,9 @@ def test_deadline_solar_grid_residual_uses_one_adopted_allocation(monkeypatch, b
             monkeypatch.setattr(actions, '_start_generic_charger_switch', start)
 
         async def dispatch():
-            if 'outage' in scenario:
+            if 'outage' in scenario or wake_probe:
                 data['sigenergy_coordinator'] = SimpleNamespace(last_update_success=True,
-                    data={'on_off_grid_status': int(scenario == 'adopted_outage')})
+                    data={'on_off_grid_status': int(off_grid_at_admission)})
             if scenario in {'adopted_manual_hold', 'adopted_manual_hold_unshared'}:
                 record_manual_stop_hold(hass, entry, physical)
             elif scenario == 'adopted_expired_hold':
@@ -263,12 +271,16 @@ def test_deadline_solar_grid_residual_uses_one_adopted_allocation(monkeypatch, b
                            if c.args[:2] == ('number', 'set_value')]
             start_writes = [c for c in hass.services.async_call.await_args_list
                             if c.args[:2] == ('switch', 'turn_on')]
+        if wake_probe:
+            wakes = [c.args[2]['entity_id'] for c in hass.services.async_call.await_args_list
+                     if c.args[:2] == ('button', 'press')]
+            assert wakes == (['button.wake_ev'] if backend == 'generic' and not off_grid_at_admission else [])
         rejected_at_write = scenario.endswith('_at_write')
         rejected_at_start = scenario.endswith('_at_start')
         assert mutation_applied == (rejected_at_write or rejected_at_start), state.last_decision_reason
         expected = ([] if rejected_at_write or adopted_zero or scenario in {
                         'live_demand', 'adopted_manual_hold', 'adopted_manual_hold_unshared',
-                        'adopted_outage',
+                        'adopted_outage', 'unshared_outage',
                     }
                     else [{'limited_headroom': 7, 'adopted_current_unshared': 16}.get(scenario, 32)])
         assert rate_writes == expected, state.last_decision_reason
