@@ -576,6 +576,16 @@ def test_ev_sigenergy_outage_option_round_trips_and_preserves_opt_out(key):
         assert 'Sigenergy' in json.loads(path.read_text())['options']['step']['ev_charging']['data'][key]
 
 
+def test_ev_sigenergy_solar_discharge_pause_is_opt_in():
+    key = 'ev_solar_pause_on_battery_discharge'
+    assert key not in _save_ev_options({}, {})
+    saved = _save_ev_options({}, {key: True})
+    assert saved[key] is True and _save_ev_options(saved, {})[key] is True
+    assert _save_ev_options(saved, {key: False})[key] is False
+    for path in (STRINGS_PATH, TRANSLATIONS_PATH):
+        assert 'Solar Surplus' in json.loads(path.read_text())['options']['step']['ev_charging']['data'][key]
+
+
 def test_evac_battery_boost_cutoff_is_opt_in_and_round_trips():
     key = 'sigenergy_evac_battery_boost_cutoff_soc'
     assert key not in _save_ev_options({}, {})

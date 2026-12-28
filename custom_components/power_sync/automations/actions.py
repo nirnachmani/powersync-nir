@@ -83,9 +83,9 @@ def _mark_shared_stop_dispatch():
             backend = (pending.get("physical_params") or {}).get("charger_type") or "shared charger"
             _log_ev_stop_request(backend, pending.get("params") or {})
         pending["dispatch_at"] = datetime.now(dt_timezone.utc)
-    outage = _outage_stop_dispatch.get()
-    if outage is not None and outage["task"] is asyncio.current_task():
-        outage["dispatched"] = True
+    policy_stop = _ev_policy_stop_dispatch.get()
+    if policy_stop is not None and policy_stop["task"] is asyncio.current_task():
+        policy_stop["dispatched"] = True
 
 from homeassistant.core import HomeAssistant
 from homeassistant.config_entries import ConfigEntry
@@ -97,7 +97,9 @@ from homeassistant.util import dt as dt_util
 from ..const import (
     DOMAIN,
     CONF_EV_PROVIDER,
+    CONF_EV_SOLAR_PAUSE_ON_BATTERY_DISCHARGE,
     CONF_GENERIC_CHARGER_PRIORITISE_PRICE_LEVEL_EV,
+    CONF_MONITORING_MODE,
     EV_PROVIDER_FLEET_API,
     EV_PROVIDER_TESLA_BLE,
     EV_PROVIDER_TESLEMETRY_BT,
@@ -4195,7 +4197,7 @@ async def _start_sigenergy_charger(
 
 def _shared_generic_stop_authorized(hass, config_entry, physical, params):
     """Revalidate the exact fenced episode synchronously at the write boundary."""
-    if not _outage_stop_write_ready():
+    if not _ev_policy_stop_write_ready():
         return False
     pending = _shared_stop_dispatch.get()
     if pending is None:
@@ -4263,7 +4265,7 @@ async def _stop_sigenergy_charger(
         task = asyncio.current_task()
 
         def authorized():
-            if not _outage_stop_write_ready():
+            if not _ev_policy_stop_write_ready():
                 return False
             lease_id, current_lease = get_ev_ownership(hass, config_entry, physical)
             selected = resolve_active_shared_profile(hass, config_entry)
@@ -4303,14 +4305,14 @@ async def _stop_sigenergy_charger(
         controller._shared_write_authorized = write_authorized
     else:
         authorized = None
-        if _outage_stop_dispatch.get() is not None:
-            def outage_write_authorized():
-                if not _outage_stop_write_ready():
+        if _ev_policy_stop_dispatch.get() is not None:
+            def policy_stop_write_authorized():
+                if not _ev_policy_stop_write_ready():
                     return False
                 _mark_shared_stop_dispatch()
                 return True
 
-            controller._shared_write_authorized = outage_write_authorized
+            controller._shared_write_authorized = policy_stop_write_authorized
         elif callable(ready := params.get("_unshared_evac_retest_ready")):
             if not ready():
                 return False
@@ -11414,7 +11416,7 @@ async def _set_vehicle_amps_unchecked(
         try:
             if amps == 0:
                 # Stop/pause charging; no await between authority check and dispatch.
-                if not _outage_stop_write_ready():
+                if not _ev_policy_stop_write_ready():
                     return False
                 if params.get("shared_loadpoint_binding") and not _shared_generic_stop_authorized(
                     hass, config_entry, vehicle_id, params
@@ -11426,7 +11428,7 @@ async def _set_vehicle_amps_unchecked(
                     _mark_shared_stop_dispatch()
                     await _turn_off_generic_charger_switch(hass, switch_domain, switch_entity)
                 elif amps_entity and not await _set_generic_charger_amps_entity(
-                    hass, amps_entity, 0, manual_failure, **_outage_generic_stop_guard(),
+                    hass, amps_entity, 0, manual_failure, **_ev_policy_generic_stop_guard(),
                 ):
                     return False
             else:
@@ -16376,6 +16378,79 @@ def _active_solar_retest_rate_verifiable(hass, params, state):
                           and not _generic_switch_needs_reset(hass, switch))
 
 
+def _solar_discharge_pause_guard(hass, entry, physical, params, state, live, ev_draw_kw, native_meter):
+    """Authorize a stop-delay bypass only from current, paired Sigenergy and EV evidence."""
+    if params.get("owner_mode") != "solar_surplus" or not state.get("charging_started"):
+        return None
+    if entry.options.get(CONF_EV_SOLAR_PAUSE_ON_BATTERY_DISCHARGE,
+                         entry.data.get(CONF_EV_SOLAR_PAUSE_ON_BATTERY_DISCHARGE)) is not True:
+        return None
+    from .ev_ownership import ev_boost_dispatch_in_flight, get_ev_ownership
+    from .live_status import site_live_status
+
+    entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+    coordinator = entry_data.get("sigenergy_coordinator")
+    raw = getattr(coordinator, "data", None)
+    lease_id, lease = get_ev_ownership(hass, entry, physical)
+    if (not isinstance(raw, dict) or lease_id != physical or not lease
+            or lease.get("owner") != "powersync" or lease.get("owner_mode") != "solar_surplus"
+            or not math.isfinite(ev_draw_kw) or ev_draw_kw <= _ACTIVE_EV_POWER_EPSILON_KW):
+        return None
+    session = state.get("session_id")
+    profile = lease.get("active_profile_id")
+    native = physical == "sigenergy_charger" and params.get("sigenergy_charger_type") == "evac"
+    native_config = _sigenergy_charger_config(entry, {}) if native else None
+    observed = raw.get("telemetry_observed_at")
+    at = observed.get("battery_power") if isinstance(observed, dict) else None
+    powers = tuple(live.get(key) for key in ("grid_power", "battery_power", "solar_power"))
+    if (not all(type(value) in (int, float) and math.isfinite(value) for value in powers)
+            or powers[1] + min(0, powers[0]) <= 1000 * _ACTIVE_EV_POWER_EPSILON_KW):
+        return None  # Discharge fully absorbed by grid export is not a Solar shortfall source.
+
+    def current():
+        live_id, live_lease = get_ev_ownership(hass, entry, physical)
+        return (hass.data.get(DOMAIN, {}).get(entry.entry_id) is entry_data
+                and _dynamic_ev_state.get(entry.entry_id, {}).get(physical) is state
+                and state.get("active") and state.get("params") is params and state.get("session_id") == session
+                and live_id == physical and live_lease is lease
+                and lease.get("session_id") == session and lease.get("active_profile_id") == profile
+                and lease.get("owner_mode") == "solar_surplus" and lease.get("owner") == "powersync"
+                and not lease.get("adoption_provenance") and not state.get("external_generic_session")
+                and not state.get("external_manual_override")
+                and not lease.get("stop_settling") and not ev_boost_dispatch_in_flight(hass, entry, physical))
+
+    def ready():
+        opts = {**entry.data, **entry.options}
+        now = datetime.now(dt_timezone.utc)
+        age = timedelta(seconds=30)
+        if (not current() or opts.get(CONF_EV_SOLAR_PAUSE_ON_BATTERY_DISCHARGE) is not True
+                or opts.get(CONF_MONITORING_MODE) or entry_data.get("calibration_suspected")
+                or entry_data.get("sigenergy_coordinator") is not coordinator
+                or not is_current_ev_power_observation(at, at=now, max_age=age)):
+            return False
+        latest, source, _ = site_live_status(entry_data, now)
+        if (source is not raw or latest is None or latest.get("site_observed_at") != live.get("site_observed_at")
+                or tuple(latest.get(key) for key in ("grid_power", "battery_power", "solar_power")) != powers):
+            return False
+        qualified = {"site_measured_at": at}
+        if any(_site_sample_predates_ev_rate_change(qualified, state, timestamp_key=key)
+               for key in ("_ev_rate_changed_at", "_solar_rate_changed_at")):
+            return False
+        if native:
+            if _sigenergy_charger_config(entry, params) != native_config or _sigenergy_charger_config(entry, {}) != native_config:
+                return False
+            meter = native_meter  # Use the direct EVAC read from this tick, not a display refresh.
+        else:
+            meter = _dynamic_ev_rate_meter(hass, entry, physical, params)
+        skew = timedelta(seconds=15)
+        return bool(meter and is_current_ev_power_observation(meter[1], at=now, max_age=age)
+                    and abs(meter[0] - ev_draw_kw) <= .25
+                    and (is_current_ev_power_observation(meter[1], at=at, max_age=skew)
+                         or is_current_ev_power_observation(at, at=meter[1], max_age=skew)))
+
+    return {"task": asyncio.current_task(), "dispatched": False, "current": current, "ready": ready} if ready() else None
+
+
 def _sigen_solar_sample_still_current(entry_data, at, *, zero_export):
     from .live_status import _native_zero_export
 
@@ -16953,6 +17028,7 @@ async def _dynamic_ev_update_surplus_impl(
     # accounting falls back to commanded amps, which are zero after a reload
     # while the charger keeps delivering.
     sigenergy_charger_power_kw = None
+    sigenergy_meter_at = None
     sigenergy_params = next(
         (
             v_state.get("params") or {}
@@ -16963,6 +17039,7 @@ async def _dynamic_ev_update_surplus_impl(
         None,
     )
     if sigenergy_params is not None:
+        sigenergy_meter_at = datetime.now(dt_timezone.utc)
         sigenergy_charger_power_kw = await _read_sigenergy_charger_power_kw(
             hass,
             config_entry,
@@ -18634,6 +18711,7 @@ async def _dynamic_ev_update_surplus_impl(
     # Hysteresis: don't start unless we have sustained surplus
     sustained_minutes = params.get("sustained_surplus_minutes", 2)
     stop_delay_minutes = params.get("stop_delay_minutes", 5)
+    discharge_pause = None
 
     # Keep the existing nearest-amp targeting once charging is viable, but do
     # not let rounding manufacture the minimum needed to start or continue.
@@ -18674,7 +18752,18 @@ async def _dynamic_ev_update_surplus_impl(
         if effective_current_amps > 0:
             # Track how long we've been below threshold
             low_surplus_start = state.get("low_surplus_start")
-            if low_surplus_start is None:
+            in_grace = (low_surplus_start is None
+                        or datetime.now() - low_surplus_start < timedelta(minutes=stop_delay_minutes))
+            if (in_grace and available_amps + 1e-9 < min_amps and gap_reason is None
+                    and current_vehicle_power_available):
+                discharge_pause = _solar_discharge_pause_guard(
+                    hass, config_entry, vehicle_id, params, state, live_status, observed_current_power_kw,
+                    (sigenergy_charger_power_kw, sigenergy_meter_at)
+                    if sigenergy_params is params and sigenergy_charger_power_kw is not None else None,
+                )
+            if discharge_pause is not None:
+                new_amps = 0
+            elif low_surplus_start is None:
                 state["low_surplus_start"] = datetime.now()
                 # Preserve the active charging session during the stop-delay
                 # grace period, but shed any current above the charger's real
@@ -18923,6 +19012,7 @@ async def _dynamic_ev_update_surplus_impl(
         if observer is not None:
             decision_reason = ('optimizer_zero' if optimizer_ceiling_amps == 0 else
                                'trial_ended' if load_probe_amps == 0 else
+                               'solar_battery_discharging' if discharge_pause is not None else
                                'solar_live_rate_retained' if retained_open_export_rate else
                                'surplus_stop_delay_elapsed' if executable_available_amps + 1e-9 < min_amps and effective_current_amps > 0 and new_amps == 0 else
                                'surplus_stop_delay_wait' if executable_available_amps + 1e-9 < min_amps and effective_current_amps > 0 else
@@ -18954,6 +19044,8 @@ async def _dynamic_ev_update_surplus_impl(
         f"Surplus: {surplus_kw:.1f}kW, Allocated: {my_surplus_kw:.1f}kW, "
         f"Battery: {battery_label}, Target: {new_amps}A"
     )
+    if discharge_pause is not None:
+        state["reason"] = "Home battery is discharging and solar is below the minimum rate; " + state["reason"]
     if load_probe_amps is not None:
         state["reason"] = "Bounded solar availability trial; " + state["reason"]
     if gap_reason is not None and new_amps > 0:
@@ -19114,7 +19206,19 @@ async def _dynamic_ev_update_surplus_impl(
 
             command_params = {**command_params, '_solar_rate_only': True,
                               '_unshared_evac_retest_ready': adopted_rate_ready}
-        success = started_at_target or await _set_vehicle_amps(hass, config_entry, vehicle_id, new_amps, command_params)
+        if discharge_pause is not None:
+            token = _ev_policy_stop_dispatch.set(discharge_pause)
+            try:
+                success = await _set_vehicle_amps(hass, config_entry, vehicle_id, 0, params)
+            finally:
+                _ev_policy_stop_dispatch.reset(token)
+            if not discharge_pause["current"]():
+                return
+            if not discharge_pause["dispatched"] and not state.get("pending_stop"):
+                state.pop("stop_outcome", None)
+                return  # A superseded measurement was not a failed Stop.
+        else:
+            success = started_at_target or await _set_vehicle_amps(hass, config_entry, vehicle_id, new_amps, command_params)
         if retest_offer is not None and retest is not None:
             retest["dispatched"] = True
         if _session_was_replaced("amp adjustment"):
@@ -25274,16 +25378,16 @@ async def _settle_pending_shared_stop(hass, config_entry, vid, state, vehicles):
 
 
 _dynamic_stop_lock_owner: ContextVar[Any] = ContextVar("dynamic_stop_lock_owner", default=None)
-_outage_stop_dispatch: ContextVar[Any] = ContextVar("outage_stop_dispatch", default=None)
+_ev_policy_stop_dispatch: ContextVar[Any] = ContextVar("ev_policy_stop_dispatch", default=None)
 
 
-def _outage_stop_write_ready():
-    dispatch = _outage_stop_dispatch.get()
+def _ev_policy_stop_write_ready():
+    dispatch = _ev_policy_stop_dispatch.get()
     return dispatch is None or (dispatch["task"] is asyncio.current_task() and dispatch["ready"]())
 
 
-def _outage_generic_stop_guard():
-    return {"authorize_write": _outage_stop_write_ready} if _outage_stop_dispatch.get() is not None else {}
+def _ev_policy_generic_stop_guard():
+    return {"authorize_write": _ev_policy_stop_write_ready} if _ev_policy_stop_dispatch.get() is not None else {}
 
 
 def _retire_dynamic_ev_stop_timers(state):
@@ -25361,14 +25465,14 @@ async def async_stop_owned_ev_charging_for_outage(hass, config_entry):
             dispatch = {"task": asyncio.current_task(), "dispatched": False, "current": exact_session,
                         "ready": lambda: exact_session() and covered() and (
                             not lease.get("adoption_provenance") or ev_outage_stops_all_charging(hass, config_entry))}
-            token = _outage_stop_dispatch.set(dispatch)
+            token = _ev_policy_stop_dispatch.set(dispatch)
             try:
                 stopped = await _stop_dynamic_under_transition_lock(hass, config_entry, {
                     **params, "vehicle_id": physical, "stop_charging": True, "stop_reason": GRID_OUTAGE_REASON,
                     "_expected_state": runtime, "_expected_pause_lease": lease,
                 })
             finally:
-                _outage_stop_dispatch.reset(token)
+                _ev_policy_stop_dispatch.reset(token)
             if stop_all and dispatch["dispatched"] and not params.get("shared_loadpoint_binding"):
                 _note_standalone_outage_stop(data, physical, stop_target, stopped)
             if stopped and snapshot and get_ev_ownership(hass, config_entry, physical)[1] is None:
@@ -25495,7 +25599,7 @@ async def async_stop_observed_ev_charging_for_outage(hass, entry):
                         and (backend != "generic" or _generic_charger_charge_state(hass, params) is True))
 
             dispatch = {"task": asyncio.current_task(), "dispatched": False, "current": still_current, "ready": ready}
-            token = _outage_stop_dispatch.set(dispatch)
+            token = _ev_policy_stop_dispatch.set(dispatch)
             accepted = False
             try:
                 if runtime is not None:
@@ -25507,7 +25611,7 @@ async def async_stop_observed_ev_charging_for_outage(hass, entry):
             except Exception:
                 _LOGGER.exception("Could not stop observed off-grid EV charging")
             finally:
-                _outage_stop_dispatch.reset(token)
+                _ev_policy_stop_dispatch.reset(token)
                 if not is_shared_stop_fenced(hass, entry, physical):
                     if synthetic and vehicles.get(physical) is runtime:
                         vehicles.pop(physical)
@@ -25790,8 +25894,8 @@ async def _action_stop_ev_charging_dynamic_locked(
                     or resolve_active_shared_profile(hass, config_entry) != profile))):
             return False
 
-    outage_dispatch = _outage_stop_dispatch.get()
-    if outage_dispatch is not None and not _outage_stop_write_ready():
+    policy_dispatch = _ev_policy_stop_dispatch.get()
+    if policy_dispatch is not None and not _ev_policy_stop_write_ready():
         return False
     pending_shared_stop = False
     remaining_vehicle_ids = []
@@ -25799,7 +25903,7 @@ async def _action_stop_ev_charging_dynamic_locked(
         state = vehicles.get(vid)
         state_params = state.get("params", {}) if state else {}
         if state and state.get("pending_stop"):
-            if outage_dispatch is not None:
+            if policy_dispatch is not None:
                 return False  # Reconciliation, not a new hold, owns existing fences.
             pending = state["pending_stop"]
             if stop_charging and pending["params"].get("_shared_runtime_pause") and not params.get("_shared_runtime_pause"):
@@ -25883,7 +25987,7 @@ async def _action_stop_ev_charging_dynamic_locked(
                             if physical_params.get("charger_type") == "sigenergy" else None),
         }
         hass.data.setdefault(DOMAIN, {}).setdefault(entry_id, {}).setdefault("_shared_stop_fences", {})[vid] = state["pending_stop"]
-        if not params.get("_shared_runtime_pause") and outage_dispatch is None:
+        if not params.get("_shared_runtime_pause") and policy_dispatch is None:
             _retire_dynamic_ev_stop_timers(state)
         pending_shared_stop = True
         from uuid import uuid4
@@ -25988,7 +26092,7 @@ async def _action_stop_ev_charging_dynamic_locked(
                         await _turn_off_generic_charger_switch(hass, domain, switch)
                         success = True
                     else:
-                        success = await _set_generic_charger_amps_entity(hass, amps_entity, 0, **_outage_generic_stop_guard())
+                        success = await _set_generic_charger_amps_entity(hass, amps_entity, 0, **_ev_policy_generic_stop_guard())
                 else:
                     success = await _stop_sigenergy_charger(hass, config_entry, state_params)
             else:
@@ -26012,7 +26116,8 @@ async def _action_stop_ev_charging_dynamic_locked(
             _shared_stop_dispatch.reset(token)
             if direct_token is not None:
                 _direct_shared_stop_owner.reset(direct_token)
-            if outage_dispatch is not None and pending.get("dispatch_at") is not None:
+            if (policy_dispatch is not None and pending.get("dispatch_at") is not None
+                    and not pending["params"].get("_shared_runtime_pause")):
                 _retire_dynamic_ev_stop_timers(state)
             # The transport marked the actual dispatch boundary, even if the
             # handler later raised. Do not infer dispatch from its return.
@@ -26028,7 +26133,7 @@ async def _action_stop_ev_charging_dynamic_locked(
                             'owner_mode': state_params.get('owner_mode'), **link})
             except Exception:
                 pass
-        if outage_dispatch is not None and pending.get("dispatch_at") is None:
+        if policy_dispatch is not None and pending.get("dispatch_at") is None:
             # No command reached either transport. Preserve the active episode
             # and remove only this unissued fence, never a dispatched Stop.
             if record is None and store is not None:
@@ -26073,12 +26178,12 @@ async def _action_stop_ev_charging_dynamic_locked(
 
     # Collect per-vehicle params before deleting state (needed for stop)
     outage_stop_result = None
-    if outage_dispatch is not None and vehicle_ids_to_stop:
-        # A standalone outage Stop must keep its exact lease until the write
+    if policy_dispatch is not None and vehicle_ids_to_stop:
+        # A standalone guarded Stop must keep its exact lease until the write
         # is attempted. Revocation leaves the running controller untouched.
         vid = vehicle_ids_to_stop[0]
         outage_stop_result = bool(await _set_vehicle_amps(hass, config_entry, vid, 0, vehicles[vid]["params"]))
-        if not outage_dispatch["dispatched"] or not outage_dispatch["current"]():
+        if not policy_dispatch["dispatched"] or not policy_dispatch["current"]():
             return False
     vehicle_params: Dict[str, dict] = {}
     released_vehicle_ids: set[str] = set()
@@ -26191,7 +26296,7 @@ async def _action_stop_ev_charging_dynamic_locked(
                 notify_after_physical_stop[vid] = state.get("params", {})
 
             if (vehicles.get(vid) is not state
-                    or (outage_dispatch is not None and not outage_dispatch["current"]())):
+                    or (policy_dispatch is not None and not policy_dispatch["current"]())):
                 replaced_vehicle_ids.add(vid)
                 _LOGGER.debug(
                     "Dynamic EV: Session for %s was replaced during teardown; "

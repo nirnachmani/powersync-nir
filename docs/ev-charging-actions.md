@@ -26,6 +26,12 @@ Re-enable it with the same action and `enabled: true`. Check battery charge both
 
 These actions change the mode's saved eligibility, not the physical charger directly. Scheduled Charging, Price Level and Smart Schedule apply changes on the normal EV evaluation cycle. Solar Surplus also uses its existing disable cleanup. Enabling a mode does not force a charging start, and disabling one mode does not disable other eligible charging modes. A successful action confirms the setting was saved, not that the charger physically stopped. Monitoring Mode and existing ownership and provider safeguards still apply.
 
+## Solar Surplus stop delay on Sigenergy
+
+In PowerSync's Home Assistant integration options, open **EV charging** and turn on **Pause Solar Surplus without the stop delay when the Sigenergy battery discharges**. It is off by default. When spare solar can no longer sustain the charger's minimum and fresh, matching meter readings show the home battery discharging into the site, PowerSync can pause its running Solar Surplus session on the next evaluation instead of waiting out the stop delay. It still lowers the charge rate rather than pausing if enough solar remains for a lower rate.
+
+This applies to PowerSync-managed Generic and Sigenergy EVAC sessions, not Smart Solar, manual charging, or Boost. A Generic charger needs a configured power meter. Missing, stale or conflicting measurements leave the existing rules in force. A shared pause still waits for confirmed idle before a new start, and the normal start delay applies when solar returns. Expect more pauses on cloudy days if you enable it.
+
 ## Price Level on an already-running Generic charger
 
 For a standalone Generic charger, grid-eligible Price Level can take over an already-running charge without sending another Start. It needs an on switch and a charging status or positive power reading no more than an hour old, with no contradictory reading. If PowerSync recently asked the switch to turn off, it needs a later switch-on report and charging feedback from that new on period. If evidence is missing, it does not take over or send a compensating Stop. A new Start still requires post-command confirmation, and a shared charger still needs fresh physical evidence for the selected logical vehicle.

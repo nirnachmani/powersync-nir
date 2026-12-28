@@ -479,6 +479,7 @@ from .const import (
     CONF_EV_PROVIDER,
     CONF_EV_PAUSE_DURING_GRID_OUTAGE,
     CONF_EV_STOP_ALL_DURING_GRID_OUTAGE,
+    CONF_EV_SOLAR_PAUSE_ON_BATTERY_DISCHARGE,
     EV_PROVIDER_FLEET_API,
     EV_PROVIDER_TESLA_BLE,
     EV_PROVIDER_TESLEMETRY_BT,
@@ -16907,6 +16908,10 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                 CONF_EV_STOP_ALL_DURING_GRID_OUTAGE,
                 default=self._get_option(CONF_EV_STOP_ALL_DURING_GRID_OUTAGE, False),
             )] = BooleanSelector()
+            schema_dict[vol.Optional(
+                CONF_EV_SOLAR_PAUSE_ON_BATTERY_DISCHARGE,
+                default=self._get_option(CONF_EV_SOLAR_PAUSE_ON_BATTERY_DISCHARGE, False),
+            )] = BooleanSelector()
 
         submitted = user_input or {}
         expanded = {
@@ -17062,7 +17067,8 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
         final_data.update(flow_options)
 
         # Add EV settings
-        for key in (CONF_EV_PAUSE_DURING_GRID_OUTAGE, CONF_EV_STOP_ALL_DURING_GRID_OUTAGE):
+        for key in (CONF_EV_PAUSE_DURING_GRID_OUTAGE, CONF_EV_STOP_ALL_DURING_GRID_OUTAGE,
+                    CONF_EV_SOLAR_PAUSE_ON_BATTERY_DISCHARGE):
             if key in ev_input:
                 final_data[key] = ev_input[key]
         for key, allowed in (
