@@ -1311,6 +1311,7 @@ _ACKNOWLEDGED_BATTERY_CLAMP_BASE = '1e231c6dc642e0319cd96b1e40d8ae2214149407'
 _ACKNOWLEDGED_BATTERY_CLAMP_REVIEWED = '151d295f7ed36c98dff6d85aaf46b713d5516346'
 _COORDINATED_EXTERNAL_YIELD_REVIEWED = '66b1239256f024519d363534df18b488aac959f9'
 _REGULAR_CYCLE_EV_PORTS = (
+    ('44c55b2f0bcd1ed2cd6a0d946092d5af0cdfa4d2', {_SOLAR_RETEST_ROLLBACK_ACTIONS, _EV_START_REFUSALS}),  # HTTP start authority
     ('dc843ecd2fdcc9061968c0a4215b8b67f7dd9eb5', {_SOLAR_RETEST_ROLLBACK_ACTIONS}),  # hold refusal trace
     ('6f0e45ff9cf0022f0702f167f5f17c39629d13f9', {_SOLAR_RETEST_ROLLBACK_ACTIONS, _EV_START_REFUSALS}),  # manual-stop hold
     ('ab39d92565ebfdcb115bba21d1463e7ffd752f2b', {_EV_PLANNER}),  # preview-only proportional battery reserve
@@ -1367,6 +1368,10 @@ def _before_regular_cycle_ev_ports(actual: str, path: Path) -> str:
     (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'if _smart_start_manual_hold(hass, config_entry, vehicle_id, params):'),
     (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'and (scheduled_start_ready is None or scheduled_start_ready()))'),
     (_EV_START_REFUSALS, '"manual_stop_hold":'),
+    (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'selection_episode() != episode'),
+    (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'lease is original_lease and _generic_start_lease_identity(lease) == identity'),
+    (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'selection_only=shared_binding is not None'),
+    (_EV_START_REFUSALS, '"http_start_superseded":'),
 ])
 def test_regular_cycle_ev_ports_reject_source_and_takeover_bypasses(path, guard):
     actual = (ROOT / path).read_text(encoding='utf-8')
