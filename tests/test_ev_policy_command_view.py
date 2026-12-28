@@ -392,6 +392,139 @@ def test_mobile_start_response_does_not_own_the_whole_charger_transaction(monkey
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("command,policy", [
+    ("start_charging", None),
+    ("start_policy_charging", "limited_grid_solar"),
+])
+@pytest.mark.parametrize("backend", ["generic", "sigenergy"])
+@pytest.mark.parametrize("change", ["none", "selected_profile", "selector_episode", "lease", "queued_lease",
+                                    "unshared_none", "unshared_lease"])
+def test_http_accepted_start_keeps_original_write_authority(monkeypatch, command, policy, backend, change):
+    """Pause the real action at the charger boundary, then change live authority."""
+    import sys
+    from datetime import datetime, timezone
+
+    from test_ev_vehicle_status import _power_sync_module
+    from test_shared_loadpoint_action_guard import _Entry, _Hass, actions, ownership
+    from test_shared_pause_evac_behavior import FakeEvac
+
+    module = _power_sync_module()
+    monkeypatch.setitem(sys.modules, "power_sync.automations.actions", actions)
+    monkeypatch.setitem(sys.modules, "power_sync.automations.ev_ownership", ownership)
+    monkeypatch.setattr(module.web, "json_response", lambda payload, **kwargs: (kwargs.get("status", 200), payload))
+    monkeypatch.setattr(module.dt_util, "UTC", timezone.utc, raising=False)
+    monkeypatch.setattr(module, "async_track_point_in_utc_time", lambda *_: lambda: None)
+    shared = not change.startswith("unshared_")
+    physical = "generic_ev" if backend == "generic" else "sigenergy_charger"
+    profile = "shared_ev_profile_a" if shared else physical
+    hass, entry = _Hass(profile_a_soc="50"), _Entry()
+    monkeypatch.setattr(hass, "config_entries", SimpleNamespace(async_entries=lambda _domain: [entry]), raising=False)
+    hass.states.async_all = lambda: []
+    selector = hass.states.get("sensor.connected_vehicle")
+    selector.last_changed = datetime.now(timezone.utc)
+    hass.states.get("switch.shared_ev").state = "off"
+    if backend == "sigenergy":
+        entry.options = {**entry.options, "generic_charger_enabled": False,
+                         "sigenergy_charger_enabled": True, "sigenergy_charger_type": "evac",
+                         "sigenergy_charger_host": "charger.invalid"}
+    if not shared:
+        entry.options = {key: val for key, val in entry.options.items() if not key.startswith("shared_loadpoint_")}
+
+    class View(module.EVVehicleCommandView):
+        _start_response_wait_seconds = .01
+
+        def _get_vehicle_charging_config(self, *ids):
+            assert profile in ids
+            return {"vehicle_id": profile, "charger_type": backend}
+
+    class Request:
+        async def json(self):
+            return {"command": command, "policy": policy, "duration_minutes": 60, "vin": profile}
+
+    async def run():
+        reached, resume = asyncio.Event(), asyncio.Event()
+        writes = []
+        if change == "queued_lease":
+            admit = actions._action_start_ev_charging_dynamic_locked
+
+            async def delay_admission(*args, **kwargs):
+                reached.set()
+                await resume.wait()
+                return await admit(*args, **kwargs)
+
+            monkeypatch.setattr(actions, "_action_start_ev_charging_dynamic_locked", delay_admission)
+        if backend == "generic":
+            start = actions._start_generic_charger_switch
+
+            async def delay_switch(*args, **kwargs):
+                assert callable(kwargs["authorize_write"])
+                reached.set()
+                await resume.wait()
+                return await start(*args, **kwargs)
+
+            monkeypatch.setattr(actions, "_start_generic_charger_switch", delay_switch)
+
+            async def record_service(domain, service, *_args, **_kwargs):
+                writes.append((domain, service))
+
+            hass.services.async_call.side_effect = record_service
+        else:
+            controller = FakeEvac()
+
+            async def delay_register_write(amps=None):
+                reached.set()
+                await resume.wait()
+                if not controller._shared_write_authorized():
+                    return False
+                writes.append(("evac", "start"))
+                return True
+
+            controller.start_charging.side_effect = delay_register_write
+            controller.stop_charging.side_effect = lambda: writes.append(("evac", "stop")) or True
+            monkeypatch.setattr(actions, "_new_sigenergy_charger", lambda _config: controller)
+
+        status, response = await asyncio.wait_for(View(hass).post(Request(), profile), timeout=2)
+        assert status == 200 and response["success"] is True and "accepted" in response["data"]["message"].lower(), response
+        await asyncio.wait_for(reached.wait(), timeout=1)
+        data = hass.data["power_sync"][entry.entry_id]
+        task = data["_ev_http_start_tasks"][physical]
+        original = ownership.get_ev_ownership(hass, entry, physical)[1]
+        if change == "queued_lease" or not shared:
+            assert original is None
+        else:
+            assert original is not None and original["active_profile_id"] == profile
+        assert all(service not in ("turn_on", "turn_off", "start", "stop") for _, service in writes)
+        before = list(writes)
+        replacement = None
+        if change == "selected_profile":
+            selector.state, selector.last_changed = "tesla", datetime.now(timezone.utc)
+        elif change == "selector_episode":
+            # A → B → A before the write: the selected ID is the same, but
+            # it no longer represents the selection on which the user acted.
+            selector.last_changed = datetime.now(timezone.utc)
+        elif change in ("lease", "queued_lease", "unshared_lease"):
+            replacement = ownership.claim_ev_ownership(hass, entry, physical, owner_mode="manual",
+                session_id="replacement", extra={"active_profile_id": profile} if shared else None)
+            assert replacement is not original
+        resume.set()
+        success, _ = await asyncio.wait_for(task, timeout=1)
+        if change in ("none", "unshared_none"):
+            assert success is True
+            assert writes[len(before):] == [("switch", "turn_on") if backend == "generic" else ("evac", "start")]
+        else:
+            assert writes == before
+            assert success is False
+            assert physical not in actions._dynamic_ev_state.get(entry.entry_id, {})
+            if replacement is not None:
+                assert ownership.get_ev_ownership(hass, entry, physical)[1] is replacement
+
+    actions._dynamic_ev_state.clear()
+    try:
+        asyncio.run(run())
+    finally:
+        actions._dynamic_ev_state.clear()
+
+
 def test_manual_owner_guard_uses_manual_takeover_policy():
     source = INIT_PATH.read_text()
     method_start = source.index(

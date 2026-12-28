@@ -34,6 +34,7 @@ _REASONS = {
     "owner_busy": "Another PowerSync mode currently owns this loadpoint.",
     "stop_unconfirmed": "Waiting for fresh idle evidence for the previous shared charger session.",
     "manual_stop_hold": "Automatic charging is waiting for the manual Stop hold to expire.",
+    "http_start_superseded": "The selected EV or charger session changed before this Start could run.",
     "invalid_current": "No valid charge current within the configured and entity bounds.",
     "phase_headroom": "Per-phase mains headroom could not support the start rate.",
     "grid_after_floor": "The current home battery reading or grid-after-floor decision no longer permits this start.",

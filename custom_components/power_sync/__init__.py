@@ -17278,6 +17278,8 @@ class EVVehicleCommandView(HomeAssistantView):
 
     async def _finish_or_accept_start(self, entry, vehicle_vin, start) -> tuple[bool, str]:
         """Wait for fast results; keep an already accepted slow start alive."""
+        from .automations.actions import _bind_http_ev_start
+
         if entry is None or not (loadpoint := self._http_start_loadpoint(entry, self._manual_action_params(vehicle_vin))):
             return await start()
         entry_data = self._hass.data.get(DOMAIN, {}).get(entry.entry_id)
@@ -17289,7 +17291,7 @@ class EVVehicleCommandView(HomeAssistantView):
         if (existing := tasks.get(loadpoint)) is not None and not existing.done():
             return False, "A start is already in progress for this charger"
 
-        task = tasks[loadpoint] = asyncio.create_task(start())
+        task = tasks[loadpoint] = asyncio.create_task(_bind_http_ev_start(self._hass, entry, loadpoint, start))
 
         def forget(done):
             if tasks.get(loadpoint) is done:

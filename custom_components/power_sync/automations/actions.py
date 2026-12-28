@@ -6035,6 +6035,7 @@ async def _stop_zaptec_charging(
 _shared_io_owner = ContextVar("shared_io_owner", default=None)
 _direct_shared_stop_owner: ContextVar[Any] = ContextVar("direct_shared_stop_owner", default=None)
 _shared_callback_capability: ContextVar[Any] = ContextVar("shared_callback_capability", default=None)
+_http_ev_start_scope: ContextVar[Any] = ContextVar("http_ev_start_scope", default=None)
 _decision_trace_id: ContextVar[Any] = ContextVar("ev_decision_trace_id", default=None)
 _opportunity_diagnostic_scope: ContextVar[Any] = ContextVar("ev_opportunity_diagnostic_scope", default=None)
 
@@ -6045,6 +6046,62 @@ def _explain_start_refusal(code: str) -> None:
     scope = start_refusal_scope.get()
     if scope is not None and scope[0] is asyncio.current_task():
         scope[1].append(code)
+
+
+def _bind_http_ev_start(hass, entry, physical, start):
+    """Capture the authority of the request, not whichever lease exists after it waits."""
+    from .ev_ownership import get_ev_ownership
+    from .shared_loadpoint import binding_for_entry, resolve_active_shared_profile
+
+    entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    binding = binding_for_entry(entry)
+    profile = resolve_active_shared_profile(hass, entry) if binding else None
+
+    def selection_episode():
+        selector = hass.states.get(binding.connected_vehicle_entity) if binding else None
+        return getattr(selector, "last_changed", None)
+
+    episode = selection_episode()
+    original_lease = get_ev_ownership(hass, entry, physical)[1]
+    identity = _generic_start_lease_identity(original_lease)
+    original_runtime = _dynamic_ev_state.get(entry.entry_id, {}).get(physical)
+
+    def current(request_hass, request_entry, vehicle_id, *, allow_retired, selection_only):
+        if (request_hass is not hass or request_entry is not entry or vehicle_id != physical
+                or entry_data is None or hass.data.get(DOMAIN, {}).get(entry.entry_id) is not entry_data
+                or entry_data.get("_ev_http_starts_stopping") or binding_for_entry(entry) != binding
+                or (binding is not None and (profile is None or selection_episode() != episode
+                                             or resolve_active_shared_profile(hass, entry) != profile))):
+            return False
+        if selection_only:
+            return True  # The physical adapter captures and verifies its own new shared lease.
+        lease = get_ev_ownership(hass, entry, physical)[1]
+        runtime = _dynamic_ev_state.get(entry.entry_id, {}).get(physical)
+        lease_matches = lease is original_lease and _generic_start_lease_identity(lease) == identity
+        return ((lease_matches or (allow_retired and lease is None))
+                and (runtime is original_runtime or (allow_retired and runtime is None)))
+
+    async def run():
+        token = _http_ev_start_scope.set((asyncio.current_task(), current))
+        try:
+            return await start()
+        finally:
+            _http_ev_start_scope.reset(token)
+
+    return run()
+
+
+def _http_ev_start_current(hass, entry, vehicle_id, *, allow_retired=False, selection_only=False):
+    scope = _http_ev_start_scope.get()
+    if scope is None:
+        return True
+    task, current = scope
+    if task is asyncio.current_task() and current(
+        hass, entry, vehicle_id, allow_retired=allow_retired, selection_only=selection_only,
+    ):
+        return True
+    _explain_start_refusal("http_start_superseded")
+    return False
 
 
 def _diagnostic_elapsed_seconds(value):
@@ -10589,6 +10646,8 @@ async def _resolve_shared_loadpoint_direct_command(
                 if (fresh is None or fresh.get("vehicle_id") != physical_vehicle_id
                         or is_shared_stop_fenced(hass, config_entry, physical_vehicle_id)):
                     return None
+                if not _http_ev_start_current(hass, config_entry, physical_vehicle_id, allow_retired=True):
+                    return None
                 transfer_idle_shared_loadpoint_ownership(
                     hass,
                     config_entry,
@@ -10770,6 +10829,8 @@ async def _set_vehicle_amps_io(
         physical_id = canonical_shared_loadpoint_id(
             config_entry, profile_id, params.get("charger_type")
         ) or vehicle_id
+        if amps > 0 and not _http_ev_start_current(hass, config_entry, physical_id, allow_retired=True):
+            return False
         pending_state = _dynamic_ev_state.get(config_entry.entry_id, {}).get(physical_id)
         if amps > 0 and pending_state and pending_state.get("pending_stop"):
             return False
@@ -22439,6 +22500,8 @@ async def _action_start_ev_charging_dynamic_locked(
         "dynamic_mode",
         "battery_target",
     )
+    if not _http_ev_start_current(hass, config_entry, vehicle_id):
+        return False
     if _smart_start_manual_hold(hass, config_entry, vehicle_id, params):
         return False
     if _owner_family(requested_owner_mode) != "manual":
@@ -22593,6 +22656,8 @@ async def _action_start_ev_charging_dynamic_locked(
                 return False
 
             observation = await observe_shared_loadpoint()
+            if not _http_ev_start_current(hass, config_entry, vehicle_id):
+                return False
             reconciliation = reconcile_shared_external_session(
                 observation,
                 previous=load_reconciliation_state(hass, config_entry, vehicle_id),
@@ -22642,6 +22707,8 @@ async def _action_start_ev_charging_dynamic_locked(
                             err,
                         )
                         return False
+                if not _http_ev_start_current(hass, config_entry, vehicle_id):
+                    return False
                 live_lease_id, live_lease = get_ev_ownership(hass, config_entry, vehicle_id)
                 exact_outgoing = (entry_vehicles.get(vehicle_id) is existing_state
                                   and live_lease_id == vehicle_id
@@ -22952,6 +23019,8 @@ async def _action_start_ev_charging_dynamic_locked(
             return False
         _record_shared_opportunity_execution(hass, config_entry, params)
 
+    if not _http_ev_start_current(hass, config_entry, vehicle_id):
+        return False
     # Both same-controller and cross-controller takeover paths below can
     # dispatch Stop. Check that a proposed Battery Boost start is executable first.
     outgoing_evac = entry_vehicles.get(vehicle_id)
@@ -23546,6 +23615,8 @@ async def _action_start_ev_charging_dynamic_locked(
                 or str(owner_mode).startswith('price_level_') and current.get('solar_discovery_topup'))
                 and params.get('_opportunity_generation') == current.get('generation')):
             return False  # A discovery transfer must not turn into Stop/Start.
+    if not _http_ev_start_current(hass, config_entry, vehicle_id):
+        return False
     teardown_ok = await _stop_dynamic_under_transition_lock(
         hass,
         config_entry,
@@ -23846,6 +23917,8 @@ async def _action_start_ev_charging_dynamic_locked(
         return False
     if free_grid_idle and not _shared_free_grid_authorized(hass, config_entry, vehicle_id, params):
         return False
+    if not _http_ev_start_current(hass, config_entry, vehicle_id, allow_retired=True):
+        return False
 
     # For battery_target mode, start EV charging immediately
     # For solar_surplus mode, we wait for sufficient surplus before starting
@@ -23886,6 +23959,13 @@ async def _action_start_ev_charging_dynamic_locked(
                             and (scheduled_start_ready is None or scheduled_start_ready()))
 
                 start_params["_scheduled_start_ready"] = smart_start_ready
+            elif _http_ev_start_scope.get() is not None:
+                def http_start_ready():
+                    return (_http_ev_start_current(hass, config_entry, vehicle_id, allow_retired=True,
+                                                   selection_only=shared_binding is not None)
+                            and (scheduled_start_ready is None or scheduled_start_ready()))
+
+                start_params["_scheduled_start_ready"] = http_start_ready
             elif scheduled_start_ready is not None:
                 start_params["_scheduled_start_ready"] = scheduled_start_ready
             priority_switch = _prioritise_switch_only_price_level(hass, config_entry, params)
