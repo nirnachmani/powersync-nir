@@ -39,7 +39,8 @@ def test_vehicle_command_view_accepts_start_policy_charging():
 
     assert '"start_policy_charging"' in command_source
     assert "elif command == \"start_policy_charging\":" in command_source
-    assert "await self._start_policy_charging(" in command_source
+    assert "self._finish_or_accept_start(" in command_source
+    assert "lambda: self._start_policy_charging(" in command_source
     assert "except ValueError as err:" in command_source
 
 
@@ -282,6 +283,113 @@ def test_known_manual_command_rejection_is_a_resolved_application_response(monke
         },
         "status": 200,
     }
+
+
+@pytest.mark.parametrize("command", ["start_charging", "start_policy_charging"])
+@pytest.mark.parametrize("backend", ["generic", "sigenergy"])
+@pytest.mark.parametrize("case", ["fast_failure", "slow_success", "slow_failure", "disconnect", "stop", "unload"])
+def test_mobile_start_response_does_not_own_the_whole_charger_transaction(monkeypatch, caplog, command, backend, case):
+    from test_ev_vehicle_status import _power_sync_module
+
+    module = _power_sync_module()
+    physical = "generic_ev" if backend == "generic" else "sigenergy_charger"
+    entry = SimpleNamespace(entry_id="entry-1", data={}, options={})
+    entry_data = {}
+    hass = SimpleNamespace(data={"power_sync": {entry.entry_id: entry_data}})
+    monkeypatch.setattr(module.web, "json_response", lambda payload, **kwargs: (kwargs.get("status", 200), payload))
+
+    async def run():
+        entered, finish, cleaned = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        stopping, finish_stop = asyncio.Event(), asyncio.Event()
+        events = []
+
+        class View(module.EVVehicleCommandView):
+            _start_response_wait_seconds = 0.01 if case != "disconnect" else 10
+
+            def _get_powersync_entry(self):
+                return entry
+
+            def _manual_action_params(self, vehicle):
+                assert vehicle == physical
+                return {"charger_type": backend, "vehicle_id": physical, "sigenergy_charger_type": "evac"}
+
+            async def _loadpoint_ready_for_manual_start(self, vehicle, params):
+                return True, ""
+
+            async def _execute_manual_ev_action(self, action, vehicle, params, reason):
+                assert vehicle == physical
+                if action == "stop_ev_charging":
+                    events.append("stop")
+                    stopping.set()
+                    await finish_stop.wait()
+                    return True, ""
+                events.append("start requested")
+                entered.set()
+                try:
+                    if case != "fast_failure":
+                        await finish.wait()
+                    if case in ("fast_failure", "slow_failure"):
+                        return False, "Charger refused offline test"
+                    events.append("start completed")
+                    return True, ""
+                finally:
+                    cleaned.set()
+
+            def _schedule_manual_quick_stop(self, *args):
+                events.append("timer armed")
+
+        view = View(hass)
+
+        async def post(action):
+            async def body():
+                return {"command": action, "vin": physical, "policy": "full_grid_solar", "duration_minutes": 60}
+            return await view.post(SimpleNamespace(json=body), physical)
+
+        request = asyncio.create_task(post(command))
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        if case == "disconnect":
+            request.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await request
+            assert cleaned.is_set() and events == ["start requested"]
+        elif case == "fast_failure":
+            assert await request == (200, {"success": False, "error": "Charger refused offline test"})
+        else:
+            done, _ = await asyncio.wait({request}, timeout=0.2)
+            if not done:
+                finish.set()
+                await request
+                raise AssertionError("The HTTP response waited for the physical start to finish")
+            status, result = request.result()
+            assert status == 200 and result["success"] is True
+            assert "accepted" in result["data"]["message"].lower() and not cleaned.is_set()
+            if case == "stop":
+                stop_request = asyncio.create_task(post("stop_charging"))
+                await asyncio.wait_for(stopping.wait(), timeout=1)
+                assert cleaned.is_set() and events == ["start requested", "stop"]
+                status, result = await post(command)
+                assert status == 200 and result == {"success": False, "error": "A stop is already in progress for this charger"}
+                finish_stop.set()
+                assert (await stop_request)[1]["success"] is True
+            elif case == "unload":
+                await module._cancel_entry_ev_http_starts(hass, entry)
+                assert cleaned.is_set() and events == ["start requested"]
+                assert (await post(command))[1]["success"] is False
+            else:
+                status, result = await post(command)
+                assert status == 200 and result["success"] is False and "in progress" in result["error"]
+                assert events == ["start requested"]
+                finish.set()
+                await cleaned.wait()
+                await asyncio.sleep(0)
+                assert events == (["start requested", "start completed", "timer armed"] if case == "slow_success"
+                                  else ["start requested"])
+                if case == "slow_failure":
+                    assert "Charger refused offline test" in caplog.text
+        assert not entry_data.get("_ev_http_start_tasks")
+        assert not entry_data.get("_ev_http_stopping_loadpoints")
+
+    asyncio.run(run())
 
 
 def test_manual_owner_guard_uses_manual_takeover_policy():

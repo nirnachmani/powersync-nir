@@ -17183,13 +17183,31 @@ class EVVehicleCommandView(HomeAssistantView):
 
     async def _stop_charging(self, vehicle_vin: str | None = None) -> tuple[bool, str]:
         """Stop charging. Returns (success, message)."""
-        charger_type = self._manual_action_params(vehicle_vin).get("charger_type", "tesla")
-        success, _failure_message = await self._execute_manual_ev_action(
-            "stop_ev_charging",
-            vehicle_vin,
-            None,
-            "Manual stop from mobile",
-        )
+        params = self._manual_action_params(vehicle_vin)
+        charger_type = params.get("charger_type", "tesla")
+        entry = self._get_powersync_entry()
+        loadpoint = self._http_start_loadpoint(entry, params) if entry else None
+        entry_data = self._hass.data.get(DOMAIN, {}).get(entry.entry_id, {}) if loadpoint else {}
+        stopping = entry_data.setdefault("_ev_http_stopping_loadpoints", {}) if loadpoint else {}
+        if loadpoint:
+            stopping[loadpoint] = stopping.get(loadpoint, 0) + 1
+        try:
+            if loadpoint:
+                task = entry_data.get("_ev_http_start_tasks", {}).get(loadpoint)
+                if task is not None and not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            success, _failure_message = await self._execute_manual_ev_action(
+                "stop_ev_charging",
+                vehicle_vin,
+                None,
+                "Manual stop from mobile",
+            )
+        finally:
+            if loadpoint:
+                stopping[loadpoint] -= 1
+                if not stopping[loadpoint]:
+                    stopping.pop(loadpoint)
         if success:
             if charger_type == "zaptec":
                 return True, "Charging stopped via Zaptec"
@@ -17243,6 +17261,62 @@ class EVVehicleCommandView(HomeAssistantView):
             return True, f"Charging amps set to {amps}A"
 
         return False, "Failed to set charging amps"
+
+    @staticmethod
+    def _http_start_loadpoint(entry, params) -> str | None:
+        """Limit detached requests to the supported physical charger backends."""
+        from .automations.actions import _ev_action_loadpoint_id, _sigenergy_charger_config
+
+        if params.get("_shared_loadpoint_rejected"):
+            return None
+        charger = params.get("charger_type")
+        if charger == "generic" or (
+            charger == "sigenergy" and _sigenergy_charger_config(entry, params)["charger_type"] == "evac"
+        ):
+            return _ev_action_loadpoint_id(params)
+        return None
+
+    async def _finish_or_accept_start(self, entry, vehicle_vin, start) -> tuple[bool, str]:
+        """Wait for fast results; keep an already accepted slow start alive."""
+        if entry is None or not (loadpoint := self._http_start_loadpoint(entry, self._manual_action_params(vehicle_vin))):
+            return await start()
+        entry_data = self._hass.data.get(DOMAIN, {}).get(entry.entry_id)
+        if entry_data is None or entry_data.get("_ev_http_starts_stopping"):
+            return False, "The charger integration is unavailable"
+        if entry_data.get("_ev_http_stopping_loadpoints", {}).get(loadpoint):
+            return False, "A stop is already in progress for this charger"
+        tasks = entry_data.setdefault("_ev_http_start_tasks", {})
+        if (existing := tasks.get(loadpoint)) is not None and not existing.done():
+            return False, "A start is already in progress for this charger"
+
+        task = tasks[loadpoint] = asyncio.create_task(start())
+
+        def forget(done):
+            if tasks.get(loadpoint) is done:
+                tasks.pop(loadpoint, None)
+
+        task.add_done_callback(forget)
+        try:
+            done, _ = await asyncio.wait({task}, timeout=getattr(self, "_start_response_wait_seconds", 20.0))
+        except asyncio.CancelledError:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+        if done:
+            return (False, "Charging start cancelled") if task.cancelled() else task.result()
+
+        def report_late_result(done):
+            if done.cancelled():
+                return  # Stop, shutdown or unload cancelled the accepted request.
+            if err := done.exception():
+                _LOGGER.error("EV start failed after HTTP acceptance: %s", err)
+            else:
+                success, message = done.result()
+                if not success:
+                    _LOGGER.warning("EV start did not complete after HTTP acceptance: %s", message)
+
+        task.add_done_callback(report_late_result)
+        return True, "Start accepted. Check charger status to confirm charging."
 
     async def post(self, request: web.Request, vehicle_id: str) -> web.Response:
         """Handle POST request to send vehicle command."""
@@ -17335,19 +17409,19 @@ class EVVehicleCommandView(HomeAssistantView):
                         "error": "source_mode must be standard or grid_allowed"
                     }, status=400)
 
-                success, message = await self._start_charging(
-                    vehicle_vin,
-                    duration_minutes,
-                    source_mode,
+                success, message = await self._finish_or_accept_start(
+                    entry, vehicle_vin,
+                    lambda: self._start_charging(vehicle_vin, duration_minutes, source_mode),
                 )
 
             elif command == "start_policy_charging":
                 try:
-                    success, message = await self._start_policy_charging(
-                        data.get("policy"),
-                        vehicle_vin,
-                        data.get("duration_minutes"),
-                        data.get("preserve_home_battery"),
+                    success, message = await self._finish_or_accept_start(
+                        entry, vehicle_vin,
+                        lambda: self._start_policy_charging(
+                            data.get("policy"), vehicle_vin, data.get("duration_minutes"),
+                            data.get("preserve_home_battery"),
+                        ),
                     )
                 except ValueError as err:
                     return web.json_response({
@@ -48338,12 +48412,30 @@ class OptimizationAISummaryView(HomeAssistantView):
         return web.json_response({"success": True, **result})
 
 
+async def _cancel_entry_ev_http_starts(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Prevent accepted HTTP Starts from outliving their integration entry."""
+    entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    if entry_data is None:
+        return
+    entry_data["_ev_http_starts_stopping"] = True
+    tasks = tuple(entry_data.get("_ev_http_start_tasks", {}).values())
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
     from .automations.actions import evac_reload_requires_handback
 
     if evac_reload_requires_handback(hass, entry):
         _LOGGER.warning("Keeping the unresolved EVAC session and its Stop fence; unload deferred")
+        return False
+    await _cancel_entry_ev_http_starts(hass, entry)
+    if evac_reload_requires_handback(hass, entry):
+        hass.data[DOMAIN][entry.entry_id].pop("_ev_http_starts_stopping", None)
+        _LOGGER.warning("Keeping the unresolved EVAC session after cancelling a pending Start; unload deferred")
         return False
     _LOGGER.info("Unloading PowerSync integration")
 
