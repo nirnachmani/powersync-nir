@@ -4190,6 +4190,12 @@ class BatteryOptimizer:
                 import_bonus_prices,
                 import_bonus_cap_kwh,
             )
+            # The recovery screen limits automatic export, not an existing
+            # user force. Manual discharge was already capped to the hardware
+            # floor and this slot's site/AC limits before entering the solver.
+            for idx, mode in enumerate((manual_mode_slots or [])[:n]):
+                if mode == "export":
+                    allow_battery_export[idx] = True
 
         try:
             fixed_manual_modes = list(manual_mode_slots or [None] * n)

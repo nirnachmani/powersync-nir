@@ -244,6 +244,51 @@ def test_manual_discharge_projection_stays_fixed_in_both_solver_paths(
 
 
 @pytest.mark.parametrize(
+    "site_export_w,soc,manual_discharge_w,manual_export_w",
+    [
+        (0, 0.30, [1_000.0] * 12, [0.0] * 12),
+        (5_000, 0.30, [3_000.0] * 12, [2_000.0] * 12),
+        (5_000, 0.125, [3_000.0] * 4 + [0.0] * 8, [2_000.0] * 4 + [0.0] * 8),
+    ],
+    ids=["zero-site-cap", "manual-export-only", "hardware-floor"],
+)
+def test_manual_export_below_optimizer_reserve_keeps_only_its_own_slots(
+    battery_optimizer_module, site_export_w, soc, manual_discharge_w, manual_export_w,
+):
+    """Explicit export may use energy above the hardware floor, without unlocking later export."""
+    module = battery_optimizer_module
+    assert module.HIGHS_AVAILABLE
+    n = 24
+    start = datetime(2026, 12, 28, tzinfo=timezone.utc)
+    timestamps = [start + timedelta(minutes=5 * idx) for idx in range(n)]
+    optimizer = module.BatteryOptimizer(
+        capacity_wh=40_000, max_charge_w=10_000, max_discharge_w=10_000,
+        max_grid_export_w=site_export_w, backup_reserve=0.50, hardware_reserve=0.10,
+        efficiency=1.0, interval_minutes=5, horizon_hours=2, allow_greedy_fallback=False,
+    )
+    projection = importlib.import_module("power_sync.optimization.manual_control")
+    manual = projection.build_manual_control_projection(
+        {"active": True, "type": "discharge", "source": "user", "power_w": 3_000,
+         "expires_at": start + timedelta(hours=1)},
+        timestamps, current_soc=soc, capacity_wh=40_000, max_charge_w=10_000,
+        max_discharge_w=10_000, hardware_reserve=0.10, efficiency=1.0, interval_minutes=5,
+    )
+    result = optimizer.optimize(
+        import_prices=[0.25] * n, export_prices=[0.60] * n,
+        solar_forecast=[0.0] * n, load_forecast=[1.0] * n,
+        current_soc=soc, allow_battery_export=[True] * n, block_battery_charge=[True] * n,
+        allow_grid_charge=False, schedule_timestamps=timestamps, manual_control=manual.optimizer_payload(),
+    )
+    assert result.feasible and result.solver_used == "highs", result.lp_stats
+    actions = result.schedule.actions
+    assert [action.control_source for action in actions[:12]] == ["manual"] * 12
+    assert [action.battery_discharge_w for action in actions[:12]] == pytest.approx(manual_discharge_w)
+    assert all(action.battery_charge_w == 0 for action in actions[:12])
+    assert result.grid_export_w == pytest.approx(manual_export_w + [0.0] * 12)
+    assert all(action.soc >= 0.10 - 1e-6 for action in actions)
+
+
+@pytest.mark.parametrize(
     ("use_highs", "legacy_payload", "solar_kw", "slot_caps", "ac_limit_w", "expected_discharge"),
     [
         (True, False, 0.0, None, None, (6000, 6000)),

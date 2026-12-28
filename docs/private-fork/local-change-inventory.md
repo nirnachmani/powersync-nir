@@ -1066,6 +1066,13 @@ caller and port only the missing outcome; don't copy a second planning path.
   shows differing live switch defaults even after reopening. A later preset
   can retry both; no automatic rollback overwrites another client's settings.
 
+- Upstream `5a7964bf`: a manual discharge keeps its own export permission in
+  the plan below the optimizer reserve, only within the user timer and the
+  existing site, AC, battery power and hardware reserve limits. Automatic
+  slots still pass reserve recovery, and the optimizer does not dispatch a
+  projected manual action. Do not assume Powerwall-specific charging from
+  solar above the export limit on Sigenergy.
+
 ## Directly coupled files
 
 - `custom_components/power_sync/automations/shared_loadpoint.py`
