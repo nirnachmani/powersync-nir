@@ -1311,6 +1311,7 @@ _ACKNOWLEDGED_BATTERY_CLAMP_BASE = '1e231c6dc642e0319cd96b1e40d8ae2214149407'
 _ACKNOWLEDGED_BATTERY_CLAMP_REVIEWED = '151d295f7ed36c98dff6d85aaf46b713d5516346'
 _COORDINATED_EXTERNAL_YIELD_REVIEWED = '66b1239256f024519d363534df18b488aac959f9'
 _REGULAR_CYCLE_EV_PORTS = (
+    ('7c6c83e375bee7a382fee874c586b67e860384a9', {_SOLAR_RETEST_ROLLBACK_ACTIONS}),  # outage Stop write-time authority
     ('36bd9922828f538645585c2070b25ff6127150b2', {_SOLAR_RETEST_ROLLBACK_ACTIONS, _EV_PLANNER}),  # exact outage Stop
     ('228c2e1d7ef6cfb78d4753029169414e677420d3', {_SOLAR_RETEST_ROLLBACK_ACTIONS, _EV_START_REFUSALS}),  # outage write hold
     ('44c55b2f0bcd1ed2cd6a0d946092d5af0cdfa4d2', {_SOLAR_RETEST_ROLLBACK_ACTIONS, _EV_START_REFUSALS}),  # HTTP start authority
@@ -1378,6 +1379,9 @@ def _before_regular_cycle_ev_ports(actual: str, path: Path) -> str:
     (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'or runtime.get("ownership") is not lease or lease.get("adoption_provenance")'),
     (_EV_PLANNER, 'or state.charging_generation != snapshot["generation"]'),
     (_EV_START_REFUSALS, '"grid_outage":'),
+    (_SOLAR_RETEST_ROLLBACK_ACTIONS, '"ready": lambda: exact_session() and ev_grid_outage_active(hass, config_entry)'),
+    (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'if outage_dispatch is not None and pending.get("dispatch_at") is None:'),
+    (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'controller._shared_write_authorized = outage_write_authorized'),
 ])
 def test_regular_cycle_ev_ports_reject_source_and_takeover_bypasses(path, guard):
     actual = (ROOT / path).read_text(encoding='utf-8')
