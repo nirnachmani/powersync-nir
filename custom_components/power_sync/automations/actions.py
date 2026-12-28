@@ -3913,9 +3913,10 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None, start
     physical = str(params.get("vehicle_id") or "")
     smart_sigenergy = _smart_sigenergy_command(params)
 
+    def start_held():
+        return starting and _smart_start_manual_hold(hass, config_entry, physical, params)
+
     def charger_enabled():
-        if starting and _smart_start_manual_hold(hass, config_entry, physical, params):
-            return False
         if hass is not None and config_entry is not None:
             if params.get("charger_type") == "generic" and _retired_evac_unresolved(hass, config_entry):
                 return False
@@ -3940,7 +3941,7 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None, start
                 return (get_ev_ownership(hass, config_entry, physical)[1] is owner_at_start
                         and _dynamic_ev_state.get(config_entry.entry_id, {}).get(physical) is runtime_at_start)
 
-        return lambda: (charger_enabled() and preserve_ready() and solar_ready()
+        return lambda: (not start_held() and charger_enabled() and preserve_ready() and solar_ready()
                         and policy_data_ready() and battery_charge_ready() and owner_ready())
     from .ev_ownership import get_ev_ownership
     from .shared_loadpoint import resolve_shared_loadpoint_command, resolve_shared_profile_soc
@@ -3962,6 +3963,8 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None, start
             _trace_ev_check(hass, config_entry, params, 'positive_ev_write', reason, requested_amps=amps)
             return False
 
+        if start_held():
+            return denied('manual_stop_hold')
         if not charger_enabled():
             return denied('sigenergy_charger_disabled')
         if not preserve_ready():
