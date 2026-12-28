@@ -1328,6 +1328,7 @@ _ACKNOWLEDGED_BATTERY_CLAMP_BASE = '1e231c6dc642e0319cd96b1e40d8ae2214149407'
 _ACKNOWLEDGED_BATTERY_CLAMP_REVIEWED = '151d295f7ed36c98dff6d85aaf46b713d5516346'
 _COORDINATED_EXTERNAL_YIELD_REVIEWED = '66b1239256f024519d363534df18b488aac959f9'
 _REGULAR_CYCLE_EV_PORTS = (
+    ('78f4840d2c19bc7cfc2318671dbde0c94322c168', {COORDINATOR}),  # zero charge reason without changing dispatch
     ('a0dfd3565541f101c524b4277600328076284f29', {_SOLAR_RETEST_ROLLBACK_ACTIONS}),  # measured same-sample down-rate proof
     ('c7ebac8fa1de903d6769158d5b91cae92db70fa8', {_SOLAR_RETEST_ROLLBACK_ACTIONS}),  # paired-evidence Solar discharge pause
     ('80c2a91b45fcb06c027b3fa771104929b7bfbf8e', {_SOLAR_RETEST_ROLLBACK_ACTIONS}),  # confirmed Solar pause requalification
@@ -1375,6 +1376,22 @@ def _before_regular_cycle_ev_ports(actual: str, path: Path) -> str:
         if path in paths and actual == _git_show(reviewed, path):
             actual = _git_show(reviewed + '^', path)
     return actual
+
+
+@pytest.mark.parametrize('guard', [
+    'if command_w != 0:',
+    'if mains_w is None:\n            return None',
+    'if charge_block_reason is not None and restored is False:',
+])
+def test_zero_grid_charge_reason_accepts_only_the_reviewed_source_delta(guard):
+    reviewed = '78f4840d2c19bc7cfc2318671dbde0c94322c168'
+    actual = (ROOT / COORDINATOR).read_text(encoding='utf-8')
+    assert _before_regular_cycle_ev_ports(actual, COORDINATOR) == _before_regular_cycle_ev_ports(
+        _git_show(reviewed + '^', COORDINATOR), COORDINATOR,
+    )
+    assert actual.count(guard) == 1
+    edited = actual.replace(guard, 'unreviewed', 1)
+    assert _before_regular_cycle_ev_ports(edited, COORDINATOR) == edited
 
 
 @pytest.mark.parametrize('path,guard', [
