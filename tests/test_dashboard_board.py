@@ -439,6 +439,72 @@ def test_run_for_saves_both_selects_and_reopens_with_the_chosen_time():
     assert out["longWrites"] == 0
 
 
+@pytest.mark.parametrize("refusal", ["charge", "discharge", "unsupported"])
+def test_run_for_reports_incomplete_save_and_allows_a_new_choice(refusal):
+    out = _run_board(f"const refusal = {json.dumps(refusal)};" + r"""
+  const options = ['30', '60', '120'];
+  const states = {
+    'select.charge': { state: '30', attributes: { options } },
+    'select.discharge': { state: 'Custom', attributes: { options: refusal === 'unsupported'
+      ? ['30', '60', 'Custom'] : [...options, 'Custom'] } },
+    'select.hold': { state: '60', attributes: { options } },
+    'number.custom': { state: '77', attributes: {} },
+    'number.power': { state: '1.5', attributes: {} },
+  };
+  const calls = [];
+  const hass = { states, config: {}, locale: {}, callApi: async () => null,
+    callService: async (domain, service, data) => {
+      calls.push([domain, service, data]);
+      if (domain !== 'select') return;
+      if (data.entity_id === `select.${refusal}` && data.option === '120') throw Error('preset refused');
+      states[data.entity_id].state = data.option;
+    } };
+  const open = () => {
+    const card = new T.PsControlsCard();
+    card.config = { entities: { chargeDuration: 'select.charge', dischargeDuration: 'select.discharge',
+      holdSelfDuration: 'select.hold', customDischarge: 'number.custom', forcePower: 'number.power' } };
+    card.hass = hass;
+    return card;
+  };
+  const click = (card, selector, dataset) => card._onClick({ target: { closest: s => s === selector ? { dataset } : null } });
+  const saved = () => ['select.charge', 'select.discharge', 'number.custom', 'select.hold'].map(id => states[id].state);
+  (async () => {
+    const card = open();
+    click(card, 'button[data-min]', { min: '120' });
+    await card._durationSave;
+    card._render();
+    const failureHtml = card.innerHTML, firstSaved = saved(), firstWrites = calls.length;
+    click(card, 'button[data-kind]', { kind: 'charge' });
+    const afterFirstTap = calls.length;
+    click(card, 'button[data-kind]', { kind: 'charge' });
+    const partial = open(); partial._render();
+    const partialHtml = partial.innerHTML, custom = partial._timingRequest().data;
+    click(card, 'button[data-min]', { min: '60' });
+    await card._durationSave;
+    card._render();
+    const reopened = open(); reopened._render();
+    console.log(JSON.stringify({ firstSaved, failureHtml, firstWrites, afterFirstTap, partialHtml, custom,
+      lastSaved: saved(), recoveredHtml: card.innerHTML, reopenedHtml: reopened.innerHTML,
+      reopenedTiming: reopened._timingRequest().data, calls }));
+  })();
+""")
+    charge = "120" if refusal == "discharge" else "30"
+    assert out["firstSaved"] == [charge, "Custom", "77", "60"]
+    error = "Run for was not saved to both switches."
+    assert error in out["failureHtml"]
+    charge_label = "2 h" if refusal == "discharge" else "30 min"
+    assert f"Switch defaults differ: Charge: {charge_label}; Discharge: Custom." in out["partialHtml"]
+    assert out["custom"] == {"duration": "77"}
+    assert out["firstWrites"] == out["afterFirstTap"] == {"charge": 1, "discharge": 2, "unsupported": 0}[refusal]
+    assert [call for call in out["calls"] if call[0] != "select"] == [
+        ["power_sync", "force_charge", {"duration": "120", "power_w": 1500}]
+    ]
+    assert out["lastSaved"] == ["60", "60", "77", "60"]
+    assert out["reopenedTiming"] == {"duration": "60"}
+    assert error not in out["recoveredHtml"]
+    assert "Switch defaults differ:" not in out["reopenedHtml"]
+
+
 def test_run_for_uses_late_and_non_chip_saved_times_until_a_preset_is_picked():
     out = _run_board(r"""
   const card = new T.PsControlsCard(), seen = [];

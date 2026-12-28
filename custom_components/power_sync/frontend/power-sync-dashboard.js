@@ -2864,6 +2864,7 @@ class PsControlsCard extends PsCardBase {
     this._duration = null;
     this._durationPicked = false;
     this._durationSave = Promise.resolve();
+    this._durationSaveError = '';
     this._customEnabled = null;
     this._hours = null;
     this._minutes = null;
@@ -2897,6 +2898,17 @@ class PsControlsCard extends PsCardBase {
     return Number.isInteger(v) && v >= 1 && v <= 1440 ? v : 30;
   }
 
+  _switchDurationDifference() {
+    const selected = key => {
+      const state = psState(this._hass, this.ents[key]);
+      return state?.attributes?.options?.includes(state.state) ? state.state : null;
+    };
+    const charge = selected('chargeDuration'), discharge = selected('dischargeDuration');
+    const label = option => option === 'Custom' ? option : psDuration(Number(option));
+    return charge && discharge && charge !== discharge
+      ? `Switch defaults differ: Charge: ${label(charge)}; Discharge: ${label(discharge)}.` : '';
+  }
+
   _render() {
     // Keep the native range element in place while dragging or saving it.
     if (this._powerEditing) return;
@@ -2921,6 +2933,7 @@ class PsControlsCard extends PsCardBase {
     const powerLabel = Number.isFinite(powerKw) ? (powerKw > 0 ? `${powerKw.toFixed(1)} kW` : 'Max') : 'Unavailable';
     if (this._confirm && (this._confirmPower !== power?.state || this._confirmTimezone !== hass?.config?.time_zone)) this._clearConfirm();
     const timing = this._timingRequest();
+    const durationStatus = [this._durationSaveError, this._switchDurationDifference()].filter(Boolean).join(' ');
     const btn = (kind, cls) => {
       const k = PS_CONTROL_KINDS[kind];
       const confirming = this._confirm === kind;
@@ -2936,6 +2949,7 @@ class PsControlsCard extends PsCardBase {
       ${this._customOn() ? `<div class="chipsel" role="group" aria-label="Custom timing mode"><button type="button" data-timing-mode="duration" aria-pressed="${this._timingMode === 'duration'}">Run for</button><button type="button" data-timing-mode="until" aria-pressed="${this._timingMode === 'until'}">Until</button></div>
       ${this._timingMode === 'duration' ? `<div class="timing-editor"><button type="button" class="tbtn" data-step="custom" data-d="-1" aria-label="Shorten custom duration by one minute">−</button><label><span class="timing-label">Hours</span> <input class="timing-input" type="text" inputmode="numeric" data-timing-input="hours" value="${psEsc(this._hours)}" aria-label="Custom duration hours"></label><label><span class="timing-label">Minutes</span> <input class="timing-input" type="text" inputmode="numeric" data-timing-input="minutes" value="${psEsc(this._minutes)}" aria-label="Custom duration minutes"></label><button type="button" class="tbtn" data-step="custom" data-d="1" aria-label="Lengthen custom duration by one minute">+</button></div>` : `<label class="row2"><span class="lab">Finish at<small>${psEsc(hass?.config?.time_zone || 'Home Assistant timezone unavailable')}</small></span><input class="timing-input clock" type="text" placeholder="HH:mm" maxlength="5" data-timing-input="until" value="${psEsc(this._until)}" aria-label="Finish time HH:mm"></label>`}` : ''}
       <p class="timing-summary" role="status">${psEsc(timing.error || `Charge / Discharge: ${timing.label}`)}</p>
+      ${durationStatus ? `<p class="timing-summary" role="status">${psEsc(durationStatus)}</p>` : ''}
       <div class="actions">
         ${btn('charge', 'primary')}${btn('discharge', 'amber')}${btn('self', 'quiet')}${btn('hold', 'quiet')}
         ${active ? `<button type="button" class="btn danger full${this._confirm === 'restore' ? ' confirming' : ''}" data-kind="restore">${restoring ? 'Restoring…' : this._confirm === 'restore' ? 'Confirm restore normal' : 'Restore normal'}</button>` : ''}
@@ -3015,21 +3029,37 @@ class PsControlsCard extends PsCardBase {
     this._duration = minutes;
     this._durationPicked = true;
     this._customEnabled = false;
-    this._saveDurationOptions(['dischargeDuration', 'chargeDuration'], String(minutes));
+    this._saveDurationOptions(PS_LONG_DURATIONS.includes(minutes) ? [] : ['chargeDuration', 'dischargeDuration'], String(minutes));
   }
 
   _saveDurationOptions(keys, option) {
     // Serialize option writes on this card so they don't race the entry's
     // shared skip-reload flag. HA may still show an older state after a write;
     // the select entity already handles unchanged values using current options.
-    this._durationSave = this._durationSave.then(async () => {
-      for (const key of keys) {
-        const entity_id = this.ents[key];
-        if (psState(this._hass, entity_id)?.attributes?.options?.includes(option)) {
-          await this._call('select', 'select_option', { entity_id, option });
+    this._durationSaveError = '';
+    const saving = this._durationSave.then(async () => {
+      const ids = keys.map(key => this.ents[key]);
+      const allowed = ids.filter(id => psState(this._hass, id)?.attributes?.options?.includes(option));
+      const shared = keys.length > 1;
+      let failed = shared && allowed.length !== ids.length;
+      if (!failed) {
+        for (const entity_id of allowed) {
+          // Save Charge first: if it fails, leave the Discharge setting (which
+          // may be Custom) alone. Never roll back a select another client can edit.
+          if (!(await this._call('select', 'select_option', { entity_id, option }))) {
+            failed = true;
+            break;
+          }
         }
       }
+      if (failed && this._durationSave === saving) {
+        this._durationSaveError = shared
+          ? 'Run for was not saved to both switches. The dashboard still uses your choice; choose a preset to retry.'
+          : 'The Custom timing selection was not saved.';
+        this._invalidate();
+      }
     });
+    this._durationSave = saving;
   }
 
   _onTimingInput(e) {

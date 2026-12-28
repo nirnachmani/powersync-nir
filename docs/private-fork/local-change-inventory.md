@@ -1061,6 +1061,10 @@ caller and port only the missing outcome; don't copy a second planning path.
   until a chip is picked. The separate Hold/Self select and Custom minutes
   stay intact. The 8h/12h quick picks still send the selected time from the
   card but are not saved as switch defaults; service protections are unchanged.
+  Check both select options before writing; save Charge first and do not touch
+  Discharge if Charge is refused. The card warns on an incomplete save and
+  shows differing live switch defaults even after reopening. A later preset
+  can retry both; no automatic rollback overwrites another client's settings.
 
 ## Directly coupled files
 
