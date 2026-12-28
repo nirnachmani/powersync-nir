@@ -1311,6 +1311,8 @@ _ACKNOWLEDGED_BATTERY_CLAMP_BASE = '1e231c6dc642e0319cd96b1e40d8ae2214149407'
 _ACKNOWLEDGED_BATTERY_CLAMP_REVIEWED = '151d295f7ed36c98dff6d85aaf46b713d5516346'
 _COORDINATED_EXTERNAL_YIELD_REVIEWED = '66b1239256f024519d363534df18b488aac959f9'
 _REGULAR_CYCLE_EV_PORTS = (
+    ('3ca7d2168001fceb8514c8ab07290e7712d90dce', {_SOLAR_RETEST_ROLLBACK_ACTIONS}),  # outage wake and recovery
+    ('339e005667380e81651802adf3a4703d8475a399', {_SOLAR_RETEST_ROLLBACK_ACTIONS}),  # opt-in, exact home loadpoint Stop
     ('7c6c83e375bee7a382fee874c586b67e860384a9', {_SOLAR_RETEST_ROLLBACK_ACTIONS}),  # outage Stop write-time authority
     ('36bd9922828f538645585c2070b25ff6127150b2', {_SOLAR_RETEST_ROLLBACK_ACTIONS, _EV_PLANNER}),  # exact outage Stop
     ('228c2e1d7ef6cfb78d4753029169414e677420d3', {_SOLAR_RETEST_ROLLBACK_ACTIONS, _EV_START_REFUSALS}),  # outage write hold
@@ -1376,10 +1378,13 @@ def _before_regular_cycle_ev_ports(actual: str, path: Path) -> str:
     (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'selection_only=shared_binding is not None'),
     (_EV_START_REFUSALS, '"http_start_superseded":'),
     (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'if outage_held():'),
-    (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'or runtime.get("ownership") is not lease or lease.get("adoption_provenance")'),
+    (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'or runtime.get("ownership") is not lease'),
     (_EV_PLANNER, 'or state.charging_generation != snapshot["generation"]'),
     (_EV_START_REFUSALS, '"grid_outage":'),
-    (_SOLAR_RETEST_ROLLBACK_ACTIONS, '"ready": lambda: exact_session() and ev_grid_outage_active(hass, config_entry)'),
+    (_SOLAR_RETEST_ROLLBACK_ACTIONS, '"ready": lambda: exact_session() and covered()'),
+    (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'not lease.get("adoption_provenance") or ev_outage_stops_all_charging(hass, config_entry)'),
+    (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'if config_entry is not None and _automatic_outage_hold(hass, config_entry, params):'),
+    (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'active_grid_hold() and is_current_ev_power_observation(observed_at)'),
     (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'if outage_dispatch is not None and pending.get("dispatch_at") is None:'),
     (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'controller._shared_write_authorized = outage_write_authorized'),
 ])
