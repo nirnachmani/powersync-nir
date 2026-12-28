@@ -377,6 +377,83 @@ def test_saved_custom_selection_initializes_shared_charge_discharge_duration():
     ]
 
 
+def test_run_for_saves_both_selects_and_reopens_with_the_chosen_time():
+    out = _run_board(r"""
+  const options = ['5', '30', '45', '60', '120', '240'];
+  const entities = { chargeDuration: 'select.charge', dischargeDuration: 'select.discharge',
+    customDischarge: 'number.custom', holdSelfDuration: 'select.hold' };
+  const states = {
+    'select.charge': { state: '30', attributes: { options } },
+    'select.discharge': { state: 'Custom', attributes: { options: [...options, 'Custom'] } },
+    'select.hold': { state: '60', attributes: { options } },
+    'number.custom': { state: '77', attributes: {} },
+  };
+  // Keep the HA state feed deliberately stale until the services have settled.
+  const saved = { charge: '30', discharge: 'Custom', hold: '60' };
+  const calls = [];
+  let inFlight = 0, overlapped = false, onWriteStarted;
+  const hass = { states, config: {}, locale: {}, callApi: async () => null,
+    callService: async (domain, service, data) => {
+      calls.push([domain, service, data]);
+      if (domain !== 'select') return;
+      overlapped ||= inFlight > 0;
+      inFlight++;
+      onWriteStarted?.();
+      await new Promise(resolve => setTimeout(resolve, 1));
+      saved[data.entity_id.split('.')[1]] = data.option;
+      inFlight--;
+    } };
+  const open = () => { const card = new T.PsControlsCard(); card.config = { entities }; card.hass = hass; return card; };
+  const click = (card, selector, dataset) => card._onClick({ target: { closest: s => s === selector ? { dataset } : null } });
+  (async () => {
+    const first = open();
+    click(first, 'button[data-min]', { min: '120' });
+    const immediate = first._timingRequest().data;
+    await first._durationSave;
+    const firstSaved = { ...saved };
+    for (const key of Object.keys(saved)) states['select.' + key].state = saved[key];
+    const reopened = open();
+    for (const kind of ['charge', 'discharge', 'hold', 'self']) {
+      click(reopened, 'button[data-kind]', { kind }); click(reopened, 'button[data-kind]', { kind });
+    }
+    onWriteStarted = () => { onWriteStarted = null; click(reopened, 'button[data-min]', { min: '120' }); };
+    click(reopened, 'button[data-min]', { min: '60' });
+    await reopened._durationSave;
+    await reopened._durationSave;
+    const lastSaved = { ...saved };
+    const n = calls.length;
+    click(reopened, 'button[data-min]', { min: '720' });
+    const long = reopened._timingRequest().data;
+    await reopened._durationSave;
+    console.log(JSON.stringify({ immediate, firstSaved, lastSaved, long, longWrites: calls.length - n, calls, overlapped }));
+  })();
+""")
+    assert out["immediate"] == {"duration": "120"}
+    assert out["firstSaved"] == out["lastSaved"] == {"charge": "120", "discharge": "120", "hold": "60"}
+    assert [call[1:] for call in out["calls"] if call[0] == "power_sync"] == [
+        [service, {"duration": "120"}]
+        for service in ("force_charge", "force_discharge", "hold_battery_soc", "set_self_consumption")
+    ]
+    assert out["overlapped"] is False
+    assert out["long"] == {"duration": "720"}
+    assert out["longWrites"] == 0
+
+
+def test_run_for_uses_late_and_non_chip_saved_times_until_a_preset_is_picked():
+    out = _run_board(r"""
+  const card = new T.PsControlsCard(), seen = [];
+  card.config = { entities: { chargeDuration: 'select.charge' } };
+  const options = ['5', '30', '45', '60', '90'];
+  const show = state => { card.hass = { states: { 'select.charge': { state, attributes: { options } } },
+    locale: {}, config: {}, callApi: async () => null, callService: async () => {} };
+    seen.push(card._timingRequest().data.duration); };
+  for (const state of ['unavailable', '60', '45']) show(state);
+  card._onClick({ target: { closest: s => s === 'button[data-min]' ? { dataset: { min: '720' } } : null } });
+  show('90');
+  console.log(JSON.stringify({ seen }));
+""")
+    assert out["seen"] == ["30", "60", "45", "720"]
+
 
 def test_chart_sampling_respects_steps_gaps_and_negative_values():
     out = _run_board(r"""

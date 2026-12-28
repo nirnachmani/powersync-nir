@@ -1055,6 +1055,13 @@ caller and port only the missing outcome; don't copy a second planning path.
   coalesced checkpoint remain. A recorded cycle does not enable the learning
   application toggle or revise an already adopted plan.
 
+- Upstream `4c2ce462`: the dashboard Run for presets save to the existing
+  Force Charge and Force Discharge selects when offered, one write at a time.
+  Reopened cards follow the saved Charge duration, including non-chip values,
+  until a chip is picked. The separate Hold/Self select and Custom minutes
+  stay intact. The 8h/12h quick picks still send the selected time from the
+  card but are not saved as switch defaults; service protections are unchanged.
+
 ## Directly coupled files
 
 - `custom_components/power_sync/automations/shared_loadpoint.py`

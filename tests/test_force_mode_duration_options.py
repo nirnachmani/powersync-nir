@@ -6,8 +6,9 @@ import asyncio
 import logging
 import math
 import runpy
+import sys
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -176,7 +177,7 @@ def test_private_sigenergy_scope_rejects_extended_duration_before_side_effects(m
         asyncio.run(ns[f"handle_force_{mode}"](call))
     assert not events and not timers and not snapshots
 
-def test_duration_entities_preserve_saved_choices_and_custom_number_after_reload():
+def test_duration_entities_preserve_saved_choices_and_custom_number_after_reload(monkeypatch):
     select_path = ROOT / "custom_components/power_sync/select.py"
     tree = ast.parse(select_path.read_text())
     duration_class = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "PowerSyncDurationSelect")
@@ -195,7 +196,7 @@ def test_duration_entities_preserve_saved_choices_and_custom_number_after_reload
         def async_write_ha_state(self):
             pass
 
-    ns = {"Any": Any, "SelectEntity": Select, "ConfigEntry": object, "HomeAssistant": object,
+    ns: dict[str, Any] = {"Any": Any, "SelectEntity": Select, "ConfigEntry": object, "HomeAssistant": object,
           "AddEntitiesCallback": object, "DEFAULT_DISCHARGE_DURATION": 30,
           "DISCHARGE_DURATIONS": _const_duration_values(), "FORCE_DISCHARGE_DURATIONS": [*_const_duration_values(), *range(255, 361, 15)],
           "CUSTOM_DISCHARGE_DURATION": "Custom", "DOMAIN": "power_sync", "er": SimpleNamespace(async_get=lambda _: registry),
@@ -229,6 +230,42 @@ def test_duration_entities_preserve_saved_choices_and_custom_number_after_reload
     with pytest.raises(ValueError):
         asyncio.run(number.async_set_native_value(float("nan")))
     assert reloaded.native_value == 421
+
+    # Replay the dashboard's writes through the actual select entities and
+    # check that both manual HA switches use the new defaults at dispatch.
+    switch_path = ROOT / "custom_components/power_sync/switch.py"
+    switch_tree = ast.parse(switch_path.read_text())
+    switch_helpers = [n for n in switch_tree.body if isinstance(n, ast.FunctionDef)
+                      and n.name in {"_coerce_duration", "_selected_duration", "_selected_force_power_w", "_state_float"}]
+    turn_on_methods = []
+    for mode in ("Charge", "Discharge"):
+        cls = next(n for n in switch_tree.body if isinstance(n, ast.ClassDef) and n.name == f"Force{mode}Switch")
+        method = next(n for n in cls.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "async_turn_on")
+        method.name = f"turn_on_{mode.lower()}"
+        turn_on_methods.append(method)
+    package = ModuleType("_power_sync_duration_test")
+    package.__path__ = [str(switch_path.parent)]
+    monkeypatch.setitem(sys.modules, package.__name__, package)
+    ns.update(__package__=package.__name__, _LOGGER=logging.getLogger(__name__))
+    exec(compile(ast.Module(body=[*switch_helpers, *turn_on_methods], type_ignores=[]), str(switch_path), "exec"), ns)
+    writes = []
+
+    async def call_service(domain, service, data, *, blocking):
+        writes.append((domain, service, data, blocking))
+
+    hass.states = {}
+    hass.services = SimpleNamespace(async_call=call_service)
+    asyncio.run(discharge.async_select_option("120"))
+    asyncio.run(charge.async_select_option("120"))
+    switch = SimpleNamespace(hass=hass, _entry=entry, _duration_minutes=30)
+    asyncio.run(ns["turn_on_charge"](switch))
+    asyncio.run(ns["turn_on_discharge"](switch))
+    assert writes == [
+        ("power_sync", service, {"source": "user", "duration": 120}, True)
+        for service in ("force_charge", "force_discharge")
+    ]
+    assert hold.current_option == "195" and reloaded.native_value == 421
+
 
 @pytest.mark.parametrize("value", ["7", 1, 421, 1440])
 def test_manual_charge_accepts_exact_custom_minutes(value):

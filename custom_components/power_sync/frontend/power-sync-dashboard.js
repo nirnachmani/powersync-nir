@@ -2862,6 +2862,8 @@ class PsControlsCard extends PsCardBase {
   constructor() {
     super();
     this._duration = null;
+    this._durationPicked = false;
+    this._durationSave = Promise.resolve();
     this._customEnabled = null;
     this._hours = null;
     this._minutes = null;
@@ -2892,7 +2894,7 @@ class PsControlsCard extends PsCardBase {
 
   _defaultDuration() {
     const v = Number(psState(this._hass, this.ents.chargeDuration)?.state);
-    return PS_DURATIONS.includes(v) ? v : 30;
+    return Number.isInteger(v) && v >= 1 && v <= 1440 ? v : 30;
   }
 
   _render() {
@@ -2902,7 +2904,6 @@ class PsControlsCard extends PsCardBase {
     this._initTiming();
     const focused = this.querySelector('[data-timing-input]:focus');
     const focus = focused ? { key: focused.dataset.timingInput, start: focused.selectionStart, end: focused.selectionEnd } : null;
-    if (this._duration == null) this._duration = this._defaultDuration();
     const data = this._api('power_sync/optimization');
     const monitoring = data ? !!data.monitoring_mode : psState(hass, en.monitoring)?.state === 'on';
     const modeState = psState(hass, en.mode);
@@ -2940,7 +2941,7 @@ class PsControlsCard extends PsCardBase {
         ${active ? `<button type="button" class="btn danger full${this._confirm === 'restore' ? ' confirming' : ''}" data-kind="restore">${restoring ? 'Restoring…' : this._confirm === 'restore' ? 'Confirm restore normal' : 'Restore normal'}</button>` : ''}
       </div>
       ${power ? `<label class="power-limit"><span class="row2"><span class="lab">Power limit<small>0 = Max · fastest rate allowed</small></span><output class="num" data-power-readout>${powerLabel}</output></span><input type="range" data-power-limit min="${Number(power.attributes?.min ?? 0)}" max="${Number(power.attributes?.max ?? 100)}" step="${Number(power.attributes?.step) || 1}" value="${Number.isFinite(powerKw) ? powerKw : 0}" aria-label="Power limit" aria-valuetext="${powerLabel}" ${Number.isFinite(powerKw) ? '' : 'disabled'}></label>` : ''}
-      <p class="hint">Tap a button twice to confirm. Run for presets can reach 12 hours; battery and tariff limits still apply.</p>`;
+      <p class="hint">Tap a button twice to confirm. The 8h and 12h presets are not saved; battery and tariff limits still apply.</p>`;
     if (focus) {
       const input = this.querySelector(`[data-timing-input="${focus.key}"]`);
       input?.focus({ preventScroll: true });
@@ -2949,7 +2950,7 @@ class PsControlsCard extends PsCardBase {
   }
 
   _initTiming() {
-    if (this._duration == null) this._duration = this._defaultDuration();
+    if (!this._durationPicked) this._duration = this._defaultDuration();
     if (this._customEnabled == null) {
       this._customEnabled = psState(this._hass, this.ents.dischargeDuration)?.state === 'Custom';
       const saved = Number(psState(this._hass, this.ents.customDischarge)?.state);
@@ -3007,12 +3008,28 @@ class PsControlsCard extends PsCardBase {
   _setCustomEnabled(enabled, preset = this._duration) {
     if (!this._customAvailable()) return;
     this._customEnabled = enabled;
-    const entity_id = this.ents.dischargeDuration;
-    const state = psState(this._hass, entity_id);
-    const option = enabled ? 'Custom' : String(preset);
-    if (entity_id && state?.attributes?.options?.includes(option) && state.state !== option) {
-      this._call('select', 'select_option', { entity_id, option });
-    }
+    this._saveDurationOptions(['dischargeDuration'], enabled ? 'Custom' : String(preset));
+  }
+
+  _pickDuration(minutes) {
+    this._duration = minutes;
+    this._durationPicked = true;
+    this._customEnabled = false;
+    this._saveDurationOptions(['dischargeDuration', 'chargeDuration'], String(minutes));
+  }
+
+  _saveDurationOptions(keys, option) {
+    // Serialize option writes on this card so they don't race the entry's
+    // shared skip-reload flag. HA may still show an older state after a write;
+    // the select entity already handles unchanged values using current options.
+    this._durationSave = this._durationSave.then(async () => {
+      for (const key of keys) {
+        const entity_id = this.ents[key];
+        if (psState(this._hass, entity_id)?.attributes?.options?.includes(option)) {
+          await this._call('select', 'select_option', { entity_id, option });
+        }
+      }
+    });
   }
 
   _onTimingInput(e) {
@@ -3081,7 +3098,7 @@ class PsControlsCard extends PsCardBase {
     const hass = this._hass, en = this.ents;
     this._initTiming();
     const chip = e.target.closest('button[data-min]');
-    if (chip) { this._duration = Number(chip.dataset.min); this._setCustomEnabled(false); this._clearConfirm(); this._invalidate(); return; }
+    if (chip) { this._pickDuration(Number(chip.dataset.min)); this._clearConfirm(); this._invalidate(); return; }
     const timingMode = e.target.closest('[data-timing-mode]');
     if (timingMode) { this._timingMode = timingMode.dataset.timingMode; this._clearConfirm(); this._invalidate(); return; }
     if (e.target.closest('[data-custom-toggle]')) {
