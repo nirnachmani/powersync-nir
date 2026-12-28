@@ -599,6 +599,68 @@ def test_android_schedule_preview_reuses_exact_adopted_plan_without_mutating_dra
     assert fallback.call_args.kwargs["preview"] is True
 
 
+def test_smart_solar_preview_routes_use_planned_battery_without_changing_saved_draft(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import AsyncMock
+
+    power_sync = _power_sync_module()
+    smart = importlib.import_module("power_sync.automations.ev_charging_planner")
+    now = datetime(2026, 12, 2, 11, tzinfo=timezone.utc)
+    deadline = now + timedelta(hours=1)
+    entry = _shared_entry()
+    profile = "shared_ev_profile_a"
+    schedule = SimpleNamespace(last_updated=now, actions=[SimpleNamespace(
+        timestamp=now, action="charge", battery_charge_w=100, soc=.95,
+    )])
+    coordinator = SimpleNamespace(_enabled=True, _config=SimpleNamespace(interval_minutes=60),
+                                  current_schedule=schedule)
+    hass = _Hass([_State("select.connected_ev", "tank")], entry_data={
+        "optimization_coordinator": coordinator,
+        "solar_surplus_config": {"allow_parallel_charging": True, "max_battery_charge_rate_kw": 15,
+                                 "household_buffer_kw": 1},
+    }, config_entries=[entry])
+    monkeypatch.setattr(smart.dt_util, "now", lambda: now)
+    monkeypatch.setattr(smart.dt_util, "DEFAULT_TIME_ZONE", timezone.utc, raising=False)
+    monkeypatch.setattr(smart.SolarForecaster, "get_solar_forecast", AsyncMock(return_value=[{"pv_estimate_kw": 14}]))
+    monkeypatch.setattr(smart.LoadProfileEstimator, "update_from_history", AsyncMock())
+    monkeypatch.setattr(smart.LoadProfileEstimator, "estimate_load_at_hour", lambda *_: (1., 1.))
+    monkeypatch.setattr(power_sync.web, "json_response", lambda body, **_kwargs: body)
+    planner = smart.ChargingPlanner(hass, entry)
+    planner.price_forecaster.get_price_forecast = AsyncMock(return_value=[smart.PriceForecast(
+        now.isoformat(), 31., 0., "peak",
+    )])
+    forecast = AsyncMock(wraps=planner.surplus_forecaster.forecast_surplus)
+    monkeypatch.setattr(planner.surplus_forecaster, "forecast_surplus", forecast)
+    executor = smart.AutoScheduleExecutor(hass, entry, planner)
+    monkeypatch.setattr(executor, "_resolve_effective_charger_capability", AsyncMock(return_value=None))
+    monkeypatch.setattr(smart, "get_auto_schedule_executor", lambda: executor)
+    settings = executor.get_settings(profile)
+    settings.enabled, settings.target_soc = True, 80
+    settings.priority = smart.ChargingPriority.SOLAR_ONLY
+    settings.departure_times[now.weekday()] = "12:00"
+    state = executor.get_state(profile)
+    view = power_sync.ChargingScheduleView(hass)
+
+    async def check():
+        surplus = await power_sync.SurplusForecastView(hass).get(SimpleNamespace(query={"hours": "1"}))
+        assert surplus["forecast"][0]["surplus_kw"] == 11.9
+        for count, target in enumerate((80, 90), start=1):
+            preview = await view.get(SimpleNamespace(query={
+                "vehicle_id": profile, "current_soc": "40", "target_soc": str(target),
+                "target_time": deadline.isoformat(), "priority": "solar_only",
+            }))
+            assert preview["success"] and preview["schedule"]["estimated_solar_kwh"] > 0
+            assert preview["schedule"]["target_soc"] == target and forecast.await_count == count
+            assert forecast.call_args.kwargs == {"use_battery_plan": True}
+            assert state.current_plan is None and settings.target_soc == 80
+        await executor._regenerate_plan(profile, settings, state, current_soc=40)
+        assert state.current_plan.estimated_solar_kwh == 0
+        assert forecast.call_args.kwargs == {}
+        assert coordinator.current_schedule is schedule
+
+    asyncio.run(check())
+
+
 def _alternate_target_preview(monkeypatch, backend, *, shared, available_kw):
     """Use the real GET, executor reservations and planner slot budget."""
     power_sync = _power_sync_module()

@@ -22,13 +22,16 @@ from test_shared_pause_evac_behavior import FakeEvac
     'adopted_selector_at_write', 'adopted_owner_at_write',
     'adopted_no_grid_at_start',
     'unshared', 'unshared_owner_at_write', 'unshared_no_grid_at_write',
+    'adopted_zero_unshared', 'adopted_current_unshared',
 ])
 def test_deadline_solar_grid_residual_uses_one_adopted_allocation(monkeypatch, backend, scenario):
     from power_sync.automations.ev_ownership import claim_ev_ownership, get_ev_ownership
     from power_sync.optimization.battery_optimizer import BatteryOptimizer
 
-    unshared = scenario.startswith('unshared')
-    standalone = unshared or scenario.startswith('standalone')
+    unshared = scenario.startswith('unshared') or scenario.endswith('_unshared')
+    standalone = scenario.startswith(('unshared', 'standalone'))
+    adopted_zero = scenario.startswith('adopted_zero')
+    unshared_partial = scenario == 'adopted_current_unshared'
     physical = 'sigenergy_charger' if backend == 'evac' else 'generic_ev'
     profile = physical if unshared else 'shared_ev_profile_a'
     now = datetime(2026, 12, 27, 4, tzinfo=timezone.utc)
@@ -117,20 +120,24 @@ def test_deadline_solar_grid_residual_uses_one_adopted_allocation(monkeypatch, b
             assert not intent.allow_grid[2]
             return
         solar, house = [0., 2.8, 2.8, 0., 0.], [.5] * 5
-        if scenario == 'adopted_zero':
+        if adopted_zero:
             # A fresh paid draft still covers the slot, but the adopted solve
             # has no EV power there when the site's household load fills it.
             solar[1], house[1] = 0., 8.
+        elif unshared_partial:
+            solar[1], house[1] = 0., 4.32  # 3.68 kW (16 A) left, despite ample live headroom.
         solver = BatteryOptimizer(interval_minutes=60, horizon_hours=5, max_discharge_w=0, max_grid_import_w=8000)
         result = solver.optimize(import_prices=prices, export_prices=[0.] * 5,
             solar_forecast=solar, load_forecast=house, current_soc=1.,
             allow_battery_export=False, allow_grid_charge=False, ev_plan=intent, schedule_timestamps=stamps)
         assert result.feasible and not result.degraded and result.solver_used == 'highs'
         sources = result.ev_source_by_vehicle_w[profile]
-        assert sources['grid'][1] == pytest.approx(5060. if paid_here and scenario != 'adopted_zero' else 0., abs=1.)
-        assert sources['solar'][1] == pytest.approx(0. if scenario == 'adopted_zero' else 2300., abs=1.)
+        expected_grid_w = 3680. if unshared_partial else 5060. if paid_here and not adopted_zero else 0.
+        assert sources['grid'][1] == pytest.approx(expected_grid_w, abs=1.)
+        assert sources['solar'][1] == pytest.approx(0. if adopted_zero or unshared_partial else 2300., abs=1.)
         assert sum(sum(v) for v in sources.values()) / 1000 == pytest.approx(
-            {'enough': 19.32, 'demand': 24.38, 'adopted_zero': 22.08}.get(scenario, 29.44), abs=.01,
+            {'enough': 19.32, 'demand': 24.38, 'adopted_zero': 22.08,
+             'adopted_zero_unshared': 22.08, 'adopted_current_unshared': 25.76}.get(scenario, 29.44), abs=.01,
         )
         result.schedule.last_updated = now
         coordinator._current_schedule = result.schedule
@@ -144,6 +151,13 @@ def test_deadline_solar_grid_residual_uses_one_adopted_allocation(monkeypatch, b
         state.last_plan_update = clock.replace(tzinfo=None)
         if standalone:
             assert executor.get_execution_plan(profile, state) is draft
+        elif adopted_zero or unshared_partial:
+            slot_params = {'owner_mode': 'smart_schedule'}
+            if not unshared:
+                slot_params['active_logical_vehicle_id'] = profile
+            slot = actions._optimizer_ev_slot(hass, entry, physical, slot_params)
+            assert slot is not None and slot[1:3] == (profile, 1)
+            assert slot[3] == pytest.approx(0. if adopted_zero else 3.68)
         if scenario == 'live_demand':
             data['demand_charge_coordinator'] = SimpleNamespace(enabled=True, _is_in_peak_period=lambda _: True)
         live = dict(load_power=500, grid_power=0, solar_power=2800, battery_power=0, battery_soc=100)
@@ -237,7 +251,8 @@ def test_deadline_solar_grid_residual_uses_one_adopted_allocation(monkeypatch, b
         rejected_at_write = scenario.endswith('_at_write')
         rejected_at_start = scenario.endswith('_at_start')
         assert mutation_applied == (rejected_at_write or rejected_at_start), state.last_decision_reason
-        expected = [] if rejected_at_write or scenario in {'live_demand', 'adopted_zero'} else [7 if scenario == 'limited_headroom' else 32]
+        expected = ([] if rejected_at_write or adopted_zero or scenario == 'live_demand'
+                    else [{'limited_headroom': 7, 'adopted_current_unshared': 16}.get(scenario, 32)])
         assert rate_writes == expected, state.last_decision_reason
         assert len(start_writes) == bool(expected and not rejected_at_start), state.last_decision_reason
         if scenario.endswith('_owner_at_write'):
