@@ -109,6 +109,7 @@ CONF_EV_CHARGING_ENABLED = "ev_charging_enabled"
 
 # EV Control Provider selection
 CONF_EV_PROVIDER = "ev_provider"
+CONF_EV_PAUSE_DURING_GRID_OUTAGE = "ev_pause_during_grid_outage"
 EV_PROVIDER_FLEET_API = "fleet_api"  # Tesla Fleet API / Teslemetry
 EV_PROVIDER_TESLA_BLE = "tesla_ble"  # ESPHome Tesla BLE
 EV_PROVIDER_TESLEMETRY_BT = "teslemetry_bt"  # Teslemetry Bluetooth (native HA)

@@ -566,6 +566,16 @@ def test_ev_opportunistic_mode_options_round_trip_and_keep_existing_on_partial_s
     assert {key: saved_again[key] for key in values} == values
 
 
+def test_ev_sigenergy_outage_option_round_trips_and_preserves_opt_out():
+    key = 'ev_pause_during_grid_outage'
+    assert key not in _save_ev_options({}, {})
+    saved = _save_ev_options({}, {key: False})
+    assert saved[key] is False and _save_ev_options(saved, {})[key] is False
+    assert _save_ev_options(saved, {key: True})[key] is True
+    for path in (STRINGS_PATH, TRANSLATIONS_PATH):
+        assert 'Sigenergy' in json.loads(path.read_text())['options']['step']['ev_charging']['data'][key]
+
+
 def test_evac_battery_boost_cutoff_is_opt_in_and_round_trips():
     key = 'sigenergy_evac_battery_boost_cutoff_soc'
     assert key not in _save_ev_options({}, {})

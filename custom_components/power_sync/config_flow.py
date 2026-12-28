@@ -477,6 +477,7 @@ from .const import (
     # EV Charging and OCPP configuration
     CONF_EV_CHARGING_ENABLED,
     CONF_EV_PROVIDER,
+    CONF_EV_PAUSE_DURING_GRID_OUTAGE,
     EV_PROVIDER_FLEET_API,
     EV_PROVIDER_TESLA_BLE,
     EV_PROVIDER_TESLEMETRY_BT,
@@ -16896,6 +16897,12 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
                 )
             }
 
+        if self._get_option(CONF_BATTERY_SYSTEM, BATTERY_SYSTEM_TESLA) == "sigenergy":
+            schema_dict[vol.Optional(
+                CONF_EV_PAUSE_DURING_GRID_OUTAGE,
+                default=self._get_option(CONF_EV_PAUSE_DURING_GRID_OUTAGE, True),
+            )] = BooleanSelector()
+
         submitted = user_input or {}
         expanded = {
             name for name, enabled in (
@@ -17050,6 +17057,8 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
         final_data.update(flow_options)
 
         # Add EV settings
+        if CONF_EV_PAUSE_DURING_GRID_OUTAGE in ev_input:
+            final_data[CONF_EV_PAUSE_DURING_GRID_OUTAGE] = ev_input[CONF_EV_PAUSE_DURING_GRID_OUTAGE]
         for key, allowed in (
             ("price_level_timing", ("charge_now", "optimize_timing")),
             ("solar_opportunistic_policy", ("surplus", "economic")),
