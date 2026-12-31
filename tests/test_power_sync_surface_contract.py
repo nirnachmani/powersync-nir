@@ -3554,6 +3554,7 @@ def _before_solcast_proxy_quota(actual: str) -> str:
 
 
 def _solcast_executor_diff_is_allowlisted(actual: str) -> bool:
+    actual = _before_regular_cycle_ev_ports(actual, LOAD_ESTIMATOR)
     actual = _before_background_forecast(actual, LOAD_ESTIMATOR)
     actual = _before_solcast_proxy_quota(actual)
     expected = _git_show(_SOLCAST_EXECUTOR_SOURCE, LOAD_ESTIMATOR)

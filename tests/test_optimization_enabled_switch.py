@@ -327,8 +327,10 @@ def test_auto_apply_reserve_setting_is_exposed_through_api_and_coordinator():
 def test_auto_apply_reserve_recommendation_uses_manual_reference_floor():
     coordinator_source = COORDINATOR_PATH.read_text()
 
-    assert "reference_reserve_floor = (" in coordinator_source
-    assert 'getattr(self, "_manual_backup_reserve", None)' in coordinator_source
+    assert "reference_reserve_floor = self._reference_reserve_floor()" in coordinator_source
+    reference_helper = coordinator_source.split("    def _reference_reserve_floor(", 1)[1].split("\n    def ", 1)[0]
+    assert "if self.auto_apply_reserve_enabled:" in reference_helper
+    assert 'self._reserve_ratio(getattr(self, "_manual_backup_reserve", None), reserve)' in reference_helper
     assert "solve_reserve_override = (" in coordinator_source
     assert "result: OptimizerResult = await _run_optimizer_once(solve_reserve_override)" in coordinator_source
     assert (

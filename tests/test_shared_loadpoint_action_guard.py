@@ -72,6 +72,7 @@ for module_name in (
 ):
     sys.modules.pop(module_name, None)
 actions = importlib.import_module("power_sync.automations.actions")
+_ACTION_CONST = importlib.import_module("power_sync.const")
 ownership = importlib.import_module("power_sync.automations.ev_ownership")
 
 

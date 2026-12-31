@@ -178,7 +178,7 @@ class _RecordingPlanner:
         )
 
 
-def test_legacy_vehicle_index_deduplicates_fleet_and_teslemetry_devices():
+def test_legacy_vehicle_index_deduplicates_fleet_and_teslemetry_devices(monkeypatch):
     hass = _Hass()
     hass.device_registry.devices = {
         "fleet-primary_ev": SimpleNamespace(
@@ -191,6 +191,13 @@ def test_legacy_vehicle_index_deduplicates_fleet_and_teslemetry_devices():
             identifiers={("tesla_fleet", SECONDARY_VIN)},
         ),
     }
+    # Other HA fixture modules replace the registry accessor during collection.
+    # Supply the registry to the production lookup for this test only.
+    helpers = importlib.import_module("homeassistant.helpers")
+    registry = types.ModuleType("homeassistant.helpers.device_registry")
+    monkeypatch.setattr(registry, "async_get", lambda current: current.device_registry, raising=False)
+    monkeypatch.setitem(sys.modules, "homeassistant.helpers.device_registry", registry)
+    monkeypatch.setattr(helpers, "device_registry", registry, raising=False)
     entry = SimpleNamespace(
         entry_id="entry-1",
         data={},

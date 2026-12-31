@@ -9,12 +9,10 @@ import pytest
 from unittest.mock import AsyncMock, Mock, call
 
 from test_ev_price_level_ownership import ev_planner
-from test_shared_loadpoint_action_guard import _Hass, _Entry, actions, ownership
+from test_shared_loadpoint_action_guard import _ACTION_CONST, _Hass, _Entry, actions, ownership
 from test_shared_stop_storage import Store
 from test_battery_export_allowed_slots import opt_module
 from test_sigenergy_controller import sigenergy_module
-
-_ACTION_CONST = sys.modules['power_sync.const']
 
 
 @pytest.mark.parametrize('backend', ['generic_amps', 'generic_switch', 'evac'])
