@@ -1,3 +1,11 @@
+<!-- release: v2.12.2237-nir.6 -->
+
+## Keep hidden-solar tests out of EV charging history
+
+- A bounded hidden-solar test from idle on a shared Generic or Sigenergy EVAC loadpoint is no longer reported as an EV charging session. Tests that stop without qualifying for normal charging do not send a start push, create a charging-history entry, or appear in the Plan chart's EV charging band.
+- When the same test verifies a rate that can continue under the normal charging rules, PowerSync begins reporting at that point and sends the usual start notification once if enabled. There is no extra Stop or Start.
+- Raw charger measurements, actual site energy totals and discovery diagnostics are unchanged. Existing history is not rewritten. No settings migration is required.
+
 <!-- release: v2.12.2237-nir.5 -->
 
 ## Retained Heat: separate household use and update overnight AC demand

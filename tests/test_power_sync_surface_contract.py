@@ -1329,7 +1329,10 @@ _ACKNOWLEDGED_BATTERY_CLAMP_REVIEWED = '151d295f7ed36c98dff6d85aaf46b713d5516346
 _COORDINATED_EXTERNAL_YIELD_REVIEWED = '66b1239256f024519d363534df18b488aac959f9'
 _NONPOSITIVE_SOLAR_HANDOVER_REVIEWED = '7a3919b63c9ef4944015aeec50ff563db0a08fd2'
 _SHARED_OPPORTUNITY_MODULE = OPTIMIZATION.parent / 'automations/shared_opportunity.py'
+_QUIET_SOLAR_DISCOVERY_REVIEWED = '49d4af6dbf53758f3a5d0639a2c35f0d15721444'
+_EV_SESSION_REPORTING = OPTIMIZATION.parent / 'automations/ev_charging_session.py'
 _REGULAR_CYCLE_EV_PORTS = (
+    (_QUIET_SOLAR_DISCOVERY_REVIEWED, {_SOLAR_RETEST_ROLLBACK_ACTIONS, _EV_SESSION_REPORTING}),
     # Retained Heat: each exact reviewed feature delta, newest first.
     ('769b7ee01628d6a57e3522d360baa3dea4f1dd1a', {LOAD_ESTIMATOR, OPTIMIZATION / 'cooling.py'}),
     ('1295787f75e5ecb64cc89b3254ebc43493483851', {COORDINATOR, LOAD_ESTIMATOR, OPTIMIZATION / 'cooling.py'}),
@@ -1406,6 +1409,21 @@ def _before_regular_cycle_ev_ports(actual: str, path: Path) -> str:
         if path in paths and actual == _git_show(reviewed, path):
             actual = _git_show(reviewed + '^', path)
     return actual
+
+
+@pytest.mark.parametrize('path,guard', [
+    (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'await accept_solar_discovery(hass, entry, physical, state, ordinary_solar_ready)'),
+    (_EV_SESSION_REPORTING, 'or session._solar_discovery_active != accept_solar_discovery'),
+    (_EV_SESSION_REPORTING, 'if session.pending and (fresh_idle or session._solar_discovery_active):'),
+])
+def test_solar_discovery_reporting_lineage_rejects_unreviewed_changes(path, guard):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_regular_cycle_ev_ports(actual, path) == _before_regular_cycle_ev_ports(
+        _git_show(_QUIET_SOLAR_DISCOVERY_REVIEWED + '^', path), path,
+    )
+    assert actual.count(guard) == 1
+    altered = actual.replace(guard, 'unreviewed', 1)
+    assert _before_regular_cycle_ev_ports(altered, path) == altered
 
 
 @pytest.mark.parametrize('path,guard', [
