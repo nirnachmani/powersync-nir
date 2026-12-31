@@ -78,11 +78,23 @@ def withdraw_opportunity_request(entry: dict) -> bool:
     return entry.pop('_shared_opportunity_request', None) is not None
 
 
-def shared_arbitration_request_matches(request, *, now, profile, selection_changed, price, stored):
+def shared_arbitration_request_matches(request, *, now, profile, selection_changed, price, stored,
+                                       nonpositive_price_timing=None):
     """Validate the existing arbitration episode against current live facts."""
-    if not isinstance(request, dict) or not request.get('solar_arbitrated'):
+    if not isinstance(request, dict):
         return False
     try:
+        # The Solar publisher also honors the live free-grid lane. Unlike
+        # positive-price bids, it does not pass through Solar arbitration.
+        if not request.get('solar_arbitrated') and not (
+            nonpositive_price_timing is not None and price is not None
+            and math.isfinite(float(price)) and float(price) <= 0
+            and request.get('mode') in {'price_level_opportunity', 'price_level_recovery'}
+            and request.get('allow_grid') is True
+            and request.get('price_level_timing') == nonpositive_price_timing
+            and (stored.get('price_level_charging') or {}).get('enabled') is True
+        ):
+            return False
         return (profile is not None and request.get('profile') == profile
                 and selection_changed is not None and request.get('selection_changed') == selection_changed
                 and opportunity_is_recent(now, request.get('decided_at'))

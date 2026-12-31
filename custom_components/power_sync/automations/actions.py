@@ -18274,6 +18274,8 @@ async def _dynamic_ev_update_surplus_impl(
             competing, now=dt_util.now(), profile=selected, selection_changed=changed_at,
             price=get_automation_import_price(entry_data),
             stored=stored,
+            nonpositive_price_timing=config_entry.options.get(
+                'price_level_timing', config_entry.data.get('price_level_timing', 'charge_now')),
         )
         competing_fresh = bool(fresh and isinstance(competing, dict)
                                and str(competing.get('mode', '')).startswith('price_level'))

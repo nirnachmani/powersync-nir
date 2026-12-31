@@ -104,3 +104,30 @@ def test_no_solar_allows_price_and_nonpositive_price_is_not_reclassified():
     assert choose_positive_price_owner(state, now=0, price_cents=8, **kwargs) == 'price_level'
     assert choose_positive_price_owner(state, now=1, price_cents=0, **kwargs) is None
     assert choose_positive_price_owner(state, now=2, price_cents=None, **kwargs) is None
+
+
+def test_solar_honors_only_fresh_eligible_nonpositive_grid_bids():
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime(2026, 12, 31, 4, 33, tzinfo=timezone.utc)
+    changed = now - timedelta(minutes=5)
+    stored = {'price_level_charging': {'enabled': True}, 'solar_surplus_config': {'enabled': True}}
+    match = module.shared_arbitration_request_matches
+    kwargs = dict(now=now, profile='selected', selection_changed=changed, price=-5.0,
+                  nonpositive_price_timing='optimize_timing', stored=stored)
+    request = dict(profile='selected', selection_changed=changed, decided_at=now, mode='price_level_opportunity',
+                   price_cents=-5.0, allow_grid=True, price_level_timing='optimize_timing', solar_arbitrated=False,
+                   price_config=dict(stored['price_level_charging']), solar_config=dict(stored['solar_surplus_config']))
+    assert match(request, **kwargs)
+    assert match({**request, 'mode': 'price_level_recovery', 'price_cents': 0.}, **{**kwargs, 'price': 0.})
+    for changed_input in (
+        {'now': now + timedelta(seconds=91)}, {'price': None}, {'price': -3.},
+        {'selection_changed': now}, {'profile': 'other'}, {'nonpositive_price_timing': 'charge_now'},
+        {'nonpositive_price_timing': None},
+        {'stored': {**stored, 'price_level_charging': {'enabled': False}}},
+        {'stored': {**stored, 'solar_surplus_config': {'enabled': False}}},
+    ):
+        assert not match(request, **{**kwargs, **changed_input})
+    assert not match({**request, 'allow_grid': False}, **kwargs)
+    assert not match({**request, 'price_cents': 1.}, **{**kwargs, 'price': 1.})
+    assert match({**request, 'price_cents': 1., 'solar_arbitrated': True}, **{**kwargs, 'price': 1.})

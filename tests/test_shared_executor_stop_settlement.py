@@ -2202,6 +2202,8 @@ def test_evac_positive_write_guard_rechecks_opportunity(monkeypatch):
     ('sigenergy', 12, True, 'price'), ('sigenergy', 12, True, 'solar'),
     ('sigenergy', 12, True, 'charge_now_conflicting_final_sources'),
     ('generic', 8, False, 'active_compatible'), ('sigenergy', 8, False, 'active_compatible'),
+    ('generic', -5.72441, False, 'negative_solar_handover'),
+    ('sigenergy', -5.72441, False, 'negative_solar_handover'),
     ('generic', 8, False, 'active_compatible_hold'), ('sigenergy', 8, False, 'active_compatible_hold'),
     ('generic', 8, False, 'active_hold_unverified'), ('sigenergy', 8, False, 'active_hold_unverified'),
     ('generic', 8, False, 'running_solar_topup'), ('sigenergy', 8, False, 'running_solar_topup'),
@@ -2248,11 +2250,12 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
     private_charge_now = rollover_winner == 'running_solar_topup_charge_now'
     unverified_hold = rollover_winner in ('active_hold_unverified', 'running_solar_topup_readback')
     active_hold = rollover_winner == 'active_compatible_hold' or unverified_hold or private_topup
-    active_compatible = rollover_winner == 'active_compatible' or active_hold or verified_all_pv
+    negative_handover = rollover_winner == 'negative_solar_handover'
+    active_compatible = rollover_winner == 'active_compatible' or active_hold or verified_all_pv or negative_handover
     price_only = rollover_winner == 'price_only_opportunity_rollover' or zero_release or discovery_compare
-    is_opportunity = price_only or rollover_winner == 'both_economic_price_opportunity'
+    is_opportunity = price_only or rollover_winner == 'both_economic_price_opportunity' or negative_handover
     price_mode = 'price_level_opportunity' if is_opportunity else 'price_level_recovery'
-    if is_opportunity:
+    if is_opportunity and not negative_handover:
         rollover_winner = 'both_economic_price'
     import importlib
     import json
@@ -2285,6 +2288,8 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
             entry.options = {**entry.options, 'solar_opportunistic_policy': 'economic'}
         if both_economic:
             entry.options['price_level_timing'] = 'optimize_timing'
+        if negative_handover:
+            entry.options.update(price_level_timing='optimize_timing', solar_opportunistic_policy='surplus')
         if running_all_pv:
             entry.options.update(price_level_timing='charge_now', solar_opportunistic_policy='surplus')
         hass.states.get('sensor.connected_vehicle').last_changed = datetime.now(timezone.utc) - timedelta(minutes=1)
@@ -2360,6 +2365,13 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
             live.update(solar_power=4100., load_power=3380., grid_power=-720., native_zero_export=False,
                         site_measured_at=now)
             monkeypatch.setattr(actions, '_get_observed_ev_power_reading_kw', AsyncMock(return_value=(1.38, True)))
+        if negative_handover:
+            params.update(min_charge_amps=6, max_charge_amps=32,
+                          sigenergy_charger_type='evac' if backend == 'sigenergy' else None)
+            live.update(battery_soc=100., solar_power=2880., load_power=2880.,
+                        site_load_power=2880., site_measured_at=now)
+            monkeypatch.setattr(actions, '_get_observed_ev_power_reading_kw', AsyncMock(return_value=(1.38, True)))
+            monkeypatch.setattr(actions, '_resolve_max_grid_import_kw', AsyncMock(return_value=10.))
         monkeypatch.setattr(actions, '_get_tesla_live_status', AsyncMock(return_value=live))
         refreshes = []
         interval_minutes = 5 if backend == 'generic' else 60
@@ -2706,6 +2718,49 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
                 assert result.ev_source_by_vehicle_w['shared_ev_profile_a']['grid'][0] > 0
             return
         await executor.evaluate_all_vehicles(import_price)
+        if negative_handover:
+            # Price publishes, then the incumbent Solar rate tick runs
+            # before the optimizer can commit.
+            requested = data['_shared_opportunity_request']
+            assert requested['mode'] == price_mode and requested['allow_grid']
+            def rate_writes():
+                return (controller.set_charging_amps.await_count if backend == 'sigenergy' else
+                        sum(call.args[:2] == ('number', 'set_value') for call in hass.services.async_call.await_args_list))
+            for _ in range(2):
+                await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
+                assert data['_shared_opportunity_request'] is requested, 'Solar replaced eligible Price before adoption'
+                assert runtime['params']['owner_mode'] == 'solar_surplus' and runtime['current_amps'] == 6
+                assert command_count('start') == command_count('stop') == 0
+                assert rate_writes() == 0
+                begin(True)
+                await executor.evaluate_all_vehicles(import_price)
+                assert data['_shared_opportunity_request'] is requested
+            # Losing tariff coverage must let Solar bid again. Reacquiring the
+            # same price after that loss must go through a new Price decision.
+            data['amber_prices']['import_cents'] = None
+            await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
+            assert data['_shared_opportunity_request']['mode'] == 'solar_surplus'
+            data['amber_prices']['import_cents'] = import_price
+            begin(True)
+            await executor.evaluate_all_vehicles(import_price)
+            successor = data['_shared_opportunity_request']
+            assert successor['mode'] == price_mode and successor is not requested
+            requested = successor
+            result = solve(None, 0.)
+            assert coordinator._adopted_shared_opportunity['request'] is requested
+            assert result.ev_source_by_vehicle_w['shared_ev_profile_a']['grid'][0] > 1380
+            begin(True)
+            await executor.evaluate_all_vehicles(import_price)
+            assert runtime['params']['owner_mode'] == price_mode
+            assert data['session_manager'].active_sessions[physical] is session
+            assert command_count('start') == command_count('stop') == 0
+            assert rate_writes() == 0
+            await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
+            assert runtime['current_amps'] > 6, runtime.get('reason')
+            assert rate_writes() == 1
+            assert data['session_manager'].active_sessions[physical] is session
+            assert command_count('start') == command_count('stop') == 0
+            return
         if both_economic:
             paired = data['_shared_opportunity_request']
             assert paired['mode'] == price_mode and paired['economic_solar']
