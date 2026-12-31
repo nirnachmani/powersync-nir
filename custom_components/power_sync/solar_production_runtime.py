@@ -68,6 +68,7 @@ class SolarProductionRuntime:
             from types import SimpleNamespace
             coordinator = SimpleNamespace(data={"current": [{
                 "type": "CurrentInterval", "channelType": "general", "perKwh": price * factor,
+                "estimate": attrs.get("estimate"),
                 "startTime": attrs.get("startTime") or attrs.get("valid_from"),
                 "endTime": attrs.get("endTime") or attrs.get("valid_to"),
             }]})
@@ -76,7 +77,7 @@ class SolarProductionRuntime:
         if self.option("electricity_provider", "amber") != "amber":
             return None
         return current_import_price(
-            (self.amber_coordinator,), datetime.now(timezone.utc)
+            (self.amber_coordinator,), datetime.now(timezone.utc), confirmed_only=True,
         )
 
     def grid_connected(self):
@@ -128,30 +129,54 @@ class SolarProductionRuntime:
     def can_stop(self):
         return self.wants_import() and self.grid_connected()
 
+    def _uses_native_pv_control(self):
+        return self.option("battery_system") == "sigenergy" and not self.option(ENTITIES, [])
+
     def useful_pv_limit_w(self):
-        """Size native PV for an optimizer charging action plus site load."""
+        """Size a native top-up only after an optimizer force charge is acknowledged."""
         from .solar_production import potential_pv_limits
         from .native_ac_input import native_ac_input_limit
 
-        if self.option("battery_system") != "sigenergy" or self.option(ENTITIES, []):
+        if not self._uses_native_pv_control():
             return None
         optimizer = self.data.get("optimization_coordinator")
         if not optimizer or not getattr(optimizer, "_enabled", False):
             return 0
         action = optimizer._get_current_action()
         if not action or action.action != "charge":
-            return 0
+            return None
+        force = optimizer._get_active_force_state()
+        now = datetime.now(timezone.utc)
+        end = _datetime(force.get("expires_at"))
+        start = _datetime(getattr(action, "timestamp", None))
+        planned_w = finite_number(action.power_w)
+        accepted_w = finite_number(force.get("power_w"))
+        if (not force.get("active") or force.get("type") != "charge"
+                or force.get("source") != "optimizer" or force.get("scope") != "optimizer"
+                or not start or not end or not start <= now < end or not accepted_w or not planned_w
+                or force.get("charge_command_plan") != (start, planned_w)):
+            return None
         config = optimizer._config
         max_charge = finite_number(config.max_charge_w)
         grid_limit = finite_number(config.max_grid_import_w)
-        data = optimizer._get_energy_data()
-        load_kw = finite_number(data.get("site_load_power")) if isinstance(data, dict) else None
-        if max_charge is None or load_kw is None:
-            return 0
-        if optimizer._should_spread_import_schedule():
-            max_charge = min(max_charge, finite_number(action.power_w) or 0)
-        return potential_pv_limits([load_kw], max_charge_w=max_charge, max_grid_import_w=grid_limit,
-                                   native_ac_input_limit_w=native_ac_input_limit(self.hass, self.entry))[0]
+        data = optimizer._get_energy_data() or {}
+        sampled_at = _datetime(data.get("site_measured_at") or data.get("last_update"))
+        load_kw = finite_number(data.get("site_load_power"))
+        battery_kw = finite_number(data.get("battery_power"))
+        soc = finite_number(data.get("battery_level"))
+        ac_input = native_ac_input_limit(self.hass, self.entry)
+        if (max_charge is None or max_charge <= 0 or load_kw is None or load_kw < 0
+                or (ac_input is None and (grid_limit is None or grid_limit <= 0))
+                or data.get('telemetry_ready') is False
+                or not sampled_at or not timedelta(0) <= now - sampled_at <= timedelta(seconds=45)
+                or battery_kw is None or battery_kw > .1):
+            return None
+        # Keep room to discover PV when the earlier dispatch was AC-clamped
+        # before PV returned. A fresh full and idle ESS is a different case.
+        useful_charge = 0.0 if soc is not None and 99.5 <= soc <= 100 and abs(battery_kw) <= .1 else (
+            min(max_charge, max(planned_w, accepted_w)))
+        return potential_pv_limits([load_kw], max_charge_w=useful_charge, max_grid_import_w=grid_limit,
+                                   native_ac_input_limit_w=ac_input)[0]
 
     def identities(self):
         entities = self.option(ENTITIES, [])
@@ -181,7 +206,9 @@ class SolarProductionRuntime:
                 **identity, hass=self.hass, entry_id=self.entry.entry_id
             )
         controller = self.controllers[key]
-        return NativeProductionTarget(controller, identity) if controller else None
+        return NativeProductionTarget(controller, identity, require_pv_first=bool(
+            self._uses_native_pv_control() and getattr(self.data.get('optimization_coordinator'), '_enabled', False)
+        )) if controller else None
 
     @property
     def blocks_export_control(self):
@@ -205,11 +232,16 @@ class SolarProductionRuntime:
             self.manager.observe_power(power, state.last_updated if state else None)
             was_owned = self.manager.owns_control
             demand_protected = self.demand_protected()
+            admitted = self.can_stop()
+            power_limit_w = self.useful_pv_limit_w() if admitted else None
+            waiting_for_dispatch = (admitted and self._uses_native_pv_control() and power_limit_w is None)
             await self.manager.update(
                 self.price() if self.grid_connected() else None, self.identities(),
-                enabled=self.option(ENABLED, False) and not demand_protected,
-                power_limit_w=self.useful_pv_limit_w() if self.can_stop() else None,
+                enabled=self.option(ENABLED, False) and not demand_protected and not waiting_for_dispatch,
+                power_limit_w=power_limit_w,
             )
+            if waiting_for_dispatch and not self.manager.owns_control:
+                self.manager.status = "waiting_battery_dispatch"
             if demand_protected and self.option(ENABLED, False) and not self.manager.owns_control:
                 self.manager.status = "demand_window"
             if self.wants_import() and not self.grid_connected() and not self.manager.owns_control:

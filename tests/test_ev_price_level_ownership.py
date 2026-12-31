@@ -10926,6 +10926,7 @@ def test_owned_policy_availability_gap_is_not_charging_eligibility(monkeypatch, 
 @pytest.mark.parametrize('gap, demand_cutoff', [
     ('soc', False), ('price', False), ('price', True),
     ('export', False), ('free', False), ('free', True), ('paid-ended', False),
+    ('amber-paid-rollover', False), ('amber-free-rollover', False), ('amber-free-rollover', True),
 ])
 @pytest.mark.parametrize('shared', [False, True])
 def test_smart_running_data_gap_does_not_refresh_dispatch(monkeypatch, backend, physical, gap, demand_cutoff, shared):
@@ -10934,6 +10935,10 @@ def test_smart_running_data_gap_does_not_refresh_dispatch(monkeypatch, backend, 
     stale_data = importlib.import_module('power_sync.automations.stale_data')
     clock = SimpleNamespace(now=1000.0)
     now = datetime(2026, 9, 17, 12, tzinfo=timezone.utc)
+    amber_rollover = gap.startswith('amber-')
+    if amber_rollover and not shared:
+        pytest.skip('the exact shared-loadpoint tariff bridge does not broaden standalone policy')
+    starting_free = gap in ('free', 'amber-free-rollover')
     monkeypatch.setattr(ev_planner.dt_util, 'now', lambda: now)
     monkeypatch.setattr(stale_data, 'monotonic', lambda: clock.now)
     hass = _FakeHass(states={'sensor.selected': 'a', 'sensor.soc_a': '40', 'sensor.soc_b': '60'})
@@ -10982,7 +10987,7 @@ def test_smart_running_data_gap_does_not_refresh_dispatch(monkeypatch, backend, 
     monkeypatch.setattr(actions, '_set_vehicle_amps_io', set_amps_io)
     state = executor.get_state(vehicle)
     state.is_charging = True
-    state.current_plan = SimpleNamespace(windows=[] if gap == 'free' else [SimpleNamespace(
+    state.current_plan = SimpleNamespace(windows=[] if starting_free else [SimpleNamespace(
         start_time='2026-09-17T11:00:00', end_time='2026-09-17T13:00:00',
         source='solar_surplus' if gap == 'export' else 'grid_offpeak', price_cents_kwh=10,
     )], target_time=None)
@@ -11000,8 +11005,39 @@ def test_smart_running_data_gap_does_not_refresh_dispatch(monkeypatch, backend, 
         assert executor.get_execution_plan(vehicle, state) is accepted
 
     async def scenario():
-        await executor._evaluate_vehicle(vehicle, settings, live, 0 if gap == 'free' else 10)
+        nonlocal now
+        price = -1.3 if gap == 'amber-free-rollover' else 0 if starting_free else 10
+        if amber_rollover:
+            monkeypatch.setattr(actions, '_running_charger_confirms_availability', lambda *_: True)
+            executor._get_current_price = ev_planner.AutoScheduleExecutor._get_current_price.__get__(executor)
+            starts = now - timedelta(minutes=5)
+            end = now + timedelta(minutes=25)
+            coordinator = hass.data['power_sync'][entry.entry_id]['optimization_coordinator']
+            hass.data['power_sync'][entry.entry_id]['amber_coordinator'] = SimpleNamespace(data={'current': [dict(
+                channelType='general', type='CurrentInterval', startTime=starts.isoformat(), endTime=end.isoformat(),
+                duration=30, perKwh=price, estimate=False)]})
+        await executor._evaluate_vehicle(vehicle, settings, live, price)
         publish.assert_called_once()
+        if amber_rollover:
+            # Replacing the adopted plan with a forecast decision is not a tariff update.
+            replacement = SimpleNamespace(windows=[SimpleNamespace(start_time='2026-09-17T12:25:00',
+                end_time='2026-09-17T13:00:00', source='grid_offpeak', price_cents_kwh=30)], target_time=None)
+            coordinator._adopted_smart_handover[vehicle]['plan'] = replacement
+            state.last_plan_update = (end + timedelta(seconds=15)).replace(tzinfo=None)
+            now = end + timedelta(seconds=15)
+            await executor._evaluate_vehicle(vehicle, settings, live, None)
+            stop.assert_not_awaited()
+            start.assert_not_awaited()
+            publish.assert_called_once()
+            assert '90 s' in state.last_decision_reason
+            if demand_cutoff:
+                planner._is_grid_charging_blocked_at.return_value = True
+            else:
+                now = end + timedelta(seconds=90)
+            await executor._evaluate_vehicle(vehicle, settings, live, None)
+            stop.assert_awaited_once()
+            start.assert_not_awaited()
+            return
         if gap == 'soc':
             if shared:
                 # The sibling and A's forecast cache are not live SoC proof.

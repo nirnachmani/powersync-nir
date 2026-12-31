@@ -12101,7 +12101,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         from ..automations.shared_loadpoint import (
             binding_for_entry, canonical_shared_loadpoint_id, resolve_active_shared_profile,
         )
-        from ..automations.actions import _running_price_continuation, _shared_smart_intent
+        from ..automations.actions import (
+            _optimizer_ev_slot, _running_price_continuation, _shared_confirmed_free_grid_price,
+            _shared_smart_intent,
+        )
         from ..const import DOMAIN
         from .ev_load_plan import add_current_opportunity
         from dataclasses import replace
@@ -12117,18 +12120,54 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         smart_intent = _shared_smart_intent(
             self.hass, self.config_entry, physical, smart_params
         ) if physical else None
-        if smart_intent is True:
+        request = request_override if request_override is not None else entry_data.get('_shared_opportunity_request')
+        free_grid_price_lane = False
+        if (smart_intent is True and isinstance(request, dict) and physical
+                and request.get('mode') in {'price_level_recovery', 'price_level_opportunity'}
+                and request.get('profile') == selected and any(
+                    p.vehicle_id == selected and (p.window_source or ('',))[0] == 'grid_free'
+                    for p in (plans or ()))):
+            # A theoretical lane normally gets the first solve. If it was
+            # tried at this exact price and slot without executable watts,
+            # offer the independently eligible Price mode a solve instead.
+            slot = _optimizer_ev_slot(self.hass, self.config_entry, physical,
+                                      {**smart_params, 'owner_mode': 'smart_schedule'})
+            quote = _shared_confirmed_free_grid_price(self.hass, self.config_entry, smart_params)
+            adopted = (getattr(self, '_adopted_smart_handover', None) or {}).get(selected) or {}
+            take_price = getattr(self, '_adopted_shared_opportunity', None) or {}
+            actions = getattr(getattr(self, '_current_schedule', None), 'actions', ()) or ()
+            solved_prices = adopted.get('settlement_import_prices', ())
+            if (slot and slot[0] is self and quote is not None and request.get('price_cents') == quote
+                    and slot[2] < len(actions) and actions[slot[2]].timestamp == schedule_timestamps[0]):
+                i = slot[2]
+                same_selection = adopted.get('selector_changed') == request.get('selection_changed')
+                same_price = i < len(solved_prices) and abs(solved_prices[i] * 100 - quote) <= 1e-6
+                smart_min = next(p.min_power_kw for p in plans if p.vehicle_id == selected)
+                already_price = (take_price.get('request') is request and take_price.get('first_slot_kw', 0) > 0
+                                 and take_price.get('winning_mode') == request.get('mode') and bool(take_price.get('first_slot'))
+                                 and take_price['first_slot'][0] == schedule_timestamps[0])
+                free_grid_price_lane = (same_selection and same_price and (slot[3] <= 0 or slot[3] + 1e-6 < smart_min)
+                                        or already_price)
+        if smart_intent is True and any(
+            plan.vehicle_id == selected and not plan.forecast_only and bool(plan.max_power_kw)
+            and plan.max_power_kw[0] > 0 and plan.max_power_kw[0] + 1e-6 >= plan.min_power_kw
+            for plan in (plans or ())
+        ) and not free_grid_price_lane:
             return plans
         opportunity_base = plans
         def rolled_smart_slot(plan):
             slots = getattr(plan, "smart_optimizer_only_slots", ())
             return bool(plan.vehicle_id == selected and slots and slots[0])
 
-        if plans and (smart_intent is False or any(map(rolled_smart_slot, plans))):
+        def nonexecutable_current_slot(plan):
+            return (smart_intent is True and plan.vehicle_id == selected and bool(plan.max_power_kw)
+                    and (free_grid_price_lane or plan.forecast_only or plan.max_power_kw[0] + 1e-6 < plan.min_power_kw))
+
+        if plans and (smart_intent is False or any(rolled_smart_slot(p) or nonexecutable_current_slot(p) for p in plans)):
             opportunity_base = [
                 replace(plan, max_power_kw=(0.0, *plan.max_power_kw[1:]))
                 if (plan.vehicle_id == selected and plan.max_power_kw
-                    and (smart_intent is False or rolled_smart_slot(plan))) else plan
+                    and (smart_intent is False or rolled_smart_slot(plan) or nonexecutable_current_slot(plan))) else plan
                 for plan in plans
             ]
             if smart_intent is False:
@@ -12141,7 +12180,6 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if _shared_smart_intent(self.hass, self.config_entry, physical,
                                        {**smart_params, 'pv_only': pv_only}, for_planning=True) is False:
                     plans = opportunity_base
-        request = request_override if request_override is not None else entry_data.get('_shared_opportunity_request')
         if not isinstance(request, dict) or request.get('generation') is None:
             return plans
         selector = self.hass.states.get(binding.connected_vehicle_entity) if binding else None
@@ -12816,8 +12854,26 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                     if pv_only_kw >= min_power_kw and pv_only_kw > 0:
                                         forecast_power_kw = pv_only_kw
                                         source, is_solar = "solar_surplus", True
+                        live_smart_free = False
+                        if (i == 0 and is_current and not forecast_only and vehicle_id == selected_shared_profile
+                                and shared_physical_loadpoint and cents is not None and cents <= 0
+                                and callable(demand_blocked) and not demand_blocked(comparison)
+                                and (deadline_utc is None or now_utc < deadline_utc)
+                                and (available_from is None or now_utc >= available_from)):
+                            from ..automations.actions import _smart_schedule_has_fresh_free_grid_authorization
+                            from ..automations.ev_pricing import get_covering_amber_import_quote, uses_amber_smart_price
+
+                            if uses_amber_smart_price(self.config_entry, entry_data):
+                                live_price = get_covering_amber_import_quote(entry_data, now=now, confirmed_only=True)
+                                if (live_price is not None and live_price[2] <= 0 and abs(live_price[2] - cents) <= 1e-6
+                                        and _smart_schedule_has_fresh_free_grid_authorization(
+                                            self.config_entry, shared_physical_loadpoint, hass,
+                                            {'active_logical_vehicle_id': vehicle_id})):
+                                    active_window = None
+                                    source, is_solar, live_smart_free = 'grid_free', False, True
+                                    forecast_power_kw = expanded_power
                         can_use_window = active_window is not None or forecast_power_kw > 0
-                        optimizer_only_slots.append(forecast_power_kw > 0)
+                        optimizer_only_slots.append(forecast_power_kw > 0 and not live_smart_free)
 
                         consume_floor = max(
                             0.0,
@@ -12911,6 +12967,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         battery_values.append(
                             can_use_window
                             and not is_solar
+                            and not live_smart_free
                             and not preserve
                             and not retry_without_battery
                             and (

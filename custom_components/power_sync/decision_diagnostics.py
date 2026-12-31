@@ -37,19 +37,24 @@ _CHECK_CONTRACT = {
     'smart_handover': ('ev', {'optimizer_unavailable', 'projection_missing', 'execution_projection_changed',
         'schedule_generation_mismatch', 'projection_replaced', 'slot_source_missing',
         'slot_source_changed', 'selector_episode_changed', 'allocation_unavailable', 'invalid_current_conversion',
-        'no_executable_current'}, {'planned_kw', 'granted_amps', 'min_amps', 'max_amps'},
+        'no_executable_current', 'free_grid_authority_lost'}, {'planned_kw', 'granted_amps', 'min_amps', 'max_amps'},
         set(), {'slot_start', 'inputs_at', 'selector_at', 'expected_selector_at'}),
     'opportunity_grant': ('ev', {'smart_has_priority', 'adoption_missing', 'request_replaced', 'request_stale',
         'not_first_slot', 'economic_policy_changed', 'price_or_settings_changed', 'selector_episode_changed',
         'request_generation_changed', 'mode_not_selected', 'schedule_generation_mismatch', 'switch_only_rate',
         'no_executable_slot', 'adopted_zero'}, {'granted_amps'}, set(),
         {'decision_at', 'slot_start', 'selector_at', 'expected_selector_at'}),
+    'price_rate_hold': ('ev', {'missing_price_or_smart_priority', 'selector_changed', 'adopted_refusal',
+        'running_session_unverified', 'prior_grant_missing', 'settings_or_sources_changed',
+        'request_price_not_current', 'hold_expired_or_rate_exceeded', 'live_policy_or_power_rejected', 'retained'},
+        {'price_cents', 'current_amps'}, set(), set()),
     'positive_ev_write': ('ev', {'price_preserve_not_ready', 'solar_trial_not_authorized', 'boost_not_authorized',
         'policy_input_missing', 'callback_superseded', 'lease_changed', 'runtime_changed', 'solar_yield_hold',
         'physical_start_pending', 'generic_start_pending', 'stop_pending', 'selector_or_binding_rejected',
         'free_grid_authority_lost', 'smart_handover_rejected', 'opportunity_not_adopted', 'arbitration_changed',
         'price_class_changed', 'opportunity_replaced', 'opportunity_rate_exceeded', 'free_grid_grant_missing',
-        'economic_write_blocked', 'solar_target_reached', 'vehicle_soc_unknown'}, {'requested_amps'}, set(), set()),
+        'economic_write_blocked', 'solar_target_reached', 'vehicle_soc_unknown', 'smart_start_rate_exceeded'},
+        {'requested_amps'}, set(), set()),
     'evac_write': ('ev', {'connection_failed', 'authority_revoked', 'submitted', 'device_rejected',
         'acknowledged', 'transport_exception'}, set(), set(), set()),
     'smart_solar_step': ('ev', {'attempted', 'verified', 'rollback', 'telemetry_timeout'},
@@ -412,7 +417,16 @@ class AsyncDecisionWriter:
         elif event['event'] == 'battery_target_decision':
             numeric_fields += ('raw_optimizer_ev_kw', 'smart_paid_grid_ceiling_kw', 'smart_paid_solar_ceiling_kw',
                                'smart_paid_battery_ceiling_kw', 'usable_solar_kw', 'usable_battery_kw',
-                               'planned_source_budget_kw', 'paired_ev_kw')
+                               'planned_source_budget_kw', 'paired_ev_kw', 'grid_headroom_kw',
+                               'live_power_delta_kw', 'unconstrained_amps', 'planned_battery_charge_kw')
+            for field, values in (
+                ('limit_source', ('optimizer_allocation', 'live_battery_reserve', 'live_site_import',
+                                  'live_source_budget', 'physical_or_policy_cap', 'unbound')),
+                ('battery_reserve_source', ('none', 'acceptance', 'native_dispatch_limit',
+                                            'raised_dispatch_target', 'optimizer_plan', 'session_default')),
+            ):
+                if event.get(field) in values:
+                    snapshot[field] = event[field]
         for key in numeric_fields:
             if key not in event:
                 continue
@@ -469,7 +483,7 @@ class AsyncDecisionWriter:
             snapshot['export_owner'] = event['export_owner']
         if event.get('production_state') in {'normal', 'restore_pending', 'external_control', 'blocked',
                                                'stop_pending', 'unsupported', 'limit_confirmed',
-                                               'grid_unavailable', 'control_error'}:
+                                               'grid_unavailable', 'control_error', 'waiting_battery_dispatch'}:
             snapshot['production_state'] = event['production_state']
         for key in ('device_limit_confirmed', 'physical_converged', 'restore_required', 'grid_connected', 'enabled'):
             if key in event and (event[key] is None or type(event[key]) is bool):

@@ -97,6 +97,7 @@ async def _shared_charging_display(hass, entry, profile, *, charging, native_rea
         'EVVehiclesView', 'EVLoadpointStatusView', '_project_shared_logical_vehicles',
         '_generic_charger_observation_from_config', '_generic_charger_charging_state',
         '_kw_from_power_state', '_kw_from_ev_power', '_configured_sigenergy_charger_state',
+        '_sigenergy_state_for_ev_display',
         '_configured_sigenergy_charger_capabilities', '_get_ev_display_coordinator', '_ev_display_site_surplus_kw',
     }
     nodes: list[ast.stmt] = [node for node in ast.parse(api.read_text()).body
@@ -669,7 +670,7 @@ def test_nonpositive_price_requires_usable_site_grant(request, monkeypatch, tmp_
                     controller._read_input_registers.return_value = [state, 0, 0, 0, watts] + [0] * 7
 
                 session = manager.active_sessions[physical]
-                set_registers(4 if feedback == 'evac-conflict' else 2, 0)
+                set_registers(5 if feedback == 'evac-conflict' else 2, 0)
                 context = await reconcile(hass, entry, read_evac_state=reader.read_state)
                 assert context['physical_active'] is (None if feedback == 'evac-conflict' else False), context
                 assert context['origin'] == 'unknown'
@@ -721,7 +722,7 @@ def test_nonpositive_price_requires_usable_site_grant(request, monkeypatch, tmp_
                     assert not state['is_charging'] and state['last_decision'] == 'waiting', state
                     assert manager.active_sessions[physical] is session and not session.pending
                     assert executor._vehicle_states[profile].is_charging
-                set_registers(4, 0)
+                set_registers(5, 0)
                 assert (await reconcile(hass, entry, read_evac_state=reader.read_state))['physical_active'] is None
                 assert not (await _price_status(hass, entry))['vehicle_states'][profile]['is_charging']
                 await _shared_charging_display(hass, entry, profile, charging=False,

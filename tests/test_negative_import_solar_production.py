@@ -264,6 +264,7 @@ def test_physical_proof_requires_fresh_post_command_pv_not_zero_grid_export():
 
 def interval(price=-5, **changes):
     item = {"type": "CurrentInterval", "channelType": "general", "perKwh": price,
+            "estimate": False,
             "startTime": "2026-10-17T05:00:00+00:00", "endTime": "2026-10-17T05:30:00+00:00"}
     item.update(changes)
     return item
@@ -271,7 +272,7 @@ def interval(price=-5, **changes):
 NOW = datetime(2026, 10, 17, 5, 10, tzinfo=timezone.utc)
 
 @pytest.mark.parametrize("item", [
-    interval(type="ForecastInterval"), interval(channelType="feedIn"),
+    interval(type="ForecastInterval"), interval(channelType="feedIn"), interval(estimate=True),
     interval(startTime="2026-10-17T05:15:00Z"), interval(endTime="2026-10-17T05:10:00Z"),
     interval(startTime="2026-10-17T05:00:00"), interval(endTime=None), interval(float("nan")),
 ])
@@ -676,6 +677,41 @@ def test_native_runtime_projects_pv_control_when_negative_import_active(runtime_
     assert runtime.can_project()
 
 
+@pytest.mark.parametrize('acceptance,load,expected', [(16.0, 8., 9800.), (0., 8.07, 0.), (0., 15., 800.)])
+def test_native_negative_price_pv_uses_usable_demand_after_confirmed_charge(runtime_rig, acceptance, load, expected):
+    runtime, store, states, _, _, data = runtime_rig
+    runtime.entry.options.update(battery_system='sigenergy', optimization_native_ac_output_single_hybrid_attested=True,
+                                 optimization_native_ac_input_limit_w=10000)
+    runtime.entry.options[pv.ENTITIES] = []
+    target = Target(store, value=20000)
+    target.limit = lambda original, watts: {'value': min(original['value'], watts)}
+    runtime.identities = lambda: [{'brand': 'sigenergy'}]
+    runtime.manager.target_factory = lambda identity: target
+    now = datetime.now(timezone.utc)
+    action = SimpleNamespace(action='charge', power_w=16000., timestamp=now-timedelta(minutes=1))
+    force = dict(active=True, type='charge', source='optimizer', scope='optimizer', power_w=16000.,
+                 charge_command_plan=(action.timestamp, action.power_w), expires_at=now+timedelta(minutes=2))
+    energy = dict(site_load_power=load, last_update=now, battery_level=100. if acceptance == 0 else 45.,
+                  battery_power=-acceptance)
+    optimizer = SimpleNamespace(_enabled=True, _config=SimpleNamespace(max_charge_w=20000, max_grid_import_w=14200),
+        _get_current_action=lambda: action, _should_spread_import_schedule=lambda: False,
+        _get_energy_data=lambda: energy, _get_active_force_state=lambda: force)
+    data['optimization_coordinator'] = optimizer
+
+    async def scenario():
+        force['active'] = False
+        await runtime.tick()
+        assert target.value == 20000  # a solved action is not inverter authority
+        force['active'] = True
+        await runtime.tick()
+        assert target.value == pytest.approx(expected)
+        states['sensor.import_price'].state = '0'
+        await runtime.tick()
+        assert target.value == 20000
+
+    run(scenario())
+
+
 @pytest.mark.parametrize("inverter_limit", [None, 10000])
 def test_runtime_sizes_native_pv_using_charging_capacity_and_site_load(runtime_rig, inverter_limit):
     runtime, store, states, _, _, data = runtime_rig
@@ -688,11 +724,14 @@ def test_runtime_sizes_native_pv_using_charging_capacity_and_site_load(runtime_r
     target.limit = lambda original, watts: {"value": min(original["value"], watts)}
     runtime.identities = lambda: [{"brand": "sigenergy"}]
     runtime.manager.target_factory = lambda identity: target
-    action = SimpleNamespace(action="charge", power_w=12200)
-    energy = {"site_load_power": 2}
+    now = datetime.now(timezone.utc)
+    action = SimpleNamespace(action="charge", power_w=12200, timestamp=now-timedelta(minutes=1))
+    force = dict(active=True, type='charge', source='optimizer', scope='optimizer', power_w=20000.,
+                 charge_command_plan=(action.timestamp, action.power_w), expires_at=now+timedelta(minutes=2))
+    energy = {"site_load_power": 2, 'last_update': now, 'battery_level': 60., 'battery_power': -6.}
     optimizer = SimpleNamespace(
         _enabled=True, _config=SimpleNamespace(max_charge_w=20000, max_grid_import_w=14200),
-        _get_current_action=lambda: action, _should_spread_import_schedule=lambda: False,
+        _get_current_action=lambda: action, _get_active_force_state=lambda: force,
         _get_energy_data=lambda: energy,
     )
     data["optimization_coordinator"] = optimizer
@@ -704,13 +743,21 @@ def test_runtime_sizes_native_pv_using_charging_capacity_and_site_load(runtime_r
         await runtime.tick()
         assert target.value == 14800
         energy["site_load_power"] = 2
-        optimizer._should_spread_import_schedule = lambda: True
+        force['power_w'] = 12200
         await runtime.tick()
         assert target.value == (2200 if inverter_limit else 0)
-        optimizer._should_spread_import_schedule = lambda: False
-        action.action = "idle"
+        force['power_w'] = 20000
+        # The new negative tariff can arrive before a charge instruction.
+        # Do not leave a previous negative-price PV limit in self-consumption.
+        for action_name in ("idle", "self_consumption"):
+            action.action = action_name
+            await runtime.tick()
+            assert target.value == 20000
+            assert not runtime.can_project()
+            assert data["solar_production_stop"]["state"] == "waiting_battery_dispatch"
+        action.action = "charge"
         await runtime.tick()
-        assert target.value == 0
+        assert target.value == (10000 if inverter_limit else 7800)
         states["sensor.import_price"].state = "5"
         await runtime.tick()
         assert target.value == 20000
@@ -850,6 +897,10 @@ def test_runtime_only_uses_selected_retail_provider_and_explicit_units(runtime_r
     assert runtime.price() is None
     runtime.entry.options["electricity_provider"]="amber"
     assert runtime.price()==-50
+    quote['estimate'] = True
+    assert runtime.price() is None
+    quote.pop('estimate')
+    assert runtime.price() is None
 
 
 def test_runtime_restore_reconciles_export_and_shutdown_blocks_queued_legacy_callbacks(runtime_rig):

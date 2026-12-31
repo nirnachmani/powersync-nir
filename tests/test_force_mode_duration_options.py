@@ -60,6 +60,7 @@ def _service_runtime(mode="discharge"):
     path = ROOT / "custom_components/power_sync/__init__.py"
     tree = ast.parse(path.read_text())
     handler = next(n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == f"handle_force_{mode}")
+    response = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_force_command_response")
 
     class RemoveImports(ast.NodeTransformer):
         def visit_ImportFrom(self, node):
@@ -131,7 +132,7 @@ def _service_runtime(mode="discharge"):
         namespace.update(force_charge_state=state, force_discharge_state={"active": False},
                          _local_powerwall_runtime={}, time=SimpleNamespace(time=lambda: now.timestamp()),
                          _try_native_max_charge=local_force)
-    exec(compile(ast.fix_missing_locations(ast.Module(body=[handler], type_ignores=[])), str(path), "exec"), namespace)
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[response, handler], type_ignores=[])), str(path), "exec"), namespace)
     return namespace, now, events, timers, snapshots
 
 

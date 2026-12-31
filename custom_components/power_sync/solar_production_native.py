@@ -19,10 +19,12 @@ class NativeProductionTarget:
 
     refresh = False
 
-    def __init__(self, controller, identity):
+    def __init__(self, controller, identity, *, require_pv_first=False):
         self.controller = controller
         self.identity = identity
         self.brand = identity["brand"]
+        self.require_pv_first = require_pv_first
+        self.applying_limit = False
 
     @property
     def effective(self):
@@ -42,9 +44,8 @@ class NativeProductionTarget:
             mode = await controller._read_holding_registers(
                 controller.REG_REMOTE_EMS_CONTROL_MODE, 1
             )
-            self._pv_limit_effective = bool(
-                enabled == [1] and mode and mode[0] in PV_LIMIT_EMS_MODES
-            )
+            supported_modes = {4} if self.require_pv_first else PV_LIMIT_EMS_MODES
+            self._pv_limit_effective = bool(enabled == [1] and mode and mode[0] in supported_modes)
             return (
                 {"pv_limit": value}
                 if value is not None and 0 <= value < 0xFFFFFFFF
@@ -77,14 +78,15 @@ class NativeProductionTarget:
         )():
             return False
         async with controller._modbus_transaction():
-            if state["pv_limit"] == 0:
+            if state["pv_limit"] == 0 or (self.require_pv_first and self.applying_limit):
                 enabled = await controller._read_holding_registers(
                     controller.REG_REMOTE_EMS_ENABLE, 1
                 )
                 mode = await controller._read_holding_registers(
                     controller.REG_REMOTE_EMS_CONTROL_MODE, 1
                 )
-                if enabled != [1] or not mode or mode[0] not in PV_LIMIT_EMS_MODES:
+                supported_modes = {4} if self.require_pv_first and self.applying_limit else PV_LIMIT_EMS_MODES
+                if enabled != [1] or not mode or mode[0] not in supported_modes:
                     return False
             if not getattr(self, "allowed", lambda: True)():
                 return False

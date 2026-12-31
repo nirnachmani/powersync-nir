@@ -406,6 +406,74 @@ def test_changed_battery_commitment_requires_a_fresh_start_budget(monkeypatch, b
         assert actions._dynamic_ev_state[entry.entry_id][physical]["current_amps"] == 10
 
 
+@pytest.mark.parametrize('change,expected_kw', [('native', 10.), ('raised', 16.0378),
+                                               ('site_only', 16.0378), ('other_slot', 16.0378)])
+def test_acknowledged_native_input_command_bounds_ev_reserve(monkeypatch, change, expected_kw):
+    hass, entry, _, _, params, _, _ = setup('sigenergy')
+    now = datetime.now(timezone.utc)
+    start = now - timedelta(minutes=1)
+    action = SimpleNamespace(action='charge', timestamp=start, power_w=16037.8)
+    force = dict(active=True, type='charge', source='optimizer', scope='optimizer', power_w=10000.,
+                 charge_target_changed_at=now, expires_at=now + timedelta(minutes=3),
+                 charge_command_plan=(start, action.power_w))
+    optimizer = SimpleNamespace(_enabled=True, battery_system='sigenergy',
+        _config=SimpleNamespace(allow_grid_charge=True, interval_minutes=5),
+        _get_current_action=lambda: action, _get_active_force_state=lambda: force)
+    hass.data['power_sync'][entry.entry_id]['optimization_coordinator'] = optimizer
+    if change != 'site_only':
+        entry.options.update(battery_system='sigenergy', optimization_native_ac_input_limit_w=10000,
+                             optimization_native_ac_output_single_hybrid_attested=True)
+    if change == 'raised':
+        force['power_w'] = action.power_w
+    if change == 'other_slot':
+        force['charge_command_plan'] = (start - timedelta(minutes=5), action.power_w)
+    assert actions._ev_battery_charge_reservation_plan_kw(hass, entry, params, 16.0378) == expected_kw
+
+
+@pytest.mark.parametrize('case', ['safe', 'site_overload', 'expired', 'new_confirmed_price'])
+def test_smart_price_gap_rate_does_not_follow_forecast_zero(monkeypatch, case):
+    from test_ev_price_level_ownership import ev_planner as ev_charging_planner
+
+    monkeypatch.setattr(actions, '_dynamic_ev_state', {})
+    hass, entry, _, physical, params, runtime, lease = setup('generic')
+    now = datetime.now(timezone.utc)
+    end = now - timedelta(seconds=90 if case == 'expired' else 20)
+    monkeypatch.setattr(actions.dt_util, 'now', lambda: now)
+    monkeypatch.setattr(actions.dt_util, 'utcnow', lambda: now)
+    params.update(owner_mode='smart_schedule', dynamic_mode='battery_target', voltage=230, phases=1,
+                  no_grid_import=False, min_charge_amps=6, max_charge_amps=32)
+    lease.update(owner_mode='smart_schedule', last_commanded_amps=16)
+    runtime.update(current_amps=16, target_amps=16, charging_started=True)
+    hass.states.get('number.shared_ev_amps').state = '16'
+    hass.states.get('sensor.connected_vehicle').last_changed = now - timedelta(hours=1)
+    monkeypatch.setattr(actions, '_running_charger_confirms_availability', lambda *_: True)
+    scope = actions._running_ev_gap_scope(hass, entry, physical, params, runtime)
+    assert scope is not None
+    runtime['_smart_amber_price_grant'] = (scope, (1,), end, 'grid_free')
+    monkeypatch.setattr(ev_charging_planner, 'get_auto_schedule_executor', lambda: SimpleNamespace(
+        config_entry=entry, get_state=lambda _: SimpleNamespace(settings_revision=1),
+        planner=SimpleNamespace(_is_grid_charging_blocked_at=lambda _: False)))
+    rows = [] if case != 'new_confirmed_price' else [dict(channelType='general', type='CurrentInterval',
+        startTime=end.isoformat(), endTime=(end+timedelta(minutes=5)).isoformat(), duration=5,
+        perKwh=22., estimate=False)]
+    hass.data['power_sync'][entry.entry_id]['amber_coordinator'] = SimpleNamespace(data={'current': rows})
+    monkeypatch.setattr(actions, '_optimizer_planned_ev_charge_kw', lambda *_: 0.)
+    monkeypatch.setattr(actions, '_resolve_max_grid_import_kw', AsyncMock(return_value=14.2))
+    live = dict(site_measured_at=now, solar_power=4000., battery_power=0., battery_soc=100.,
+                grid_power=14800. if case == 'site_overload' else 200., load_power=4200., ev_power=3680.)
+    monkeypatch.setattr(actions, '_get_tesla_live_status', AsyncMock(return_value=live))
+    rate = AsyncMock(return_value=True)
+    monkeypatch.setattr(actions, '_set_vehicle_amps', rate)
+    asyncio.run(actions._dynamic_ev_update(hass, entry, entry.entry_id, physical))
+    if case == 'safe':
+        rate.assert_not_awaited()
+    else:
+        rate.assert_awaited_once()
+        assert rate.await_args is not None
+        amps = rate.await_args.args[3]
+        assert 6 <= amps < 16 if case == 'site_overload' else amps == 0
+
+
 @pytest.mark.parametrize("backend", ["generic", "sigenergy"])
 @pytest.mark.parametrize("case", ["limited", "taper", "failed", "manual", "replanned", "expired", "priority", "near_full"])
 def test_acknowledged_site_clamp_does_not_look_like_taper(monkeypatch, backend, case):

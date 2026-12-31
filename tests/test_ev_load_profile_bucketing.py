@@ -622,6 +622,58 @@ def test_smart_current_slot_respects_selected_live_intent(monkeypatch, intent, e
     assert merge(SimpleNamespace(hass=hass, config_entry=entry), [plan], [now, now])[0].max_power_kw == (expected, 6.05)
 
 
+@pytest.mark.parametrize('smart_kw', [0., 1., 3.68])
+def test_price_can_bid_when_smart_intent_has_no_executable_current_lane(monkeypatch, smart_kw):
+    from test_shared_loadpoint_action_guard import _Hass, _Entry, actions
+    from power_sync.optimization.ev_load_plan import EVChargePlan
+
+    now = datetime(2026, 12, 31, 0, 5, tzinfo=timezone.utc)
+    monkeypatch.setattr(_ha_dt, 'now', lambda: now)
+    monkeypatch.setattr(actions, '_shared_smart_intent', lambda *args, **kwargs: True)
+    hass, entry = _Hass(), _Entry()
+    hass.states.get('sensor.connected_vehicle').last_changed = now
+    profile = 'shared_ev_profile_a'
+    hass.data['power_sync'][entry.entry_id].update(_shared_opportunity_request={
+        'profile': profile, 'selection_changed': now, 'generation': 1, 'mode': 'price_level_recovery',
+        'decided_at': now, 'price_cents': -1.5, 'power_kw': 4., 'min_power_kw': 1.38,
+        'allow_grid': True, 'allow_battery': False})
+    draft = EVChargePlan(vehicle_id=profile, max_power_kw=(smart_kw, 6.), min_power_kw=1.38,
+                         energy_needed_kwh=6.)
+    [plan] = _extract_coordinator_method('_merge_shared_opportunity')(
+        SimpleNamespace(hass=hass, config_entry=entry), [draft], [now, now+timedelta(minutes=5)])
+    assert plan.opportunity_power_kw == (4. if smart_kw < 1.38 else 0.)
+    assert plan.max_power_kw[1] == 6.
+
+
+@pytest.mark.parametrize('result,old_price,switch_to_price', [
+    (0., -.015, True), (1., -.015, True), (3.68, -.015, False), (0., -.02, False),
+])
+def test_free_grid_smart_gets_first_solve_then_price_can_bid_after_exact_zero(monkeypatch, result, old_price, switch_to_price):
+    from test_shared_loadpoint_action_guard import _Hass, _Entry, actions
+    from power_sync.optimization.ev_load_plan import EVChargePlan
+
+    now = datetime(2026, 12, 31, 0, 5, tzinfo=timezone.utc)
+    monkeypatch.setattr(_ha_dt, 'now', lambda: now)
+    monkeypatch.setattr(actions, '_shared_smart_intent', lambda *args, **kwargs: True)
+    monkeypatch.setattr(actions, '_shared_confirmed_free_grid_price', lambda *args: -1.5)
+    hass, entry = _Hass(), _Entry()
+    profile = 'shared_ev_profile_a'
+    hass.states.get('sensor.connected_vehicle').last_changed = now
+    request = dict(profile=profile, selection_changed=now, generation=1, mode='price_level_recovery',
+                   decided_at=now, price_cents=-1.5, power_kw=4., min_power_kw=1.38,
+                   allow_grid=True, allow_battery=False)
+    hass.data['power_sync'][entry.entry_id]['_shared_opportunity_request'] = request
+    coordinator = SimpleNamespace(hass=hass, config_entry=entry,
+                                  _current_schedule=SimpleNamespace(actions=[SimpleNamespace(timestamp=now)]),
+                                  _adopted_smart_handover={profile: dict(selector_changed=now, settlement_import_prices=[old_price])})
+    monkeypatch.setattr(actions, '_optimizer_ev_slot', lambda *args: (coordinator, profile, 0, result))
+    draft = EVChargePlan(vehicle_id=profile, max_power_kw=(4., 6.), min_power_kw=1.38,
+                         window_source=('grid_free', 'grid'), energy_needed_kwh=6.)
+    [plan] = _extract_coordinator_method('_merge_shared_opportunity')(coordinator, [draft], [now, now+timedelta(minutes=5)])
+    assert plan.opportunity_power_kw == (4. if switch_to_price else 0.)
+    assert plan.max_power_kw == (0. if switch_to_price else 4., 6.)
+
+
 @pytest.mark.parametrize('smart_intent', [None, True])
 def test_rolled_optimizer_window_does_not_preempt_a_live_request_without_smart_intent(monkeypatch, smart_intent):
     from test_shared_loadpoint_action_guard import _Hass, _Entry, actions
@@ -3192,6 +3244,68 @@ def test_smart_grid_window_ignores_start_minimum_but_keeps_consume_floor(
     assert sources['battery' if expected_source == 'grid' else 'grid'][0] == pytest.approx(0., abs=.2)
     assert result.grid_import_w[0] == pytest.approx(sources['grid'][0], abs=.2)
     assert result.schedule.actions[0].battery_discharge_w == pytest.approx(sources['battery'][0], abs=.2)
+
+
+@pytest.mark.parametrize('backend', ['generic', 'evac'])
+def test_confirmed_free_grid_enters_current_smart_lane_without_draft_window(monkeypatch, backend):
+    from test_shared_loadpoint_action_guard import _Entry, _Hass, actions
+    from power_sync.optimization.battery_optimizer import BatteryOptimizer
+
+    monkeypatch.setattr(actions, '_smart_schedule_effective_authorizations', {})
+    now = datetime(2026, 12, 31, 0, 6, tzinfo=timezone.utc)
+    monkeypatch.setattr(_ha_dt, 'now', lambda: now)
+    monkeypatch.setattr(_ha_dt, 'parse_datetime', datetime.fromisoformat, raising=False)
+    monkeypatch.setattr(_ha_dt, 'UTC', timezone.utc, raising=False)
+    start = now - timedelta(minutes=1)
+    step = timedelta(minutes=5)
+    stamps = [start + i*step for i in range(4)]
+    hass, entry = _Hass(profile_a_soc='45'), _Entry()
+    if backend == 'evac':
+        entry.options.update(generic_charger_enabled=False, sigenergy_charger_enabled=True,
+                             sigenergy_charger_type='evac', sigenergy_charger_host='charger.invalid')
+    hass.states.get('sensor.connected_vehicle').last_changed = start
+    profile = 'shared_ev_profile_a'
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, ev_planner.ChargingPlanner(hass, entry))
+    settings = executor.get_settings(profile)
+    settings.enabled, settings.target_soc = True, 50
+    settings.voltage, settings.phases, settings.min_charge_amps, settings.max_charge_amps = 230, 1, 6, 16
+    executor.get_state(profile).current_plan = ev_planner.ChargingPlan(profile, 45, 50, stamps[-1].isoformat(), 2., windows=[])
+    monkeypatch.setattr(ev_planner, 'get_auto_schedule_executor', lambda: executor)
+    monkeypatch.setattr(executor.planner, '_is_grid_charging_blocked_at', lambda _: False)
+    coordinator = SimpleNamespace(hass=hass, config_entry=entry, _ev_integration_enabled=True,
+                                  _enabled=True, _config=SimpleNamespace(interval_minutes=5))
+    current = dict(channelType='general', type='CurrentInterval', startTime=start.isoformat(),
+                   endTime=(start+step).isoformat(), duration=5, perKwh=-1.5, estimate=False)
+    hass.data['power_sync'][entry.entry_id].update(optimization_coordinator=coordinator,
+        amber_coordinator=SimpleNamespace(data={'current': [current]}))
+    actions.record_smart_schedule_effective_authorization(entry, profile, allowed=True, source='grid_free', hass=hass)
+
+    build = _extract_coordinator_method('_build_ev_charge_plan')
+    prices = [-.015, .25, .25, .25]
+    [plan] = build(coordinator, stamps, retail_import_prices=prices)
+    assert plan.window_source[0] == 'grid_free' and plan.allow_grid[0] and not plan.allow_battery[0]
+    assert plan.max_power_kw[0] >= 1.38
+    result = BatteryOptimizer(max_charge_w=0, max_discharge_w=0, interval_minutes=5, horizon_hours=1).optimize(
+        import_prices=prices, export_prices=[0.]*4, solar_forecast=[0.]*4, load_forecast=[0.]*4,
+        current_soc=.5, allow_battery_export=False, ev_plan=[plan], schedule_timestamps=stamps)
+    assert result.feasible and not result.degraded and result.ev_source_by_vehicle_w[profile]['grid'][0] >= 1379
+    result.schedule.last_updated = now
+    coordinator._pending_ev_charge_plan = [plan]
+    coordinator._last_display_import_prices = prices
+    coordinator._current_schedule = result.schedule
+    coordinator._get_current_action = lambda: result.schedule.actions[0]
+    _extract_coordinator_method('_adopt_solved_ev_series')(coordinator, result, settlement_import_prices=prices)
+    adopted = coordinator._adopted_smart_handover[profile]
+    physical = 'generic_ev' if backend == 'generic' else 'sigenergy_charger'
+    params = dict(owner_mode='smart_schedule', active_logical_vehicle_id=profile,
+                  _smart_handover_plan_id=id(adopted['plan']), _smart_handover_source='grid_free')
+    checks = []
+    monkeypatch.setattr(actions, '_trace_ev_check', lambda *args, **kwargs: checks.append((args[3:], kwargs)))
+    assert actions._shared_smart_handover_adopted(hass, entry, physical, params), checks
+    current['estimate'] = True
+    assert not actions._shared_smart_handover_adopted(hass, entry, physical, params)
+    [forecast] = build(coordinator, stamps, retail_import_prices=prices)
+    assert forecast.max_power_kw[0] == 0 and forecast.max_power_kw[1:] == plan.max_power_kw[1:]
 
 
 @pytest.mark.parametrize('backend', ['generic', 'evac'])

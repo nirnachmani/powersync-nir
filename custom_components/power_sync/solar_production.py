@@ -40,7 +40,7 @@ def _datetime(value: Any) -> datetime | None:
         return None
 
 
-def current_import_price(coordinators: tuple, now: datetime) -> float | None:
+def current_import_price(coordinators: tuple, now: datetime, *, confirmed_only: bool = False) -> float | None:
     """Read only a timestamped, unexpired current retail interval (c/kWh).
 
     Callers supply retail coordinators, never raw AEMO/Flow Power wholesale
@@ -60,6 +60,8 @@ def current_import_price(coordinators: tuple, now: datetime) -> float | None:
             if not isinstance(item, dict) or item.get("channelType") != "general":
                 continue
             if item.get("type") != "CurrentInterval":
+                continue
+            if item.get("estimate") is True or (confirmed_only and item.get("estimate") is not False):
                 continue
             start = _datetime(item.get("startTime"))
             end = _datetime(item.get("endTime"))
@@ -82,7 +84,7 @@ def potential_pv_limits(load_kw, *, max_charge_w, max_grid_import_w, ev_max_kw=N
     charge = finite_number(max_charge_w)
     grid = finite_number(max_grid_import_w)
     grid = grid if grid is not None and grid > 0 else None
-    if charge is None or charge <= 0 or (grid is None and native_ac_input_limit_w is None):
+    if charge is None or charge < 0 or (grid is None and native_ac_input_limit_w is None):
         return [0.0] * len(load_kw)
     ev_max_kw = ev_max_kw or []
     limits = []
@@ -236,6 +238,8 @@ class ProductionStopManager:
             )
         self._last_goal = stop
         target.allowed = lambda: self.permitted() and (not stop or (not self.stopping and self.stop_permitted()))
+        if getattr(target, 'require_pv_first', False):
+            target.applying_limit = stop
         try:
             self.acknowledged = bool(await target.write(state))
         except Exception:
@@ -350,6 +354,11 @@ class ProductionStopManager:
                 limit = getattr(target, "limit", None)
                 desired = limit(record["original"], power_limit_w) if callable(limit) and power_limit_w is not None else target.stopped(record["original"])
                 if desired is None:
+                    if getattr(target, 'require_pv_first', False):
+                        # The acknowledged charge is not the actual PV-First
+                        # mode any more. Release only the cap we still own.
+                        await self._restore()
+                        return
                     confirmed = False
                     continue
                 if desired != record["stopped"]:

@@ -15,6 +15,66 @@ from test_battery_export_allowed_slots import opt_module
 from test_sigenergy_controller import sigenergy_module
 
 
+@pytest.mark.parametrize('previous_price', [-1.39433, 0, 0.25])
+@pytest.mark.parametrize('seeded', [False, True])
+def test_price_opportunity_holds_repriced_verified_grant_until_new_adoption(monkeypatch, previous_price, seeded):
+    from power_sync.automations import ev_pricing
+
+    hass, entry = _Hass(), _Entry()
+    profile = 'shared_ev_profile_a'
+    mode = 'price_level_opportunity'
+    start = datetime(2026, 12, 31, 3, 5, tzinfo=timezone.utc)
+    end = start + timedelta(minutes=5)
+    now = start + timedelta(seconds=30)
+    selector = hass.states.get('sensor.connected_vehicle')
+    selector.last_changed = start - timedelta(hours=1)
+    entry.options = {**entry.options, 'price_level_timing': 'optimize_timing'}
+    data = hass.data['power_sync'][entry.entry_id]
+    price = previous_price
+    monkeypatch.setattr(ev_pricing, 'get_automation_import_price', lambda _: price)
+    monkeypatch.setattr(actions, 'dt_util', SimpleNamespace(now=lambda: now))
+    monkeypatch.setattr(actions, '_shared_smart_intent', lambda *_: False)
+    scope = ('exact running lease',)
+    monkeypatch.setattr(actions, '_running_ev_gap_scope', lambda *_: scope)
+    monkeypatch.setattr(actions, '_shared_opportunity_handover_adopted', lambda *_: True)
+    params = dict(owner_mode=mode, shared_loadpoint_binding=True, active_logical_vehicle_id=profile,
+                  _opportunity_generation='old', voltage=230, phases=1)
+    request = dict(profile=profile, selection_changed=selector.last_changed, mode=mode,
+                   price_level_timing='optimize_timing', price_config={}, solar_config={},
+                   allow_grid=True, power_kw=7.36, price_cents=price, decided_at=start, generation='old')
+    grant = dict(request=request, first_slot=(start, end), winning_mode=mode,
+                 first_slot_kw=7.36, schedule_updated=start)
+    opt = SimpleNamespace(_enabled=True, _current_schedule=SimpleNamespace(last_updated=start),
+                          _adopted_shared_opportunity=grant)
+    data.update(_shared_opportunity_request=request, optimization_coordinator=opt)
+    runtime = {'current_amps': 32, 'params': params}
+
+    def check():
+        return actions._optimized_recovery_rate_scope(hass, entry, 'sigenergy_charger', runtime, params)
+
+    if seeded:
+        check()
+    now = end + timedelta(seconds=1)
+    price = .37729
+    replacement = {**request, 'price_cents': price, 'decided_at': now, 'generation': 'new'}
+    data['_shared_opportunity_request'] = replacement
+    if not seeded:
+        params['_opportunity_generation'] = 'different-session-grant'
+        assert check() == ('pause', None)
+        params['_opportunity_generation'] = 'old'
+    assert check() == ('hold', (grant, price))
+    replacement['allow_grid'] = False
+    assert check() == ('pause', None)
+    replacement['allow_grid'] = True
+    now = end + timedelta(minutes=5)
+    assert check() == ('pause', None)
+    now = end + timedelta(seconds=35)
+    opt._adopted_shared_opportunity = dict(grant, request=replacement, winning_mode=None,
+        first_slot_kw=0, first_slot=(end, end + timedelta(minutes=5)))
+    assert check() == ('pause', None)
+    assert '_optimized_recovery_hold' not in runtime
+
+
 @pytest.mark.parametrize('backend', ['generic_amps', 'generic_switch', 'evac'])
 @pytest.mark.parametrize('retry', [False, True])
 def test_scheduled_preserve_request_precedes_charger_write(monkeypatch, opt_module, backend, retry):
@@ -895,6 +955,84 @@ def test_opportunity_rechecks_after_solar_soc_await(monkeypatch):
         asyncio.run(scenario())
     finally:
         actions._dynamic_ev_state.clear()
+
+
+@pytest.mark.parametrize('outgoing', ['price_level_recovery', 'solar_surplus'])
+@pytest.mark.parametrize('proof', ['verified', 'missing_allocation', 'battery_discharge'])
+def test_verified_grid_smart_handover_keeps_the_same_physical_session(monkeypatch, outgoing, proof):
+    from test_shared_loadpoint_action_guard import _generic_params
+    from power_sync.automations import external_session_reconciler
+
+    hass, entry = _Hass(), _Entry()
+    profile, physical = 'shared_ev_profile_a', 'generic_ev'
+    now = datetime.now(timezone.utc)
+    hass.states.get('sensor.connected_vehicle').last_changed = now - timedelta(minutes=2)
+    hass.states.get('switch.shared_ev').state = 'on'
+    pilot = hass.states.get('number.shared_ev_amps')
+    pilot.state, pilot.last_reported = '8', now
+    lease = ownership.claim_ev_ownership(hass, entry, physical, owner_mode=outgoing, session_id='shared-session',
+                                         extra={'active_profile_id': profile, 'last_commanded_amps': 8})
+    runtime = dict(active=True, charging_started=True, current_amps=8, active_profile_id=profile,
+                   session_id='shared-session', params={**_generic_params(), 'owner_mode': outgoing,
+                   'voltage': 230, 'phases': 1}, ownership=lease)
+    session = SimpleNamespace(id='shared-session', logical_vehicle_id=profile, pending=False)
+    data = hass.data['power_sync'][entry.entry_id]
+    data.update(session_manager=SimpleNamespace(active_sessions={physical: session}),
+                optimization_coordinator=SimpleNamespace(_enabled=True,
+                    _last_ev_source_by_vehicle_w={profile: {'grid': [1840.], 'solar': [0.], 'battery': [0.]}}))
+    monkeypatch.setitem(actions._dynamic_ev_state, entry.entry_id, {physical: runtime})
+    monkeypatch.setattr(actions, '_shared_smart_intent', lambda *_: True)
+    monkeypatch.setattr(actions, '_shared_smart_handover_adopted', lambda *_: proof != 'missing_allocation')
+    monkeypatch.setattr(actions, '_optimizer_ev_slot', lambda *_: (data['optimization_coordinator'], None, 0, 1.84))
+    monkeypatch.setattr(actions, '_get_tesla_live_status', AsyncMock(return_value=dict(site_measured_at=now,
+        battery_power=1000. if proof == 'battery_discharge' else 0., grid_power=2340., solar_power=0., site_load_power=2340.)))
+    monkeypatch.setattr(external_session_reconciler, 'generic_stop_observation_from_hass',
+                        lambda *_a, **_k: SimpleNamespace(charging=True, power_kw=1.84, observed_at=now))
+    incoming = {**_generic_params(), 'owner_mode': 'smart_schedule', 'dynamic_mode': 'battery_target',
+                'active_logical_vehicle_id': profile, '_smart_handover_source': 'grid_free',
+                'voltage': 230, 'phases': 1, 'min_charge_amps': 6, 'max_charge_amps': 16}
+
+    result = asyncio.run(actions._try_active_shared_opportunity_handover(
+        hass, entry, physical, runtime, incoming, live_import_limit_kw=14.2, start_amps=16))
+    assert result is (True if proof == 'verified' else None)
+    assert ownership.get_ev_ownership(hass, entry, physical)[1]['owner_mode'] == (
+        'smart_schedule' if proof == 'verified' else outgoing)
+    assert data['session_manager'].active_sessions[physical] is session
+    assert runtime['session_id'] == 'shared-session'
+    hass.services.async_call.assert_not_awaited()
+
+
+@pytest.mark.parametrize('successor', ['pending', 'zero', 'adopted', 'other_profile'])
+def test_only_unallocated_exact_recovery_retires_outgoing_opportunity(monkeypatch, successor):
+    from test_shared_loadpoint_action_guard import _generic_params
+    from power_sync.automations import ev_pricing
+
+    hass, entry = _Hass(), _Entry()
+    profile, physical = 'shared_ev_profile_a', 'generic_ev'
+    now = datetime.now(timezone.utc)
+    hass.states.get('sensor.connected_vehicle').last_changed = now
+    config = dict(_generic_params(), owner_mode='price_level_opportunity', shared_loadpoint_binding=True,
+                  active_logical_vehicle_id=profile)
+    lease = ownership.claim_ev_ownership(hass, entry, physical, owner_mode=config['owner_mode'],
+                                         session_id='same', extra={'active_profile_id': profile})
+    runtime = dict(active=True, session_id='same', current_amps=8, params=config, ownership=lease)
+    monkeypatch.setitem(actions._dynamic_ev_state, entry.entry_id, {physical: runtime})
+    request = dict(mode='price_level_recovery', profile=('shared_ev_profile_b' if successor == 'other_profile' else profile),
+                   selection_changed=now, decided_at=now, price_cents=2., generation='new')
+    data = hass.data['power_sync'][entry.entry_id]
+    data.update(_shared_opportunity_request=request, optimization_coordinator=SimpleNamespace(_enabled=True))
+    monkeypatch.setattr(actions.dt_util, 'now', lambda: now)
+    monkeypatch.setattr(ev_pricing, 'get_automation_import_price', lambda _: 2.)
+    monkeypatch.setattr(actions, '_shared_opportunity_handover_adopted', lambda *_: successor == 'adopted')
+    stop = AsyncMock(return_value=False)
+    monkeypatch.setattr(actions, '_stop_dynamic_under_transition_lock', stop)
+
+    asyncio.run(actions._set_vehicle_amps(hass, entry, physical, 0, config))
+    stop.assert_awaited_once()
+    assert stop.await_args is not None
+    assert stop.await_args.args[-1]['_shared_runtime_pause'] is (successor not in ('pending', 'zero'))
+    # Failed/unconfirmed teardown still owns the exact same lease.
+    assert ownership.get_ev_ownership(hass, entry, physical)[1] is lease
 
 
 def test_smart_taking_price_session_settles_outgoing_executor(monkeypatch):

@@ -5623,7 +5623,10 @@ def project_optimizer_smart_plan(
         if grid_slot and (retail is None or not math.isfinite(retail)):
             return None
         price = 100 * retail if grid_slot and retail is not None else 0.0
-        source = (policy_source if policy_source.startswith("grid_") and policy_source != "grid_free"
+        forecast_only_slots = getattr(policy, 'smart_optimizer_only_slots', ())
+        admitted_free_grid = (i == 0 and policy_source == 'grid_free' and price <= 0
+                              and not (forecast_only_slots and forecast_only_slots[0]))
+        source = (policy_source if policy_source.startswith("grid_") and (policy_source != "grid_free" or admitted_free_grid)
                   else "grid_offpeak") if grid_slot else "solar_surplus"
         window_sources[i] = source
         grid_energy += grid_w / 1000 * hours
@@ -8438,6 +8441,7 @@ class AutoScheduleExecutor:
         # The planner can refuse before the executor's tariff guard sees a
         # source. A missing quote is not the same as an ended paid window.
         price_hold = None
+        amber_rollover = False
         running_mode = (gap_runtime.get("params") or {}).get("owner_mode") if gap_runtime else None
         if running_mode == "smart_schedule_solar_surplus":
             entry_data = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id, {})
@@ -8455,6 +8459,38 @@ class AutoScheduleExecutor:
             )
             if price_hold is not None:
                 should_charge, source = True, "solar_surplus"
+        elif running_mode == "smart_schedule" and shared_owner_id is not None and (
+            'amber_coordinator' in price_entry and uses_amber_smart_price(self.config_entry, price_entry)
+        ):
+            from .actions import _running_charger_confirms_availability
+            from .ev_pricing import get_covering_amber_import_quote
+
+            amber_rollover = True
+            confirmed = get_covering_amber_import_quote(price_entry, now=ha_now, confirmed_only=True)
+            policy = (state.settings_revision, settings.target_soc, effective_priority, effective_max_price,
+                      effective_limit_grid, effective_preserve_home_battery)
+            can_hold = bool(gap_scope and not effective_limit_grid and soc_hold is None
+                and not self.planner._is_grid_charging_blocked_at(ha_now)
+                and _running_charger_confirms_availability(self.hass, self.config_entry,
+                    shared_owner_id, gap_runtime['params'], gap_runtime))
+            flags = gap_runtime.setdefault('_policy_input_gaps', {})
+            if confirmed is not None:
+                flags.pop('smart_price', None)
+                gap_runtime.pop('_smart_amber_price_grant', None)
+                if (can_hold and should_charge and source.startswith('grid') and source != 'grid_opportunistic'
+                        and current_price_cents == confirmed[2] and is_smart_schedule_grid_price_allowed(
+                            source=source, price_cents=confirmed[2], max_grid_price_cents=effective_max_price,
+                            priority=effective_priority)):
+                    gap_runtime['_smart_amber_price_grant'] = (gap_scope, policy, confirmed[1], source)
+            else:
+                grant = gap_runtime.get('_smart_amber_price_grant')
+                flags.pop('smart_price', None)
+                if (can_hold and grant and grant[:2] == (gap_scope, policy)
+                        and 0 <= (ha_now - grant[2]).total_seconds() < 90):
+                    price_hold = flags['smart_price'] = 'Current grid import price unavailable; holding for up to 90 s after expiry'
+                    should_charge, source = True, grant[3]
+                elif source.startswith('grid'):
+                    should_charge, source, reason = False, 'waiting', 'Current retail price unavailable'
         elif running_mode == "smart_schedule":
             missing_retail = (not should_charge and current_price_cents is None
                               and reason == "Current retail price unavailable")
@@ -8546,11 +8582,11 @@ class AutoScheduleExecutor:
                               f"usable solar surplus is {available_surplus_kw:.1f} kW")
 
         # Apply additional constraints based on priority mode
-        checks_running_grid_price = False
+        checks_running_grid_price = bool(price_hold and amber_rollover)
         demand_blocked = False
         grid_policy_denied = False
         shared_paid_gap = (shared_owner_id is not None and running_mode == 'smart_schedule' and gap_scope is not None
-                           and gap_runtime['params'].get('shared_loadpoint_binding'))
+                           and not amber_rollover and gap_runtime['params'].get('shared_loadpoint_binding'))
         ordinary_paid = source.startswith('grid') and source not in {'grid_free', 'grid_opportunistic'}
         slot = None
         if shared_paid_gap:
@@ -8593,7 +8629,7 @@ class AutoScheduleExecutor:
                 max_grid_price_cents=effective_max_price,
                 priority=effective_priority,
             )
-            if not shared_paid_gap and source not in {"grid_free", "grid_opportunistic"} and effective_priority not in {
+            if not amber_rollover and not shared_paid_gap and source not in {"grid_free", "grid_opportunistic"} and effective_priority not in {
                 ChargingPriority.SOLAR_ONLY, ChargingPriority.TIME_CRITICAL,
             }:
                 checks_running_grid_price = True
@@ -8779,7 +8815,7 @@ class AutoScheduleExecutor:
             if (availability.reason is not None and not availability.still_running()
                     or ((soc_hold is not None or price_hold is not None)
                         and (current_runtime is not gap_runtime or current_scope != gap_scope))
-                    or self.get_execution_plan(vehicle_id, state) is not execution_plan):
+                    or (not (amber_rollover and price_hold) and self.get_execution_plan(vehicle_id, state) is not execution_plan)):
                 return
             state.last_decision = "charging"
             state.last_decision_reason = "; ".join(note for note in (soc_hold, price_hold, availability.reason) if note)

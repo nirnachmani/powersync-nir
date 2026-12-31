@@ -19,6 +19,37 @@ def load_writer():
     return module
 
 
+def test_ev_rate_budget_diagnostic_preserves_binding_cause_and_command_join(tmp_path):
+    trace = 'a' * 32
+    event = dict(event='battery_target_decision', trace_id=trace, limit_source='live_battery_reserve',
+        battery_reserve_source='native_dispatch_limit', grid_headroom_kw=.291,
+        live_power_delta_kw=-6.128, unconstrained_amps=5.36, planned_battery_charge_kw=16.0378,
+        battery_target_kw=10., requested_amps=0)
+
+    async def exercise():
+        writer = load_writer().AsyncDecisionWriter(tmp_path)
+        writer.start()
+        assert writer.emit('ev', dict(event, sensor_id='sensor.private'))
+        assert writer.emit('ev', dict(event='command_handler_requested', trace_id=trace,
+                                     command='set_amps', requested_amps=0))
+        assert writer.emit('ev', dict(event='stop_observation', trace_id=trace, charging=False))
+        assert writer.emit('ev', dict(event='battery_target_decision', limit_source='sensor.private',
+                                     battery_reserve_source='private value'))
+        assert writer.emit('ev', dict(event='decision_check', check='price_rate_hold',
+                                     reason='retained', trace_id=trace, trigger_plan_trace_id='b'*32,
+                                     price_cents=.37729, current_amps=32, private='not a field'))
+        await writer.close()
+
+    asyncio.run(exercise())
+    decision, command, observed, censored, hold = map(json.loads, next(tmp_path.glob('ev-*.jsonl')).read_text().splitlines())
+    assert {name: decision[name] for name in event} == event
+    assert decision['trace_id'] == command['trace_id'] == observed['trace_id']
+    assert 'sensor_id' not in decision and 'limit_source' not in censored and 'battery_reserve_source' not in censored
+    assert hold['trace_id'] == trace and hold['trigger_plan_trace_id'] == 'b'*32
+    assert hold['reason'] == 'retained' and hold['price_cents'] == .37729 and hold['current_amps'] == 32
+    assert 'private' not in hold
+
+
 def test_optimizer_timing_closed_contract(tmp_path):
     event = dict(event='optimizer_timing', trace_id='a' * 32, published=True,
                  feasible=True, degraded=False, request_ms=123222, lock_ms=42,
