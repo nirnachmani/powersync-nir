@@ -14,6 +14,70 @@ from types import SimpleNamespace
 import pytest
 
 
+def _record_loss_night(learner, day, *, loss_kw=0.12, hours=9, load_kw=0.25, spike=False):
+    start = datetime(2026, 12, 1, 21, tzinfo=timezone.utc) + timedelta(days=day)
+    soc = 0.60
+    for step in range(hours * 12 + 1):
+        power = 2.0 if spike and step in (30, 31) else load_kw
+        if step:
+            soc -= ((previous + power) / 2 + loss_kw) / (12 * 0.92 * 14.5)
+        previous = power
+        learner.observe(
+            timestamp=start + timedelta(minutes=5 * step), soc=soc,
+            battery_power_kw=power, capacity_kwh=14.5, topology_fingerprint="sigenergy|14.5",
+        )
+    end = start + timedelta(hours=hours, minutes=5)
+    result = learner.observe(
+        timestamp=end, soc=soc, battery_power_kw=-2.0, capacity_kwh=14.5,
+        topology_fingerprint="sigenergy|14.5",
+    )
+    return end, result
+
+
+def _planned_loss(learner, now, *, enabled=True):
+    return learner.planned_idle_loss_kw(
+        learner.resolved_parameters(now=now), application_enabled=enabled, now=now,
+    )
+
+
+def test_overnight_loss_confidence_efficiency_and_expiry():
+    learner = BatteryEfficiencyLearner()
+    for day in range(7):
+        now, result = _record_loss_night(learner, day, spike=True)
+        assert result.changed
+        expected = 0.12 * (day + 1) / 7 if day >= 4 else 0.0
+        assert _planned_loss(learner, now) == pytest.approx(expected, abs=0.003)
+    assert _planned_loss(learner, now, enabled=False) == 0
+    assert _planned_loss(learner, now + timedelta(days=31)) == 0
+    assert learner.idle_loss.applied_kw(0.892, now) < _planned_loss(learner, now)
+
+
+@pytest.mark.parametrize("sample", [
+    {"loss_kw": 0.0}, {"loss_kw": -0.05}, {"hours": 2},
+    {"loss_kw": 1.2, "hours": 4}, {"load_kw": 1.4, "hours": 4},
+])
+def test_overnight_loss_ignores_unsuitable_evidence(sample):
+    learner = BatteryEfficiencyLearner()
+    for day in range(7):
+        now, _ = _record_loss_night(learner, day, **sample)
+    assert _planned_loss(learner, now) == 0
+
+
+def test_overnight_loss_store_restores_and_resets_with_topology():
+    learner = BatteryEfficiencyLearner()
+    for day in range(7):
+        now, _ = _record_loss_night(learner, day)
+    saved = json.loads(json.dumps(learner.to_dict()))
+    restored = BatteryEfficiencyLearner.from_dict(saved)
+    assert restored.diagnostics(now=now)["overnight_loss"] == {
+        "nights": 7, "nights_needed": 5, "measured_kw": 0.12, "applied_kw": 0.12,
+    }
+    restored.ensure_topology("different battery")
+    assert restored.idle_loss.nights == []
+    del saved["idle_loss"]
+    assert BatteryEfficiencyLearner.from_dict(saved).idle_loss.nights == []
+
+
 MODULE_PATH = (
     Path(__file__).resolve().parent.parent
     / "custom_components"
