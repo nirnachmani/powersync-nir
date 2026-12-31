@@ -277,7 +277,6 @@ class SolarProductionRuntime:
             was_owned = self.manager.owns_control
             demand_protected = self.demand_protected()
             admitted = self.can_stop()
-            price = self.price()
             power_limit_w = self.useful_pv_limit_w() if admitted else None
             optimizer = self.data.get('optimization_coordinator')
             verify_mode = bool(admitted and self._uses_native_pv_control()
@@ -293,7 +292,7 @@ class SolarProductionRuntime:
                 self._cancel_gap_deadline()
                 await self.manager.update(
                     self.price() if self.grid_connected() else None, self.identities(),
-                    enabled=self.option(ENABLED, False) and not demand_protected and not waiting_for_dispatch,
+                    enabled=admitted and not waiting_for_dispatch,
                     power_limit_w=power_limit_w, verify_native_mode=verify_mode,
                     still_authorized=(lambda: self.useful_pv_limit_w(use_live_acceptance=verify_mode) is not None)
                         if self._uses_native_pv_control() and getattr(optimizer, '_enabled', False) else None,
@@ -302,7 +301,7 @@ class SolarProductionRuntime:
                 confirmed = self.price_quote(confirmed_only=True)
                 if confirmed and confirmed[0] < 0:
                     self._confirmed_negative_end = confirmed[1]
-            elif not held or (price is not None and price >= 0):
+            elif not held:
                 self._confirmed_negative_end = None
             if waiting_for_dispatch and not self.manager.owns_control:
                 self.manager.status = "waiting_battery_dispatch"
