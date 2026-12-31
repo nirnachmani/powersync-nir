@@ -1,6 +1,7 @@
 """In-memory attribution for shared charger Start dispatch and observation."""
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
@@ -8,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 _RECEIPTS = "_shared_start_receipts"
 _METER_LISTENER = "_shared_start_meter_listener"
 _START_WINDOW = timedelta(seconds=90)
+_LOGGER = logging.getLogger(__name__)
 
 
 def record_dispatch(hass, entry, physical, params, runtime, *, physical_config=None):
@@ -29,13 +31,24 @@ def record_dispatch(hass, entry, physical, params, runtime, *, physical_config=N
     data = hass.data["power_sync"][entry.entry_id]
     states = data.setdefault(_RECEIPTS, {})
     session_id = runtime.get("session_id") if runtime else None
+    solar_discovery = params.get("_shared_solar_load_trial") is True
     state = hass.states.get(binding.connected_vehicle_entity)
+    dispatched_at = datetime.now(timezone.utc)
     receipt = states[physical] = {
         "profile": profile, "binding": binding, "selection": getattr(state, "last_changed", None),
-        "at": datetime.now(timezone.utc), "lease": lease, "runtime": runtime, "session_id": session_id,
+        "at": dispatched_at, "lease": lease, "runtime": runtime, "session_id": session_id,
         "notify": params.get("notify_on_start", True),
         "announced": bool(runtime and session_id and runtime.get("_start_announced_session") == session_id),
+        "solar_discovery": solar_discovery,
     }
+    manager = data.get("session_manager")
+    session = getattr(manager, "active_sessions", {}).get(physical)
+    if session is not None and session_id and session.id == session_id and session.logical_vehicle_id == profile:
+        if solar_discovery and not session._solar_discovery_active and not session.pending:
+            session.end_segment()
+        elif not solar_discovery and session._solar_discovery_active and not session.pending:
+            session.last_reading_time = dispatched_at.isoformat()
+        session._solar_discovery_active = solar_discovery
     if physical == "generic_ev" and owner_family(lease.get("owner_mode")) != "manual":
         # Bind the accepted HA feedback to the actuator configuration in use
         # at the write boundary, not a mutable per-vehicle settings copy.
@@ -51,6 +64,62 @@ def record_dispatch(hass, entry, physical, params, runtime, *, physical_config=N
             runtime["_shared_start_waiting"] = id(receipt)
             runtime["charging_started"] = False
     return receipt
+
+
+async def accept_solar_discovery(hass, entry, physical, runtime, authorized):
+    """Turn a settled diagnostic pulse into ordinary reporting, without EV I/O."""
+    data = hass.data["power_sync"][entry.entry_id]
+    profile = runtime.get("active_profile_id")
+    receipt = current_receipt(hass, entry, data, physical, profile)
+    if not receipt or not receipt.get("solar_discovery") or receipt["runtime"] is not runtime:
+        return
+
+    def still_current():
+        return (current_receipt(hass, entry, data, physical, profile) is receipt
+                and not runtime.get("pending_stop") and authorized())
+
+    if not still_current():
+        return
+    manager = data.get("session_manager")
+    session = getattr(manager, "active_sessions", {}).get(physical)
+    if session is not None and session.id == receipt["session_id"] and session.logical_vehicle_id == profile:
+        if session.pending:
+            if not await manager.promote_pending_session(physical, profile, session.id,
+                    still_selected=still_current, accept_solar_discovery=True):
+                return
+        else:
+            session._solar_discovery_active = False
+            session.last_reading_time = datetime.now(timezone.utc).isoformat()
+    if still_current():
+        receipt.update(solar_discovery=False, confirmed=True)
+        name = take_start_notification(hass, entry, data, physical, profile, session, receipt)
+        if name:
+            hass.async_create_task(send_start_notification(hass, name))
+
+
+def take_start_notification(hass, entry, data, physical, profile, session, receipt):
+    """Reserve one normal start push for the exact reported session."""
+    session_id = getattr(session, "id", None)
+    if (not receipt or receipt.get("solar_discovery") or not receipt.get("notify") or receipt.get("announced")
+            or not session_id or receipt.get("session_id") != session_id or getattr(session, "pending", True)
+            or data.get("_shared_stop_fences", {}).get(physical)
+            or getattr(data.get("session_manager"), "active_sessions", {}).get(physical) is not session
+            or current_receipt(hass, entry, data, physical, profile) is not receipt):
+        return None
+    name = receipt["binding"].profile_name(profile)
+    if name:
+        receipt["announced"] = True
+        receipt["runtime"]["_start_announced_session"] = session_id
+    return name
+
+
+async def send_start_notification(hass, name):
+    from .actions import _send_expo_push
+
+    try:
+        await _send_expo_push(hass, "EV Charging", f"{name} started", notification_type="ev_charge_started")
+    except Exception:
+        _LOGGER.debug("Could not send confirmed shared EV start notification", exc_info=True)
 
 
 def bind_session(entry_data, physical, runtime, previous_lease, lease):
@@ -96,7 +165,8 @@ def current_receipt(hass, entry, entry_data, physical, profile):
 def generic_pending_receipt(entry_data, runtime):
     """Return the dispatched Start for the exact still-unpromoted history session."""
     receipt = entry_data.get(_RECEIPTS, {}).get("generic_ev")
-    if not runtime or not receipt or not receipt.get("generic_config") or receipt["runtime"] is not runtime:
+    if (not runtime or not receipt or receipt.get("solar_discovery")
+            or not receipt.get("generic_config") or receipt["runtime"] is not runtime):
         return None
     manager = entry_data.get("session_manager")
     sessions = getattr(manager, "active_sessions", None)
@@ -433,6 +503,13 @@ def observe(hass, entry, entry_data, physical, profile, *, at, now, active, idle
         return None
     if receipt.get("waiting_for_power"):
         return receipt if active and not waiting_start_expired(receipt, at) else None
+    if receipt.get("solar_discovery"):
+        # This probe has its own bounded settlement clock. A long reduced-rate
+        # verification or an early zero reading is not ordinary Start expiry.
+        headroom = entry_data.get("solar_ev_headroom")
+        if idle and headroom is not None and not headroom.lease and not headroom.saved.get("pending"):
+            entry_data[_RECEIPTS].pop(physical, None)
+        return receipt if active else None
     if (idle and receipt.get("confirmed")) or (not receipt.get("confirmed") and at - receipt["at"] > _START_WINDOW):
         entry_data[_RECEIPTS].pop(physical, None)
         return None

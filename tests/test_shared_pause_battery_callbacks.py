@@ -565,7 +565,7 @@ def test_active_solar_retests_one_amp_despite_closed_idle_probe(rig, monkeypatch
                                      'fresh_zero_during_trial', 'stale_draw_after_reduction',
                                      'idle_no_speculative_award', 'idle_redirects_natural_charge'])
 @pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
-def test_idle_zero_export_discovery_applies_full_allowed_test_load_not_export_opening(rig, monkeypatch, outcome, backend):
+def test_idle_zero_export_discovery_applies_full_allowed_test_load_not_export_opening(rig, monkeypatch, outcome, backend, tmp_path):
     from test_solar_ev_headroom import Site
     from test_ev_load_profile_bucketing import _extract_coordinator_method
     from test_shared_pause_evac_behavior import FakeEvac
@@ -708,6 +708,27 @@ def test_idle_zero_export_discovery_applies_full_allowed_test_load_not_export_op
             solar_power=pv_w / 1000, battery_power=battery_w / 1000)
 
     async def scenario():
+        check_reporting = outcome in {'verified_without_plan', 'fresh_zero_during_trial'}
+        if check_reporting:
+            from test_pending_charging_sessions import _manager
+            from power_sync.automations import ev_charging_session, external_session_reconciler
+            _, manager = _manager(tmp_path)
+            data['session_manager'] = manager
+            monkeypatch.setattr(ev_charging_session, 'get_session_manager', lambda: manager)
+            push = AsyncMock()
+            monkeypatch.setattr(actions, '_send_expo_push', push)
+            monkeypatch.setattr(rig.hass, 'async_create_task', asyncio.create_task, raising=False)
+            session = await manager.start_session('shared_ev_profile_a', 'solar_surplus',
+                loadpoint_id=physical, logical_vehicle_id='shared_ev_profile_a', pending=True)
+            rig.runtime['session_id'] = lease['session_id'] = session.id
+
+            async def reconcile_probe():
+                kw = float(rig.power.state) / 1000
+                await external_session_reconciler.reconcile_selected_shared_loadpoint_cycle(
+                    rig.hass, rig.entry, read_evac_state=AsyncMock(return_value=SimpleNamespace(
+                        charger_type='evac', raw_state=5 if kw else 2, power_kw=kw,
+                        is_connected=True, is_charging=bool(kw))))
+
         if backend == 'sigenergy':
             rig.hass.config_entries = SimpleNamespace(async_get_entry=lambda _: rig.entry)
         await tick()
@@ -741,6 +762,11 @@ def test_idle_zero_export_discovery_applies_full_allowed_test_load_not_export_op
                 monkeypatch.setattr(shared_opportunity, 'update_opportunity_request', lambda *_: (request, False))
 
             observe(power_w=7680, pv_w=6320, battery_w=-1000, settled_key='commanded_at')
+            if check_reporting:
+                await reconcile_probe()
+                push.assert_not_awaited()
+                assert session.pending
+                assert await manager.update_session(physical, 7.68, 32, False) is None
             site.seconds = 80
             await tick()
             assert [call.args[3] for call in writes.await_args_list] == [32, 18]
@@ -762,9 +788,21 @@ def test_idle_zero_export_discovery_applies_full_allowed_test_load_not_export_op
                 publish_matching_zero()
                 await tick()
                 assert headroom.lease is None and 'trial-cleanup' in site.calls
+                await manager.end_session(physical, 'diagnostic closed without a charge')
+                assert not await manager.get_session_history()
+                push.assert_not_awaited()
                 return
             await tick()
             assert headroom.lease is None and rig.runtime['charging_started']
+            if check_reporting:
+                await asyncio.sleep(0)
+                push.assert_awaited_once()  # Accepted charging need not survive another reconciliation tick.
+                await reconcile_probe()
+                await reconcile_probe()
+                assert not session.pending
+                assert session.total_energy_kwh == 0
+                assert push.await_count == 1
+                assert push.await_args.kwargs['notification_type'] == 'ev_charge_started'
             assert site.saved and site.saved['load_retry']['last'] == {}
             for timer in site.timers:
                 site.seconds += 600

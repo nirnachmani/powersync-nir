@@ -143,6 +143,7 @@ class ChargingSession:
     _current_segment_source: Optional[str] = field(default=None, repr=False)
     _current_segment_readings: List[dict] = field(default_factory=list, repr=False)
     _promoted_from_pending: bool = field(default=False, repr=False)
+    _solar_discovery_active: bool = field(default=False, repr=False)
 
     def to_dict(self) -> dict:
         """Convert to dictionary for JSON serialization."""
@@ -669,7 +670,7 @@ class ChargingSessionManager:
 
     async def promote_pending_session(
         self, loadpoint_id: str, logical_vehicle_id: str, session_id: str,
-        *, still_selected=None,
+        *, still_selected=None, accept_solar_discovery: bool = False,
     ) -> bool:
         """Confirm only the exact pending session belonging to this profile."""
         async with self._session_lock:
@@ -678,6 +679,7 @@ class ChargingSessionManager:
                 session is None
                 or session.completed
                 or not session.pending
+                or session._solar_discovery_active != accept_solar_discovery
                 or (session.logical_vehicle_id or session.vehicle_id) != logical_vehicle_id
                 or session.id != session_id
                 or (still_selected is not None and not still_selected())
@@ -688,6 +690,7 @@ class ChargingSessionManager:
             # leave last_reading_time empty until an actual energy sample.
             session.start_time = dt_util.now().isoformat()
             session._promoted_from_pending = True
+            session._solar_discovery_active = False
             session.pending = False
             return True
 
@@ -767,7 +770,7 @@ class ChargingSessionManager:
             Updated session or None if no active session
         """
         session = self.active_sessions.get(vehicle_id)
-        if not session or session.pending:
+        if not session or session.pending or session._solar_discovery_active:
             return None
 
         source = _reading_source(is_solar, source_split)
@@ -853,7 +856,7 @@ class ChargingSessionManager:
         if not session:
             return None
 
-        if session.pending and fresh_idle:
+        if session.pending and (fresh_idle or session._solar_discovery_active):
             return session
 
         # Shared logical profiles may never inherit a physical/site or cached

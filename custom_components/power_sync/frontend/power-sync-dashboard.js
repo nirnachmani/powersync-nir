@@ -588,12 +588,12 @@ function psApiPeek(path) {
   return psApiCache.get(path)?.data ?? null;
 }
 
-// Numeric history since `start` for a set of entities: { id: [[ms, value], ...] }.
-function psHistory(hass, ids, start) {
+// Record the diagnostic component only for the EV band; site histories stay raw.
+function psHistory(hass, ids, start, evDetails = false) {
   const list = ids.filter(Boolean);
   if (!list.length) return Promise.resolve({});
   const startIso = new Date(Math.floor(start.getTime() / PS_HISTORY_TTL_MS) * PS_HISTORY_TTL_MS).toISOString();
-  const path = `history/period/${startIso}?filter_entity_id=${list.join(',')}&minimal_response&no_attributes`;
+  const path = `history/period/${startIso}?filter_entity_id=${list.join(',')}${evDetails ? '' : '&minimal_response&no_attributes'}`;
   return psApi(hass, path, PS_HISTORY_TTL_MS).then(raw => {
     const out = {};
     if (!Array.isArray(raw)) return out;
@@ -604,6 +604,10 @@ function psHistory(hass, ids, start) {
         .map(row => {
           const raw = row.state ?? row.s;
           const value = raw !== null && raw !== undefined && raw !== '' ? Number(raw) : NaN;
+          if (evDetails) {
+            return [Date.parse(row.last_updated || row.last_changed || row.lu * 1000), value,
+              row.attributes?.solar_discovery_power_kw];
+          }
           return [Date.parse(row.last_changed || row.lu * 1000 || row.last_updated), value];
         })
         // Keep unavailable readings as gaps, including in source attribution.
@@ -611,6 +615,10 @@ function psHistory(hass, ids, start) {
     }
     return out;
   });
+}
+function psCarChargingKw(kw, diagnosticKw) {
+  return Number.isFinite(diagnosticKw) && diagnosticKw > 0 && kw > 0
+    ? Math.max(0, kw - diagnosticKw) : kw;
 }
 function psAt(series, t) {
   if (!series?.length) return NaN;
@@ -3223,15 +3231,18 @@ class PsPlanCard extends PsCardBase {
     const failure = data?.command_failure;
     const live = ['optimizer', 'monitoring', 'profitMax', 'costNeutral'].map(key => psSwitchOn(this._hass, this.ents[key])).join('|');
     const carClock = (car || this._model?.hasCar) ? Math.floor(Date.now() / 60_000) : '';
-    return `${live}|${data?.last_optimization || ''}|${data?.monitoring_mode}|${data?.enabled}|${data?.current_action || ''}|${data?.effective_current_action || ''}|${failure?.command}:${failure?.reason}|${psBatteryEfficiencySummary(data?.battery_efficiency_learning)}|${this._histAt}|${psState(this._hass, this.ents.soc)?.state}|${mode?.state}|${mode?.attributes?.command_status}|${mode?.attributes?.remaining_minutes}|${mode?.attributes?.control_source}|${car?.state}|${car?.last_changed}|${carClock}`;
+    return `${live}|${data?.last_optimization || ''}|${data?.monitoring_mode}|${data?.enabled}|${data?.current_action || ''}|${data?.effective_current_action || ''}|${failure?.command}:${failure?.reason}|${psBatteryEfficiencySummary(data?.battery_efficiency_learning)}|${this._histAt}|${psState(this._hass, this.ents.soc)?.state}|${mode?.state}|${mode?.attributes?.command_status}|${mode?.attributes?.remaining_minutes}|${mode?.attributes?.control_source}|${car?.state}|${car?.last_updated}|${car?.attributes?.solar_discovery_power_kw}|${carClock}`;
   }
 
   _loadHistory() {
     const en = this.ents;
     if (Date.now() - this._histAt < PS_HISTORY_TTL_MS) return;
     this._histAt = Date.now();
-    psHistory(this._hass, [en.soc, en.battery, en.grid, en.solar, en.importPrice, en.exportPrice, en.evPower], new Date(Date.now() - 12.5 * 3_600_000))
-      .then(hist => { this._hist = hist; this._histAt = Date.now(); this._invalidate(); });
+    const start = new Date(Date.now() - 12.5 * 3_600_000);
+    Promise.all([
+      psHistory(this._hass, [en.evPower], start, true),
+      psHistory(this._hass, [en.soc, en.battery, en.grid, en.solar, en.importPrice, en.exportPrice], start),
+    ]).then(([ev, site]) => { this._hist = {...site, ...ev}; this._histAt = Date.now(); this._invalidate(); });
   }
 
   _buildModel(data) {
@@ -3266,13 +3277,13 @@ class PsPlanCard extends PsCardBase {
     const kwScale = id => (String(psState(hass, id)?.attributes?.unit_of_measurement || '').toLowerCase() === 'w' ? 0.001 : 1);
     const carScale = kwScale(en.evPower);
     const carHistory = (H[en.evPower] || []).filter(([ts]) => ts <= +now)
-      .map(([ts, power]) => [toH(ts), power * carScale]);
+      .map(([ts, power, diagnosticKw]) => [toH(ts), psCarChargingKw(power * carScale, diagnosticKw)]);
     // Recorder can lag a recent stop/start. Add the actual sensor state at
     // its change time, never a simulated sample from a past optimiser row.
     const carState = psState(hass, en.evPower);
-    const carStateAt = toH(Date.parse(carState?.last_changed || carState?.last_updated));
+    const carStateAt = toH(Date.parse(carState?.last_updated || carState?.last_changed));
     if (carStateAt <= nowH && carStateAt >= (carHistory.at(-1)?.[0] ?? -Infinity)) {
-      const v = psNum(hass, en.evPower) * carScale;
+      const v = psCarChargingKw(psNum(hass, en.evPower) * carScale, carState?.attributes?.solar_discovery_power_kw);
       if (carHistory.at(-1)?.[0] === carStateAt) carHistory[carHistory.length - 1][1] = v;
       else carHistory.push([carStateAt, v]);
     }

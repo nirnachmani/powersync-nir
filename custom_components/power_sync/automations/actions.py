@@ -16444,6 +16444,8 @@ async def _shared_zero_export_idle_trial(
                     # not tie it to an in-flight optimiser request or timer.
                     state['_solar_discovery_verified_session'] = state['session_id']
                 state["_shared_pause_generation"] = state.get("_shared_pause_generation", 0) + 1
+                from .shared_start_receipt import accept_solar_discovery
+                await accept_solar_discovery(hass, entry, physical, state, ordinary_solar_ready)
             elif get_ev_ownership(hass, entry, physical)[1] is lease:
                 await _set_vehicle_amps(hass, entry, physical, 0, params)
         elif current_policy():

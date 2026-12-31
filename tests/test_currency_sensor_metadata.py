@@ -1953,6 +1953,28 @@ def test_ev_status_sensor_labels_solaredge_coordinator_power():
     assert entity.extra_state_attributes["vehicle_id"] == "solaredge_ev_charger"
 
 
+def test_ev_status_sensor_marks_only_the_diagnostic_loadpoint_without_changing_watts():
+    sensor = _sensor_module()
+    desc = next(d for d in sensor.EV_SENSORS if d.key == 'ev_power')
+    entry = SimpleNamespace(entry_id='entry-1')
+    runtime = {'active': True, 'session_id': 'trial'}
+    receipt = {'solar_discovery': True, 'runtime': runtime, 'session_id': 'trial'}
+    entry_data = {'dynamic_ev_state': {'sigenergy_charger': runtime},
+                  '_shared_start_receipts': {'sigenergy_charger': receipt}}
+    entity = sensor.EVStatusSensor(SimpleNamespace(data={sensor.DOMAIN: {entry.entry_id: entry_data}}), entry, desc)
+    entity.async_write_ha_state = lambda: None
+    row = {'loadpoint_id': 'sigenergy_charger', 'shared_loadpoint': True, 'current_power_kw': 6.5}
+    entity._handle_display_update({'loadpoints': [row]})
+    assert entity.native_value == 6.5
+    assert entity.extra_state_attributes['solar_discovery_power_kw'] == 6.5
+    entity._handle_display_update({'loadpoints': [{**row, 'loadpoint_id': 'other'}]})
+    assert 'solar_discovery_power_kw' not in entity.extra_state_attributes
+    receipt['solar_discovery'] = False
+    entity._handle_display_update({'loadpoints': [row]})
+    assert 'solar_discovery_power_kw' not in entity.extra_state_attributes
+    assert entity.native_value == 6.5
+
+
 def test_ev_status_sensor_exposes_idle_sigenergy_evac_presence():
     sensor = _sensor_module()
     power_sync = sys.modules["power_sync"]

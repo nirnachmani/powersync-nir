@@ -902,7 +902,8 @@ async def reconcile_selected_shared_loadpoint_cycle(
             elif (generic_start_sample and generic_start_sample.evidence == "managed_charging_status"
                     and state.physical_active is not True):
                 status_observed_at = generic_start_sample.observed_at
-        if not generic_pending_start and (not generic_managed_dispatch or generic_continuation):
+        if not generic_pending_start and (not generic_managed_dispatch or generic_continuation
+                                          or (expected and expected.get("solar_discovery"))):
             receipt = observe_start_dispatch(
                 hass, config_entry, entry_data, loadpoint_id, active_profile_id,
                 at=status_observed_at or start_observed_at, now=datetime.now(timezone.utc),
@@ -1046,22 +1047,12 @@ async def reconcile_selected_shared_loadpoint_cycle(
                 record_display_observation(hass, config_entry, loadpoint_id, active_profile_id, expected_native,
                                            state.physical_active, start_observed_at)
 
-    if (receipt and receipt.get("notify") and not receipt.get("announced") and session_id
-            and receipt.get("session_id") == session_id and getattr(session, "pending", True) is False
-            and state.origin == "powersync" and isinstance(entry_data, dict)
-            and not entry_data.get("_shared_stop_fences", {}).get(loadpoint_id)
-            and entry_data.get("session_manager") is manager and manager.active_sessions.get(loadpoint_id) is session
-            and current_receipt(hass, config_entry, entry_data, loadpoint_id, active_profile_id) is receipt):
-        name = receipt["binding"].profile_name(active_profile_id)
-        if name:
-            from .actions import _send_expo_push
+    if state.origin == "powersync" and isinstance(entry_data, dict) and entry_data.get("session_manager") is manager:
+        from .shared_start_receipt import send_start_notification, take_start_notification
 
-            receipt["announced"] = True  # Deduplicate before any await.
-            receipt["runtime"]["_start_announced_session"] = session_id
-            try:
-                await _send_expo_push(hass, "EV Charging", f"{name} started", notification_type="ev_charge_started")
-            except Exception:
-                _LOGGER.debug("Could not send confirmed shared EV start notification", exc_info=True)
+        name = take_start_notification(hass, config_entry, entry_data, loadpoint_id, active_profile_id, session, receipt)
+        if name:
+            await send_start_notification(hass, name)
 
     await persist_reconciliation_state(hass, config_entry, loadpoint_id, state)
     # A fresh physical idle read may settle the latest recorded PowerSync stop

@@ -7417,13 +7417,26 @@ class EVStatusSensor(SensorEntity):
     @callback
     def _handle_display_update(self, snapshot: dict[str, Any]) -> None:
         """Apply the canonical vehicle attribution used by mobile displays."""
-        from .ev_display import display_snapshot_to_sensor_data
-
-        display_data = display_snapshot_to_sensor_data(snapshot)
-        if self._ev_data is None:
-            self._ev_data = {}
-        self._ev_data.update(display_data)
+        self._ev_data = self._project_display_snapshot(snapshot)
         self.async_write_ha_state()
+
+    def _project_display_snapshot(self, snapshot: dict[str, Any]) -> dict[str, Any]:
+        from .ev_display import active_display_loadpoint, display_snapshot_to_sensor_data
+
+        display = display_snapshot_to_sensor_data(snapshot)
+        row = active_display_loadpoint(snapshot) or {}
+        power = display.get("ev_power_kw")
+        physical = row.get("loadpoint_id")
+        if row.get("shared_loadpoint") and power is not None and power > 0:
+            data = self.hass.data.get(DOMAIN, {}).get(self._entry.entry_id, {})
+            receipt = data.get("_shared_start_receipts", {}).get(physical)
+            runtime = data.get("dynamic_ev_state", {}).get(physical)
+            # Keep the raw meter intact. This attribute travels alongside each
+            # recorded sample and only the Plan card's charging band uses it.
+            if (receipt and receipt.get("solar_discovery") and runtime and runtime.get("active")
+                    and runtime is receipt.get("runtime") and runtime.get("session_id") == receipt.get("session_id")):
+                display["solar_discovery_power_kw"] = power
+        return display
 
     @callback
     def _handle_coordinator_update(self) -> None:
@@ -7436,13 +7449,12 @@ class EVStatusSensor(SensorEntity):
     async def _async_update_ev(self, _now=None) -> None:
         """Poll EV status from vehicle sensors."""
         from . import _get_ev_display_coordinator
-        from .ev_display import display_snapshot_to_sensor_data
         try:
             display_snapshot = await _get_ev_display_coordinator(
                 self.hass,
                 self._entry,
             ).async_refresh()
-            self._ev_data = display_snapshot_to_sensor_data(display_snapshot)
+            self._ev_data = self._project_display_snapshot(display_snapshot)
         except Exception:
             _LOGGER.debug("Error polling EV status", exc_info=True)
         self.async_write_ha_state()
@@ -7471,6 +7483,7 @@ class EVStatusSensor(SensorEntity):
             "vehicle_count",
             "loadpoint_count",
             "observation_quality",
+            "solar_discovery_power_kw",
         ):
             value = self._ev_data.get(key)
             if value is not None:
