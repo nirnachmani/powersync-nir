@@ -1,3 +1,16 @@
+<!-- release: v2.12.2237-nir.5 -->
+
+## Retained Heat: separate household use and update overnight AC demand
+
+- On eligible Model 1 nights, estimate non-AC consumption from paired household and AC history without applying whole-house temperature and recent-use adjustments. This can lower the household forecast.
+- For sustained extreme heat, raise the initial AC estimate by up to 4 kWh. From 20:30, completed evening observations replace the afternoon estimate rather than adding another allowance.
+- From 00:30, use completed hourly AC consumption and temperature trends to revise remaining demand up or down on subsequent forecasts. The historical AC component remains a floor. Missing observations keep the previous estimate.
+- Forecast diagnostics distinguish measured AC, remaining AC, non-AC demand and the net household change. Off, Model 2 and Away Mode retain their existing load behavior.
+
+Existing Model 1 setups require no migration. For the indoor trend, optionally select a bedroom temperature sensor with hourly Recorder statistics in °C under Advanced settings → Weather & solar forecast. Without it the update uses AC power and outdoor temperature. Configure before 21:30 for the evening reference.
+
+Publishing does not install PowerSync or restart Home Assistant.
+
 <!-- release: v2.12.2237-nir.4 -->
 
 ## Smoother EV handovers and negative-import PV control

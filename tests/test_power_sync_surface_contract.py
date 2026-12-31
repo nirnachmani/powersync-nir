@@ -1330,6 +1330,12 @@ _COORDINATED_EXTERNAL_YIELD_REVIEWED = '66b1239256f024519d363534df18b488aac959f9
 _NONPOSITIVE_SOLAR_HANDOVER_REVIEWED = '7a3919b63c9ef4944015aeec50ff563db0a08fd2'
 _SHARED_OPPORTUNITY_MODULE = OPTIMIZATION.parent / 'automations/shared_opportunity.py'
 _REGULAR_CYCLE_EV_PORTS = (
+    # Retained Heat: each exact reviewed feature delta, newest first.
+    ('769b7ee01628d6a57e3522d360baa3dea4f1dd1a', {LOAD_ESTIMATOR, OPTIMIZATION / 'cooling.py'}),
+    ('1295787f75e5ecb64cc89b3254ebc43493483851', {COORDINATOR, LOAD_ESTIMATOR, OPTIMIZATION / 'cooling.py'}),
+    ('bf838dbf38e54dd37865d8a90a27366c94e4a599', {LOAD_ESTIMATOR, OPTIMIZATION / 'cooling.py'}),
+    ('073a356c4df7037f377aebfa5062e74239e4ab53', {LOAD_ESTIMATOR, OPTIMIZATION / 'cooling.py'}),
+    ('19057620d177766a5d86c30d392c728b073da21e', {LOAD_ESTIMATOR, OPTIMIZATION / 'cooling.py'}),
     ('50429cbd19a08f28305e615674ad3798443c846e', {
         _SOLAR_RETEST_ROLLBACK_ACTIONS, _EV_PLANNER, OPTIMIZATION.parent / 'decision_diagnostics.py',
     }),  # Verified Solar continuation and handover after a declined Price purchase.
@@ -4178,8 +4184,9 @@ def test_core_optimizer_sources_match_the_pre_rename_baseline():
     )
     assert _is_reviewed_enabled_transition((ROOT / _ENABLED_TRANSITION_MODULE).read_text(encoding='utf-8'))
     assert (ROOT / _COOLING_MODULE).read_text(encoding='utf-8') == _git_show(
-        _COOLING_REVIEWED, _COOLING_MODULE,
+        '769b7ee01628d6a57e3522d360baa3dea4f1dd1a', _COOLING_MODULE,
     )
+    assert _read_existing_surface(_COOLING_MODULE) == _git_show(_COOLING_REVIEWED, _COOLING_MODULE)
 
     assert _is_reviewed_2096_source((ROOT / _EV_MODE_DEMAND).read_text(encoding='utf-8'), _EV_MODE_DEMAND)
     assert restored_files == baseline_files
@@ -5065,3 +5072,22 @@ def test_dashboard_assets_are_served_from_restored_power_sync_namespace():
     assert "service: 'power_sync.force_discharge'" in strategy_source
     assert "powersync_nir" not in init_source
     assert "powersync_nir" not in strategy_source
+
+
+@pytest.mark.parametrize('path,guard', [
+    (COORDINATOR, 'bedroom=self._entry.options.get("cooling_bedroom")'),
+    (LOAD_ESTIMATOR, 'watts - circuit[ts]'),
+    (LOAD_ESTIMATOR, 'fresh = (previous[0], *fresh[1:])'),
+    (_COOLING_MODULE, '26 - base'),
+    (_COOLING_MODULE, 'previous["hours"] > k'),
+    (_COOLING_MODULE, 'sum(elapsed[issued:])'),
+    (_COOLING_MODULE, 'residual[index] + embedded[index] + w'),
+])
+def test_adaptive_cooling_lineage_rejects_unreviewed_changes(path, guard):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_regular_cycle_ev_ports(actual, path) == _before_regular_cycle_ev_ports(
+        _git_show('79c6b2cd4b2b10c6e6ad6509e8a3ed302e565e63', path), path,
+    )
+    assert actual.count(guard) == 1
+    changed = actual.replace(guard, 'unreviewed', 1)
+    assert _before_regular_cycle_ev_ports(changed, path) == changed
