@@ -250,9 +250,10 @@ def reference(start, observed, forecast, *, slot=None):
 class Cooling:
     """One opt-in estimate per local summer night, shared by repeat forecasts."""
 
-    def __init__(self, mode, sensors, store):
+    def __init__(self, mode, sensors, store, *, bedroom=None):
         self.mode = mode if mode in ("retained_heat", "hot_evening") else "off"
         self.sensors = sensors
+        self.bedroom = bedroom if self.mode == "retained_heat" else None
         self.store = store
         self.saved = None
         self.lock = asyncio.Lock()
@@ -269,17 +270,22 @@ class Cooling:
         ]
         if units[0] not in ("W", "kW") or units[1:] != ["°C", "°C"]:
             return None
+        sensors = self.sensors
+        if self.bedroom:
+            room = hass.states.get(self.bedroom)
+            if room and room.attributes.get("unit_of_measurement") == "°C":
+                sensors = (*sensors, self.bedroom)
         rows = await get_instance(hass).async_add_executor_job(
             statistics_during_period,
             hass,
             min(start, now - timedelta(hours=72)) - timedelta(hours=1),
             now,
-            set(self.sensors),
+            set(sensors),
             "hour",
             None,
             {"mean"},
         )
-        return observations(rows, self.sensors, 1000 if units[0] == "kW" else 1)
+        return observations(rows, sensors, 1000 if units[0] == "kW" else 1)
 
     def status(self, reason):
         return {

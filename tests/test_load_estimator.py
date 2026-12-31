@@ -2816,10 +2816,18 @@ def test_cooling_setup_from_options_and_recorder(monkeypatch):
     )
     assert calls["statistics_period"] == "hour"
     assert calls["statistics_types"] == {"mean"}
-    assert (
-        "self._load_estimator.configure_cooling("
-        in (COMPONENT_ROOT / "optimization/coordinator.py").read_text()
-    )
+    coordinator = (COMPONENT_ROOT / "optimization/coordinator.py").read_text()
+    assert "self._load_estimator.configure_cooling(" in coordinator
+    assert 'bedroom=self._entry.options.get("cooling_bedroom")' in coordinator
+    for mode, room, count in (("retained_heat", "sensor.room", 4),
+                              ("retained_heat", sensors[1], 3),
+                              ("hot_evening", "sensor.room", 3)):
+        estimator.configure_cooling("abc", mode, sensors, bedroom=room)
+        assert len(_run(estimator.cooling.read(hass, now, now))) == count
+    estimator.configure_cooling("abc", "retained_heat", sensors, bedroom="sensor.room")
+    get = hass.states.get
+    hass.states.get = lambda key: None if key == "sensor.room" else get(key)
+    assert len(_run(estimator.cooling.read(hass, now, now))) == 3
 
 
 @pytest.mark.parametrize("mode", ["retained_heat", "hot_evening", "off"])

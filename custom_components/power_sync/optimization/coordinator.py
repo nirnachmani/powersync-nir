@@ -5645,6 +5645,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._entry.entry_id,
                 self._entry.options.get(CONF_COOLING_MODE, "off"),
                 tuple(self._entry.options.get(key) for key in COOLING_SENSORS),
+                bedroom=self._entry.options.get("cooling_bedroom"),
             )
 
         # Restore away mode timestamps from config entry (persisted across HA restarts)

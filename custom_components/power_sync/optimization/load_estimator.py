@@ -178,13 +178,18 @@ class LoadEstimator:
         self._history_retry_key: tuple[int, _LoadHistorySource] | None = None
         self._temp_alpha: float | None = None
 
-    def configure_cooling(self, entry_id, mode, sensors):
+    def configure_cooling(self, entry_id, mode, sensors, *, bedroom=None):
         """Unconfigured entries retain the native path, including no extra I/O."""
         if all(sensors) and len(set(sensors)) == 3 and self.load_entity_id not in sensors:
             from homeassistant.helpers.storage import Store
             from .cooling import Cooling
 
-            self.cooling = Cooling(mode, sensors, Store(self.hass, 1, f"power_sync.cooling.{entry_id}"))
+            if bedroom in sensors or bedroom == self.load_entity_id:
+                bedroom = None
+            self.cooling = Cooling(
+                mode, sensors, Store(self.hass, 1, f"power_sync.cooling.{entry_id}"),
+                bedroom=bedroom,
+            )
 
     @property
     def away_mode(self) -> bool:

@@ -1388,6 +1388,7 @@
   },
   "options": {
     "error": {
+      "cooling_duplicate_room": "Select a separate indoor temperature sensor or leave it blank.",
       "cooling_inputs": "Select an hourly weather source and three distinct sensors for AC power, outdoor temperature and dew point.",
       "invalid_solcast_api_url": "Use a valid proxy address without credentials, query parameters, or fragments. HTTP requires turning off certificate verification.",
       "tesla_force_discharge_prices_invalid": "Enter finite Tesla force-discharge prices from $0 to $99/kWh, with the sell price higher than the buy price.",
@@ -3171,6 +3172,7 @@
           "cooling_power": "Ducted AC power sensor",
           "cooling_outdoor": "Outdoor temperature sensor",
           "cooling_dew_point": "Outdoor dew point sensor",
+          "cooling_bedroom": "Bedroom temperature sensor (optional)",
           "solar_forecast_provider": "Solar forecast provider",
           "solar_site_model_enabled": "Site-specific solar forecast model",
           "weather_display_location": "Weather display location",
@@ -3189,9 +3191,10 @@
           "hourly_weather_entity": "Optional. Used only for hourly forecast temperatures when the primary weather entity does not supply them; never used for measured history or weather display.",
           "solar_forecast_provider": "Choose which solar forecast provider PowerSync tries first. When Solcast's daily API quota is exhausted, PowerSync uses Open-Meteo if available and returns automatically when the quota resets. PowerSync also falls back automatically when a provider has no usable forecast.",
           "solar_site_model_enabled": "Off by default. Adjust the Open-Meteo forecast using a fixed model trained for this solar installation.",
-          "cooling_mode": "Off keeps the original load forecast. 1 uses the previous 48 hours and both halves of the night. 2 responds more strongly to hot afternoons and evenings. Both are site-calibrated for hot days in November–March, require hourly weather and the three sensors below, and only add missing demand from 21:30 to 07:30. Configure before 21:30.",
+          "cooling_mode": "Off keeps the original forecast. Model 1 separates other household use from AC, accounts for sustained heat and revises remaining AC demand overnight. Model 2 only adds missing AC demand. Both apply on hot November–March nights from 21:30 to 07:30. Configure hourly weather, AC power, outdoor temperature and dew point before 21:30.",
           "cooling_power": "Dedicated AC circuit power (W or kW), already included in household load. Not an energy counter. Keep all three sensors selected to compare forecasts even when off.",
           "cooling_outdoor": "Measured station temperature (°C) with hourly Recorder statistics.",
+          "cooling_bedroom": "Model 1 uses hourly indoor temperature statistics (°C) from 00:30. Without them it uses AC power and outdoor temperature.",
           "cooling_dew_point": "Measured station dew point (°C), not humidity. Missing inputs leave native load unchanged.",
           "weather_display_location": "Optional label shown when you open the Right now weather chip. Leave blank to hide it. This does not change the forecast location.",
           "solar_nowcast_enabled": "Off by default. Enable to reduce the forecast used for battery planning when live solar is much lower than predicted. The reduction tapers over the next six hours and recovers gradually. This can bring grid charging forward.",

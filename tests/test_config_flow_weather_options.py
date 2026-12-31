@@ -4239,13 +4239,19 @@ def test_weather_cooling_selector_roundtrip():
                     mode: value,
                     "weather_entity": "weather.local",
                     **{k: "sensor." + k for k in ns["COOLING_SENSORS"]},
+                    **({"cooling_bedroom": "sensor.room"} if value == "retained_heat" else {}),
                 }
             )
         )
         assert submit()["data_schema"]({})[mode] == value
+        if value == "retained_heat":
+            duplicate = submit({**opts, "cooling_bedroom": opts["cooling_outdoor"]})
+            assert duplicate["errors"]["cooling_bedroom"] == "cooling_duplicate_room"
+        assert "cooling_bedroom" in submit()["data_schema"].schema
+        assert opts["cooling_bedroom"] == ("sensor.room" if value == "retained_heat" else None)
         for key in ns["COOLING_SENSORS"]:
             assert opts[key] == "sensor." + key
     for path in (STRINGS_PATH, TRANSLATIONS_PATH):
         fields = json.loads(path.read_text())["options"]["step"]["weather_options"]
-        for key in (mode, *ns["COOLING_SENSORS"]):
+        for key in (mode, *ns["COOLING_SENSORS"], "cooling_bedroom"):
             assert fields["data"][key] and fields["data_description"][key]

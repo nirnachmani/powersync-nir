@@ -15934,6 +15934,13 @@ class PowerSyncOptionsFlow(config_entries.OptionsFlow):
             or not (user_input.get(CONF_WEATHER_ENTITY) or user_input.get(CONF_HOURLY_WEATHER_ENTITY))
         ):
             errors[CONF_COOLING_MODE] = "cooling_inputs"
+        room = _normalize_optional_entity(
+            user_input.get("cooling_bedroom") if user_input is not None
+            else self._get_option("cooling_bedroom", None)
+        )
+        if user_input is not None and mode == "retained_heat" and room and room in sensors.values():
+            errors["cooling_bedroom"] = "cooling_duplicate_room"
+        sensors["cooling_bedroom"] = room
         solcast_url = ""
         verify_ssl = self._get_option(CONF_SOLCAST_VERIFY_SSL, DEFAULT_SOLCAST_VERIFY_SSL) is not False
         if user_input is not None:
