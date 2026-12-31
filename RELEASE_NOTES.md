@@ -1,3 +1,15 @@
+<!-- release: v2.12.2237-nir.2 -->
+
+## EV charging and solar through import-price changes
+
+- A verified running Smart Schedule charge can hold or reduce its rate for up to 90 seconds after an Amber import price expires, until the next confirmed price arrives. This does not authorize a new Start or an increase, and live power limits still apply.
+- During a confirmed nonpositive import price, eligible Smart Schedule can be allocated charging in the current optimizer slot even without a draft window. Price Level can qualify when Smart has no executable allocation. A verified same-session transfer from Solar Surplus or Price Level Recovery to Smart can keep the charger running.
+- Price Level Opportunity can preserve a supported running rate while an independently eligible new price is being solved. A committed zero or lost source permission still stops it. When Opportunity finishes and Recovery has no executable allocation, a confirmed idle charger can be released for another mode.
+- Negative-import solar control preserves PV while there is no acknowledged battery charge command. With confirmed PV First and a current battery charge command, the PV limit uses live site demand and usable battery intake, including the case where a full battery takes no charge. The export cap remains separate.
+- EV rate calculations distinguish an acknowledged native charge ceiling from a larger battery plan, and log the live power budget and reasons behind reductions and holds.
+
+No settings migration is required. Publishing does not install PowerSync or restart Home Assistant.
+
 <!-- release: v2.12.2237-nir.1 -->
 
 ## Away Mode, battery export, and EV charging protections

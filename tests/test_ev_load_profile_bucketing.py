@@ -3260,6 +3260,7 @@ def test_confirmed_free_grid_enters_current_smart_lane_without_draft_window(monk
     step = timedelta(minutes=5)
     stamps = [start + i*step for i in range(4)]
     hass, entry = _Hass(profile_a_soc='45'), _Entry()
+    entry.options = dict(entry.options)
     if backend == 'evac':
         entry.options.update(generic_charger_enabled=False, sigenergy_charger_enabled=True,
                              sigenergy_charger_type='evac', sigenergy_charger_host='charger.invalid')

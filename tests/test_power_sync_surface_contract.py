@@ -1328,6 +1328,12 @@ _ACKNOWLEDGED_BATTERY_CLAMP_BASE = '1e231c6dc642e0319cd96b1e40d8ae2214149407'
 _ACKNOWLEDGED_BATTERY_CLAMP_REVIEWED = '151d295f7ed36c98dff6d85aaf46b713d5516346'
 _COORDINATED_EXTERNAL_YIELD_REVIEWED = '66b1239256f024519d363534df18b488aac959f9'
 _REGULAR_CYCLE_EV_PORTS = (
+    ('d67b09a03e7e2ff6a8ec7d7da75b7a7e9e2da99a', {
+        _SOLAR_RETEST_ROLLBACK_ACTIONS, _EV_PLANNER, COORDINATOR,
+        *(OPTIMIZATION.parent / f'{module}.py' for module in (
+            'decision_diagnostics', 'solar_production', 'solar_production_native', 'solar_production_runtime',
+        )),
+    }),  # Exact tariff transition, source proof, and native PV limit changes.
     ('489059315dec0dec440c6bba1aa2f3c1e97e581b', {COORDINATOR}),  # Exportable acquisition cost and measured discharge
     ('eb17b87f081435819e069dd32ab2d83192df7937', {COORDINATOR}),  # Away pauses Cost Neutral without changing owners
     ('570e6807d169d4f378539fb271cf37e68b1f4ae8', {BATTERY_OPTIMIZER}),  # manual export reserve recovery only
@@ -2349,6 +2355,7 @@ _DIAGNOSTIC_ACK_REVIEWED = '64edc18b82a72e4fff30a12f68e47e4206aaa68f02e86bf6cdaa
 
 
 def _before_diagnostic_ack(actual: str, path: Path) -> str:
+    actual = _before_regular_cycle_ev_ports(actual, path)
     actual = _before_ev_latency(actual, path)
     if path == _DIAGNOSTIC_ACK_PATH and hashlib.sha256(actual.encode()).hexdigest() == _DIAGNOSTIC_ACK_REVIEWED:
         return _git_show(_DIAGNOSTIC_ACK_BASE, path)

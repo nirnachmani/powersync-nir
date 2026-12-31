@@ -958,47 +958,80 @@ def test_opportunity_rechecks_after_solar_soc_await(monkeypatch):
 
 
 @pytest.mark.parametrize('outgoing', ['price_level_recovery', 'solar_surplus'])
-@pytest.mark.parametrize('proof', ['verified', 'missing_allocation', 'battery_discharge'])
-def test_verified_grid_smart_handover_keeps_the_same_physical_session(monkeypatch, outgoing, proof):
+@pytest.mark.parametrize('proof', ['verified', 'missing_allocation', 'battery_discharge', 'downrate', 'lost_authority'])
+@pytest.mark.parametrize('backend', ['generic', 'evac'])
+def test_verified_grid_smart_handover_keeps_the_same_physical_session(monkeypatch, outgoing, proof, backend):
     from test_shared_loadpoint_action_guard import _generic_params
     from power_sync.automations import external_session_reconciler
 
     hass, entry = _Hass(), _Entry()
     profile, physical = 'shared_ev_profile_a', 'generic_ev'
+    hardware = _generic_params()
+    if backend == 'evac':
+        physical = 'sigenergy_charger'
+        entry.options = {**entry.options, 'generic_charger_enabled': False, 'sigenergy_charger_enabled': True,
+                         'sigenergy_charger_type': 'evac', 'sigenergy_charger_host': 'charger.invalid'}
+        hardware = dict(charger_type='sigenergy', sigenergy_charger_type='evac')
     now = datetime.now(timezone.utc)
     hass.states.get('sensor.connected_vehicle').last_changed = now - timedelta(minutes=2)
     hass.states.get('switch.shared_ev').state = 'on'
     pilot = hass.states.get('number.shared_ev_amps')
     pilot.state, pilot.last_reported = '8', now
+    observed = {'amps': 8, 'at': now}
+    authorized = {'value': proof != 'missing_allocation'}
     lease = ownership.claim_ev_ownership(hass, entry, physical, owner_mode=outgoing, session_id='shared-session',
                                          extra={'active_profile_id': profile, 'last_commanded_amps': 8})
     runtime = dict(active=True, charging_started=True, current_amps=8, active_profile_id=profile,
-                   session_id='shared-session', params={**_generic_params(), 'owner_mode': outgoing,
+                   session_id='shared-session', params={**hardware, 'owner_mode': outgoing,
                    'voltage': 230, 'phases': 1}, ownership=lease)
     session = SimpleNamespace(id='shared-session', logical_vehicle_id=profile, pending=False)
     data = hass.data['power_sync'][entry.entry_id]
+    allocation = 1.38 if proof == 'downrate' else 1.84
     data.update(session_manager=SimpleNamespace(active_sessions={physical: session}),
                 optimization_coordinator=SimpleNamespace(_enabled=True,
-                    _last_ev_source_by_vehicle_w={profile: {'grid': [1840.], 'solar': [0.], 'battery': [0.]}}))
+                    _last_ev_source_by_vehicle_w={profile: {'grid': [allocation * 1000], 'solar': [0.], 'battery': [0.]}}))
     monkeypatch.setitem(actions._dynamic_ev_state, entry.entry_id, {physical: runtime})
     monkeypatch.setattr(actions, '_shared_smart_intent', lambda *_: True)
-    monkeypatch.setattr(actions, '_shared_smart_handover_adopted', lambda *_: proof != 'missing_allocation')
-    monkeypatch.setattr(actions, '_optimizer_ev_slot', lambda *_: (data['optimization_coordinator'], None, 0, 1.84))
-    monkeypatch.setattr(actions, '_get_tesla_live_status', AsyncMock(return_value=dict(site_measured_at=now,
-        battery_power=1000. if proof == 'battery_discharge' else 0., grid_power=2340., solar_power=0., site_load_power=2340.)))
+    monkeypatch.setattr(actions, '_shared_smart_handover_adopted', lambda *_: authorized['value'])
+    monkeypatch.setattr(actions, '_optimizer_ev_slot', lambda *_: (data['optimization_coordinator'], None, 0, allocation))
+    async def site(*_):
+        if proof == 'lost_authority':
+            authorized['value'] = False
+        load_w = 500 + observed['amps'] * 230
+        return dict(site_measured_at=observed['at'], battery_power=1000. if proof == 'battery_discharge' else 0.,
+                    grid_power=load_w, solar_power=0., site_load_power=load_w)
+
+    native = SimpleNamespace(read_state=AsyncMock(side_effect=lambda: SimpleNamespace(
+        raw_state=5, is_charging=True, power_kw=observed['amps'] * .23)),
+        read_evac_charging_amps=AsyncMock(side_effect=lambda: observed['amps']), disconnect=AsyncMock())
+    monkeypatch.setattr(actions, '_new_sigenergy_charger', lambda cfg: native)
+    monkeypatch.setattr(actions, '_get_tesla_live_status', site)
     monkeypatch.setattr(external_session_reconciler, 'generic_stop_observation_from_hass',
-                        lambda *_a, **_k: SimpleNamespace(charging=True, power_kw=1.84, observed_at=now))
-    incoming = {**_generic_params(), 'owner_mode': 'smart_schedule', 'dynamic_mode': 'battery_target',
+                        lambda *_a, **_k: SimpleNamespace(charging=True, power_kw=observed['amps'] * .23,
+                                                        observed_at=observed['at']))
+
+    async def downrate(_hass, _entry, _physical, amps, params):
+        assert amps == 6 and params['_unmodeled_solar_write_ready']()
+        observed.update(amps=amps, at=datetime.now(timezone.utc))
+        pilot.state, pilot.last_reported = str(amps), observed['at']
+        return True
+
+    write = AsyncMock(side_effect=downrate)
+    monkeypatch.setattr(actions, '_set_vehicle_amps', write)
+    incoming = {**hardware, 'owner_mode': 'smart_schedule', 'dynamic_mode': 'battery_target',
                 'active_logical_vehicle_id': profile, '_smart_handover_source': 'grid_free',
                 'voltage': 230, 'phases': 1, 'min_charge_amps': 6, 'max_charge_amps': 16}
 
     result = asyncio.run(actions._try_active_shared_opportunity_handover(
         hass, entry, physical, runtime, incoming, live_import_limit_kw=14.2, start_amps=16))
-    assert result is (True if proof == 'verified' else None)
+    transferred = proof in ('verified', 'downrate')
+    assert result is (True if transferred else None)
     assert ownership.get_ev_ownership(hass, entry, physical)[1]['owner_mode'] == (
-        'smart_schedule' if proof == 'verified' else outgoing)
+        'smart_schedule' if transferred else outgoing)
     assert data['session_manager'].active_sessions[physical] is session
     assert runtime['session_id'] == 'shared-session'
+    assert runtime['current_amps'] == (6 if proof == 'downrate' else 8)
+    assert write.await_count == (1 if proof == 'downrate' else 0)
     hass.services.async_call.assert_not_awaited()
 
 
