@@ -1334,6 +1334,9 @@ _SHARED_OPPORTUNITY_MODULE = OPTIMIZATION.parent / 'automations/shared_opportuni
 _QUIET_SOLAR_DISCOVERY_REVIEWED = '49d4af6dbf53758f3a5d0639a2c35f0d15721444'
 _EV_SESSION_REPORTING = OPTIMIZATION.parent / 'automations/ev_charging_session.py'
 _REGULAR_CYCLE_EV_PORTS = (
+    ('0319b9498b05f78b412ac26cd1ebd25d152d0ccb', {
+        COORDINATOR, _SIGENERGY_INVERTER, OPTIMIZATION.parent / '__init__.py',
+    }),  # Bind custom quota to its committed slot and recheck it before dispatch.
     ('ef6d4d36daa72b38dcccceaf119866b039d6213b', {COORDINATOR}),  # Use known daily totals for custom import only.
     ('97e31b0765df2e2b3ade8d6ad0209e2aa4277026', {BATTERY_OPTIMIZER}),  # Shared acquisition predicate, no routing change.
     ('0eae2b9300c6fb9448d95e9cd21469020fe8c296', {BATTERY_OPTIMIZER}),  # Solar-only recovery under a pending sale.
@@ -1426,6 +1429,21 @@ def test_custom_daily_quota_lineage_rejects_unreviewed_settlement_changes():
     assert actual.count(guard) == 1
     changed = actual.replace(guard, 'allow_reset_outside_windows=False', 1)
     assert _before_regular_cycle_ev_ports(changed, COORDINATOR) == changed
+
+
+@pytest.mark.parametrize('path,guard', [
+    (COORDINATOR, 'and self._current_schedule is schedule and self._get_current_action() is action'),
+    (COORDINATOR, 'if ledger.state.confidence == "unknown":\n                return False'),
+    (OPTIMIZATION.parent / '__init__.py', 'sigenergy_result = await controller.force_charge(power_kw=power_kw, **guard_args)'),
+    (_SIGENERGY_INVERTER, 'write = partial(write, authorized=authorized)\n            rate_result'),
+])
+def test_custom_daily_quota_lineage_rejects_dispatch_guard_mutations(path, guard):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    parent = _git_show('0319b9498b05f78b412ac26cd1ebd25d152d0ccb^', path)
+    assert _before_regular_cycle_ev_ports(actual, path) == _before_regular_cycle_ev_ports(parent, path)
+    assert guard in actual
+    changed = actual.replace(guard, 'unreviewed', 1)
+    assert _before_regular_cycle_ev_ports(changed, path) == changed
 
 
 @pytest.mark.parametrize('guard', [
