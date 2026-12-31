@@ -12857,6 +12857,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         live_smart_free = False
                         if (i == 0 and is_current and not forecast_only and vehicle_id == selected_shared_profile
                                 and shared_physical_loadpoint and cents is not None and cents <= 0
+                                and entry_data.get('amber_coordinator') is not None
                                 and callable(demand_blocked) and not demand_blocked(comparison)
                                 and (deadline_utc is None or now_utc < deadline_utc)
                                 and (available_from is None or now_utc >= available_from)):
