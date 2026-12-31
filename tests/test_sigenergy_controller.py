@@ -664,6 +664,231 @@ def test_below_reserve_manual_projection_adoption_never_grants_sigenergy_dispatc
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("manual_takeover", [False, True], ids=["optimizer-export", "manual-takeover"])
+def test_away_cost_neutral_replan_dispatches_only_the_replacement(
+    opt_module, sigenergy_module, battery_optimizer_module, monkeypatch, manual_takeover,
+):
+    """Replay both transitions through adoption, service transport and Sigenergy register writes."""
+    from test_run_optimization_atomicity import _publication_pipeline
+
+    planning = importlib.import_module("power_sync.optimization.planning_run")
+    wrapper = importlib.import_module("power_sync.optimization.battery_controller")
+    ownership = importlib.import_module("power_sync.automations.ev_ownership")
+    const = sys.modules["power_sync.const"]
+    monkeypatch.setattr(const, "CONF_AWAY_ENABLED_AT", "away_enabled_at", raising=False)
+    monkeypatch.setattr(const, "CONF_AWAY_DISABLED_AT", "away_disabled_at", raising=False)
+    now = start = datetime(2026, 12, 28, 12, tzinfo=timezone.utc)
+    monkeypatch.setattr(opt_module.dt_util, "now", lambda: now)
+    monkeypatch.setattr(opt_module.dt_util, "utcnow", lambda: now)
+    inverter = sigenergy_module.SigenergyController(
+        "sigenergy.invalid", max_export_limit_kw=5.0,
+        configured_charge_rate_limit_kw=5.0, configured_discharge_rate_limit_kw=6.0,
+    )
+    inverter.connect = AsyncMock(return_value=True)
+    inverter.get_status = AsyncMock(return_value=types.SimpleNamespace(attributes={"pv_power_kw": 0.0}))
+    _stub_force_discharge_reads(inverter)
+    mode = inverter.REG_REMOTE_EMS_CONTROL_MODE
+    cap = inverter.REG_GRID_EXPORT_LIMIT
+    writes = []
+
+    async def write(address, values, slave_id=None):
+        writes.append((address, list(values)))
+        return True
+
+    inverter._write_holding_registers = write
+    c = _execution_coordinator(opt_module, _FakeBattery(), soc=0.80)
+    c.battery_system = "sigenergy"
+    c._enabled = c._config.cost_neutral_enabled = True
+    c._config.interval_minutes = 5
+    c._config.max_grid_export_w = 2000
+    c._config.backup_reserve = c._manual_backup_reserve = 0.30
+    c._entry.entry_id = c.entry_id
+    c._entry.options.update(cost_neutral_enabled=True, daily_supply_charge=5.0)
+    c._actual_import_cost_today = c._actual_export_earnings_today = 0.0
+    c._last_cost_tracking_time = c._last_cost_date = None
+    c._last_import_bonus_group_ids = c._last_export_bonus_group_ids = None
+    c._last_import_bonus_caps_by_group = c._last_export_bonus_caps_by_group = {}
+    c._last_display_import_prices = c._last_display_export_prices = None
+    c._auto_apply_reserve_enabled = False
+    c._should_spread_import_schedule = lambda: False
+    c._should_spread_export_schedule = lambda: False
+    c._should_apply_offgrid_overlay = lambda: False
+    c._set_forecast_bridge_reserve_recommendation = lambda *_: None
+    c._record_export_buyback = lambda *_: None
+    c.get_api_data = lambda: c._current_schedule
+    c.async_set_updated_data = lambda _: None
+    c._schedule_settings_reoptimization = lambda: None  # Drive the queued solve below.
+
+    class LoadHistory:
+        away_enabled_at = away_disabled_at = None
+
+        @property
+        def away_mode(self):
+            return bool(self.away_enabled_at and not self.away_disabled_at)
+
+        def invalidate_cache(self):
+            pass
+
+    c._load_estimator = LoadHistory()
+    physical = "sigenergy_charger"
+    lease = {"owner": "powersync", "owner_mode": "solar_surplus", "session_id": "test-session",
+             "active_profile_id": "test-selected"}
+    lease_snapshot = dict(lease)
+    pending_stop = {"lease": lease, "session_id": lease["session_id"], "status": "awaiting_idle"}
+    entry: dict[str, typing.Any] = {
+        "ev_ownership": {physical: lease}, "_shared_stop_fences": {physical: pending_stop},
+    }
+    c.hass.data["power_sync"] = {c.entry_id: entry}
+    reload_skipped = []
+
+    def update_entry(config_entry, *, options):
+        reload_skipped.append(entry.pop("_skip_reload", False))
+        config_entry.options = options
+
+    c.hass.config_entries = types.SimpleNamespace(async_update_entry=update_entry)
+    c._force_state_getter = lambda: entry.get("force_discharge_state", {})
+    service_calls = []
+
+    async def service(domain, name, data, **_):
+        assert domain == "power_sync" and data["source"] == "optimizer"
+        service_calls.append(name)
+        # Offline HA transport: execute the same native adapter methods, not hardware I/O.
+        if name == "force_discharge":
+            assert await inverter.force_discharge(
+                power_kw=data["power_w"] / 1000, battery_discharge_kw=data["battery_discharge_w"] / 1000,
+                optimizer_owned=True,
+            )
+        elif name == "restore_normal":
+            assert await inverter.restore_normal()
+        elif name == "set_self_consumption":
+            assert await inverter.set_self_consumption_mode()
+        else:
+            raise AssertionError(f"Unexpected service {name}")
+        return {"success": True}
+
+    c.hass.services = types.SimpleNamespace(async_call=service)
+    c._executor.battery_controller = wrapper.BatteryControllerWrapper(c.hass, "sigenergy")
+    module = battery_optimizer_module
+    assert module.HIGHS_AVAILABLE
+    c._optimizer = module.BatteryOptimizer(
+        capacity_wh=13500, max_charge_w=5000, max_discharge_w=6000, max_grid_export_w=2000,
+        backup_reserve=0.30, hardware_reserve=0.10, efficiency=1.0, interval_minutes=5,
+        horizon_hours=1, terminal_weight=0.0, allow_greedy_fallback=False,
+    )
+    n = 12
+    imports, exports = [0.25] * n, [0.60] * n
+    solar, load = [0.0] * n, [0.0] * n
+
+    async def adopt(*, expect_export):
+        slot = now.replace(minute=now.minute // 5 * 5)
+        stamps = [slot + timedelta(minutes=5 * i) for i in range(n)]
+        plan, status = c._cost_neutral_solve_inputs(
+            now=now, timestamps=stamps, import_prices=imports, export_prices=exports,
+            export_bonus_prices=None, export_bonus_cap_kwh=None, import_bonus_prices=None,
+            import_bonus_cap_kwh=None, solar=solar, load=load, current_soc=0.80,
+        )
+        result = c._optimizer.optimize(
+            import_prices=imports, export_prices=exports, solar_forecast=solar, load_forecast=load,
+            current_soc=0.80, allow_battery_export=True, allow_grid_charge=False,
+            schedule_timestamps=stamps, cost_neutral_plan=plan,
+        )
+        assert result.feasible and result.solver_used == "highs", result.lp_stats
+        run = c._active_optimization_run = planning.OptimizationRun()
+        publish = _publication_pipeline(rerun=False, solve_inputs={
+            "soc": 0.80, "reference_reserve_floor": 0.30, "import_prices": imports, "export_prices": exports,
+            "schedule_timestamps": stamps, "battery_export_allowed": [True] * n,
+            "solar_forecast": solar, "load_forecast": load, "cost_neutral_plan": plan,
+            "cost_neutral_status": status,
+            "raw_solar_forecast": solar, "adjusted_solar_forecast": solar, "solver_solar_forecast": solar,
+            "planning_run": run, "dt_util": opt_module.dt_util,
+        })
+        await publish(c, result, AsyncMock(side_effect=AssertionError("unexpected reserve rerun")), object())
+        assert run.committed and c._current_schedule is c._last_optimizer_result.schedule
+        action = c._get_current_action()
+        if expect_export:
+            assert action.action == "export"
+        else:
+            assert plan is not None and plan.earnings_caps_by_day[plan.current_day] == 0
+            assert result.grid_export_w == pytest.approx([0] * n)
+            assert action.action in {"self_consumption", "idle"}
+        return action
+
+    def assert_ev_fenced():
+        assert ownership.get_ev_ownership(c.hass, c._entry, physical)[1] is lease
+        assert lease == lease_snapshot
+        assert entry["_shared_stop_fences"][physical] is pending_stop
+        assert pending_stop["status"] == "awaiting_idle" and pending_stop["lease"] is lease
+
+    async def toggle(enabled, stale_action):
+        old_run = c._active_optimization_run
+        before = len(writes), len(service_calls)
+        async with c._execute_lock:
+            pending = asyncio.create_task(c._execute_current_action_and_publish(stale_action))
+            await asyncio.sleep(0)
+            assert not pending.done()
+            c.set_away_mode(enabled)
+        await pending
+        assert (len(writes), len(service_calls)) == before
+        assert c._current_schedule is None and c._economic_replan_pending
+        with pytest.raises(planning.OptimizerPlanSuperseded):
+            old_run.check_current()
+        assert_ev_fenced()
+
+    async def scenario():
+        nonlocal now
+        c._execute_lock = asyncio.Lock()
+        manual = {"active": True, "type": "discharge", "source": "user", "power_w": 1200,
+                  "expires_at": now + timedelta(minutes=8)}
+        if manual_takeover:
+            entry["force_discharge_state"] = manual
+        home = await adopt(expect_export=True)
+        await toggle(True, home)
+        assert writes == []
+        if manual_takeover:
+            assert entry["force_discharge_state"] is manual
+            assert c._get_active_force_state()["scope"] == "external"
+            del entry["force_discharge_state"]  # Model release before the fresh Away dispatch.
+
+        away = await adopt(expect_export=True)
+        c._economic_replan_pending = False
+        await c._execute_current_action_and_publish(away)
+        assert service_calls == ["force_discharge"]
+        assert (mode, [inverter.REMOTE_EMS_MODE_DISCHARGE_ESS]) in writes
+        assert (cap, inverter._from_unsigned32(2000)) in writes
+        assert c._get_active_force_state()["scope"] == "optimizer"
+        active_force = c._optimizer_force_state
+        c._actual_export_earnings_today = 6.0
+        now = start + timedelta(minutes=1)  # The Sigenergy force is still latched.
+        await toggle(False, away)
+        assert c._optimizer_force_state is active_force and active_force["active"]
+
+        if manual_takeover:
+            entry["force_discharge_state"] = manual
+        replacement = await adopt(expect_export=False)
+        c._economic_replan_pending = False
+        before = len(writes)
+        await c._execute_current_action_and_publish(replacement)
+        if manual_takeover:
+            assert len(writes) == before and service_calls == ["force_discharge"]
+            assert entry["force_discharge_state"] is manual
+            assert c._get_active_force_state()["scope"] == "external"
+        else:
+            assert service_calls.count("restore_normal") == 1
+            assert (mode, [inverter.REMOTE_EMS_MODE_SELF_CONSUMPTION]) in writes[before:]
+            assert (cap, inverter._from_unsigned32(5000)) in writes[before:]
+            assert (inverter.REG_ESS_MAX_CHARGE_LIMIT, inverter._from_unsigned32(5000)) in writes[before:]
+            assert (inverter.REG_ESS_MAX_DISCHARGE_LIMIT, inverter._from_unsigned32(6000)) in writes[before:]
+            assert (mode, [inverter.REMOTE_EMS_MODE_DISCHARGE_ESS]) not in writes[before:]
+            assert not c._get_active_force_state()["active"]
+        after = len(writes), len(service_calls)
+        await c._execute_current_action_and_publish(away)
+        assert (len(writes), len(service_calls)) == after
+        assert reload_skipped == [True, True] and c._entry.options["cost_neutral_enabled"]
+        assert_ev_fenced()
+
+    asyncio.run(scenario())
+
+
 def test_manual_discharge_projection_only_releases_owned_sigenergy_export(
     opt_module, sigenergy_module, monkeypatch,
 ):
