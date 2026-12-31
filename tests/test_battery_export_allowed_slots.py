@@ -5022,9 +5022,11 @@ def test_persistent_provenance_restores_after_midnight_and_blends_cost(opt_modul
     assert coordinator._battery_provenance_total_kwh() == pytest.approx(8.0)
     coordinator._schedule_battery_provenance_save()
     assert store.delayed_callback()["grid_cost"] == pytest.approx(0.80)
+    # The persisted 3 kWh unknown cohort survives restart; 2 kWh is below
+    # this fixture's 20% sale floor and only the other 1 kWh is priced.
     assert coordinator._acquisition_cost_for_run(
         import_prices=[0.50], current_soc=0.8, capacity_wh=10_000
-    ) == pytest.approx((0.80 + 3.0 * 0.50) / 8.0)
+    ) == pytest.approx((0.80 + 1.0 * 0.50) / 6.0)
     assert coordinator._last_acquisition_cost_diagnostics["source"] == (
         "persistent_provenance"
     )
@@ -5190,7 +5192,7 @@ def test_persistent_provenance_discharge_reduces_energy_and_grid_cost_proportion
     assert coordinator._battery_provenance_grid_cost == pytest.approx(1.6)
     assert coordinator._acquisition_cost_for_run(
         import_prices=[0.50], current_soc=0.8, capacity_wh=10_000
-    ) == pytest.approx(0.30)
+    ) == pytest.approx(1.6 / 6.4)
 
 
 def test_persistent_provenance_defers_unchanged_soc_until_catchup(opt_module):

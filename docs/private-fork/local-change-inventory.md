@@ -1080,6 +1080,16 @@ caller and port only the missing outcome; don't copy a second planning path.
   projected manual action. Do not assume Powerwall-specific charging from
   solar above the export limit on Sigenergy.
 
+- Upstream `cad7be4c`: estimate the acquisition cost of exportable stored
+  energy without pricing the unknown-origin portion held below the minimum
+  automatic sale floor. Auto-Apply's manual reference floor can be lower
+  than the opening reserve. The estimate does not prove zero-cost origin or
+  change reserve, export permission, or dispatch limits. A partially caught-up
+  SOC sample no longer undoes ordered measured home use or solar export;
+  real telemetry gaps, a rise in SOC, and lower-than-meter levels still
+  reconcile conservatively. The fork has no upstream controlled-calibration
+  reserve override to refresh.
+
 ## Directly coupled files
 
 - `custom_components/power_sync/automations/shared_loadpoint.py`

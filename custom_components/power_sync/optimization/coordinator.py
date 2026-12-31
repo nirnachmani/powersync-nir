@@ -7506,19 +7506,26 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         discharge_run = getattr(self, "_battery_provenance_discharge_run", None)
         if discharge_run is not None:
-            opening_total = discharge_run["opening_total"]
+            last_soc = getattr(self, "_battery_provenance_last_soc", None)
             if (
                 reason in ("measured_interval", "optimizer_run")
                 and capacity == discharge_run["capacity_wh"]
-                and target_kwh <= opening_total + 1e-6
+                and target_kwh <= discharge_run["opening_total"] + 1e-6
+                and (last_soc is None or soc <= last_soc + 1e-6)
             ):
-                # Measured self-consumption draws the opening mix in proportion.
-                # A lagging SOC step must not repeatedly relabel it as unknown.
-                fraction = min(1.0, target_kwh / opening_total) if opening_total > 1e-9 else 0.0
-                self._battery_provenance_solar_kwh = discharge_run["opening_solar"] * fraction
-                self._battery_provenance_grid_kwh = discharge_run["opening_grid"] * fraction
-                self._battery_provenance_unknown_kwh = discharge_run["opening_unknown"] * fraction
-                self._battery_provenance_grid_cost = discharge_run["opening_cost"] * fraction
+                # Even a newer, lower SOC step can still lag the power meter.
+                # Keep the debited mix until SOC catches up; restoring any of
+                # the opening solar would let the optimizer promise it twice.
+                if target_kwh > self._battery_provenance_total_kwh() + 1e-6:
+                    self._battery_provenance_soc_pending = True
+                    self._battery_provenance_last_soc = min(1.0, soc)
+                    self._battery_provenance_last_capacity_wh = capacity
+                    self._battery_provenance_last_observed_at = dt_util.now().isoformat()
+                    self._battery_provenance_reconciliation = f"deferred_lagging_discharge_soc:{reason}"
+                    self._schedule_battery_provenance_save()
+                    return
+                # A lower-than-meter reading still trims the measured mix
+                # below. Later exports can only spend what remains after that trim.
             else:
                 self._battery_provenance_discharge_run = None
 
@@ -7575,6 +7582,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # A solar-backed export must spend its measured source, rather than
         # retaining a proportional solar credit to promise again next solve.
         # Spend it even across a gap; any replacement SOC is then unknown.
+        opening_total = self._battery_provenance_total_kwh()
         solar_export = min(
             self._battery_provenance_solar_kwh,
             discharge,
@@ -7593,19 +7601,14 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         solar_charge = _nonnegative_finite_number(solar_charge_kwh) or 0.0
         grid_charge = _nonnegative_finite_number(grid_charge_kwh) or 0.0
         grid_cost = _nonnegative_finite_number(grid_charge_cost) or 0.0
-        if solar_export > 1e-9 or solar_charge + grid_charge > 1e-9:
-            # Charging or debiting a specific source changes the opening mix.
+        if solar_charge + grid_charge > 1e-9:
             self._battery_provenance_discharge_run = None
-        elif discharge > 1e-9:
+        elif discharge > 1e-9 or solar_export > 1e-9:
             discharge_run = getattr(self, "_battery_provenance_discharge_run", None)
             if discharge_run is None or discharge_run["capacity_wh"] != capacity_wh:
                 self._battery_provenance_discharge_run = {
                     "capacity_wh": capacity_wh,
-                    "opening_total": self._battery_provenance_total_kwh(),
-                    "opening_solar": self._battery_provenance_solar_kwh,
-                    "opening_grid": self._battery_provenance_grid_kwh,
-                    "opening_unknown": self._battery_provenance_unknown_kwh,
-                    "opening_cost": self._battery_provenance_grid_cost,
+                    "opening_total": opening_total,
                 }
         if discharge <= 1e-9 and solar_export <= 1e-9 and solar_charge + grid_charge > 1e-9:
             charge_run = getattr(self, "_battery_provenance_charge_run", None)
@@ -7642,6 +7645,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             current_soc, capacity_wh, reason="measured_interval"
         )
         self._schedule_battery_provenance_save()
+
+    def _reference_reserve_floor(self) -> float:
+        """Software reserve for the reference solve, before Auto-Apply additions."""
+        reserve = self._reserve_ratio(getattr(self._config, "backup_reserve", None), 0.0) or 0.0
+        if self.auto_apply_reserve_enabled:
+            return self._reserve_ratio(getattr(self, "_manual_backup_reserve", None), reserve) or 0.0
+        return reserve
 
     def _acquisition_cost_for_run(
         self,
@@ -7701,6 +7711,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._last_acquisition_cost_known_zero = bool(
                 float(cost) <= 1e-9
                 and unknown_carry_over_kwh <= 1e-6
+                and components.get("persistent_unknown_kwh", 0.0) <= 1e-6
                 and (
                     proven_solar_kwh > 1e-6
                     or proven_free_grid_kwh > 1e-6
@@ -7817,12 +7828,27 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             persistent_total_kwh = solar_kwh + persistent_grid_kwh + unknown_kwh
             if persistent_total_kwh > 1e-6:
+                # Price only unknown inventory that can participate in a sale.
+                # Auto-Apply's higher opening reserve is not a guaranteed floor
+                # across the horizon. This changes the price proxy, never the
+                # inventory, export permission, or proof of zero-cost energy.
+                floor = min(
+                    self._reference_reserve_floor(),
+                    self._reserve_ratio(getattr(self._config, "backup_reserve", None), 0.0) or 0.0,
+                )
+                exportable_unknown_kwh = max(0.0, unknown_kwh - floor * max(0.0, capacity_wh) / 1000.0)
+                exportable_kwh = solar_kwh + persistent_grid_kwh + exportable_unknown_kwh
+                if exportable_kwh <= 1e-6:
+                    # No priced or proven-zero cohort to sell; keep the proxy.
+                    exportable_unknown_kwh = unknown_kwh
+                    exportable_kwh = persistent_total_kwh
                 return _finish(
                     (
-                        persistent_grid_cost + unknown_kwh * median_import_cost
+                        persistent_grid_cost + exportable_unknown_kwh * median_import_cost
                     )
-                    / persistent_total_kwh,
+                    / exportable_kwh,
                     "persistent_provenance",
+                    unknown_carry_over_kwh=exportable_unknown_kwh,
                     persistent_solar_kwh=solar_kwh,
                     persistent_grid_kwh=persistent_grid_kwh,
                     persistent_grid_cost=persistent_grid_cost,
@@ -9151,17 +9177,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
 
             reserve_inputs = self._auto_reserve_inputs()
-            reference_reserve_floor = (
-                self._reserve_ratio(self._config.backup_reserve, 0.0) or 0.0
-            )
-            if self.auto_apply_reserve_enabled:
-                reference_reserve_floor = (
-                    self._reserve_ratio(
-                        getattr(self, "_manual_backup_reserve", None),
-                        reference_reserve_floor,
-                    )
-                    or 0.0
-                )
+            reference_reserve_floor = self._reference_reserve_floor()
             solve_reserve_override = (
                 reference_reserve_floor
                 if self.auto_apply_reserve_enabled
