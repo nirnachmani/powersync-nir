@@ -3332,6 +3332,28 @@ class PsPlanCard extends PsCardBase {
       measuredCarKw: h => psAt(carHistory, h),
       car: h => plannedCar.find(slot => slot.start <= h && h < slot.end)?.kw || 0,
     };
+    // A brief pause at a price change should not color a whole quarter-hour.
+    // Share the measured label between the battery band and the scrub readout.
+    const pastCells = new Map();
+    m.cellAct = start => {
+      if (start >= nowH) return m.act(start + 0.01);
+      if (!pastCells.has(start)) {
+        const counts = new Map();
+        for (let minute = 0; minute < 15; minute++) {
+          const h = start + (minute + 0.5) / 60;
+          if (h >= nowH) break;
+          const activity = m.act(h);
+          counts.set(activity, (counts.get(activity) || 0) + 1);
+        }
+        // A gap can dominate a cell; never fill it with a planned action.
+        let label = m.act(start), most = 0;
+        for (const [activity, count] of counts) {
+          if (count > most) { label = activity; most = count; }
+        }
+        pastCells.set(start, label);
+      }
+      return pastCells.get(start);
+    };
     m.hasPlannedCar = plannedCar.some(slot => slot.kw > 0);
     m.hasMeasuredCar = measuredCar.length > 0 || m.measuredCarKw(nowH) > PS_CAR_CHARGING_KW;
     m.hasCar = m.hasPlannedCar || m.hasMeasuredCar;
@@ -3595,7 +3617,7 @@ class PsPlanCard extends PsCardBase {
     // Keep the battery band on clock quarter-hours so live updates do not
     // re-sample past telemetry. The EV band uses its actual slot boundaries.
     for (let t = Math.floor(m.start * 4) / 4; t < m.end - 0.001; t += 0.25) {
-      const a = m.act(t + 0.01);
+      const a = m.cellAct(t);
       const x0 = x(Math.max(t, m.start));
       const w = Math.max(0, x(t + 0.25) - x0 - 0.6), op = t < m.nowH - 0.01 ? 0.45 : 1;
       if (a) psSvg('rect', { x: x0 + 0.3, y: actY, width: w, height: bandH, fill: css(PS_ACT[a][1]), opacity: op }, svg);
@@ -3648,7 +3670,7 @@ class PsPlanCard extends PsCardBase {
     const iv = m.imp(q), ev = m.exp(q);
     set('i', Number.isFinite(iv) ? `${iv.toFixed(1)} ${unit}` : '—');
     set('e', Number.isFinite(ev) ? `${ev.toFixed(1)} ${unit}` : '—');
-    const a = m.act(q + 0.01);
+    const a = isNow ? m.act(q + 0.01) : m.cellAct(q);
     set('a', a ? PS_ACT[a][0] : '—', a && a !== 'hold' ? `var(${PS_ACT[a][1]})` : 'var(--fg)');
     const sv = m.soc(isNow ? m.nowH : q);
     set('s', Number.isFinite(sv) ? `${Math.round(sv)}%${q > m.nowH && !isNow ? ' planned' : ''}` : '—');

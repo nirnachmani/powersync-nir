@@ -3293,6 +3293,45 @@ PLAN_CAR_SVG = r"""
 """
 
 
+def test_plan_battery_band_and_scrub_show_dominant_past_activity():
+    out = _run_board(PLAN_CAR_SVG + r"""
+      const label = new El('b');
+      card.querySelector = s => s === 'svg.dayline' ? svg : s === '[data-sc="a"]' ? label : null;
+      card._config = {entities: {battery: 'sensor.battery', grid: 'sensor.grid', solar: 'sensor.solar'}};
+      const bat = [], grid = [];
+      for (const min of [0, 5, 10]) {
+        bat.push([min, -1.6], [min + 1.2, 8]);
+        grid.push([min, 0.1], [min + 1.2, -9]);
+      }
+      bat.push([15, -1.6], [30, NaN], [36, 0]);
+      grid.push([15, 0], [30, NaN]);
+      card._hist = Object.fromEntries(Object.entries({battery: bat, grid, solar: [[0, 2]]})
+        .map(([key, rows]) => [`sensor.${key}`, rows.map(([min, val]) => [+time(min), val])]));
+      const data = {schedule: {
+        timestamps: [30, 35, 40, 45, 50].map(n => time(n).toISOString()),
+        action: ['force_discharge', 'force_charge', 'force_charge', 'self_consumption', 'self_consumption'],
+      }};
+      draw(data);
+      const cellFill = minute => {
+        const center = card._geo.x(15 + (minute + 7.5) / 60);
+        return svg.children.find(el => el.tag === 'rect' && el.attrs.opacity != null
+          && Math.abs(Number(el.attrs.x) + Number(el.attrs.width) / 2 - center) < 0.2)?.attrs.fill ?? null;
+      };
+      const scrub = minute => {
+        card._setScrub(minute === null ? null : 15 + minute / 60);
+        return label.textContent;
+      };
+      console.log(JSON.stringify({
+        cells: [0, 15, 30].map(cellFill),
+        scrub: [1, 14, 18, 34, 50, null].map(scrub),
+      }));
+    """)
+    assert out == {
+        "cells": ["--red", "--yellow", None],
+        "scrub": ["Export", "Export", "Solar charge", "—", "Power the home", "Charge"],
+    }
+
+
 def test_plan_car_band_draws_exact_five_minute_slots_after_now():
     out = _run_board(PLAN_CAR_SVG + r"""
       const data = {schedule: {

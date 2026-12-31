@@ -33,6 +33,12 @@ solar generation can cover the charging power and grid import is negligible
 source readings keep the general **Charge** label. Past activity comes from
 measurements, independently of the future optimizer plan.
 
+Each past 15-minute battery block and its scrub readout show the most common
+measured activity, sampled once a minute. A brief pause at a price update no
+longer labels the full block. If unavailable readings dominate, the block is
+left blank rather than filled from the plan. This does not change the car band
+or the current and future plan readouts.
+
 ## Amber forecast accuracy
 
 The Amber-only dashboard card compares earlier export price forecasts with
