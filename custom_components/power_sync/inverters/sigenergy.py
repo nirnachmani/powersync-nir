@@ -1496,7 +1496,9 @@ class SigenergyController(InverterController):
         finally:
             await transaction.__aexit__(None, None, None)
 
-    async def force_charge(self, power_kw: float = 10.0) -> bool:
+    async def force_charge(
+        self, power_kw: float = 10.0, *, authorized: Callable[[], bool] | None = None,
+    ) -> bool:
         """Force battery to charge from grid.
 
         Enables Remote EMS mode and sets control mode to charge.
@@ -1534,7 +1536,10 @@ class SigenergyController(InverterController):
 
             scaled_value = int(target_kw * self.GAIN_POWER)
             scaled_value = min(max(scaled_value, 0), 0xFFFFFFFE)
-            rate_result = await self._write_holding_registers(
+            write = self._write_holding_registers
+            if authorized is not None:
+                write = partial(write, authorized=authorized)
+            rate_result = await write(
                 self.REG_ESS_MAX_CHARGE_LIMIT,
                 self._from_unsigned32(scaled_value),
             )
@@ -1550,7 +1555,7 @@ class SigenergyController(InverterController):
             )
 
             # 1. Enable Remote EMS
-            ems_result = await self._write_holding_registers(self.REG_REMOTE_EMS_ENABLE, [1])
+            ems_result = await write(self.REG_REMOTE_EMS_ENABLE, [1])
             if not ems_result:
                 _LOGGER.error("Failed to enable Remote EMS for force charge")
                 return False
@@ -1559,7 +1564,7 @@ class SigenergyController(InverterController):
             # 2. Set control mode to charge (PV first — charges from solar and supplements
             # with grid as needed). CHARGE_GRID (mode 3) suppresses solar generation entirely;
             # CHARGE_PV (mode 4) uses solar and fills the remainder from the grid.
-            mode_result = await self._write_holding_registers(
+            mode_result = await write(
                 self.REG_REMOTE_EMS_CONTROL_MODE, [self.REMOTE_EMS_MODE_CHARGE_PV]
             )
             if not mode_result:

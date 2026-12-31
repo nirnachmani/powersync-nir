@@ -36012,9 +36012,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     async def handle_force_charge(call: ServiceCall) -> dict[str, Any] | None:
         """Force charge mode - switches to autonomous with free import tariff."""
+        from .tariff_quota import CUSTOM_IMPORT_DISPATCH_GUARD
 
         # Resolve manual timing before ownership/state, timers or hardware.
         source = _control_call_source(call)
+        quota_guard = CUSTOM_IMPORT_DISPATCH_GUARD.get() if source == "optimizer" else None
+        if quota_guard is not None and not quota_guard():
+            raise HomeAssistantError("Optimizer import allowance no longer authorizes charge")
+        guard_args = {"authorized": quota_guard} if quota_guard is not None else {}
         if source != "optimizer":
             from .force_discharge_duration import resolve_manual_force_duration
             try:
@@ -36105,7 +36110,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             if sig_coord and getattr(sig_coord, "_controller", None):
                 controller = sig_coord._controller
                 power_kw = power_w / 1000 if power_w > 0 else 10.0
-                sigenergy_result = await controller.force_charge(power_kw=power_kw)
+                sigenergy_result = await controller.force_charge(power_kw=power_kw, **guard_args)
                 if not sigenergy_result:
                     raise HomeAssistantError(
                         "Sigenergy force charge hardware refresh was not confirmed"
@@ -36140,7 +36145,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     )
                     try:
                         power_kw = power_w / 1000 if power_w > 0 else 10.0
-                        sigenergy_result = await controller.force_charge(power_kw=power_kw)
+                        sigenergy_result = await controller.force_charge(power_kw=power_kw, **guard_args)
                         if not sigenergy_result:
                             raise HomeAssistantError(
                                 "Sigenergy force charge hardware refresh was not confirmed"

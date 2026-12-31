@@ -9044,6 +9044,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 solar_forecast,
                 load_forecast,
             )
+            custom_import_dependencies = self._custom_import_dependencies(schedule_timestamps)
             price_data = getattr(self.price_coordinator, "data", {}) or {}
             amber_spike_slots = self._amber_spike_grid_charge_mask(
                 schedule_timestamps,
@@ -10161,6 +10162,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._apply_auto_reserve_recommendation(reserve_reference_result)
             planning_run.tracking_ev_inputs = False
             self._current_schedule = result.schedule
+            self._committed_custom_import_quota = (result.schedule, custom_import_dependencies)
             planning_run.committed = True
             self._committed_idle_import = (result.schedule, idle_import)
             self._committed_export_bridge = (result.schedule, committed_export_bridge)
@@ -10552,6 +10554,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         revision = getattr(self, "_economic_mode_revision", 0)
         try:
             if current_action and self._executor and self._enabled:
+                quota_commit = getattr(self, "_committed_custom_import_quota", None)
+                quota_scoped = quota_commit is not None and quota_commit[1] is not None
                 # Serialise against _execute_cached_current_action_if_changed
                 # (OB-11): both this in-cycle execution and the cached-action
                 # path issue hardware commands, and at an action-transition
@@ -10562,7 +10566,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # never acquires _optimization_lock.
                 async with self._execute_lock:
                     if revision == getattr(self, "_economic_mode_revision", 0):
-                        if getattr(self, "battery_system", None) == "sigenergy" and getattr(self, "_current_schedule", None):
+                        if quota_scoped and self._committed_custom_import_quota is not quota_commit:
+                            return
+                        if (quota_scoped or getattr(self, "battery_system", None) == "sigenergy") and getattr(self, "_current_schedule", None):
                             # An independent boundary write may have occupied
                             # the hardware lock across the end of this slot.
                             if self._get_current_action() is not current_action:
@@ -15290,6 +15296,68 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return None
         return charge_kw, grid_import_kw, soc_pct
 
+    def _custom_import_dependencies(self, timestamps: list[datetime]) -> tuple | None:
+        """Freeze the tariff identity and slots that rely on custom quota."""
+        runtime = self._ensure_custom_tariff_quota_ledger(now=dt_util.now())
+        if runtime is None:
+            return None
+        tariff, rule, _, content_hash = runtime
+        hard_stop = tariff["import_quota"].get("stop_grid_charging_at_quota") is True
+        bonuses = (
+            [] if self._provider_key() in {"covau", "flow_power"}
+            else self._last_zerocharge_bonus_prices or []
+        )
+        slots = frozenset(
+            timestamp.timestamp() for index, timestamp in enumerate(timestamps)
+            if rule.contains(timestamp) and (hard_stop or (index < len(bonuses) and bonuses[index] > 0))
+        )
+        return (rule, content_hash, slots) if slots else None
+
+    def _custom_import_dispatch_guard(self, action: Any) -> Callable[[], bool] | None:
+        """Revalidate the committed quota at the last awaited charge boundary."""
+        from .planning_run import optimizer_dispatch_is_current
+
+        commitment = getattr(self, "_committed_custom_import_quota", None)
+        slot = self._as_utc_datetime(getattr(action, "timestamp", None))
+        if commitment is None or commitment[1] is None or slot is None:
+            return None
+        schedule, (rule, content_hash, slots) = commitment
+        if slot.timestamp() not in slots:
+            return None
+        end = slot + timedelta(minutes=self._config.interval_minutes)
+        revision = getattr(self, "_committed_dispatch_revision", 0)
+
+        def authorized() -> bool:
+            now = dt_util.now()
+            if not (
+                self._enabled and self._config.allow_grid_charge
+                and self._current_schedule is schedule and self._get_current_action() is action
+                and self._committed_custom_import_quota is commitment
+                and getattr(self, "_economic_mode_revision", 0) == revision
+                and optimizer_dispatch_is_current(self)
+                and slot <= now < end and rule.contains(now)
+            ):
+                return False
+            force = self._get_active_force_state() or {}
+            if force.get("active") and force.get("source") != "optimizer":
+                return False
+            runtime = self._ensure_custom_tariff_quota_ledger(now=now)
+            if runtime is None or runtime[3] != content_hash:
+                return False
+            tariff, _, ledger, _ = runtime
+            if ledger.state.confidence == "unknown":
+                return False
+            remaining = ledger.remaining_kwh(CUSTOM_TARIFF_IMPORT_RULE_ID)
+            if tariff["import_quota"].get("stop_grid_charging_at_quota") is True:
+                # Do not renew from a positive but insufficient balance.
+                # Use the same full-rate battery budget as the planning mask.
+                battery_kwh = max(0.0, self._config.max_charge_w) * (end - now).total_seconds() / 3_600_000
+                if remaining + 1e-9 < battery_kwh:
+                    return False
+            return remaining > 1e-9
+
+        return authorized
+
     async def _execute_optimizer_action(
         self,
         action: Any,
@@ -15329,6 +15397,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     ) -> None:
         """Execute an optimizer action on the battery."""
         from .planning_run import require_current_dispatch
+        from ..tariff_quota import CUSTOM_IMPORT_DISPATCH_GUARD
 
         observer = None
         try:
@@ -15386,6 +15455,23 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         runtime_action = self._effective_runtime_action(
             evac_action or getattr(action, "action", None),
         )
+        custom_import_allowed = (
+            self._custom_import_dispatch_guard(action) if runtime_action == "charge" else None
+        )
+        if custom_import_allowed is not None and not custom_import_allowed():
+            return
+
+        async def force_charge(battery, **kwargs):
+            if custom_import_allowed is None:
+                return await battery.force_charge(**kwargs)
+            if not custom_import_allowed():
+                return False
+            token = CUSTOM_IMPORT_DISPATCH_GUARD.set(custom_import_allowed)
+            try:
+                return await battery.force_charge(**kwargs)
+            finally:
+                CUSTOM_IMPORT_DISPATCH_GUARD.reset(token)
+
         if runtime_action == "charge" and not getattr(self._config, "allow_grid_charge", True):
             # A cached grid-charge row is not permission to send a new force.
             # Solar-only battery charging uses the existing self-use path.
@@ -16097,8 +16183,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 if (not getattr(self._config, "allow_grid_charge", True)
                                         or self._amber_trade_denied(action, "charge")):
                                     return  # Independent guarded boundary worker will release it.
-                                refresh_result = await battery.force_charge(
-                                    duration_minutes=extend_mins,
+                                refresh_result = await force_charge(
+                                    battery, duration_minutes=extend_mins,
                                     power_w=force_power_w,
                                     _extend_hardware=True,
                                 )
@@ -16915,8 +17001,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         if (not getattr(self._config, "allow_grid_charge", True)
                                 or self._amber_trade_denied(action, "charge")):
                             return
-                        force_result = await battery.force_charge(
-                            duration_minutes=charge_duration,
+                        force_result = await force_charge(
+                            battery, duration_minutes=charge_duration,
                             power_w=charge_power_w,
                         )
                         if force_result is False:
@@ -16942,8 +17028,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         if (not getattr(self._config, "allow_grid_charge", True)
                                 or self._amber_trade_denied(action, "charge")):
                             return
-                        force_result = await battery.force_charge(
-                            duration_minutes=charge_duration,
+                        force_result = await force_charge(
+                            battery, duration_minutes=charge_duration,
                             power_w=charge_power_w,
                         )
                         if force_result is False:

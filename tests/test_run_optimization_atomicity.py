@@ -251,7 +251,7 @@ def _publication_pipeline(*, rerun=True, rollover_prepared=None, rollover_result
         "priority_export_slots", "profit_max_solar_export_slots",
     ), [])
     namespace.update(solve_reserve_override=0.0 if rerun else None, soc=0.8, reference_reserve_floor=0.0,
-                     idle_import=None, overnight_loss_kw=0.0,
+                     idle_import=None, overnight_loss_kw=0.0, custom_import_dependencies=None,
                      __package__=package, DOMAIN="power_sync",
                      manual_control_projection=None, octopus_revision=None,
                      cost_neutral_cap=None, cost_neutral_forecast_import_cost=None,
@@ -346,12 +346,14 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
                                 solar_curtailment_w=[1000., 0.],
                                 reserve_recommendation={}, feasible=True, degraded=False)
         old_time = datetime(2025, 12, 31, tzinfo=timezone.utc)
+        old_quota_commit = (old_schedule, None)
         adopted = []
         observed_buyback = []
         committed_prices = []
         subject = SimpleNamespace(
             _enabled=True, _lifecycle_generation=0,
             _current_schedule=old_schedule, _last_optimizer_result=old_result,
+            _committed_custom_import_quota=old_quota_commit,
             _committed_export_bridge=(old_schedule, {0.: .25}),
             _committed_idle_import=(old_schedule, (old_time, 31.0)),
             _committed_idle_loss=old_idle_loss,
@@ -508,6 +510,7 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
 
         def assert_previous_plan():
             assert subject._committed_export_bridge == (old_schedule, {0.: .25})
+            assert subject._committed_custom_import_quota is old_quota_commit
             assert subject._committed_idle_import == (old_schedule, (old_time, 31.0))
             assert subject._current_schedule is old_schedule
             assert subject._last_optimizer_result is old_result
@@ -734,6 +737,7 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
             await publish(subject, reference, solve_again, resolved_parameters)
             expected = final if rerun and failure_stage != 'failed_optional_reserve_replan' else reference
             assert subject._current_schedule is expected.schedule
+            assert subject._committed_custom_import_quota == (expected.schedule, None)
             assert subject._committed_export_bridge == (expected.schedule, {1.: .35})
             assert subject._committed_idle_import == (expected.schedule, (slot_end, 32.0))
             assert subject._committed_idle_loss == (

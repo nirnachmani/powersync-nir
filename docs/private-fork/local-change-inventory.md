@@ -1115,6 +1115,10 @@ caller and port only the missing outcome; don't copy a second planning path.
   Keep settled usage and earlier faults; small corrections and resets that
   could hide eligible energy still disable the allowance. Flow Power's
   existing reset policy, lifetime counters, and CovaU are unchanged.
+  Keep the quota dependency with the adopted schedule, and recheck the
+  current slot, tariff and measured balance before a dependent charge or
+  refresh, including after the Sigenergy connection wait. This does not
+  change manual control or prove physical import.
 
 ## Directly coupled files
 

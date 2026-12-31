@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextvars import ContextVar
 from datetime import datetime
-from typing import Any
+from typing import Any, Callable
 
 from .quota import QuotaLedger, QuotaRule
 
 CUSTOM_TARIFF_IMPORT_RULE_ID = "custom_tariff_import_quota"
+# Carry the live check through the blocking HA service call without changing
+# its public payload. Only the guarded optimizer charge sets this token.
+CUSTOM_IMPORT_DISPATCH_GUARD: ContextVar[Callable[[], bool] | None] = ContextVar(
+    "power_sync_custom_import_dispatch_guard", default=None,
+)
 
 
 def custom_tariff_import_quota_rule(
