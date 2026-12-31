@@ -1334,6 +1334,7 @@ _SHARED_OPPORTUNITY_MODULE = OPTIMIZATION.parent / 'automations/shared_opportuni
 _QUIET_SOLAR_DISCOVERY_REVIEWED = '49d4af6dbf53758f3a5d0639a2c35f0d15721444'
 _EV_SESSION_REPORTING = OPTIMIZATION.parent / 'automations/ev_charging_session.py'
 _REGULAR_CYCLE_EV_PORTS = (
+    ('552e1c12de6daddf4b61ebb361a0a0cab6989b56', {BATTERY_OPTIMIZER}),  # Close the EV floor gap without dropping lane guards.
     ('e7367998f9b940df5f0c1555791b2c5a694af449', {
         COORDINATOR, LOAD_ESTIMATOR, OPTIMIZATION.parent / '__init__.py',
     }),  # Drain the active save before removing the outgoing entry's archive.
@@ -1425,6 +1426,20 @@ def _before_regular_cycle_ev_ports(actual: str, path: Path) -> str:
         if path in paths and actual == _git_show(reviewed, path):
             actual = _git_show(reviewed + '^', path)
     return actual
+
+
+@pytest.mark.parametrize('guard', [
+    'inactive_margin = cap if vehicle in overlap_lane_ids else 0.0',
+    'b_ub.append(cap - floor_energy + inactive_margin)',
+    'b_ub.append(cap - floor_energy)',
+])
+def test_joint_ev_floor_gap_rejects_unreviewed_floor_and_overlap_changes(guard):
+    actual = (ROOT / BATTERY_OPTIMIZER).read_text(encoding='utf-8')
+    parent = _git_show('552e1c12de6daddf4b61ebb361a0a0cab6989b56^', BATTERY_OPTIMIZER)
+    assert _before_regular_cycle_ev_ports(actual, BATTERY_OPTIMIZER) == _before_regular_cycle_ev_ports(parent, BATTERY_OPTIMIZER)
+    assert actual.count(guard) == 1
+    modified = actual.replace(guard, 'unreviewed', 1)
+    assert _before_regular_cycle_ev_ports(modified, BATTERY_OPTIMIZER) == modified
 
 
 def test_custom_daily_quota_lineage_rejects_unreviewed_settlement_changes():
