@@ -1334,6 +1334,9 @@ _SHARED_OPPORTUNITY_MODULE = OPTIMIZATION.parent / 'automations/shared_opportuni
 _QUIET_SOLAR_DISCOVERY_REVIEWED = '49d4af6dbf53758f3a5d0639a2c35f0d15721444'
 _EV_SESSION_REPORTING = OPTIMIZATION.parent / 'automations/ev_charging_session.py'
 _REGULAR_CYCLE_EV_PORTS = (
+    ('1bb41ea7314c4f34e6c04a2a9351b6390ba9c342', {
+        COORDINATOR, LOAD_ESTIMATOR, OPTIMIZATION.parent / '__init__.py',
+    }),  # Persist only the current isolated weather fit's observations.
     ('0319b9498b05f78b412ac26cd1ebd25d152d0ccb', {
         COORDINATOR, _SIGENERGY_INVERTER, OPTIMIZATION.parent / '__init__.py',
     }),  # Bind custom quota to its committed slot and recheck it before dispatch.
@@ -1429,6 +1432,21 @@ def test_custom_daily_quota_lineage_rejects_unreviewed_settlement_changes():
     assert actual.count(guard) == 1
     changed = actual.replace(guard, 'allow_reset_outside_windows=False', 1)
     assert _before_regular_cycle_ev_ports(changed, COORDINATOR) == changed
+
+
+@pytest.mark.parametrize('path,guard', [
+    (LOAD_ESTIMATOR, 'archive = worker._pending_temperature_archive'),
+    (LOAD_ESTIMATOR, 'rows = old.get("readings") if matching_entity and saved_unit == unit else None'),
+    (COORDINATOR, 'outdoor_temperature_store_key(self.entry_id), private=True, atomic_writes=True,'),
+    (OPTIMIZATION.parent / '__init__.py', 'outdoor_temperature_store_key(entry.entry_id), private=True, atomic_writes=True,'),
+])
+def test_temperature_archive_lineage_rejects_unreviewed_changes(path, guard):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    parent = _git_show('1bb41ea7314c4f34e6c04a2a9351b6390ba9c342^', path)
+    assert _before_regular_cycle_ev_ports(actual, path) == _before_regular_cycle_ev_ports(parent, path)
+    assert actual.count(guard) == 1
+    changed = actual.replace(guard, 'unreviewed', 1)
+    assert _before_regular_cycle_ev_ports(changed, path) == changed
 
 
 @pytest.mark.parametrize('path,guard', [
