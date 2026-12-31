@@ -46,6 +46,12 @@ def current_import_price(coordinators: tuple, now: datetime, *, confirmed_only: 
     Callers supply retail coordinators, never raw AEMO/Flow Power wholesale
     feeds. No feed-in price, forecast, cached scalar or default-price fallback.
     """
+    quote = current_import_quote(coordinators, now, confirmed_only=confirmed_only)
+    return quote[0] if quote else None
+
+
+def current_import_quote(coordinators, now, *, confirmed_only=False):
+    """Return the covering retail price and its explicit UTC expiry."""
     for coordinator in coordinators:
         if coordinator is None or not getattr(coordinator, "last_update_success", True):
             continue
@@ -70,10 +76,10 @@ def current_import_price(coordinators: tuple, now: datetime, *, confirmed_only: 
                 end = start + timedelta(minutes=duration)
             price = finite_number(item.get("perKwh"))
             if start and end and start <= now < end and price is not None:
-                matches.append(price)
-        # Conflicting current prices must not pick a favourable value by order.
+                matches.append((price, end))
+        # Conflicting prices fail closed; the earliest matching expiry is safe.
         if matches:
-            return matches[0] if len(set(matches)) == 1 else None
+            return min(matches, key=lambda quote: quote[1]) if len({q[0] for q in matches}) == 1 else None
     return None
 
 
@@ -218,9 +224,13 @@ class ProductionStopManager:
             _LOGGER.exception("PV production readback unavailable; restore intent retained")
             return None
 
-    async def _write(self, target, state, *, stop=False):
+    async def _write(self, target, state, *, stop=False, still_authorized=None):
         # Re-evaluate after every await and immediately before every mutation.
-        if not self.permitted() or (stop and (self.stopping or not self.stop_permitted())):
+        def authorize():
+            return (self.permitted() and (not stop or (not self.stopping and self.stop_permitted()
+                    and (still_authorized is None or still_authorized()))))
+
+        if not authorize():
             return False
         key = repr(getattr(target, "identity", id(target)))
         if time.monotonic() < self._retry_at.get(key, 0):
@@ -237,7 +247,7 @@ class ProductionStopManager:
                 else None
             )
         self._last_goal = stop
-        target.allowed = lambda: self.permitted() and (not stop or (not self.stopping and self.stop_permitted()))
+        target.allowed = authorize
         if getattr(target, 'require_pv_first', False):
             target.applying_limit = stop
         try:
@@ -289,7 +299,27 @@ class ProductionStopManager:
             if self.status != "external_control":
                 self.status = "normal"
 
-    async def update(self, price, identities, *, enabled=True, power_limit_w=None):
+    async def hold_existing_native_limit(self, identities, authorized):
+        """Read-only retention; failure restores only this manager's own limit."""
+        async with self.lock:
+            await self._load()
+            if self.stopping or not self.records:
+                return False
+            valid = (len(self.records) == len(identities) == 1 and self.device_confirmed
+                     and not self.suspended and self.permitted() and authorized())
+            if valid:
+                record = self.records[0]
+                target = self.target_factory(record['identity']) if record['identity'] == identities[0] else None
+                if getattr(target, 'require_pv_first', False) and 'pending' not in record:
+                    observed = await self._read(target)
+                    if (observed == record['stopped'] and target.effective
+                            and self.permitted() and authorized()):
+                        return True
+            await self._restore()
+            return False
+
+    async def update(self, price, identities, *, enabled=True, power_limit_w=None,
+                     verify_native_mode=False, still_authorized=None):
         async with self.lock:
             await self._load()
             if self.stopping:
@@ -325,6 +355,11 @@ class ProductionStopManager:
                     continue
                 record = next((r for r in self.records if r["identity"] == identity), None)
                 observed = await self._read(target)
+                if verify_native_mode and not (observed is not None
+                        and getattr(target, 'require_pv_first', False) and getattr(target, 'effective', False)):
+                    if self.records:
+                        await self._restore()
+                    return
                 if observed is None:
                     confirmed = False
                     continue
@@ -365,7 +400,7 @@ class ProductionStopManager:
                     record["pending"] = desired
                     await self._save()
                 if observed != desired or target.refresh:
-                    if not await self._write(target, desired, stop=True):
+                    if not await self._write(target, desired, stop=True, still_authorized=still_authorized):
                         confirmed = False
                         continue
                     observed = await self._read(target)

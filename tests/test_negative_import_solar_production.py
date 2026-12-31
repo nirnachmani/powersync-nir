@@ -712,6 +712,65 @@ def test_native_negative_price_pv_uses_usable_demand_after_confirmed_charge(runt
     run(scenario())
 
 
+@pytest.mark.parametrize('exit_rule', ['confirmed_positive', 'self_consumption', 'expired', 'invalid_mode', 'lost_grid', 'next_negative'])
+def test_native_pv_rollover_holds_existing_cap_only(runtime_rig, monkeypatch, exit_rule):
+    runtime, store, states, _, _, data = runtime_rig
+    clock = [datetime.now(timezone.utc)]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0]
+
+    monkeypatch.setattr(sys.modules[runtime.__class__.__module__], 'datetime', Clock)
+    runtime.entry.options.update(battery_system='sigenergy')
+    runtime.entry.options[pv.ENTITIES] = []
+    quote = states['sensor.import_price']
+    expiry = clock[0] + timedelta(seconds=1)
+    quote.attributes.update(estimate=False, valid_to=expiry.isoformat())
+    target = Target(store, value=20000)
+    target.require_pv_first = target.effective = True
+    target.limit = lambda original, watts: {'value': watts} if target.effective else None
+    runtime.identities = lambda: [{'brand': 'sigenergy'}]
+    runtime.manager.target_factory = lambda identity: target
+    action = SimpleNamespace(action='charge', power_w=6000., timestamp=clock[0]-timedelta(minutes=1))
+    force = dict(active=True, type='charge', source='optimizer', scope='optimizer', power_w=6000.,
+                 charge_command_plan=(action.timestamp, action.power_w), expires_at=expiry)
+    energy = dict(site_load_power=7., site_measured_at=clock[0], battery_power=0., battery_level=100.)
+    data['optimization_coordinator'] = SimpleNamespace(_enabled=True,
+        _config=SimpleNamespace(max_charge_w=20000, max_grid_import_w=14200),
+        _get_current_action=lambda: action, _get_energy_data=lambda: energy, _get_active_force_state=lambda: force)
+
+    async def scenario():
+        await runtime.tick()
+        assert target.value == 0
+        writes = list(target.calls)
+        clock[0] = expiry + timedelta(seconds=40)
+        energy['site_measured_at'] = clock[0]
+        states['binary_sensor.grid_connected'].last_updated = clock[0]
+        await runtime.tick()
+        assert target.value == 0 and target.calls == writes
+        assert runtime.manager.device_confirmed
+        if exit_rule == 'self_consumption':
+            action.action = 'self_consumption'
+        elif exit_rule == 'expired':
+            clock[0] = expiry + timedelta(seconds=90)
+            energy['site_measured_at'] = clock[0]
+        elif exit_rule == 'invalid_mode':
+            target.effective = False
+        elif exit_rule == 'lost_grid':
+            states['binary_sensor.grid_connected'].state = 'off'
+        else:
+            quote.state = '5' if exit_rule == 'confirmed_positive' else '-8'
+            quote.attributes.update(valid_from=expiry.isoformat(), valid_to=(expiry+timedelta(minutes=5)).isoformat())
+        await runtime.tick()
+        assert target.value == (0 if exit_rule == 'next_negative' else 20000)
+        if exit_rule == 'next_negative':
+            assert target.calls == writes  # No duplicate write or fresh battery receipt.
+
+    run(scenario())
+
+
 @pytest.mark.parametrize("inverter_limit", [None, 10000])
 def test_runtime_sizes_native_pv_using_charging_capacity_and_site_load(runtime_rig, inverter_limit):
     runtime, store, states, _, _, data = runtime_rig

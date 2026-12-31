@@ -13,7 +13,7 @@ from homeassistant.helpers.storage import Store
 from .demand_charge_config import configured_demand_window
 from .solar_production import (
     ENABLED, ENTITIES, ALL_PV, EntityProductionTarget, ProductionStopManager,
-    current_import_price, finite_number, _datetime,
+    current_import_quote, finite_number, _datetime,
 )
 from .solar_production_native import NATIVE_BRANDS, NativeProductionTarget
 
@@ -41,6 +41,8 @@ class SolarProductionRuntime:
         self._temporary_handoff_base_paused = False
         self.after_restore = None
         self._tick_running = False
+        self._confirmed_negative_end = None
+        self._gap_timer = None
 
     @property
     def terminal(self):
@@ -51,6 +53,10 @@ class SolarProductionRuntime:
         return self.entry.options.get(key, self.entry.data.get(key, default))
 
     def price(self):
+        quote = self.price_quote()
+        return quote[0] if quote else None
+
+    def price_quote(self, *, confirmed_only=False):
         # A configured retail-price entity extends this to every tariff provider.
         # It must carry explicit interval bounds; last_changed alone is not a
         # tariff validity period (a price can remain unchanged across slots).
@@ -72,11 +78,11 @@ class SolarProductionRuntime:
                 "startTime": attrs.get("startTime") or attrs.get("valid_from"),
                 "endTime": attrs.get("endTime") or attrs.get("valid_to"),
             }]})
-            return current_import_price((coordinator,), datetime.now(timezone.utc))
+            return current_import_quote((coordinator,), datetime.now(timezone.utc), confirmed_only=confirmed_only)
         # This private port admits only configured Amber retail intervals.
         if self.option("electricity_provider", "amber") != "amber":
             return None
-        return current_import_price(
+        return current_import_quote(
             (self.amber_coordinator,), datetime.now(timezone.utc), confirmed_only=True,
         )
 
@@ -132,8 +138,8 @@ class SolarProductionRuntime:
     def _uses_native_pv_control(self):
         return self.option("battery_system") == "sigenergy" and not self.option(ENTITIES, [])
 
-    def useful_pv_limit_w(self):
-        """Size a native top-up only after an optimizer force charge is acknowledged."""
+    def useful_pv_limit_w(self, *, use_live_acceptance=False):
+        """Size top-up from the accepted charge target or fresh metered uptake."""
         from .solar_production import potential_pv_limits
         from .native_ac_input import native_ac_input_limit
 
@@ -151,11 +157,16 @@ class SolarProductionRuntime:
         start = _datetime(getattr(action, "timestamp", None))
         planned_w = finite_number(action.power_w)
         accepted_w = finite_number(force.get("power_w"))
-        if (not force.get("active") or force.get("type") != "charge"
-                or force.get("source") != "optimizer" or force.get("scope") != "optimizer"
-                or not start or not end or not start <= now < end or not accepted_w or not planned_w
-                or force.get("charge_command_plan") != (start, planned_w)):
+        exact_dispatch = (force.get('active') and force.get('type') == 'charge'
+                          and force.get('source') == force.get('scope') == 'optimizer'
+                          and start and end and start <= now < end and accepted_w and planned_w
+                          and force.get('charge_command_plan') == (start, planned_w))
+        if not exact_dispatch and not use_live_acceptance:
             return None
+        if not exact_dispatch and force.get('active') and (
+                force.get('type') != 'charge' or force.get('source') != 'optimizer'
+                or force.get('scope') != 'optimizer'):
+            return None  # Never adopt another owner's inverter command.
         config = optimizer._config
         max_charge = finite_number(config.max_charge_w)
         grid_limit = finite_number(config.max_grid_import_w)
@@ -173,8 +184,13 @@ class SolarProductionRuntime:
             return None
         # Keep room to discover PV when the earlier dispatch was AC-clamped
         # before PV returned. A fresh full and idle ESS is a different case.
-        useful_charge = 0.0 if soc is not None and 99.5 <= soc <= 100 and abs(battery_kw) <= .1 else (
-            min(max_charge, max(planned_w, accepted_w)))
+        if not exact_dispatch:
+            # The writer independently verifies PV First under the inverter
+            # lock. Metered uptake does not authorize a new ESS purchase.
+            useful_charge = min(max_charge, max(0., -battery_kw * 1000))
+        else:
+            useful_charge = 0.0 if soc is not None and 99.5 <= soc <= 100 and abs(battery_kw) <= .1 else (
+                min(max_charge, max(planned_w, accepted_w)))
         return potential_pv_limits([load_kw], max_charge_w=useful_charge, max_grid_import_w=grid_limit,
                                    native_ac_input_limit_w=ac_input)[0]
 
@@ -218,6 +234,34 @@ class SolarProductionRuntime:
             or (self.manager.status == "external_control" and not self.manager.suspended and self.wants_import())
         )
 
+    def _native_gap_authorized(self):
+        end = self._confirmed_negative_end
+        now = datetime.now(timezone.utc)
+        return (end is not None and timedelta(0) <= now - end < timedelta(seconds=90)
+                and self.price() is None and not self.paused and self.option(ENABLED, False)
+                and self._permission() and not self.demand_protected() and self.grid_connected()
+                and self._uses_native_pv_control() and self.useful_pv_limit_w(use_live_acceptance=True) is not None)
+
+    def _arm_gap_deadline(self):
+        if self._gap_timer is None and self._confirmed_negative_end is not None:
+            deadline = self._confirmed_negative_end + timedelta(seconds=90)
+
+            def expired():
+                self._gap_timer = None
+                if not self.terminal:
+                    self.hass.async_create_task(self.tick())
+
+            # In production use HA's task lifecycle. Unit/observer adapters
+            # without async_create_task can still verify the normal tick path.
+            if callable(getattr(self.hass, 'async_create_task', None)):
+                delay = max(0., (deadline - datetime.now(timezone.utc)).total_seconds())
+                self._gap_timer = asyncio.get_running_loop().call_later(delay, expired)
+
+    def _cancel_gap_deadline(self):
+        if self._gap_timer is not None:
+            self._gap_timer.cancel()
+            self._gap_timer = None
+
     async def tick(self):
         if self.paused or self._tick_running:
             return
@@ -233,13 +277,33 @@ class SolarProductionRuntime:
             was_owned = self.manager.owns_control
             demand_protected = self.demand_protected()
             admitted = self.can_stop()
+            price = self.price()
             power_limit_w = self.useful_pv_limit_w() if admitted else None
+            optimizer = self.data.get('optimization_coordinator')
+            verify_mode = bool(admitted and self._uses_native_pv_control()
+                               and getattr(optimizer, '_enabled', False) and power_limit_w is None)
+            if verify_mode:
+                power_limit_w = self.useful_pv_limit_w(use_live_acceptance=True)
             waiting_for_dispatch = (admitted and self._uses_native_pv_control() and power_limit_w is None)
-            await self.manager.update(
-                self.price() if self.grid_connected() else None, self.identities(),
-                enabled=self.option(ENABLED, False) and not demand_protected and not waiting_for_dispatch,
-                power_limit_w=power_limit_w,
-            )
+            held = self._native_gap_authorized() and await self.manager.hold_existing_native_limit(
+                self.identities(), self._native_gap_authorized)
+            if held:
+                self._arm_gap_deadline()
+            else:
+                self._cancel_gap_deadline()
+                await self.manager.update(
+                    self.price() if self.grid_connected() else None, self.identities(),
+                    enabled=self.option(ENABLED, False) and not demand_protected and not waiting_for_dispatch,
+                    power_limit_w=power_limit_w, verify_native_mode=verify_mode,
+                    still_authorized=(lambda: self.useful_pv_limit_w(use_live_acceptance=verify_mode) is not None)
+                        if self._uses_native_pv_control() and getattr(optimizer, '_enabled', False) else None,
+                )
+            if admitted and self.manager.owns_control and self.manager.device_confirmed:
+                confirmed = self.price_quote(confirmed_only=True)
+                if confirmed and confirmed[0] < 0:
+                    self._confirmed_negative_end = confirmed[1]
+            elif not held or (price is not None and price >= 0):
+                self._confirmed_negative_end = None
             if waiting_for_dispatch and not self.manager.owns_control:
                 self.manager.status = "waiting_battery_dispatch"
             if demand_protected and self.option(ENABLED, False) and not self.manager.owns_control:
@@ -328,6 +392,7 @@ class SolarProductionRuntime:
     async def shutdown(self):
         self._terminal = True
         self.paused = True
+        self._cancel_gap_deadline()
         async with self._lifecycle_lock:
             try:
                 await self.manager.shutdown()
