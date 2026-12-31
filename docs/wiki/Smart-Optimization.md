@@ -39,6 +39,13 @@ longer labels the full block. If unavailable readings dominate, the block is
 left blank rather than filled from the plan. This does not change the car band
 or the current and future plan readouts.
 
+## Dashboard history shortcuts
+
+Select a Home, Battery, Grid or Solar total in **Today so far**, or its label
+below **Energy since midnight**, to open the same history detail as **Right
+now**. The shortcut uses the corresponding power sensor, not the daily total.
+Rows and labels without that sensor stay plain text, as does the EV total.
+
 ## Amber forecast accuracy
 
 The Amber-only dashboard card compares earlier export price forecasts with

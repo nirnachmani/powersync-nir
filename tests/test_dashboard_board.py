@@ -122,6 +122,10 @@ def _strategy_script(board_missing: bool, has_daily_ev: bool = False, has_ev_pow
       evCard: cards.find(c => c.key === 'ev')?.card || null,
       controls: cards.find(c => c.key === 'controls')?.config.entities || null,
       today: cards.find(c => c.key === 'today')?.config.entities || null,
+      detailEntities: ['now', 'today', 'energy'].map(key => {
+        const config = cards.find(c => c.key === key)?.config;
+        return key === 'now' ? config?.entities : config?.detail;
+      }),
       plan: cards.find(c => c.key === 'plan')?.config.entities || null,
       tariffMeta: cards.find(c => c.key === 'tariff')?.meta || null,
     }));
@@ -2829,6 +2833,98 @@ def test_right_now_weather_chip_summarizes_today_and_degrades():
     assert "Available hourly forecast" in out["hourly"]
     for name in ("failed", "empty", "optOut", "yesterday"):
         assert "wx-chip" not in out[name], name
+
+
+@pytest.mark.parametrize("card_name", ["today", "energy"])
+def test_dashboard_history_shortcuts_open_same_dialog_and_restore_focus(card_name):
+    now, today, energy = _run_strategy(False)["detailEntities"]
+    cls = "PsTodayCard" if card_name == "today" else "PsEnergyCard"
+    out = _run_board(f"const Card = T.{cls}; const fromToday = {str(card_name == 'today').lower()};" + r"""
+  const board = new T.PowerSyncBoard(), events = {};
+  const power = {home: 'sensor.home_power', battery: 'sensor.battery_power', solar: 'sensor.solar_power'};
+  const totals = {load: 'sensor.load', evCharge: 'sensor.ev', batteryCharge: 'sensor.charge',
+    batteryDischarge: 'sensor.discharge', gridImport: 'sensor.import', solar: 'sensor.generation'};
+  const graph = {...power, grid: 'sensor.grid_power'};
+  const states = Object.fromEntries(Object.values(totals).map(id => [id,
+    {state:'2', attributes:{unit_of_measurement:'kWh'}}]));
+  const requests = [];
+  board._hass = {states, config:{time_zone:'UTC', currency:'AUD'}, callApi: async (method, path) => {
+    requests.push([method, path]); return [];
+  }};
+  board._bindTools = board._buildCards = board._observe = () => {};
+  board.shadowRoot.addEventListener = (name, fn) => events[name] = fn;
+  let modal = null, opened = 0, focused = null, ownerSelector = null;
+  board.shadowRoot.querySelector = () => modal;
+  board.shadowRoot.appendChild = el => modal = el;
+  context.document.createElement = tag => {
+    const el = new (context.customElements.get(tag))(), handlers = {};
+    el.querySelector = () => ({addEventListener: (name, fn) => handlers[name] = fn,
+      showModal: () => opened++});
+    el.handlers = handlers;
+    el.remove = () => { modal = null; };
+    return el;
+  };
+  board._build();
+  // Capture the real delegated click listener and route its event through the board.
+  const listeners = {};
+  Card.prototype.addEventListener = (name, fn) => listeners[name] = fn;
+  const card = new Card();
+  card._hass = board._hass;
+  card._config = {entities: fromToday ? totals : graph, detail: power};
+  card._histAt = Date.now();
+  card._api = () => null;
+  card._render();
+  const html = card.innerHTML;
+  card._config.detail = {...power, grid: graph.grid};
+  card._render();
+  const withGrid = card.innerHTML;
+  card._config.detail = power;
+  const actions = [];
+  card.dispatchEvent = event => {
+    actions.push([event.type, event.detail.metric, event.detail.opener === button]);
+    events[event.type](event);
+  };
+  const key = fromToday ? 'batteryDischarge' : 'battery';
+  const button = {dataset:{detail:'battery', detailKey:key}, isConnected:false,
+    closest: selector => {
+      ownerSelector = selector;
+      return {querySelector: sel => ({focus: () => { focused = sel; }})};
+    }};
+  const value = {dataset:{detail:'battery'}, previousElementSibling:{querySelector: () => button}};
+  const click = el => listeners.click?.({target:{closest: () => el}});
+  (async () => {
+    click(null);
+    click({dataset:{detail:'grid'}}); // A stale shortcut has no power sensor now.
+    click(fromToday ? value : button);
+    const dialog = modal;
+    if (dialog) {
+      click(button); // Keep the existing singleton dialog when tapped again.
+      await dialog._fetch('day', dialog._date);
+      dialog.handlers.close();
+    }
+    console.log(JSON.stringify({html, withGrid, actions, opened, focused, ownerSelector,
+      closed: modal === null, sameSensors: dialog?._config.entities === power, requests}));
+  })().catch(e => {console.error(e);process.exitCode=1;});
+""")
+    for metric in ("home", "battery", "solar"):
+        assert f'type="button" class="history-link" data-detail="{metric}"' in out["html"]
+    assert 'type="button" class="history-link" data-detail="grid"' in out["withGrid"]
+    assert 'data-detail="grid"' not in out["html"]
+    if card_name == "today":
+        assert '<dt>EV charged</dt><dd>2.0 kWh</dd>' in out["html"]
+        assert 'data-detail-key="batteryCharge"' in out["html"]
+        assert 'data-detail-key="batteryDischarge"' in out["html"]
+        assert '<dt>Grid imported</dt><dd>2.0 kWh</dd>' in out["html"]
+    else:
+        assert 'Grid</span>' in out["html"]
+    assert out["actions"] == [["ps-detail-open", "battery", True]] * 2
+    assert out["opened"] == 1 and out["closed"] and out["sameSensors"]
+    assert "ps-today-card" in out["ownerSelector"] and "ps-energy-card" in out["ownerSelector"]
+    key = "batteryDischarge" if card_name == "today" else "battery"
+    assert out["focused"] == f'button[data-detail-key="{key}"]'
+    assert any(method == "GET" and "filter_entity_id=sensor.battery_power" in path
+               for method, path in out["requests"])
+    assert now["battery"] == "sensor.power_sync_battery_power" and today == energy == now
 
 
 def test_today_board_shows_measured_ev_energy_but_not_an_unavailable_total():

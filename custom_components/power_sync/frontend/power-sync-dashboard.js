@@ -134,6 +134,11 @@ h1, h2, h3, p, dl { margin: 0; }
 .callout.green { background: var(--tint-green); border-color: #00e68a33; } .callout.green b { color: var(--green); }
 .callout.red { background: var(--tint-red); border-color: #ff4d6a44; } .callout.red b { color: var(--red); }
 .callout span { color: var(--fg-2); }
+.history-link { display: inline-flex; align-items: center; gap: 6px; padding: 0; font: inherit; color: inherit; text-align: left; background: none; border: 0; cursor: pointer; }
+.history-link:hover { color: var(--fg); }
+.history-link:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; border-radius: 4px; }
+.history-link .chev { color: var(--muted); }
+.kv dd[data-detail] { cursor: pointer; }
 .legend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12.5px; color: var(--fg-2); }
 .legend span { display: inline-flex; align-items: center; gap: 6px; }
 .legend i { width: 14px; height: 8px; border-radius: 2px; background: var(--c); display: inline-block; }
@@ -1006,6 +1011,19 @@ class PsCardBase extends HTMLElement {
 
   _signal(name, detail) {
     this.dispatchEvent(new CustomEvent(name, { detail, bubbles: true, composed: true }));
+  }
+
+  _hasHistoryDetail(metric) {
+    return Object.hasOwn(PS_DETAIL, metric) && !!this._config.detail?.[metric];
+  }
+
+  _onHistoryDetailClick(e) {
+    const target = e.target?.closest?.('[data-detail]');
+    const metric = target?.dataset.detail;
+    if (!this._hasHistoryDetail(metric)) return;
+    // A total's value shares the focus target of its row label.
+    const opener = target.previousElementSibling?.querySelector('button[data-detail]') || target;
+    this._signal('ps-detail-open', { metric, entities: this._config.detail, opener });
   }
 
   // Cached data now; re-render once when a request in flight lands. A
@@ -2486,7 +2504,9 @@ class PsDetailDialog extends PsCardBase {
     this._config = { entities };
     this._period = 'day';
     this._date = psWxDay(hass, Date.now());
-    const cfg = PS_DETAIL[metric], owner = opener.closest('ps-now-card');
+    const cfg = PS_DETAIL[metric], owner = opener.closest('ps-now-card, ps-today-card, ps-energy-card');
+    const openerKey = opener.dataset?.detailKey;
+    const openerSelector = openerKey ? `button[data-detail-key="${openerKey}"]` : `[data-detail="${metric}"]`;
     this.innerHTML = `<dialog class="settings-dialog detail-dialog" aria-labelledby="ps-detail-title">
       <header><h2 id="ps-detail-title">${cfg.title}</h2><button type="button" class="btn quiet" data-close autofocus aria-label="Close details">×</button></header>
       <div data-live></div><div data-history></div>
@@ -2512,7 +2532,7 @@ class PsDetailDialog extends PsCardBase {
     dialog.addEventListener('close', () => {
       this._request = null;
       if (this._destination) this._signal('ps-goto', { key: this._destination });
-      else (opener.isConnected ? opener : owner?.querySelector(`[data-detail="${metric}"]`))?.focus();
+      else (opener.isConnected ? opener : owner?.querySelector(openerSelector))?.focus();
       this.remove();
     });
     dialog.showModal();
@@ -3845,6 +3865,8 @@ class PsPricesCard extends PsCardBase {
 // ─── Today so far ────────────────────────────────────────────────
 
 class PsTodayCard extends PsCardBase {
+  constructor() { super(); this.addEventListener('click', e => this._onHistoryDetailClick(e)); }
+
   _signature() { return `${super._signature()}#${psApiPeek('power_sync/optimization')?.predicted_savings}`; }
 
   _render() {
@@ -3876,23 +3898,35 @@ class PsTodayCard extends PsCardBase {
     }
     const savings = Number(data?.predicted_savings);
     const kvRows = [
-      ['Home used', en.load],
+      ['Home used', en.load, 'home', 'load'],
       ...(Number.isFinite(kwh(en.evCharge)) ? [['EV charged', en.evCharge]] : []),
-      ['Battery charged', en.batteryCharge], ['Battery discharged', en.batteryDischarge],
-      ['Grid imported', en.gridImport], ['Grid exported', en.gridExport], ['Solar generated', en.solar],
+      ['Battery charged', en.batteryCharge, 'battery', 'batteryCharge'],
+      ['Battery discharged', en.batteryDischarge, 'battery', 'batteryDischarge'],
+      ['Grid imported', en.gridImport, 'grid', 'gridImport'],
+      ['Grid exported', en.gridExport, 'grid', 'gridExport'],
+      ['Solar generated', en.solar, 'solar', 'solar'],
     ].filter(([, id]) => psState(hass, id));
+    const energyRow = ([label, id, metric, key]) => {
+      const value = `${psFix(kwh(id))} kWh`;
+      if (!this._hasHistoryDetail(metric)) return `<dt>${psEsc(label)}</dt><dd>${value}</dd>`;
+      const description = psEsc(`${label}: ${value}. Show ${metric} history`);
+      return `<dt><button type="button" class="history-link" data-detail="${metric}" data-detail-key="${key}" aria-label="${description}">${psEsc(label)}<span class="chev" aria-hidden="true">›</span></button></dt><dd data-detail="${metric}">${value}</dd>`;
+    };
     const extra = (this._config.extraRows || []).filter(r => psState(hass, r.entity));
     this.innerHTML = `
       ${stats.length ? `<div class="stat-grid">${stats.join('')}</div>` : ''}
       ${Number.isFinite(savings) && savings > 0 ? `<div class="callout green"><b>Saving ${psEsc(psMoney(hass, savings))} with the battery today</b><span>Compared with the same day without a battery, as the optimizer estimates it.</span></div>` : ''}
-      ${kvRows.length || extra.length ? `<dl class="kv">${kvRows.map(([k, id]) => `<dt>${psEsc(k)}</dt><dd>${psFix(kwh(id))} kWh</dd>`).join('')}${extra.map(r => `<dt>${psEsc(r.name)}</dt><dd class="txt">${psEsc(psFormatState(hass, r.entity, r.attribute))}</dd>`).join('')}</dl>` : ''}`;
+      ${kvRows.length || extra.length ? `<dl class="kv">${kvRows.map(energyRow).join('')}${extra.map(r => `<dt>${psEsc(r.name)}</dt><dd class="txt">${psEsc(psFormatState(hass, r.entity, r.attribute))}</dd>`).join('')}</dl>` : ''}`;
   }
 }
 
 // ─── Energy since midnight ───────────────────────────────────────
 
 class PsEnergyCard extends PsCardBase {
-  constructor() { super(); this._wantsResize = true; this._hist = {}; this._histAt = 0; }
+  constructor() {
+    super(); this._wantsResize = true; this._hist = {}; this._histAt = 0;
+    this.addEventListener('click', e => this._onHistoryDetailClick(e));
+  }
 
   _signature() { return String(this._histAt); }
 
@@ -3904,13 +3938,20 @@ class PsEnergyCard extends PsCardBase {
       psHistory(this._hass, [en.home, en.battery, en.grid, en.solar], new Date(now.getFullYear(), now.getMonth(), now.getDate()))
         .then(h => { this._hist = h; this._histAt = Date.now(); this._invalidate(); });
     }
+    const legend = (metric, color, label) => {
+      if (!en[metric]) return '';
+      const mark = `<i class="line" style="--c:var(${color})"></i>${psEsc(label)}`;
+      return this._hasHistoryDetail(metric)
+        ? `<button type="button" class="history-link" data-detail="${metric}" data-detail-key="${metric}" aria-label="${psEsc(`${label}. Show ${metric} history`)}">${mark}<span class="chev" aria-hidden="true">›</span></button>`
+        : `<span>${mark}</span>`;
+    };
     this.innerHTML = `
       <svg class="chart" style="height:190px" role="img" aria-label="Home, battery, grid and solar power since midnight"></svg>
       <div class="legend">
-        ${en.home ? '<span><i class="line" style="--c:var(--purple)"></i>Home</span>' : ''}
-        ${en.battery ? '<span><i class="line" style="--c:var(--green)"></i>Battery, charging above zero</span>' : ''}
-        ${en.grid ? '<span><i class="line" style="--c:var(--cyan)"></i>Grid</span>' : ''}
-        ${en.solar ? '<span><i class="line" style="--c:var(--yellow)"></i>Solar</span>' : ''}
+        ${legend('home', '--purple', 'Home')}
+        ${legend('battery', '--green', 'Battery, charging above zero')}
+        ${legend('grid', '--cyan', 'Grid')}
+        ${legend('solar', '--yellow', 'Solar')}
       </div>`;
   }
 
