@@ -732,6 +732,37 @@ def test_solar_recovery_reaches_sigenergy_export_only_after_live_reserve(
         inverter._write_holding_registers.assert_not_awaited()  # Forecast refill did not arrive.
 
         c._get_battery_state.return_value = (.90, 50_000)
+        # Same time and watts, different adopted action: the queued old row
+        # cannot write once the schedule has been replaced under the lock.
+        async with c._execute_lock:
+            queued = asyncio.create_task(c._execute_current_action_and_publish(evening))
+            await asyncio.sleep(0)
+            assert not queued.done()
+            replacement = recovery_plan(battery_optimizer_module)
+            new_row = replacement.schedule.actions[EVENING.start]
+            assert new_row is not evening and new_row.timestamp == evening.timestamp
+            assert new_row.power_w == evening.power_w
+            c._current_schedule = replacement.schedule
+            c._last_optimizer_result = replacement
+        await queued
+        inverter._write_holding_registers.assert_not_awaited()
+
+        # A current row at safe live SOC still cannot preempt a new manual force.
+        evening = c._get_current_action()
+        assert evening is replacement.schedule.actions[EVENING.start] and evening.action == 'export'
+        manual = {}
+        c._force_state_getter = lambda: manual
+        async with c._execute_lock:
+            queued = asyncio.create_task(c._execute_current_action_and_publish(evening))
+            await asyncio.sleep(0)
+            assert not queued.done()
+            manual.update(active=True, source='user', scope='user', type='charge', power_w=3000.,
+                          expires_at=now + timedelta(minutes=15))
+        await queued
+        assert c._get_active_force_state()['source'] == 'user'
+        inverter._write_holding_registers.assert_not_awaited()
+
+        manual.clear()
         await c._execute_current_action_and_publish(evening)
         writes = [call.args[:2] for call in inverter._write_holding_registers.await_args_list]
         assert (inverter.REG_GRID_EXPORT_LIMIT, inverter._from_unsigned32(5000)) in writes
