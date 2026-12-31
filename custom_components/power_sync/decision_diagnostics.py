@@ -48,6 +48,8 @@ _CHECK_CONTRACT = {
         'running_session_unverified', 'prior_grant_missing', 'settings_or_sources_changed',
         'request_price_not_current', 'hold_expired_or_rate_exceeded', 'live_policy_or_power_rejected', 'retained'},
         {'price_cents', 'current_amps'}, set(), set()),
+    'solar_price_handover': ('ev', {'electrical_parameters_differ', 'awaiting_readback', 'transferred'},
+        {'outgoing_voltage', 'incoming_voltage', 'outgoing_phases', 'incoming_phases', 'current_amps'}, set(), set()),
     'positive_ev_write': ('ev', {'price_preserve_not_ready', 'solar_trial_not_authorized', 'boost_not_authorized',
         'policy_input_missing', 'callback_superseded', 'lease_changed', 'runtime_changed', 'solar_yield_hold',
         'physical_start_pending', 'generic_start_pending', 'stop_pending', 'selector_or_binding_rejected',

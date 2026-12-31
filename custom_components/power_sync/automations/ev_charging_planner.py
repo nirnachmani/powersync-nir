@@ -12678,6 +12678,51 @@ def _shared_price_declined_current_purchase(executor, selected, mode):
     ))
 
 
+async def _yield_declined_price_to_running_solar(executor, selected, mode, price):
+    """Stage a separate Solar allocation before stopping a solar-fed Price session.
+
+    None: ordinary arbitration; False: the declined Price purchase must stop;
+    True: an exact running lease is safely waiting or has transferred.
+    """
+    from .actions import _dynamic_ev_state, _get_tesla_live_status, _hold_smart_while_solar_pending
+    from .ev_pricing import get_automation_import_price
+    from .shared_loadpoint import canonical_shared_loadpoint_id
+    from .shared_opportunity import update_opportunity_request
+
+    hass, entry = executor.hass, executor.config_entry
+    data = hass.data.get(executor._domain, {}).get(entry.entry_id, {})
+    physical = canonical_shared_loadpoint_id(entry, selected) if selected else None
+    runtime = _dynamic_ev_state.get(entry.entry_id, {}).get(physical, {})
+    hold = runtime.get('_price_yield_solar_hold')
+    if not hold and not _shared_price_declined_current_purchase(executor, selected, mode):
+        return None
+    if (not price or price <= 0 or not runtime.get('charging_started')
+            or (runtime.get('params') or {}).get('owner_mode') != mode):
+        return False
+    _, candidate = await _shared_live_opportunity_decision(executor, selected, (False, '', mode), price)
+    if not candidate or not candidate.get('eligible'):
+        return False
+    live = await _get_tesla_live_status(hass, entry)
+    if (get_automation_import_price(data) != price
+            or _dynamic_ev_state.get(entry.entry_id, {}).get(physical) is not runtime):
+        return True  # Do not act on the obsolete result of the awaited read.
+    if hold is None:
+        facts = await _request_solar_takeover(executor, selected, candidate, price, prepare_only=True)
+        if (not isinstance(facts, dict) or not _shared_price_declined_current_purchase(executor, selected, mode)
+                or not _hold_smart_while_solar_pending(hass, entry, physical, live, candidate,
+                    price_yield=True, proposed={**facts, 'decided_at': dt_util.now()})):
+            return False
+        update_opportunity_request(data, facts, dt_util.now())
+        if not _hold_smart_while_solar_pending(hass, entry, physical, live, candidate, price_yield=True):
+            return False
+        data['optimization_coordinator']._schedule_settings_reoptimization()
+        return True
+    if not _hold_smart_while_solar_pending(hass, entry, physical, live, candidate, price_yield=True):
+        return False
+    await _request_solar_takeover(executor, selected, candidate, price)
+    return True
+
+
 async def _compare_discovered_price_solar(executor, data, selected, decision, price, candidate):
     """Stage one comparison without withdrawing the running Price grant."""
     from .actions import _dynamic_ev_state, _shared_opportunity_handover_adopted
@@ -15474,12 +15519,17 @@ class PriceLevelChargingExecutor:
                     vehicle_state.last_decision_reason = hold
                     results[pseudo_vin] = (False, hold, "")
                     return results
+                yielding = (await _yield_declined_price_to_running_solar(self, selected, mode, current_price_cents)
+                            if should_charge and shared else None)
+                if yielding is True:
+                    results[pseudo_vin] = (False, "Price Level yielded to Solar Surplus", mode)
+                    return results
                 opportunity = (await _select_shared_price_opportunity(
                     self, selected, decision, current_price_cents
-                ) if shared else None)
+                ) if shared and yielding is None else False if yielding is False else None)
                 if shared and _selected_shared_coordinated_vehicle(self.hass, self.config_entry)[1] != selected:
                     return results
-                if should_charge and shared and _shared_price_declined_current_purchase(self, selected, mode):
+                if should_charge and shared and (yielding is False or _shared_price_declined_current_purchase(self, selected, mode)):
                     should_charge = False
                     reason = "Optimizer declined the current Price Level purchase"
                     results[pseudo_vin] = (False, reason, mode)
@@ -15569,12 +15619,17 @@ class PriceLevelChargingExecutor:
                     vehicle_state.last_decision_reason = hold
                     results[pseudo_vin] = (False, hold, "")
                     return results
+                yielding = (await _yield_declined_price_to_running_solar(self, selected, mode, current_price_cents)
+                            if should_charge and shared else None)
+                if yielding is True:
+                    results[pseudo_vin] = (False, "Price Level yielded to Solar Surplus", mode)
+                    return results
                 opportunity = (await _select_shared_price_opportunity(
                     self, selected, decision, current_price_cents
-                ) if shared else None)
+                ) if shared and yielding is None else False if yielding is False else None)
                 if shared and _selected_shared_coordinated_vehicle(self.hass, self.config_entry)[1] != selected:
                     return results
-                if should_charge and shared and _shared_price_declined_current_purchase(self, selected, mode):
+                if should_charge and shared and (yielding is False or _shared_price_declined_current_purchase(self, selected, mode)):
                     should_charge = False
                     reason = "Optimizer declined the current Price Level purchase"
                     results[pseudo_vin] = (False, reason, mode)

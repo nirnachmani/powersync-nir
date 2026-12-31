@@ -4021,6 +4021,8 @@ def _shared_positive_write_guard(hass, config_entry, params, *, amps=None, start
             return denied('runtime_changed')
         if not (not current or not current.get('_smart_yield_solar_hold') or params.get('_solar_reduction_only') or (_shared_smart_intent(hass, config_entry, physical, params) is True)):
             return denied('solar_yield_hold')
+        if current and current.get('_price_yield_solar_hold') and not params.get('_solar_reduction_only'):
+            return denied('solar_yield_hold')
         if current and current.get('_shared_start_waiting'):
             return denied('physical_start_pending')
         if physical == 'generic_ev' and generic_start_waiting(hass, config_entry, entry, current):
@@ -14210,6 +14212,16 @@ async def _shared_opportunity_revalidate(hass, config_entry, vehicle_id, params)
         entry = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {})
         request = entry.get('_shared_opportunity_request')
         if isinstance(request, dict) and request.get('solar_arbitrated'):
+            runtime = _dynamic_ev_state.get(config_entry.entry_id, {}).get(vehicle_id) or {}
+            price_yield = runtime.get('_price_yield_solar_hold')
+            if price_yield is not None and price_yield['request'] is request:
+                # The exact Price purchase already received a verified zero.
+                # Do not let Price's still-true tariff vote veto Solar again.
+                candidate = await _evaluate_shared_solar_candidate(hass, config_entry, params)
+                live = await _get_tesla_live_status(hass, config_entry)
+                return bool(candidate and candidate.get('eligible')
+                    and _hold_smart_while_solar_pending(hass, config_entry, vehicle_id, live, candidate, price_yield=True)
+                    and _shared_opportunity_handover_adopted(hass, config_entry, vehicle_id, params))
             if request.get('price_solar_discovery'):
                 from ..solar_ev_headroom import price_solar_load_sample, price_solar_replan_pv_w
 
@@ -15926,8 +15938,8 @@ def _shared_smart_pause_without_draw(hass, config_entry, profile, *, display=Fal
     )
 
 
-def _hold_smart_while_solar_pending(hass, entry, physical, live, candidate=None):
-    """Briefly retain an already solar-fed Smart load for an eligible Solar request."""
+def _hold_smart_while_solar_pending(hass, entry, physical, live, candidate=None, *, price_yield=False, proposed=None):
+    """Briefly retain an already solar-fed load for an eligible Solar request."""
     from .ev_ownership import get_ev_ownership, manual_stop_hold_reason, owner_family
     from .ev_pricing import get_automation_import_price
     from .shared_loadpoint import binding_for_entry, resolve_active_shared_profile
@@ -15938,12 +15950,13 @@ def _hold_smart_while_solar_pending(hass, entry, physical, live, candidate=None)
     runtime = _dynamic_ev_state.get(entry.entry_id, {}).get(physical) or {}
     params = runtime.get("params") or {}
     coordinator = data.get("optimization_coordinator")
-    request = data.get("_shared_opportunity_request") or {}
+    request = proposed if proposed is not None else data.get("_shared_opportunity_request") or {}
     profile = params.get("active_logical_vehicle_id")
     binding = binding_for_entry(entry)
     selector = hass.states.get(binding.connected_vehicle_entity) if binding else None
     _, lease = get_ev_ownership(hass, entry, physical)
-    hold = runtime.get("_smart_yield_solar_hold")
+    hold_key = '_price_yield_solar_hold' if price_yield else '_smart_yield_solar_hold'
+    hold = runtime.get(hold_key)
     solar_settings = get_stored_solar_surplus_config(data)
     saved = getattr(data.get("automation_store"), "_data", {}) or {}
     solar_policy = entry.options.get("solar_opportunistic_policy", entry.data.get("solar_opportunistic_policy", "surplus"))
@@ -15954,8 +15967,9 @@ def _hold_smart_while_solar_pending(hass, entry, physical, live, candidate=None)
             or not session or not runtime.get("active") or not runtime.get("charging_started") or runtime.get("paused")
             or not lease or lease.get("owner") != "powersync" or lease.get("session_id") != session
             or lease.get("active_profile_id") != profile or lease.get("owner_mode") != params.get("owner_mode")
-            or owner_family(params.get("owner_mode")) != "smart_schedule"
-            or _shared_smart_intent(hass, entry, physical, params) is not False
+            or owner_family(params.get("owner_mode")) != ('price_level' if price_yield else 'smart_schedule')
+            or (_shared_smart_intent(hass, entry, physical, params) is True if price_yield
+                else _shared_smart_intent(hass, entry, physical, params) is not False)
             or profile != resolve_active_shared_profile(hass, entry) or request.get("mode") != "solar_surplus"
             or not shared_arbitration_request_matches(request, now=dt_util.now(), profile=profile,
                 selection_changed=getattr(selector, "last_changed", None), price=get_automation_import_price(data), stored=saved)
@@ -15982,8 +15996,9 @@ def _hold_smart_while_solar_pending(hass, entry, physical, live, candidate=None)
     # rate that already fits it until the planner transfers the same session.
     if adopted.get("request") is request and adopted.get("schedule_updated") == getattr(schedule, "last_updated", None):
         bound = {**incoming, "owner_mode": "solar_surplus", "_opportunity_generation": request.get("generation")}
+        needed = incoming['min_charge_amps'] if price_yield else amps
         if (not hold or not _shared_opportunity_handover_adopted(hass, entry, physical, bound)
-                or (_shared_opportunity_ceiling_amps(hass, entry, physical, bound) or 0) < amps):
+                or (_shared_opportunity_ceiling_amps(hass, entry, physical, bound) or 0) < needed):
             return False
     elif hold:
         updated = getattr(schedule, "last_updated", None)
@@ -16031,8 +16046,8 @@ def _hold_smart_while_solar_pending(hass, entry, physical, live, candidate=None)
             return False
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
         return False
-    if hold is None:
-        runtime["_smart_yield_solar_hold"] = {"lease": lease, "session": session, "amps": amps, "request": request,
+    if hold is None and proposed is None:
+        runtime[hold_key] = {"lease": lease, "session": session, "amps": amps, "request": request,
             "params": params, "schedule": schedule, "incoming": incoming, "deadline": time.monotonic() + 60}
         runtime["_shared_pause_generation"] = runtime.get("_shared_pause_generation", 0) + 1
     return True
@@ -20876,24 +20891,27 @@ async def _dynamic_ev_update(
     params = _with_sigenergy_charger_capabilities(config_entry, params, hass)
     state["params"] = params
 
-    hold = state.get("_smart_yield_solar_hold")
+    hold_key = '_price_yield_solar_hold' if state.get('_price_yield_solar_hold') else '_smart_yield_solar_hold'
+    price_yield = hold_key == '_price_yield_solar_hold'
+    hold = state.get(hold_key)
     if hold:
         try:
             live = await _get_tesla_live_status(hass, config_entry)
         except Exception:
             _LOGGER.debug("Could not verify the live sources during a Smart-to-Solar hold", exc_info=True)
             live = None
-        if not _session_is_current() or state.get("_smart_yield_solar_hold") is not hold:
+        if not _session_is_current() or state.get(hold_key) is not hold:
             return
-        if _hold_smart_while_solar_pending(hass, config_entry, vehicle_id, live):
+        if _hold_smart_while_solar_pending(hass, config_entry, vehicle_id, live, price_yield=price_yield):
             return  # No current write while the independent Solar request is pending.
         intent = _shared_smart_intent(hass, config_entry, vehicle_id, params)
-        if intent is True:
+        if intent is True and not price_yield:
             state.pop("_smart_yield_solar_hold", None)  # Smart has since requalified.
         else:
             await _action_stop_ev_charging_dynamic(hass, config_entry, {**params, "vehicle_id": vehicle_id,
                 "stop_charging": True, "_expected_state": state, "_expected_pause_lease": hold["lease"],
-                "_expected_smart_yield_hold": hold, "reason": "Smart-to-Solar hold expired or became ineligible"})
+                ('_expected_price_yield_hold' if price_yield else '_expected_smart_yield_hold'): hold,
+                "reason": "Solar takeover hold expired or became ineligible"})
             return
 
     # Check which mode we're in
@@ -22578,6 +22596,7 @@ async def _try_active_shared_opportunity_handover(
     to_grid_smart = _is_shared_smart_grid_transfer(outgoing_mode, incoming)
     to_smart = to_grid_smart or (outgoing_mode == "solar_surplus" and incoming_mode == "smart_schedule_solar_surplus")
     solar_price = {owner_family(outgoing_mode), owner_family(incoming_mode)} == {"solar_surplus", "price_level"}
+    price_yield = runtime.get('_price_yield_solar_hold') if incoming_mode == 'solar_surplus' else None
     if not (from_smart or to_smart or solar_price):
         return False
     if from_smart and not _shared_smart_has_inactive_intent(hass, entry, physical, incoming):
@@ -22627,7 +22646,7 @@ async def _try_active_shared_opportunity_handover(
         and cap is not None and amps == cap + 1 and (grant or {}).get('first_slot_kw', 0.) + .001
         >= amps * incoming['voltage'] * incoming['phases'] / 1000)
     if cap is None or amps < minimum or (cap < minimum and not measured_roundoff) or (
-            amps > cap and not (from_smart or to_grid_smart) and not measured_roundoff):
+            amps > cap and not (from_smart or to_grid_smart or price_yield) and not measured_roundoff):
         return None if to_grid_smart else False
     if not to_smart and incoming_mode != "solar_surplus" and (amps > start_amps
             or (incoming.get("fixed_charge_amps") is not None and amps > incoming["fixed_charge_amps"])):
@@ -22637,18 +22656,33 @@ async def _try_active_shared_opportunity_handover(
     probe = runtime.get("_zero_export_active_retest")
     if probe and time.monotonic() < probe["deadline"]:
         return None  # Do not displace the session while its finite test settles.
-    if _has_pending_sigen_limit(runtime) or _phase_load_management_applies(hass, entry, incoming):
-        return False  # The command-neutral path cannot verify a new phase limit.
-    if (prior.get("voltage", 240), prior.get("phases", 1)) != (incoming.get("voltage", 240), incoming.get("phases", 1)):
-        return False
+    outgoing_electrical = prior.get('voltage', 240), prior.get('phases', 1)
+    incoming_electrical = incoming.get('voltage', 240), incoming.get('phases', 1)
+
+    def trace_handoff(reason):
+        if solar_price:
+            _trace_ev_check(hass, entry, incoming, 'solar_price_handover', reason, current_amps=amps,
+                outgoing_voltage=outgoing_electrical[0], outgoing_phases=outgoing_electrical[1],
+                incoming_voltage=incoming_electrical[0], incoming_phases=incoming_electrical[1])
 
     def unavailable():
         # Lack of a fresh physical proof does not revoke the existing session.
         # Its ordinary controller still enforces source, policy and stop limits.
+        trace_handoff('awaiting_readback')
         return None if solar_price else False
+
+    if _has_pending_sigen_limit(runtime):
+        return unavailable()
+    if _phase_load_management_applies(hass, entry, incoming):
+        return False  # The command-neutral path cannot verify a new phase limit.
+    if outgoing_electrical != incoming_electrical:
+        trace_handoff('electrical_parameters_differ')
+        return False
 
     def still_authorized():
         return (vehicles.get(physical) is runtime and runtime.get("params") is prior
+                and (not price_yield or (runtime.get('_price_yield_solar_hold') is price_yield
+                    and time.monotonic() < price_yield['deadline']))
                 and runtime.get("session_id") == sid and runtime.get("current_amps") == recorded_amps
                 and get_ev_ownership(hass, entry, physical)[1] is lease
                 and getattr(manager, "active_sessions", {}).get(physical) is managed_session
@@ -22795,11 +22829,11 @@ async def _try_active_shared_opportunity_handover(
         try:
             solar, planned_grid, planned_battery = (sources[key][index] for key in ("solar", "grid", "battery"))
         except (KeyError, IndexError, TypeError):
-            return False
+            return unavailable()
         if (not all(type(value) in (int, float) and math.isfinite(value) for value in (solar, planned_grid, planned_battery))
                 or max(planned_grid, planned_battery) > 1):
             return False
-        if from_smart:
+        if from_smart or price_yield:
             pv = live.get("solar_power")
             load = live.get("site_load_power")
             load_excludes_ev = False
@@ -22860,7 +22894,9 @@ async def _try_active_shared_opportunity_handover(
             source_ceiling = _price_source_ceiling_kw(live, draw_kw=charge_kw,
                 grid_budget_kw=price_budget[0], reserve_kw=price_budget[1], site_cap_kw=live_import_limit_kw,
                 site_hold=paid_hold)
-            if source_ceiling is None or charge_kw > source_ceiling + tolerance_w / 1000:
+            if source_ceiling is None:
+                return unavailable()
+            if charge_kw > source_ceiling + tolerance_w / 1000:
                 return None if paid_hold else False
         elif not request.get("allow_battery") and battery > tolerance_w:
             return False
@@ -22886,6 +22922,7 @@ async def _try_active_shared_opportunity_handover(
     if paid_hold:
         next_params = {k: v for k, v in next_params.items() if not k.startswith('_price_preserve_')}
     runtime.pop("_smart_yield_solar_hold", None)
+    runtime.pop('_price_yield_solar_hold', None)
     if to_grid_smart:
         for key in ('_optimized_recovery_hold', '_price_solar_start_sample', '_price_solar_discovery_result',
                     '_price_solar_comparison_scope', '_policy_input_gaps', '_live_data_gaps'):
@@ -22904,6 +22941,7 @@ async def _try_active_shared_opportunity_handover(
     runtime["_managed_shared_handover"] = (
         sid, _shared_stop_binding_snapshot(entry), getattr(selector, "last_changed", None),
     )
+    trace_handoff('transferred')
     if incoming_mode == "solar_surplus" or to_smart:
         runtime["high_surplus_start"] = None
         runtime["low_surplus_start"] = None
@@ -26209,6 +26247,12 @@ async def _action_stop_ev_charging_dynamic_locked(
                 or expected_state.get("params") is not yield_hold["params"]
                 or expected_state.get("session_id") != yield_hold["session"]
                 or _shared_smart_intent(hass, config_entry, vehicle_ids_to_stop[0], params) is True):
+            return False
+    if (yield_hold := params.get('_expected_price_yield_hold')) is not None:
+        if (len(vehicle_ids_to_stop) != 1 or expected_state is None
+                or expected_state.get('_price_yield_solar_hold') is not yield_hold
+                or expected_state.get('params') is not yield_hold['params']
+                or expected_state.get('session_id') != yield_hold['session']):
             return False
     if (start_receipt := params.get("_expected_shared_start_receipt")) is not None:
         from .shared_start_receipt import expired_start_for_stop

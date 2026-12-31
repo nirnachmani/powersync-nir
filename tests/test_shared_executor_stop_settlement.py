@@ -2228,6 +2228,11 @@ def test_evac_positive_write_guard_rechecks_opportunity(monkeypatch):
     ('sigenergy', 8, True, 'audit_verified_running_all_pv_charge_now'),
     ('sigenergy', 8, True, 'price_only_opportunity_zero_release'),
     ('generic', 8, True, 'price_only_opportunity_zero_release'),
+    ('sigenergy', 8, True, 'price_zero_solar_transfer'),
+    ('generic', 8, True, 'price_zero_solar_transfer'),
+    ('sigenergy', 8, True, 'price_zero_solar_downrate'),
+    ('generic', 8, True, 'price_zero_solar_downrate'),
+    ('sigenergy', 8, True, 'price_zero_solar_expiry'),
     ('generic', 12, True, 'both_economic_solar'), ('generic', 12, True, 'both_economic_zero'),
     ('generic', 12, True, 'both_economic_roll_solar_only'),
     ('sigenergy', 12, True, 'both_economic_roll_price_only'),
@@ -2239,7 +2244,10 @@ def test_evac_positive_write_guard_rechecks_opportunity(monkeypatch):
 def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
     monkeypatch, tmp_path, backend, import_price, economic, rollover_winner,
 ):
-    zero_release = rollover_winner == 'price_only_opportunity_zero_release'
+    zero_downrate = rollover_winner == 'price_zero_solar_downrate'
+    zero_expiry = rollover_winner == 'price_zero_solar_expiry'
+    zero_to_solar = rollover_winner == 'price_zero_solar_transfer' or zero_downrate or zero_expiry
+    zero_release = rollover_winner == 'price_only_opportunity_zero_release' or zero_to_solar
     cold_all_pv = rollover_winner == 'audit_cold_all_pv_charge_now'
     verified_all_pv = rollover_winner == 'audit_verified_running_all_pv_charge_now'
     running_all_pv = rollover_winner == 'audit_running_all_pv_charge_now' or verified_all_pv
@@ -2749,6 +2757,9 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
             result = solve(None, 0.)
             assert coordinator._adopted_shared_opportunity['request'] is requested
             assert result.ev_source_by_vehicle_w['shared_ev_profile_a']['grid'][0] > 1380
+            writer = load_writer().AsyncDecisionWriter(tmp_path)
+            writer.start()
+            data['decision_diagnostics'] = writer
             missing_site = AsyncMock(return_value=None)
             monkeypatch.setattr(actions, '_get_tesla_live_status', missing_site)
             begin(True)
@@ -2768,6 +2779,11 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
             assert rate_writes() == 1
             assert data['session_manager'].active_sessions[physical] is session
             assert command_count('start') == command_count('stop') == 0
+            await writer.close()
+            rows = [json.loads(line) for path in tmp_path.glob('ev-*.jsonl') for line in path.read_text().splitlines()]
+            handoffs = [row for row in rows if row.get('check') == 'solar_price_handover']
+            assert [row['reason'] for row in handoffs] == ['awaiting_readback', 'transferred']
+            assert handoffs[-1]['incoming_voltage'] == handoffs[-1]['outgoing_voltage'] == 230
             return
         if both_economic:
             paired = data['_shared_opportunity_request']
@@ -3271,6 +3287,95 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
                 assert result.ev_charge_by_vehicle_w['shared_ev_profile_a'][0] == 0.
                 grant = coordinator._adopted_shared_opportunity
                 assert grant and grant['first_slot_kw'] == 0.
+                if zero_to_solar:
+                    monkeypatch.setattr(actions, '_get_current_ev_export_price', lambda *_: 5.)
+                    audit_enable_sessions()
+                    manager = data['session_manager']
+                    managed = await manager.start_session('shared_ev_profile_a', price_mode,
+                        logical_vehicle_id='shared_ev_profile_a', loadpoint_id=physical)
+                    lease = ownership.get_ev_ownership(hass, entry, physical)[1]
+                    price_runtime['session_id'] = lease['session_id'] = managed.id
+                    actual = price_runtime['current_amps'] * 230.
+                    at = datetime.now(timezone.utc)
+                    live.update(solar_power=actual + 500., grid_power=0., battery_power=0.,
+                                load_power=actual + 500., site_load_power=actual + 500., site_measured_at=at,
+                                evac_plant_observed_at=at, evac_site_observed_at=at, evac_power_at_site_sample=actual)
+                    monkeypatch.setattr(actions, '_get_observed_ev_power_reading_kw', AsyncMock(return_value=(actual / 1000., True)))
+                    observed_states['sensor.shared_ev_power'] = SimpleNamespace(
+                        state=str(actual), attributes={'unit_of_measurement': 'W'}, last_reported=at)
+                    observed_states['number.shared_ev_amps'] = SimpleNamespace(
+                        state=str(price_runtime['current_amps']), attributes={'min': 6, 'max': 32}, last_reported=at)
+                    controller.read_state = AsyncMock(return_value=SimpleNamespace(
+                        raw_state=4, is_connected=True, is_charging=True, power_kw=actual / 1000.))
+                    controller.read_evac_charging_amps = AsyncMock(return_value=price_runtime['current_amps'])
+                    before = command_count('start'), command_count('stop')
+                    begin(True)
+                    assert ev_planner._shared_price_declined_current_purchase(executor, 'shared_ev_profile_a', price_mode)
+                    _, candidate = await ev_planner._shared_live_opportunity_decision(
+                        executor, 'shared_ev_profile_a', (False, '', price_mode), import_price)
+                    assert candidate and candidate['eligible'], candidate
+                    await executor.evaluate_all_vehicles(import_price)
+                    assert (command_count('start'), command_count('stop')) == before
+                    assert not price_runtime.get('pending_stop')
+                    assert data['_shared_opportunity_request']['mode'] == 'solar_surplus'
+                    hold = price_runtime['_price_yield_solar_hold']
+                    await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
+                    assert (command_count('start'), command_count('stop')) == before
+                    if zero_expiry:
+                        hold['deadline'] = actions.time.monotonic() - 1
+                        await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
+                        assert command_count('stop') == before[1] + 1
+                        assert command_count('start') == before[0]
+                        assert trace_writer is not None
+                        await trace_writer.close()
+                        return
+                    current_pv_kw = 2.8 if zero_downrate else (actual + 850.) / 1000.
+                    solar_result = solve(None, .05)
+                    assert coordinator._adopted_shared_opportunity and solar_result.ev_charge_by_vehicle_w['shared_ev_profile_a'][0] > 0, (
+                        actual, solar_result.ev_charge_by_vehicle_w, coordinator._adopted_shared_opportunity)
+                    begin(True)
+                    reserve = actions._optimizer_planned_battery_charge_kw(hass, entry) or 0.
+                    live.update(solar_power=actual + 500. + 1000. * reserve, battery_power=-1000. * reserve)
+                    assert hold['params'] is price_runtime['params'] and hold['request'] is data['_shared_opportunity_request']
+                    assert hold['lease'] is ownership.get_ev_ownership(hass, entry, physical)[1]
+                    assert actions._hold_smart_while_solar_pending(hass, entry, physical, live, candidate, price_yield=True), (
+                        actual, reserve, solar_result.ev_charge_by_vehicle_w['shared_ev_profile_a'][0],
+                        actions._shared_opportunity_ceiling_amps(hass, entry, physical, {
+                            **candidate['params'], 'owner_mode': 'solar_surplus',
+                            '_opportunity_generation': data['_shared_opportunity_request']['generation']}))
+                    reduced = []
+                    def observe_reduction(amps):
+                        reduced.append(amps)
+                        after = datetime.now(timezone.utc)
+                        draw = amps * 230.
+                        live.update(solar_power=draw + 500. + 1000. * reserve, load_power=draw+500.,
+                                    site_load_power=draw+500., site_measured_at=after, evac_plant_observed_at=after,
+                                    evac_site_observed_at=after, evac_power_at_site_sample=draw)
+                        observed_states['sensor.shared_ev_power'].state = str(draw)
+                        observed_states['sensor.shared_ev_power'].last_reported = after
+                        observed_states['number.shared_ev_amps'].state = str(amps)
+                        observed_states['number.shared_ev_amps'].last_reported = after
+                        controller.read_state.return_value.power_kw = draw / 1000.
+                        controller.read_evac_charging_amps.return_value = amps
+                        actions._get_observed_ev_power_reading_kw.return_value = (draw / 1000., True)
+                        return amps
+                    if zero_downrate:
+                        if backend == 'sigenergy':
+                            controller.set_verified_evac_charging_amps.side_effect = observe_reduction
+                        else:
+                            async def write_rate(domain, service, payload, **kwargs):
+                                assert (domain, service) == ('number', 'set_value')
+                                observe_reduction(payload['value'])
+                            hass.services.async_call.side_effect = write_rate
+                    await executor.evaluate_all_vehicles(import_price)
+                    assert (command_count('start'), command_count('stop')) == before
+                    assert actions._dynamic_ev_state[entry.entry_id][physical] is price_runtime
+                    assert price_runtime['params']['owner_mode'] == 'solar_surplus'
+                    assert manager.active_sessions[physical] is managed
+                    assert reduced == ([10] if zero_downrate else [])
+                    assert trace_writer is not None
+                    await trace_writer.close()
+                    return
                 live.update(solar_power=500., grid_power=0., battery_power=0., load_power=500.)
                 monkeypatch.setattr(actions, '_get_observed_ev_power_reading_kw', AsyncMock(return_value=(0., True)))
                 controller._read_input_registers.return_value = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
