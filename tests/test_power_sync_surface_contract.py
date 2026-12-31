@@ -1328,6 +1328,7 @@ _ACKNOWLEDGED_BATTERY_CLAMP_BASE = '1e231c6dc642e0319cd96b1e40d8ae2214149407'
 _ACKNOWLEDGED_BATTERY_CLAMP_REVIEWED = '151d295f7ed36c98dff6d85aaf46b713d5516346'
 _COORDINATED_EXTERNAL_YIELD_REVIEWED = '66b1239256f024519d363534df18b488aac959f9'
 _REGULAR_CYCLE_EV_PORTS = (
+    ('489059315dec0dec440c6bba1aa2f3c1e97e581b', {COORDINATOR}),  # Exportable acquisition cost and measured discharge
     ('eb17b87f081435819e069dd32ab2d83192df7937', {COORDINATOR}),  # Away pauses Cost Neutral without changing owners
     ('570e6807d169d4f378539fb271cf37e68b1f4ae8', {BATTERY_OPTIMIZER}),  # manual export reserve recovery only
     ('de0e21e2db16dff0bfeaf5c078cd14766cfa5260', {LOAD_ESTIMATOR}),  # elapsed Away horizon across DST
@@ -1397,6 +1398,22 @@ def test_away_clock_forecast_admits_only_reviewed_history_sources(guard):
     assert actual.count(guard) == 1
     edited = actual.replace(guard, 'unreviewed', 1)
     assert _before_regular_cycle_ev_ports(edited, LOAD_ESTIMATOR) == edited
+
+
+@pytest.mark.parametrize('guard', [
+    'and components.get("persistent_unknown_kwh", 0.0) <= 1e-6',
+    'and (last_soc is None or soc <= last_soc + 1e-6)',
+    'if target_kwh > self._battery_provenance_total_kwh() + 1e-6:',
+])
+def test_exportable_acquisition_and_discharge_accept_only_reviewed_coordinator(guard):
+    reviewed = '489059315dec0dec440c6bba1aa2f3c1e97e581b'
+    actual = _git_show(reviewed, COORDINATOR)
+    assert _before_regular_cycle_ev_ports(actual, COORDINATOR) == _before_regular_cycle_ev_ports(
+        _git_show(reviewed + '^', COORDINATOR), COORDINATOR,
+    )
+    assert actual.count(guard) == 1
+    edited = actual.replace(guard, 'unreviewed', 1)
+    assert _before_regular_cycle_ev_ports(edited, COORDINATOR) == edited
 
 
 @pytest.mark.parametrize('guard', [
