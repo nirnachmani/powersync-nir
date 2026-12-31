@@ -535,7 +535,8 @@ class LoadEstimator:
                                 dt_util.as_local(forecast_start), self.interval_minutes,
                                 forecast, embedded, history_snapshot.cooling_data,
                                 forecast_temps or [], temperature_source,
-                                **({"residual": residual} if residual is not None else {}),
+                                **({"residual": residual, "live_ac": history_snapshot.cooling_live}
+                                   if residual is not None else {}),
                             )
                             if history_snapshot.cooling_data:
                                 diagnostics["observations_as_of"] = (

@@ -55,6 +55,72 @@ def targets(day, prior, dew, night):
     return result
 
 
+# Frozen ridge fits on 51 prior-season nights (standardized inputs, penalty 4).
+# Rows keyed by completed hours. Intercept, degree-hours, last two and all
+# AC means (kW), outdoor mean and change, optional latest room mean and change.
+# fmt: off
+_OUTDOOR = {
+    3: (-3.875110594, 0.014495231, 1.060594211, 1.869860434, 0.189911552, 0.276430044),
+    4: (-2.686951135, 0.012702609, 1.142108240, 1.657836904, 0.136838566, 0.504121377),
+    5: (-2.306951290, 0.009450515, 1.467791230, 1.191581269, 0.113413931, 0.237101544),
+    6: (-1.589110694, 0.007060666, 1.331904816, 0.870477793, 0.080390135, 0.021724959),
+    7: (-1.161254648, 0.004258819, 1.098549003, 0.716779601, 0.052780597, -0.015691536),
+    8: (-0.867011644, 0.003993285, 0.616461504, 0.654235386, 0.033553669, -0.014522255),
+    9: (-0.528776228, 0.004167274, 0.342964866, 0.414925718, 0.012247063, 0.046301464),
+}
+_BEDROOM = {
+    3: (-10.237694193, 0.010864220, 1.149341848, 1.844656102, 0.190271128, 0.271842156, 0.290563720, -0.013633321),
+    4: (-13.377304691, 0.008605200, 1.334591504, 1.705746319, 0.130125122, 0.575694018, 0.491138497, 0.616264713),
+    5: (-10.642212626, 0.005658985, 1.437644845, 1.258552464, 0.119493449, 0.246924511, 0.375951727, -1.130720203),
+    6: (-8.184994898, 0.004346466, 1.399133729, 0.911110306, 0.082792714, -0.025721476, 0.299198837, 0.118160372),
+    7: (-2.267292528, 0.003663359, 0.974216162, 0.821416860, 0.056414835, -0.027726288, 0.046871792, -0.231239957),
+    8: (-2.514181276, 0.003332425, 0.575745416, 0.745280627, 0.034700649, 0.012606177, 0.073365793, -1.321372356),
+    9: (-2.486407307, 0.003165822, 0.417200819, 0.413606396, 0.009371826, 0.047209149, 0.092720346, 0.388617831),
+}
+# fmt: on
+
+
+def checkpoint(start, slot, heat, observed, live_ac, previous):
+    """Estimate remaining kWh, never a second increment to the evening target."""
+    hours = (slot - start) // timedelta(hours=1)
+    if hours < 3 or heat is None:
+        return None
+    power = observed[0] if live_ac is None else live_ac
+    room = observed[3] if len(observed) > 3 else {}
+    # Recorder can lag one or more solves. Only accept a contiguous measured
+    # prefix; don't rewind an already persisted checkpoint during a data gap.
+    for k in range(min(hours, 9), 2, -1):
+        if previous and previous["hours"] > k:
+            break
+        bins = [start + timedelta(hours=i) for i in range(k)]
+        ac = [power.get(t) for t in bins]
+        outdoor = [observed[1].get(t) for t in bins[-2:]]
+        if not valid(ac, k, 0, 10000) or not valid(outdoor, 2):
+            continue
+        measured = [w / 1000 for w in ac]
+        inputs = [
+            1,
+            heat,
+            fmean(measured[-2:]),
+            fmean(measured),
+            fmean(outdoor),
+            outdoor[1] - outdoor[0],
+        ]
+        bedroom = [room.get(t) for t in bins[-2:]]
+        use_room = valid(bedroom, 2, 5, 40)
+        if use_room:
+            inputs.extend([bedroom[1], bedroom[1] - bedroom[0]])
+        weights = (_BEDROOM if use_room else _OUTDOOR)[k]
+        estimate = sum(x * w for x, w in zip(inputs, weights, strict=True))
+        return {
+            "hours": k,
+            "measured": measured,
+            "source": "bedroom" if use_room else "outdoor",
+            "remaining": max(0.0, min(estimate, 6.0 * (10 - k))),
+        }
+    return previous
+
+
 # Relative hourly circuit energy, normalized within each half of the night.
 PROFILE = (
     0.12904936,
@@ -70,7 +136,7 @@ PROFILE = (
 )
 
 
-def allocate(target, embedded_w, elapsed, minutes):
+def allocate(target, embedded_w, elapsed, minutes, *, update=None):
     """Preserve previously forecast elapsed kWh and only fill positive deficits."""
     count = 60 // minutes
     if (
@@ -79,15 +145,25 @@ def allocate(target, embedded_w, elapsed, minutes):
         or not all(math.isfinite(x) and x >= 0 for x in [target, *elapsed, *embedded_w])
     ):
         raise ValueError("incomplete paired history")
+    scale = 1.0 if update else target
     shape = [
-        target * share * w / sum(group) / count
+        scale * share * w / sum(group) / count
         for group, share in ((PROFILE[:5], 0.63), (PROFILE[5:], 0.37))
         for w in group
         for _ in range(count)
     ]
     future = shape[len(elapsed) :]
     native = [w * minutes / 60000 for w in embedded_w]
-    budget = max(0, min(sum(future), target - sum(elapsed)) - sum(native))
+    if update:
+        # A late update covers only the unelapsed fraction of its profile.
+        # On every subsequent roll also debit intervening planned slots.
+        pos = update["hours"] * count
+        ratio = update["remaining"] / sum(shape[pos:])
+        future = [value * ratio for value in future]
+        left = update["remaining"] - sum(elapsed[pos:])
+    else:
+        left = target - sum(elapsed)
+    budget = max(0, min(sum(future), left) - sum(native))
     deficits = [max(0, goal - base) for goal, base in zip(future, native, strict=True)]
     total = sum(deficits)
     extra = [budget * d / total if total else 0.0 for d in deficits]
@@ -143,7 +219,9 @@ def reference(start, observed, forecast, *, slot=None):
     base = estimates.get("retained_heat")
     increment = 0.0
     evening = window(outdoor, -3, -1)
-    refreshed = slot is not None and slot >= start - timedelta(hours=1) and valid(evening, 2)
+    refreshed = (
+        slot is not None and slot >= start - timedelta(hours=1) and valid(evening, 2)
+    )
     if base is not None:
         # Two alternative fits, never cumulative. Both require persistent heat
         # in the issue-time forecast for the second half of the night.
@@ -211,8 +289,19 @@ class Cooling:
             "meter": self.sensors[0],
         }
 
-    async def apply(self, local, minutes, load, embedded, observed, forecast, source,
-                    *, residual=None):
+    async def apply(
+        self,
+        local,
+        minutes,
+        load,
+        embedded,
+        observed,
+        forecast,
+        source,
+        *,
+        residual=None,
+        live_ac=None,
+    ):
         slot = local.replace(
             minute=local.minute - local.minute % minutes, second=0, microsecond=0
         )
@@ -273,12 +362,27 @@ class Cooling:
             ):
                 return load, {**self.status("unpaired_meter"), **ref}
             separate = self.mode == "retained_heat"
-            if separate and (not residual or len(residual) < last or not all(
-                math.isfinite(w) and w >= 0 for w in residual[first:last]
-            )):
+            if separate and (
+                not residual
+                or len(residual) < last
+                or not all(math.isfinite(w) and w >= 0 for w in residual[first:last])
+            ):
                 return load, {**self.status("unpaired_meter"), **ref}
-            plan, delta = allocate(target or 0.0, native, consumed, minutes)
+            update = None
+            if separate:
+                update = checkpoint(
+                    start,
+                    slot,
+                    ref.get("degree_hours"),
+                    observed,
+                    live_ac,
+                    previous.get("checkpoint"),
+                )
+            plan, delta = allocate(
+                target or 0.0, native, consumed, minutes, update=update
+            )
             updated = {
+                "checkpoint": update,
                 "key": key,
                 "reference": ref,
                 "plan": plan,
@@ -299,6 +403,10 @@ class Cooling:
                     for i in range(0, len(slots), n)
                 ]
 
+            count = 60 // minutes
+            hourly = [sum(plan[i : i + count]) for i in range(0, len(plan), count)]
+            measured = update["measured"] if update else []
+            hourly[: len(measured)] = measured
             result = load.copy()
             for index, w in enumerate(delta, first):
                 if separate:
@@ -309,18 +417,23 @@ class Cooling:
                 **self.status("off" if self.mode == "off" else "ready"),
                 **ref,
                 "slot": slot.isoformat(),
-                "non_ac_kwh": sum(residual[first:last]) * minutes / 60000 if separate else None,
-                "house_delta_kwh": (sum(result[first:last]) - sum(load[first:last])) * minutes / 60000,
+                "non_ac_kwh": sum(residual[first:last]) * minutes / 60000
+                if separate
+                else None,
+                "house_delta_kwh": (sum(result[first:last]) - sum(load[first:last]))
+                * minutes
+                / 60000,
                 "target_kwh": target,
                 "elapsed_kwh": sum(consumed),
                 "embedded_kwh": sum(native) * minutes / 60000,
                 "added_kwh": sum(delta) * minutes / 60000,
-                "projected_kwh": sum(plan),
-                "predawn_kwh": sum(plan[len(plan) // 2 :]),
+                "adaptive_hours": len(measured),
+                "adaptive_source": update["source"] if update else None,
+                "measured_kwh": sum(measured) if measured else None,
+                "remaining_kwh": sum(plan[len(consumed) :]),
+                "projected_kwh": sum(hourly),
+                "predawn_kwh": sum(hourly[5:]),
                 "hourly_added_kwh": by_hour(delta),
                 "hourly_embedded_kwh": by_hour(native),
-                "hourly_kwh": [
-                    round(sum(plan[i : i + 60 // minutes]), 5)
-                    for i in range(0, len(plan), 60 // minutes)
-                ],
+                "hourly_kwh": [round(value, 5) for value in hourly],
             }

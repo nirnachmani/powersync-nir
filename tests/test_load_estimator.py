@@ -3008,29 +3008,39 @@ def test_cooling_cutoff_uses_ready_read_in_same_solve_and_discards_obsolete_work
 
 def _night_case(monkeypatch, mode="retained_heat", late=23.0):
     from unittest.mock import AsyncMock
+
     m = _load_estimator_module(monkeypatch)
     from power_sync.optimization.cooling import Cooling
 
     zone = ZoneInfo("Australia/Adelaide")
     start = datetime(2026, 12, 20, 21, 30, tzinfo=zone)
     monkeypatch.setattr(m.dt_util, "as_local", lambda t: t.astimezone(zone))
-    est = m.LoadEstimator(SimpleNamespace(async_add_executor_job=_fake_executor), "sensor.house")
-    store = SimpleNamespace(async_load=AsyncMock(return_value=None), async_save=AsyncMock())
+    est = m.LoadEstimator(
+        SimpleNamespace(async_add_executor_job=_fake_executor), "sensor.house"
+    )
+    store = SimpleNamespace(
+        async_load=AsyncMock(return_value=None), async_save=AsyncMock()
+    )
     est.cooling = Cooling(mode, ("sensor.ac", "sensor.temp", "sensor.dew"), store)
-    history = [(start - timedelta(days=7) + timedelta(minutes=30*i), 1000.) for i in range(-8, 42)]
+    history = [
+        (start - timedelta(days=7) + timedelta(minutes=30 * i), 1000.0)
+        for i in range(-8, 42)
+    ]
     hour = timedelta(hours=1)
     obs = (
-        {t: 200. for t, _ in history},
-        {start+i*hour: 20 if i < -15 else 30 for i in range(-63, -3)},
-        {start+i*hour: 12 for i in range(-7, -3)},
+        {t: 200.0 for t, _ in history},
+        {start + i * hour: 20 if i < -15 else 30 for i in range(-63, -3)},
+        {start + i * hour: 12 for i in range(-7, -3)},
     )
-    temps = [(start + i*hour, 25 if i < 5 else late) for i in range(10)]
-    means = {(t.weekday(), t.hour, t.minute//30): 15 for t, _ in history}
+    temps = [(start + i * hour, 25 if i < 5 else late) for i in range(10)]
+    means = {(t.weekday(), t.hour, t.minute // 30): 15 for t, _ in history}
     est.request_history_refresh = lambda: m._LoadHistorySnapshot(
-        0, est._history_source(), start - 3*hour, history, {}, [], means, 0.05, obs
+        0, est._history_source(), start - 3 * hour, history, {}, [], means, 0.05, obs
     )
-    est._fetch_forecast_temperatures = AsyncMock(return_value=(temps, {"type":"hourly", "entity_id":"weather.test"}))
-    est._recent_load_scales = lambda *a, **kw: [1.2]*len(a[2])
+    est._fetch_forecast_temperatures = AsyncMock(
+        return_value=(temps, {"type": "hourly", "entity_id": "weather.test"})
+    )
+    est._recent_load_scales = lambda *a, **kw: [1.2] * len(a[2])
     return est, start, obs, temps
 
 
@@ -3042,13 +3052,17 @@ def test_cooling_independent_house_only_on_active_model_one(monkeypatch, mode):
     native = est._archive_load[2]
     dg = est._history_diagnostics["cooling"]
     assert watts[:36] == list(native[:36]) and watts[156:] == list(native[156:])
-    assert native[48] == pytest.approx(1800.)
+    assert native[48] == pytest.approx(1800.0)
     if mode == "retained_heat":
-        assert sum(watts[36:156])/12000 == pytest.approx(8 + dg["target_kwh"])
+        assert sum(watts[36:156]) / 12000 == pytest.approx(8 + dg["target_kwh"])
         assert dg["non_ac_kwh"] == pytest.approx(8)
-        assert dg["house_delta_kwh"] == pytest.approx(sum(w-n for w,n in zip(watts, native))/12000)
+        assert dg["house_delta_kwh"] == pytest.approx(
+            sum(w - n for w, n in zip(watts, native)) / 12000
+        )
     else:
-        assert sum(watts)/12000 == pytest.approx(sum(native)/12000 + dg["added_kwh"])
+        assert sum(watts) / 12000 == pytest.approx(
+            sum(native) / 12000 + dg["added_kwh"]
+        )
     obs[0].clear()
     assert _run(est.get_forecast(14, now)) == pytest.approx(native)
     assert est._history_diagnostics["cooling"]["status"] == "unpaired_meter"
@@ -3057,8 +3071,8 @@ def test_cooling_independent_house_only_on_active_model_one(monkeypatch, mode):
 def test_cooling_bounded_heat_replaced_after_evening_bins(monkeypatch):
     est, start, obs, _ = _night_case(monkeypatch, late=31)
     hour = timedelta(hours=1)
-    obs[1].update({start - i*hour: 37. for i in (5, 4)})
-    obs[1].update({start - i*hour: 33. for i in (3, 2)})
+    obs[1].update({start - i * hour: 37.0 for i in (5, 4)})
+    obs[1].update({start - i * hour: 33.0 for i in (3, 2)})
 
     def issue(time):
         _run(est.get_forecast(14, time))
@@ -3066,18 +3080,22 @@ def test_cooling_bounded_heat_replaced_after_evening_bins(monkeypatch):
         assert dg["status"] == "ready"
         return dg
 
-    initial = issue(start - 3*hour)
+    initial = issue(start - 3 * hour)
     refreshed = issue(start - hour)
-    assert initial["target_kwh"] - refreshed["target_kwh"] == pytest.approx(4 - 1.4192746)
+    assert initial["target_kwh"] - refreshed["target_kwh"] == pytest.approx(
+        4 - 1.4192746
+    )
     assert initial["heat_increment_kwh"] == 4
     assert refreshed["heat_stage"] == "evening"
-    assert refreshed["targets_kwh"]["hot_evening"] == initial["targets_kwh"]["hot_evening"]
+    assert (
+        refreshed["targets_kwh"]["hot_evening"] == initial["targets_kwh"]["hot_evening"]
+    )
     assert issue(start - hour)["target_kwh"] == refreshed["target_kwh"]
-    obs[1][start - 2*hour] = 29
+    obs[1][start - 2 * hour] = 29
     assert issue(start - hour)["heat_increment_kwh"] == 0
-    del obs[1][start - 2*hour]
+    del obs[1][start - 2 * hour]
     assert issue(start - hour)["heat_increment_kwh"] == 4
-    obs[1].update({start - i*hour: 43 for i in range(4,16)})
+    obs[1].update({start - i * hour: 43 for i in range(4, 16)})
     hot = issue(start - hour)
     assert hot["target_kwh"] <= 26
 
@@ -3085,24 +3103,90 @@ def test_cooling_bounded_heat_replaced_after_evening_bins(monkeypatch):
 def test_cooling_refresh_late_and_completed_overnight_hours(monkeypatch):
     import asyncio
     from unittest.mock import AsyncMock
+
     est, start, obs, _ = _night_case(monkeypatch)
     est.hass.async_create_background_task = asyncio.create_task
     hr = timedelta(hours=1)
     est._history_snapshot = est.request_history_refresh()
     meter = obs[0]
-    evening = {**obs[1], start - 2*hr: 32, start - 3*hr: 34}
-    samples = {start+i*hr: 1800 for i in range(3)}
+    evening = {**obs[1], start - 2 * hr: 32, start - 3 * hr: 34}
+    samples = {start + i * hr: 1800 for i in range(3)}
     outside = {**evening, **{t: 30 for t in samples}}
-    est.cooling.read = AsyncMock(side_effect=[({}, evening, obs[2]), (samples, outside, obs[2])])
+    est.cooling.read = AsyncMock(
+        side_effect=[({}, evening, obs[2]), (samples, outside, obs[2])]
+    )
 
     async def refresh():
-        for now in [start - hr, start + 3*hr]:
+        for now in [start - hr, start + 3 * hr]:
             est._request_cooling_refresh(est._history_snapshot, now)
             assert est._history_refresh_task is not None
             await est._history_refresh_task
             assert est._history_snapshot.cooling_data[0] is meter
-            est._request_cooling_refresh(est._history_snapshot, now+timedelta(minutes=5))
+            est._request_cooling_refresh(
+                est._history_snapshot, now + timedelta(minutes=5)
+            )
         assert est.cooling.read.await_count == 2
         assert est._history_snapshot.cooling_live == samples
 
     _run(refresh())
+
+
+@pytest.mark.parametrize(
+    "watts,room,expected", [(200, None, 3.451983527), (3000, 22, 11.627059177)]
+)
+def test_cooling_adaptive_replaces_remaining_and_survives_reload(
+    monkeypatch, watts, room, expected
+):
+    from dataclasses import replace
+
+    est, start, obs, _ = _night_case(monkeypatch)
+    hr = timedelta(hours=1)
+    snap = est.request_history_refresh()
+    live = {start + i * hr: watts for i in range(3)}
+    obs[1].update({t: 30 for t in live})
+    if room:
+        obs = (*obs, {t: room for t in live})
+    live[start + 3 * hr] = 9900  # current incomplete hour
+    est.request_history_refresh = lambda: replace(
+        snap, cooling_data=obs, cooling_live=live
+    )
+
+    def solve(t):
+        forecast = _run(est.get_forecast(14, t))
+        dg = est._history_diagnostics["cooling"]
+        assert dg["status"] == "ready"
+        return dg, forecast
+
+    solve(start - hr)
+    when = start + 3 * hr
+    assert not solve(when - timedelta(minutes=5))[0]["adaptive_hours"]
+    dg, values = solve(when)
+    assert dg["adaptive_hours"] == 3
+    assert dg["adaptive_source"] == ("bedroom" if room else "outdoor")
+    assert dg["measured_kwh"] == pytest.approx(watts * 3 / 1000)
+    assert dg["remaining_kwh"] == pytest.approx(expected)
+    assert dg["projected_kwh"] == pytest.approx(expected + dg["measured_kwh"])
+    assert sum(values[:84]) / 12000 == pytest.approx(expected + 7 * 0.8)
+    assert solve(when)[1] == pytest.approx(values)
+    est.cooling.store.async_load.return_value = est.cooling.saved
+    est.cooling.saved = None
+    live.clear()
+    later = solve(when + timedelta(minutes=5))[0]
+    assert later["remaining_kwh"] == pytest.approx(expected - (values[0] - 800) / 12000)
+    assert later["projected_kwh"] == pytest.approx(dg["projected_kwh"])
+
+
+def test_cooling_incomplete_meter_never_invents_usage(monkeypatch):
+    est, start, obs, _ = _night_case(monkeypatch)
+    hr = timedelta(hours=1)
+    _run(est.get_forecast(14, start - hr))
+    for i in range(4):
+        obs[1][start + i * hr] = 28
+        if i != 1:
+            obs[0][start + i * hr] = 1200
+    _run(est.get_forecast(14, start + 4 * hr))
+    dg = est._history_diagnostics["cooling"]
+    assert dg["status"] == "ready" and not dg["adaptive_hours"]
+    obs[0][start + hr] = 1200
+    _run(est.get_forecast(14, start + 4 * hr))
+    assert est._history_diagnostics["cooling"]["adaptive_hours"] == 4
