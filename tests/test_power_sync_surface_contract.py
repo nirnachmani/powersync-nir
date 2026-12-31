@@ -364,13 +364,15 @@ _SIGENERGY_EXPORT_HANDOFF_DELTA = '43483ebeee5f6b0264f3e62003d01d2a0a37301cbecc7
 
 def _before_efficiency_midpoint(actual: str) -> str:
     path = OPTIMIZATION / "battery_efficiency.py"
+    unrecognized = actual
+    actual = _before_regular_cycle_ev_ports(actual, path)
     previous = _git_show("399f029b46fbf3b2f4aef4b3124b878d7b8bbb20", path)
     diff = "\n".join(difflib.unified_diff(
         previous.splitlines(), actual.splitlines(), fromfile="before_efficiency_midpoint",
         tofile="efficiency_midpoint", lineterm="",
     ))
     expected = "805e5d5500fb37199ebac05033426be88bbe78cbca144a9ea2c874475a75af36"
-    return previous if hashlib.sha256(diff.encode()).hexdigest() == expected else actual
+    return previous if hashlib.sha256(diff.encode()).hexdigest() == expected else unrecognized
 
 
 def test_efficiency_midpoint_allowlist_does_not_relax_sample_acceptance():
@@ -1332,6 +1334,8 @@ _SHARED_OPPORTUNITY_MODULE = OPTIMIZATION.parent / 'automations/shared_opportuni
 _QUIET_SOLAR_DISCOVERY_REVIEWED = '49d4af6dbf53758f3a5d0639a2c35f0d15721444'
 _EV_SESSION_REPORTING = OPTIMIZATION.parent / 'automations/ev_charging_session.py'
 _REGULAR_CYCLE_EV_PORTS = (
+    ('460b0afd766aa3b7f213d6cf92bc4e8bd2d83ae2', {COORDINATOR, OPTIMIZATION / 'battery_efficiency.py'}),
+    ('9463bc068b2a385e29292f988b1662d802cce375', {OPTIMIZATION / 'battery_efficiency.py'}),
     (_QUIET_SOLAR_DISCOVERY_REVIEWED, {_SOLAR_RETEST_ROLLBACK_ACTIONS, _EV_SESSION_REPORTING}),
     # Retained Heat: each exact reviewed feature delta, newest first.
     ('769b7ee01628d6a57e3522d360baa3dea4f1dd1a', {LOAD_ESTIMATOR, OPTIMIZATION / 'cooling.py'}),
@@ -1409,6 +1413,20 @@ def _before_regular_cycle_ev_ports(actual: str, path: Path) -> str:
         if path in paths and actual == _git_show(reviewed, path):
             actual = _git_show(reviewed + '^', path)
     return actual
+
+
+@pytest.mark.parametrize('guard', [
+    'and not manual_control_payload and rollover_prepared is None',
+    'learned[0] is self._current_schedule and self.battery_efficiency_learning_enabled',
+    'home_w=native_home_load_w, solar_kw=solar_forecast, export_allowed=battery_export_allowed',
+])
+def test_learned_battery_loss_lineage_rejects_unreviewed_dispatch_changes(guard):
+    actual = (ROOT / COORDINATOR).read_text(encoding='utf-8')
+    parent = _git_show('460b0afd766aa3b7f213d6cf92bc4e8bd2d83ae2^', COORDINATOR)
+    assert _before_regular_cycle_ev_ports(actual, COORDINATOR) == _before_regular_cycle_ev_ports(parent, COORDINATOR)
+    assert actual.count(guard) == 1
+    changed = actual.replace(guard, 'unreviewed', 1)
+    assert _before_regular_cycle_ev_ports(changed, COORDINATOR) == changed
 
 
 @pytest.mark.parametrize('path,guard', [
