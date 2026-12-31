@@ -2631,7 +2631,7 @@ def test_daily_supply_charge_setting_persists_and_reoptimizes(opt_module):
     assert background_tasks == ["powersync_settings_reoptimize"]
 
 
-@pytest.mark.parametrize("target,expected", [("0.64", .64), ("", None), (0, 0.)])
+@pytest.mark.parametrize("target,expected", [("0.64", .64), (0.6745, 0.6745), ("", None), (0, 0.)])
 def test_cost_neutral_daily_target_persists_without_changing_supply_charge(opt_module, target, expected):
     coordinator = _coordinator(opt_module, "amber", daily_supply_charge=1.42, cost_neutral_daily_target=1.)
     updates, _, background_tasks = _prepare_enabled_settings_coordinator(coordinator)

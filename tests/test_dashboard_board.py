@@ -1281,6 +1281,27 @@ def test_cost_neutral_supply_charge_uses_tariff_currency_without_conversion():
         assert data["config"]["step"]["covau_manual_tariff"]["data"]["supply_c_per_day"].endswith("(c/day)")
 
 
+def test_cost_neutral_daily_target_accepts_four_decimal_places():
+    out = _run_board(r"""
+  const key = 'cost_neutral_daily_target';
+  const dialog = new T.PsSettingsDialog();
+  dialog._editor = T.PS_SETTING_EDITORS.cost_neutral;
+  dialog._fields = [key];
+  dialog._values = { [key]: 0.67 };
+  const input = { value: '0.6745' };
+  dialog.querySelector = () => input;
+  const html = dialog._fieldHtml(key);
+  const changed = dialog._changes();
+  input.value = '';
+  console.log(JSON.stringify({ html, changed, cleared: dialog._changes() }));
+""")
+    for attr in ('step="0.0001"', 'min="0"', 'max="20"'):
+        assert attr in out["html"]
+    assert "required" not in out["html"]
+    assert out["changed"]["patch"] == {"cost_neutral_daily_target": 0.6745}
+    assert out["cleared"]["patch"] == {"cost_neutral_daily_target": None}
+
+
 def test_optimizer_car_fields_hide_only_when_both_inventories_are_known_empty():
     out = _run_board(r"""
   (async () => {
