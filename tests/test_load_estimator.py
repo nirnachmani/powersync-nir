@@ -3004,3 +3004,51 @@ def test_cooling_cutoff_uses_ready_read_in_same_solve_and_discards_obsolete_work
         assert est._history_snapshot is None
 
     _run(run())
+
+
+def _night_case(monkeypatch, mode="retained_heat", late=23.0):
+    from unittest.mock import AsyncMock
+    m = _load_estimator_module(monkeypatch)
+    from power_sync.optimization.cooling import Cooling
+
+    zone = ZoneInfo("Australia/Adelaide")
+    start = datetime(2026, 12, 20, 21, 30, tzinfo=zone)
+    monkeypatch.setattr(m.dt_util, "as_local", lambda t: t.astimezone(zone))
+    est = m.LoadEstimator(SimpleNamespace(async_add_executor_job=_fake_executor), "sensor.house")
+    store = SimpleNamespace(async_load=AsyncMock(return_value=None), async_save=AsyncMock())
+    est.cooling = Cooling(mode, ("sensor.ac", "sensor.temp", "sensor.dew"), store)
+    history = [(start - timedelta(days=7) + timedelta(minutes=30*i), 1000.) for i in range(-8, 42)]
+    hour = timedelta(hours=1)
+    obs = (
+        {t: 200. for t, _ in history},
+        {start+i*hour: 20 if i < -15 else 30 for i in range(-63, -3)},
+        {start+i*hour: 12 for i in range(-7, -3)},
+    )
+    temps = [(start + i*hour, 25 if i < 5 else late) for i in range(10)]
+    means = {(t.weekday(), t.hour, t.minute//30): 15 for t, _ in history}
+    est.request_history_refresh = lambda: m._LoadHistorySnapshot(
+        0, est._history_source(), start - 3*hour, history, {}, [], means, 0.05, obs
+    )
+    est._fetch_forecast_temperatures = AsyncMock(return_value=(temps, {"type":"hourly", "entity_id":"weather.test"}))
+    est._recent_load_scales = lambda *a, **kw: [1.2]*len(a[2])
+    return est, start, obs, temps
+
+
+@pytest.mark.parametrize("mode", ["retained_heat", "off", "hot_evening"])
+def test_cooling_independent_house_only_on_active_model_one(monkeypatch, mode):
+    est, start, obs, temps = _night_case(monkeypatch, mode)
+    now = start - timedelta(hours=3)
+    watts = _run(est.get_forecast(14, now))
+    native = est._archive_load[2]
+    dg = est._history_diagnostics["cooling"]
+    assert watts[:36] == list(native[:36]) and watts[156:] == list(native[156:])
+    assert native[48] == pytest.approx(1800.)
+    if mode == "retained_heat":
+        assert sum(watts[36:156])/12000 == pytest.approx(8 + dg["target_kwh"])
+        assert dg["non_ac_kwh"] == pytest.approx(8)
+        assert dg["house_delta_kwh"] == pytest.approx(sum(w-n for w,n in zip(watts, native))/12000)
+    else:
+        assert sum(watts)/12000 == pytest.approx(sum(native)/12000 + dg["added_kwh"])
+    obs[0].clear()
+    assert _run(est.get_forecast(14, now)) == pytest.approx(native)
+    assert est._history_diagnostics["cooling"]["status"] == "unpaired_meter"

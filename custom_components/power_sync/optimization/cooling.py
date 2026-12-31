@@ -195,7 +195,8 @@ class Cooling:
             "meter": self.sensors[0],
         }
 
-    async def apply(self, local, minutes, load, embedded, observed, forecast, source):
+    async def apply(self, local, minutes, load, embedded, observed, forecast, source,
+                    *, residual=None):
         slot = local.replace(
             minute=local.minute - local.minute % minutes, second=0, microsecond=0
         )
@@ -255,6 +256,11 @@ class Cooling:
                 or not all(math.isfinite(v) and v >= 0 for v in native)
             ):
                 return load, {**self.status("unpaired_meter"), **ref}
+            separate = self.mode == "retained_heat"
+            if separate and (not residual or len(residual) < last or not all(
+                math.isfinite(w) and w >= 0 for w in residual[first:last]
+            )):
+                return load, {**self.status("unpaired_meter"), **ref}
             plan, delta = allocate(target or 0.0, native, consumed, minutes)
             updated = {
                 "key": key,
@@ -279,11 +285,16 @@ class Cooling:
 
             result = load.copy()
             for index, w in enumerate(delta, first):
-                result[index] += w
+                if separate:
+                    result[index] = residual[index] + embedded[index] + w
+                else:
+                    result[index] += w
             return result, {
                 **self.status("off" if self.mode == "off" else "ready"),
                 **ref,
                 "slot": slot.isoformat(),
+                "non_ac_kwh": sum(residual[first:last]) * minutes / 60000 if separate else None,
+                "house_delta_kwh": (sum(result[first:last]) - sum(load[first:last])) * minutes / 60000,
                 "target_kwh": target,
                 "elapsed_kwh": sum(consumed),
                 "embedded_kwh": sum(native) * minutes / 60000,

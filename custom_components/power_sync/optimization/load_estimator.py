@@ -492,9 +492,12 @@ class LoadEstimator:
                 temperature_source = None
                 cooling = self.cooling if not self.away_mode else None
                 embedded = []
+                residual = None
                 pair = None
                 if cooling and history_snapshot.cooling_data:
                     pair = (history_snapshot.cooling_data[0], embedded)
+                    if getattr(cooling, "mode", None) == "retained_heat":
+                        residual = []
                 if history_snapshot.alpha is not None or pair:
                     forecast_temps, temperature_source = await self._fetch_forecast_temperatures(horizon_hours)
                 forecast = await self.hass.async_add_executor_job(
@@ -506,6 +509,7 @@ class LoadEstimator:
                         alpha=history_snapshot.alpha,
                         historical_temps=history_snapshot.historical_temps or None,
                         **({"cooling_pair": pair} if pair else {}),
+                        **({"residual": residual} if residual is not None else {}),
                     )
                 )
                 try:
@@ -530,6 +534,7 @@ class LoadEstimator:
                                 dt_util.as_local(forecast_start), self.interval_minutes,
                                 forecast, embedded, history_snapshot.cooling_data,
                                 forecast_temps or [], temperature_source,
+                                **({"residual": residual} if residual is not None else {}),
                             )
                             if history_snapshot.cooling_data:
                                 diagnostics["observations_as_of"] = (
@@ -909,6 +914,7 @@ class LoadEstimator:
         alpha: float | None = None,
         historical_temps: list[tuple[datetime, float]] | None = None,
         cooling_pair: tuple[dict[datetime, float], list[float]] | None = None,
+        residual: list[float] | None = None,
     ) -> list[float]:
         """Generate forecast using historical pattern matching with optional temperature scaling.
 
@@ -945,6 +951,18 @@ class LoadEstimator:
                             and all(ts in paired for ts, _ in peers)):
                         pattern[key] = peers
 
+        # Build a second pattern BEFORE outlier rejection. Temperature and recent
+        # ratios still belong to the native fallback and embedded AC, never to this
+        # residual. Missing circuit readings are not zero consumption.
+        remainder = []
+        if residual is not None and cooling_pair and not away:
+            circuit = cooling_pair[0]
+            remainder = [
+                (ts, max(0.0, watts - circuit[ts])) for ts, watts in history
+                if ts in circuit and math.isfinite(circuit[ts]) and circuit[ts] >= 0
+            ]
+        residual_pattern = self._history_pattern(remainder) if remainder else {}
+
         # Build hourly forecast-temp lookup (slot_local_hour -> temp_c) for O(1) per slot
         temp_map: dict[datetime, float] = {}
         if forecast_temps and alpha is not None and bucket_temp_averages is not None:
@@ -976,6 +994,10 @@ class LoadEstimator:
                 current_time,
             )
 
+            if residual is not None and remainder:
+                residual.append(self._history_bucket_forecast(
+                    residual_pattern, remainder, dow, hour, half_hour, current_time,
+                ))
             scale = 1.0
             # Temperature scaling
             if temp_map and bucket_temp_averages is not None and alpha is not None:
@@ -1002,6 +1024,8 @@ class LoadEstimator:
             current_time += timedelta(minutes=self.interval_minutes)
 
         # Apply smoothing
+        if residual:
+            residual[:] = self._smooth_forecast(residual)
         forecast = self._smooth_forecast(forecast)
 
         if away:
