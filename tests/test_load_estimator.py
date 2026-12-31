@@ -3052,3 +3052,57 @@ def test_cooling_independent_house_only_on_active_model_one(monkeypatch, mode):
     obs[0].clear()
     assert _run(est.get_forecast(14, now)) == pytest.approx(native)
     assert est._history_diagnostics["cooling"]["status"] == "unpaired_meter"
+
+
+def test_cooling_bounded_heat_replaced_after_evening_bins(monkeypatch):
+    est, start, obs, _ = _night_case(monkeypatch, late=31)
+    hour = timedelta(hours=1)
+    obs[1].update({start - i*hour: 37. for i in (5, 4)})
+    obs[1].update({start - i*hour: 33. for i in (3, 2)})
+
+    def issue(time):
+        _run(est.get_forecast(14, time))
+        dg = est._history_diagnostics["cooling"]
+        assert dg["status"] == "ready"
+        return dg
+
+    initial = issue(start - 3*hour)
+    refreshed = issue(start - hour)
+    assert initial["target_kwh"] - refreshed["target_kwh"] == pytest.approx(4 - 1.4192746)
+    assert initial["heat_increment_kwh"] == 4
+    assert refreshed["heat_stage"] == "evening"
+    assert refreshed["targets_kwh"]["hot_evening"] == initial["targets_kwh"]["hot_evening"]
+    assert issue(start - hour)["target_kwh"] == refreshed["target_kwh"]
+    obs[1][start - 2*hour] = 29
+    assert issue(start - hour)["heat_increment_kwh"] == 0
+    del obs[1][start - 2*hour]
+    assert issue(start - hour)["heat_increment_kwh"] == 4
+    obs[1].update({start - i*hour: 43 for i in range(4,16)})
+    hot = issue(start - hour)
+    assert hot["target_kwh"] <= 26
+
+
+def test_cooling_refresh_late_and_completed_overnight_hours(monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+    est, start, obs, _ = _night_case(monkeypatch)
+    est.hass.async_create_background_task = asyncio.create_task
+    hr = timedelta(hours=1)
+    est._history_snapshot = est.request_history_refresh()
+    meter = obs[0]
+    evening = {**obs[1], start - 2*hr: 32, start - 3*hr: 34}
+    samples = {start+i*hr: 1800 for i in range(3)}
+    outside = {**evening, **{t: 30 for t in samples}}
+    est.cooling.read = AsyncMock(side_effect=[({}, evening, obs[2]), (samples, outside, obs[2])])
+
+    async def refresh():
+        for now in [start - hr, start + 3*hr]:
+            est._request_cooling_refresh(est._history_snapshot, now)
+            assert est._history_refresh_task is not None
+            await est._history_refresh_task
+            assert est._history_snapshot.cooling_data[0] is meter
+            est._request_cooling_refresh(est._history_snapshot, now+timedelta(minutes=5))
+        assert est.cooling.read.await_count == 2
+        assert est._history_snapshot.cooling_live == samples
+
+    _run(refresh())

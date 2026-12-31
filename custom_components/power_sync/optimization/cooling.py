@@ -122,9 +122,9 @@ def observations(rows, sensors, multiplier):
     return tuple(data)
 
 
-def reference(start, observed, forecast):
+def reference(start, observed, forecast, *, slot=None):
     """Use issue-time hourly points, never a daily low or observed future weather."""
-    _, outdoor, dew = observed
+    _, outdoor, dew = observed[:3]
 
     def window(source, first, end):
         return [source.get(start + timedelta(hours=i)) for i in range(first, end)]
@@ -139,11 +139,27 @@ def reference(start, observed, forecast):
     if all(x is None for x in night):
         forecast_start -= timedelta(minutes=30)
         night = window({t + timedelta(minutes=30): v for t, v in forecast}, 0, 10)
+    estimates = targets(day, prior, humid, night)
+    base = estimates.get("retained_heat")
+    increment = 0.0
+    evening = window(outdoor, -3, -1)
+    refreshed = slot is not None and slot >= start - timedelta(hours=1) and valid(evening, 2)
+    if base is not None:
+        # Two alternative fits, never cumulative. Both require persistent heat
+        # in the issue-time forecast for the second half of the night.
+        recent = evening if refreshed else day[-2:]
+        slope = 1.4192746010998443 if refreshed else 1.29339572291733
+        excess = min(fmean(recent) - 32, fmean(night[5:]) - 27)
+        increment = max(0.0, min(4.0, 26 - base, slope * excess))
+        estimates["retained_heat"] = base + increment
     return {
-        "targets_kwh": targets(day, prior, humid, night),
+        "targets_kwh": estimates,
+        "base_retained_heat_kwh": base,
+        "heat_increment_kwh": increment,
+        "heat_stage": "evening" if refreshed else "initial",
         "hourly_start": start.isoformat(),
         "forecast_start": forecast_start.isoformat(),
-        "observed_until": (start - timedelta(hours=3)).isoformat(),
+        "observed_until": (start - timedelta(hours=1 if refreshed else 3)).isoformat(),
         "hourly_c": night,
         "day_hours": sum(v is not None for v in day),
         "prior_hours": sum(v is not None for v in prior),
@@ -228,7 +244,7 @@ class Cooling:
             if local < start:
                 if not source or source.get("type") != "hourly":
                     return load, self.status("missing_hourly")
-                ref = reference(start, observed, forecast)
+                ref = reference(start, observed, forecast, slot=slot)
                 ref.update(
                     issued_at=local.isoformat(),
                     night=start.date().isoformat(),

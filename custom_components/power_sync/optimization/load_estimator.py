@@ -120,6 +120,7 @@ class _LoadHistorySnapshot:
     cooling_data: tuple[dict[datetime, float], ...] | None = None
     cooling_as_of: datetime | None = None
     cooling_retry_at: datetime | None = None
+    cooling_live: dict[datetime, float] | None = None
 
 
 class LoadEstimator:
@@ -620,24 +621,35 @@ class LoadEstimator:
         if not self.cooling or self.away_mode or (task and not task.done()):
             return
         local = dt_util.as_local(now)
+        adaptive = getattr(self.cooling, "mode", None) == "retained_heat"
         cutoff = local.replace(hour=18, minute=30, second=0, microsecond=0)
-        if local.month not in (
-            11,
-            12,
-            1,
-            2,
-            3,
-        ) or not cutoff <= local < cutoff + timedelta(hours=3):
+        midnight = cutoff.replace(hour=0)
+        overnight = adaptive and midnight <= local < midnight + timedelta(hours=7)
+        if local.month not in (11, 12, 1, 2, 3):
             return
+        if overnight:
+            cutoff = midnight + ((local - midnight) // timedelta(hours=1)) * timedelta(hours=1)
+        elif not cutoff <= local < cutoff + timedelta(hours=3):
+            return
+        elif adaptive and local >= cutoff + timedelta(hours=2):
+            cutoff += timedelta(hours=2)
         if snapshot.cooling_retry_at and now < snapshot.cooling_retry_at:
             return
         observed = snapshot.cooling_data
         checked = snapshot.cooling_as_of or snapshot.as_of
         if checked >= cutoff:
             if observed:
-                _, outdoor, dew = observed
+                meter, outdoor, dew = observed[:3]
                 last = cutoff - timedelta(hours=1)
-                if last in outdoor and last in dew:
+                if overnight:
+                    live = snapshot.cooling_live if snapshot.cooling_live is not None else meter
+                    ready = last in outdoor and last in live
+                elif cutoff.hour == 20:
+                    ready = (last in outdoor and last - timedelta(hours=1) in outdoor
+                             and last - timedelta(hours=2) in dew)
+                else:
+                    ready = last in outdoor and last in dew
+                if ready:
                     return
             # The hourly statistics job can finish just after the first solve.
             if now - checked < timedelta(minutes=1):
@@ -674,11 +686,13 @@ class LoadEstimator:
             or self.away_mode
         ):
             return
-        if fresh and previous:
-            fresh = (previous[0], fresh[1], fresh[2])
         if fresh:
+            live = fresh[0]
+            if previous:
+                fresh = (previous[0], *fresh[1:])
             self._history_snapshot = replace(
-                snapshot, cooling_data=fresh, cooling_as_of=now, cooling_retry_at=None
+                snapshot, cooling_data=fresh, cooling_as_of=now, cooling_retry_at=None,
+                cooling_live=live,
             )
         else:
             self._history_snapshot = replace(snapshot, cooling_retry_at=now + timedelta(minutes=1))
