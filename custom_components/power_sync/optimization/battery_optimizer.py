@@ -7395,15 +7395,16 @@ class BatteryOptimizer:
                     # EV floor. This lets grid fallback remain feasible below
                     # the floor while still preventing battery-attributed EV
                     # draw from crossing it.
+                    # Meet at the floor: an idle battery can sit arbitrarily
+                    # close to it without creating an infeasible energy band.
                     floor_energy = raw_floor * cap
-                    floor_epsilon = min(0.001 * cap, 0.01)
                     A_ub[len(b_ub), energy_var(t)] = 1.0
                     A_ub[
                         len(b_ub), ev_battery_available_var(vehicle, t)
                     ] = -cap
                     # Unchosen lanes must not classify the same battery
-                    # against their unused floor or impose its deadband.
-                    inactive_margin = cap + floor_epsilon if vehicle in overlap_lane_ids else 0.0
+                    # against their unused floor.
+                    inactive_margin = cap if vehicle in overlap_lane_ids else 0.0
                     if inactive_margin:
                         A_ub[len(b_ub), ev_on_var(vehicle, t)] = inactive_margin
                     b_ub.append(floor_energy + inactive_margin)
@@ -7414,7 +7415,7 @@ class BatteryOptimizer:
                     ] = cap
                     if inactive_margin:
                         A_ub[len(b_ub), ev_on_var(vehicle, t)] = inactive_margin
-                    b_ub.append(cap - floor_energy - floor_epsilon + inactive_margin)
+                    b_ub.append(cap - floor_energy + inactive_margin)
 
                     A_ub[
                         len(b_ub), ev_battery_source_var(vehicle, t)

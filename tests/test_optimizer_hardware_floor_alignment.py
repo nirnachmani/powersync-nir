@@ -3744,6 +3744,64 @@ def test_negative_import_does_not_create_same_slot_charge_export_loop(
     assert result.grid_export_w[0] == pytest.approx(0.0, abs=0.1)
 
 
+def test_near_ev_floor_recovers_a_later_solar_allocation_for_adoption(
+    battery_optimizer_module, opt_module, monkeypatch,
+):
+    module = battery_optimizer_module
+    _select_backend(module, monkeypatch, "highs")
+    profile = "shared_ev_profile_a"
+    start = datetime(2026, 7, 13, 12, tzinfo=timezone.utc)
+    floor = 0.35
+    soc = floor + 5 / 40_000
+    prices = [0.3] * 12
+    optimizer = module.BatteryOptimizer(
+        capacity_wh=40_000, max_charge_w=10_000, max_discharge_w=10_000,
+        backup_reserve=0.20, hardware_reserve=0.05, interval_minutes=5,
+        horizon_hours=1, efficiency=1.0, terminal_weight=0.0,
+        max_grid_import_w=3000,
+    )
+    ev = module.EVChargePlan(
+        vehicle_id=profile, energy_needed_kwh=0.25, charge_efficiency=1.,
+        min_power_kw=1.4, max_power_kw=(0., 0., 6., 0., 6.) + (0.,) * 7,
+        battery_floor_soc=(floor,) * 12, allow_grid=(False,) * 12,
+        allow_battery=(True,) * 12, stop_at_battery_floor=(True,) * 12,
+        limit_grid_import=(True,) * 12,
+    )
+    result = optimizer.optimize(
+        import_prices=prices, export_prices=[0.02] * 12,
+        solar_forecast=[0., 0., 0., 3., 3.] + [0.] * 7, load_forecast=[0.] * 12,
+        current_soc=soc, allow_grid_charge=False, allow_battery_export=False,
+        schedule_timestamps=[start + timedelta(minutes=5 * i) for i in range(12)],
+        ev_plan=ev,
+    )
+    assert result.feasible and not result.degraded and result.solver_used == "highs"
+
+    battery = _FakeBattery()
+    coordinator = _execution_coordinator(opt_module, battery, soc=soc)
+    coordinator.battery_system = "sigenergy"
+    coordinator._enabled = True
+    coordinator._current_schedule = result.schedule
+    coordinator._last_optimizer_result = result
+    coordinator._pending_ev_charge_plan = [ev]
+    coordinator.get_api_data = lambda: {}
+    coordinator.async_set_updated_data = lambda data: None
+    now = result.schedule.actions[2].timestamp
+    monkeypatch.setattr(opt_module.dt_util, "now", lambda: now)
+    monkeypatch.setattr(opt_module.dt_util, "utcnow", lambda: now)
+    coordinator._adopt_solved_ev_series(result, settlement_import_prices=prices)
+
+    async def dispatch():
+        coordinator._execute_lock = asyncio.Lock()
+        await coordinator._execute_current_action_and_publish(result.schedule.actions[2])
+
+    asyncio.run(dispatch())
+    assert list(coordinator._last_ev_charge_by_vehicle_w) == [profile]
+    series = coordinator._last_ev_charge_by_vehicle_w[profile]
+    assert series == pytest.approx([0., 0., 0., 0., 3000.] + [0.] * 7)
+    assert coordinator._last_ev_source_by_vehicle_w[profile]["solar"] == pytest.approx(series)
+    assert not battery.force_charge_calls and not battery.force_discharge_calls
+
+
 def test_zero_fit_hold_survives_projection_just_above_the_reserve_floor(
     battery_optimizer_module,
     monkeypatch,

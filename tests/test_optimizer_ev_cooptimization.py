@@ -1946,6 +1946,58 @@ def test_consume_battery_grid_fallback_remains_feasible_below_the_floor(
     assert max(result.ev_source_by_vehicle_w["car"]["battery"]) < 1.0
 
 
+@pytest.mark.parametrize("above_floor_wh, allow_grid, later_solar", [
+    (0., False, False), (5., False, False), (20., False, False),
+    (0., True, False), (5., True, False), (20., True, False),
+    (5., False, True),
+])
+def test_joint_ev_plan_has_no_soc_gap_above_the_battery_floor(
+    optimizer_module, above_floor_wh, allow_grid, later_solar,
+):
+    floor = 0.35
+    optimizer = optimizer_module.BatteryOptimizer(
+        capacity_wh=40_000, max_charge_w=10_000, max_discharge_w=10_000,
+        backup_reserve=0.20, hardware_reserve=0.05, interval_minutes=5,
+        horizon_hours=1, efficiency=1.0, terminal_weight=0.0,
+        max_grid_import_w=3000,
+    )
+    power_by_slot = (0., 0., 6., 0., 6. if later_solar else 0.) + (0.,) * 7
+    car = _ev_plan(
+        optimizer_module, vehicle_id="shared_ev_profile_a",
+        max_power_kw=power_by_slot,
+        energy_needed_kwh=0.25, battery_floor_soc=(floor,) * 12,
+        allow_battery=(True,) * 12, allow_grid=(allow_grid,) * 12,
+        stop_at_battery_floor=(not allow_grid,) * 12,
+        limit_grid_import=(True,) * 12,
+    )
+    start = datetime(2026, 8, 19, 22, tzinfo=timezone.utc)
+    solar = [0., 0., 0., 3., 3.] + [0.] * 7 if later_solar else [0.] * 12
+    result = optimizer.optimize(
+        import_prices=[0.3] * 12, export_prices=[0.02] * 12,
+        solar_forecast=solar, load_forecast=[0.] * 12,
+        current_soc=floor + above_floor_wh / 40_000,
+        allow_grid_charge=False, allow_battery_export=False,
+        schedule_timestamps=[start + timedelta(minutes=5 * i) for i in range(12)],
+        ev_plan=car,
+    )
+
+    assert result.solver_used == "highs" and result.feasible and not result.degraded
+    expected_ev_w = [0.] * 12
+    if later_solar:
+        expected_ev_w[4] = 3000.
+    elif allow_grid and above_floor_wh == 0:
+        expected_ev_w[2] = 3000.
+    assert [a.ev_charge_w for a in result.schedule.actions] == pytest.approx(expected_ev_w)
+    assert max(result.grid_import_w) <= 3000. + 1e-6
+    sources = result.ev_source_by_vehicle_w.get("shared_ev_profile_a", {})
+    assert sum(sources.get("battery", ())) / 12 <= above_floor_wh + 1e-6
+    if later_solar:
+        assert sources["solar"] == pytest.approx(expected_ev_w)
+        assert max(result.grid_import_w) == pytest.approx(0.)
+    if not allow_grid or above_floor_wh > 0:
+        assert min(a.soc for a in result.schedule.actions) >= floor - 1e-6
+
+
 def test_limit_grid_import_uses_battery_then_grid_after_its_floor(
     optimizer_module,
 ):

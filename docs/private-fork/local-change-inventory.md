@@ -542,6 +542,14 @@ canonical identity and ownership checks; they are not API payload bypasses.
 
 ## Unified EV and site energy planning
 
+- Upstream `dd581125`: the joint optimizer no longer treats the narrow band
+  just above a car's home-battery floor as infeasible. With 5 Wh above a 35%
+  floor in an offline 40 kWh case, the old solve fell back to self-consumption;
+  the new solve keeps the EV off at the floor and can allocate 0.25 kWh of
+  later solar after the home battery recovers. The EV minimum, source budget,
+  stop-at-floor policy and inactive shared-lane guards remain in place. This
+  does not change charger dispatch authority or Powerwall tariff sessions.
+
 - Upstream `15e42444`: an alternate-target Smart Schedule preview for Generic
   or Sigenergy EVAC now accounts for existing plan windows of separate EV
   loadpoints, but never reserves the sibling profile on the same charger.
