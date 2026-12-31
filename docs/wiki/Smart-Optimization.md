@@ -39,6 +39,11 @@ longer labels the full block. If unavailable readings dominate, the block is
 left blank rather than filled from the plan. This does not change the car band
 or the current and future plan readouts.
 
+The car band shows recorded charging separately from future plan slots.
+Hover over a past interval to read its measured power; missing readings stay
+unknown. Time labels on the plan chart space out as needed to fit the chosen
+clock format and screen width.
+
 ## Dashboard history shortcuts
 
 Select a Home, Battery, Grid or Solar total in **Today so far**, or its label

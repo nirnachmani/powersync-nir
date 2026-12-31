@@ -3389,6 +3389,33 @@ PLAN_CAR_SVG = r"""
 """
 
 
+def test_optimizer_plan_hour_labels_fit_at_mobile_and_desktop_widths():
+    out = _run_board(PLAN_CAR_SVG + r"""
+      El.prototype.getComputedTextLength = function () { return this.textContent.length * 6.6; };
+      El.prototype.appendChild = function (el) { el.parentElement = this; this.children.push(el); };
+      El.prototype.remove = function () {
+        this.parentElement.children = this.parentElement.children.filter(el => el !== this);
+      };
+      const cases = [];
+      for (const width of [300, 360, 480, 600, 900, 1200]) {
+        for (const format of ['12', '24']) {
+          svg.clientWidth = width;
+          card._hass.locale = {language: 'en-US', time_format: format};
+          draw({schedule: {}});
+          const ticks = svg.children.filter(el => el.tag === 'text' && el.attrs.y === svg.clientHeight - 4);
+          cases.push({width, format, ticks: ticks.map(el => [Number(el.attrs.x), el.textContent])});
+        }
+      }
+      console.log(JSON.stringify(cases));
+    """)
+    for case in out:
+        ticks = case["ticks"]
+        assert len(ticks) >= (10 if case["width"] == 1200 else 2), case
+        assert ("PM" in " ".join(t for _, t in ticks)) == (case["format"] == "12"), case
+        for (x0, a), (x1, b) in zip(ticks, ticks[1:]):
+            assert x1 - x0 >= (len(a) + len(b)) / 2 * 6.6 + 8, case
+
+
 def test_plan_battery_band_and_scrub_show_dominant_past_activity():
     out = _run_board(PLAN_CAR_SVG + r"""
       const label = new El('b');

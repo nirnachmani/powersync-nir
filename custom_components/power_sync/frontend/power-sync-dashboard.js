@@ -3656,11 +3656,22 @@ class PsPlanCard extends PsCardBase {
       psSvg('text', { x: L - 6, y: actY + 9, 'text-anchor': 'end', class: 'row-lbl' }, svg).textContent = 'Battery';
       if (m.hasCar) psSvg('text', { x: L - 6, y: carY + 9, 'text-anchor': 'end', class: 'row-lbl' }, svg).textContent = 'Car';
     }
-    const step = narrow ? 6 : 3;
-    for (let h = Math.ceil(m.start / step) * step; h <= m.end; h += step) {
-      const label = psTime(hass, new Date(new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() + h * 3_600_000));
-      psSvg('text', { x: x(h), y: H - 4, 'text-anchor': 'middle' }, svg).textContent = label;
+    // Widen the tick interval only when the actual localized labels need it.
+    const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const ticks = [];
+    for (let h = Math.ceil(m.start / 3) * 3; h <= m.end; h += 3) {
+      const label = psSvg('text', { x: x(h), y: H - 4, 'text-anchor': 'middle' }, svg);
+      label.textContent = psTime(hass, new Date(midnight + h * 3_600_000));
+      ticks.push({ h, label });
     }
+    const widths = ticks.map(({ label }) => label.getComputedTextLength?.() || label.textContent.length * 7);
+    const labelWidth = Math.max(0, ...widths) + 8;
+    const step = [3, 6, 12, 24].find(hours => x(hours) - x(0) >= labelWidth) || 24;
+    ticks.forEach(({ h, label }, i) => {
+      const width = widths[i];
+      const px = x(h);
+      if (h % step || px - width / 2 < 0 || px + width / 2 > W) label.remove();
+    });
     psSvg('line', { x1: x(m.nowH), x2: x(m.nowH), y1: T - 6, y2: carY + bandH, stroke: css('--fg'), 'stroke-width': 1.25 }, svg);
     if (Number.isFinite(nowSoc)) psSvg('circle', { cx: x(m.nowH), cy: yS(nowSoc), r: 5, fill: css('--green'), stroke: css('--card'), 'stroke-width': 2 }, svg);
     psSvg('text', { x: x(m.nowH) + 6, y: T + 2, class: 'lbl-now' }, svg).textContent = 'Now';
