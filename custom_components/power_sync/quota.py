@@ -197,13 +197,16 @@ class QuotaLedger:
         direction: Direction,
         total_kwh: float,
         observed_at: datetime,
+        *,
+        allow_reset_outside_windows: bool = False,
     ) -> float:
         """Settle a metered daily total that normally resets at tariff midnight.
 
         A coordinator can briefly expose yesterday's cached daily total after
         midnight. A confirmed lower reading in the reset grace window replaces
         that stale baseline; a later decrease remains unsafe and disables the
-        marginal benefit.
+        marginal benefit. Callers opting into window-based recovery instead
+        require a new meter cycle with no eligible usage since the last sample.
         """
         observed_at = _aware(observed_at)
         total_kwh = max(0.0, _float(total_kwh))
@@ -232,7 +235,20 @@ class QuotaLedger:
             self._restore_availability_if_ready(direction)
             return 0.0
         if total_kwh < previous_total - 1e-9:
-            if self._within_reset_baseline_grace(observed_at):
+            if allow_reset_outside_windows:
+                # A total_increasing-style restart is safe only when the gap
+                # cannot hide eligible usage. Preserve any settled usage and
+                # do not re-establish baseline flags cleared by an earlier fault.
+                if total_kwh < previous_total * 0.9 and not any(
+                    rule.direction == direction
+                    and _window_overlap_seconds(previous_at, observed_at, rule) > 0
+                    for rule in self.rules
+                ):
+                    self.state.last_sample_at[direction] = observed_at.isoformat()
+                    self.state.last_meter_kwh[direction] = total_kwh
+                    self._restore_availability_if_ready(direction)
+                    return 0.0
+            elif self._within_reset_baseline_grace(observed_at):
                 self.state.last_sample_at[direction] = observed_at.isoformat()
                 self.state.last_meter_kwh[direction] = total_kwh
                 self._establish_baseline(direction, observed_at, authoritative=True)

@@ -4428,7 +4428,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         data = self._get_energy_data() or {}
         total_kwh = self._energy_summary_total_kwh(data, "import")
         if total_kwh is not None:
-            settled = ledger.observe_cumulative("import", total_kwh, now)
+            # energy_summary is the site's daily counter, not a lifetime meter.
+            settled = ledger.observe_daily_total(
+                "import", total_kwh, now, allow_reset_outside_windows=True,
+            )
         else:
             settled = ledger.observe_power(
                 "import",

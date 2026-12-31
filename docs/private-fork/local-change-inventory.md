@@ -1107,6 +1107,15 @@ caller and port only the missing outcome; don't copy a second planning path.
   reconcile conservatively. The fork has no upstream controlled-calibration
   reserve override to refresh.
 
+## Custom import tariff allowances
+
+- Upstream `4d34243b`: a delayed reset of the site's known daily import
+  counter no longer disables a custom tariff's remaining allowance if the
+  total falls by more than 10% and no eligible window overlaps the interval.
+  Keep settled usage and earlier faults; small corrections and resets that
+  could hide eligible energy still disable the allowance. Flow Power's
+  existing reset policy, lifetime counters, and CovaU are unchanged.
+
 ## Directly coupled files
 
 - `custom_components/power_sync/automations/shared_loadpoint.py`

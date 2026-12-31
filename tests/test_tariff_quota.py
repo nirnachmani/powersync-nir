@@ -5,11 +5,13 @@ from __future__ import annotations
 import ast
 from datetime import datetime, timedelta, timezone
 import importlib.util
+import math
 from pathlib import Path
 import sys
 import textwrap
 import types
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -128,6 +130,69 @@ def test_custom_tariff_ledger_settles_only_window_import_up_to_cap() -> None:
     assert ledger.remaining_kwh(
         tariff_quota.CUSTOM_TARIFF_IMPORT_RULE_ID
     ) == 0
+
+
+@pytest.mark.parametrize("reset_case,expected_credit", [
+    ("before_window", 18.),
+    ("overlaps_window", 0.),
+    ("small_decrease", 0.),
+    ("earlier_fault", 0.),
+])
+def test_custom_tariff_daily_meter_restart_preserves_only_proven_allowance(
+    reset_case, expected_credit,
+):
+    source = (COMPONENT_ROOT / "optimization" / "coordinator.py").read_text()
+    names = {
+        "_ensure_custom_tariff_quota_ledger", "_energy_summary_total_kwh",
+        "_settle_custom_tariff_quota_measurements", "_apply_custom_tariff_quota_optimizer_inputs",
+    }
+    cls = next(node for node in ast.parse(source).body
+               if isinstance(node, ast.ClassDef) and node.name == "OptimizationCoordinator")
+    cls.body = [node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    cls.bases = []
+    ns: dict[str, Any] = dict(
+        QuotaLedger=quota.QuotaLedger, QuotaLedgerState=quota.QuotaLedgerState,
+        custom_tariff_import_quota_rule=tariff_quota.custom_tariff_import_quota_rule,
+        custom_tariff_quota_hash=tariff_quota.custom_tariff_quota_hash,
+        CUSTOM_TARIFF_IMPORT_RULE_ID=tariff_quota.CUSTOM_TARIFF_IMPORT_RULE_ID,
+        tariff_datetime=quota.tariff_datetime, math=math, datetime=datetime, Any=Any,
+        _LOGGER=SimpleNamespace(info=lambda *args: None),
+    )
+    exec(compile(ast.Module(body=[cls], type_ignores=[]), "<custom-quota-coordinator>", "exec"), ns)
+    coordinator = ns["OptimizationCoordinator"]()
+    coordinator.hass = SimpleNamespace(config=SimpleNamespace(time_zone="Australia/Brisbane"))
+    coordinator._custom_tariff = _ergon_tariff
+    coordinator._schedule_cost_save = lambda: None
+    totals = {"grid_import_today_kwh": 12.}
+    coordinator._get_energy_data = lambda: {"energy_summary": totals}
+    midnight = datetime.fromisoformat("2026-07-15T00:00:00+10:00")
+    now = midnight
+    ns["dt_util"] = SimpleNamespace(now=lambda: now)
+
+    def sample(hour, minute, total):
+        nonlocal now
+        now = midnight + timedelta(hours=hour, minutes=minute)
+        totals["grid_import_today_kwh"] = total
+        return coordinator._settle_custom_tariff_quota_measurements(now, 0.)
+
+    assert sample(0, 1, 12.) == 0.
+    if reset_case == "earlier_fault":
+        assert sample(0, 30, 11.9) == 0.
+    assert sample(11 if reset_case == "overlaps_window" else 1, 2,
+                  11.9 if reset_case == "small_decrease" else 0.) == 0.
+    sample(11, 5 if reset_case == "overlaps_window" else 0, 1.)
+    earned = sample(12, 0, 7.)
+    coordinator._price_timestamps = lambda n: [now]
+    coordinator._last_display_import_prices = [0.08101]
+    coordinator._apply_custom_tariff_quota_optimizer_inputs([0.08101], [0.])
+    ledger = coordinator._custom_tariff_quota_ledger
+
+    if expected_credit:
+        assert earned == pytest.approx(6.)
+        assert ledger.state.source_kind["import"] == "daily_resettable_total"
+    assert coordinator._last_zerocharge_bonus_cap_kwh == pytest.approx(expected_credit)
+    assert coordinator._last_display_import_prices == pytest.approx([0. if expected_credit else 0.08101])
+    assert ledger.state.confidence == ("authoritative" if expected_credit else "unknown")
 
 
 def test_optimizer_wires_custom_quota_groups_limits_and_persistence() -> None:

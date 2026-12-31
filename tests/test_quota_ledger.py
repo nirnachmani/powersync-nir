@@ -82,6 +82,19 @@ def test_daily_counter_reset_within_midnight_grace_replaces_stale_baseline() -> 
     assert ledger.state.reason == "daily energy counter reset or decreased"
 
 
+def test_window_safe_daily_counter_reset_preserves_existing_settlement() -> None:
+    ledger = QuotaLedger(_rules(), _authoritative_state())
+    first = datetime(2026, 7, 14, 11, 0, tzinfo=AEST)
+    for minutes, total in ((0, 10.), (180, 14.), (240, 15.), (245, 0.)):
+        ledger.observe_daily_total(
+            "import", total, first + timedelta(minutes=minutes),
+            allow_reset_outside_windows=True,
+        )
+    assert ledger.state.confidence == "authoritative"
+    assert ledger.state.last_meter_kwh["import"] == 0.
+    assert ledger.bucket("free").settled_kwh == pytest.approx(4.)
+
+
 def test_interval_energy_is_split_at_window_boundary() -> None:
     ledger = QuotaLedger(_rules(), _authoritative_state())
     start = datetime(2026, 7, 14, 10, 55, tzinfo=AEST)
