@@ -1,3 +1,17 @@
+<!-- release: v2.12.2237-nir.1 -->
+
+## Away Mode, battery export, and EV charging protections
+
+- Away Mode uses the household's observed half-hour pattern where there is enough history. With Cost Neutral selected it temporarily plans as Standard, shows the saved selection and active policy separately, and resumes Cost Neutral on return. Reserve, export limits and export permission still apply.
+- Energy of unknown origin held inside the automatic sale reserve no longer raises the estimated cost of the energy available to sell. Lagging battery percentages no longer relabel already measured home use and solar exports as unknown energy. Manual discharge keeps its own plan projection below the software reserve without granting automatic export.
+- Smart Schedule's Meet Deadline can buy only the missing energy alongside solar when necessary, even above the normal price limit. No-grid, demand, site and charger limits still apply. Read-only Smart previews use the charger's real power steps, account for other eligible loadpoints, and reserve only the supported amount of planned home-battery solar charge. A preview never changes the adopted plan.
+- Automatic grid EV charging pauses during a confirmed Sigenergy outage unless opted out. An additional default-off option also stops supported manual, Boost and Solar Surplus charging. Shared Stops still require confirmed idle; returning grid power does not restart an external charge.
+- Shared Solar charging requalifies from confirmed idle rather than using surplus from before a pause. The same stale site reading no longer causes repeated cuts after the charger meter confirms the reduction. Ordinary Solar Surplus can optionally pause without waiting out the stop delay if measured surplus is insufficient and the Sigenergy battery is discharging. A running standalone native EVAC can test one extra amp to reveal hidden PV with a full battery and zero export, without starting a car or opening export.
+- Automatic Smart starts respect the existing manual Stop hold. Slow manual or policy Starts may complete after the HTTP request is accepted, but not after losing their original authority. Acceptance does not mean the car is charging.
+- Small gaps in Home Load no longer hide reliable daily or monthly average cost. The Today card identifies material gaps. Manual battery Run for presets save to both supported Force switches, and optimizer diagnostics distinguish a zero target from a real mains limit.
+
+No settings migration is required by this release. Verification was offline. Publishing does not install PowerSync or restart Home Assistant.
+
 <!-- release: v2.12.2211-nir.1 -->
 
 ## Per-car charging settings and steadier charging alongside a Sigenergy battery
