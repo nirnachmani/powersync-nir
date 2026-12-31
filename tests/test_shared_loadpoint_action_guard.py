@@ -866,6 +866,11 @@ def test_reload_recovers_only_a_verified_running_evac_solar_session(monkeypatch,
     stored = data["automation_store"]._data
     now = datetime.now(timezone.utc)
     hass.states.get('sensor.connected_vehicle').last_changed = now
+    if case == 'zero_export':
+        stored['vehicle_charging_configs'][0].update(voltage=240, phases=1)
+    else:
+        for key in ('voltage', 'phases'):
+            stored['vehicle_charging_configs'][0].pop(key, None)
     stored["ev_runtime_state"] = {"saved_at": now.isoformat(), "active_ownership": {binding: {
         "owner": "powersync", "owner_mode": "solar_surplus", "charger_type": "sigenergy",
         "active_profile_id": profile, "session_id": "before-reload", "last_commanded_amps": 25,
@@ -981,6 +986,9 @@ def test_reload_recovers_only_a_verified_running_evac_solar_session(monkeypatch,
         timer.assert_not_called()
         return
     runtime = actions._dynamic_ev_state[entry.entry_id][binding]
+    price_params = ev_planner._get_vehicle_charger_params(hass, 'power_sync', entry, profile)
+    assert (runtime['params']['voltage'], runtime['params']['phases']) == (
+        price_params['voltage'], price_params['phases']) == ((240, 1) if case == 'zero_export' else (230, 1))
     assert runtime["charging_started"] and runtime["current_amps"] == expected_amps
     assert runtime["active_profile_id"] == profile and runtime["session_id"] == "after-reload"
     assert ownership.get_ev_ownership(hass, entry, binding)[1]["owner"] == "powersync"

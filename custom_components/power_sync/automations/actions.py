@@ -8078,6 +8078,7 @@ async def _try_recover_shared_evac_solar(hass, config_entry, *, params) -> bool:
 
 @_shared_physical_io
 async def _recover_shared_evac_solar_locked(hass, config_entry, *, params) -> bool:
+    from .ev_charging_planner import _get_vehicle_charger_params
     from .ev_charging_session import get_session_manager
     from .ev_ownership import (claim_ev_ownership, consume_recovered_ev_ownership,
                                get_ev_ownership, manual_stop_hold_reason,
@@ -8123,13 +8124,12 @@ async def _recover_shared_evac_solar_locked(hass, config_entry, *, params) -> bo
     if expected_amps is None or not is_current_ev_power_observation(observed_at, max_age=timedelta(seconds=30)):
         return False
 
+    electrical = _get_vehicle_charger_params(hass, DOMAIN, config_entry, profile)
     runtime_params = _with_sigenergy_charger_capabilities(config_entry, {
         **selector_policy, "vehicle_id": physical, "vehicle_vin": physical,
         "active_logical_vehicle_id": profile, "shared_loadpoint_binding": True,
         "owner_mode": "solar_surplus", "dynamic_mode": "solar_surplus",
-        "min_charge_amps": params.get("min_amps", params.get("min_charge_amps", 5)),
-        "max_charge_amps": params.get("max_amps", params.get("max_charge_amps", 32)),
-        "voltage": params.get("voltage") or 240, "phases": params.get("phases") or 1,
+        **{key: electrical[key] for key in ('min_charge_amps', 'max_charge_amps', 'voltage', 'phases')},
     }, hass)
     _refresh_solar_surplus_runtime_params(hass, entry_id, runtime_params)
     if (runtime_params.get("sigenergy_charger_type") != "evac"
