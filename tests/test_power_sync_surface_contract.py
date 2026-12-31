@@ -1334,6 +1334,7 @@ _SHARED_OPPORTUNITY_MODULE = OPTIMIZATION.parent / 'automations/shared_opportuni
 _QUIET_SOLAR_DISCOVERY_REVIEWED = '49d4af6dbf53758f3a5d0639a2c35f0d15721444'
 _EV_SESSION_REPORTING = OPTIMIZATION.parent / 'automations/ev_charging_session.py'
 _REGULAR_CYCLE_EV_PORTS = (
+    ('97e31b0765df2e2b3ade8d6ad0209e2aa4277026', {BATTERY_OPTIMIZER}),  # Shared acquisition predicate, no routing change.
     ('0eae2b9300c6fb9448d95e9cd21469020fe8c296', {BATTERY_OPTIMIZER}),  # Solar-only recovery under a pending sale.
     ('460b0afd766aa3b7f213d6cf92bc4e8bd2d83ae2', {COORDINATOR, OPTIMIZATION / 'battery_efficiency.py'}),
     ('9463bc068b2a385e29292f988b1662d802cce375', {OPTIMIZATION / 'battery_efficiency.py'}),
@@ -1414,6 +1415,19 @@ def _before_regular_cycle_ev_ports(actual: str, path: Path) -> str:
         if path in paths and actual == _git_show(reviewed, path):
             actual = _git_show(reviewed + '^', path)
     return actual
+
+
+@pytest.mark.parametrize('guard', [
+    'if p_allow_export[t] and _export_below_acquisition_cost(t)',
+    'not p_allow_export[t] or _export_below_acquisition_cost(t)',
+])
+def test_export_acquisition_refactor_rejects_unreviewed_permission_changes(guard):
+    actual = (ROOT / BATTERY_OPTIMIZER).read_text(encoding='utf-8')
+    parent = _git_show('97e31b0765df2e2b3ade8d6ad0209e2aa4277026^', BATTERY_OPTIMIZER)
+    assert _before_regular_cycle_ev_ports(actual, BATTERY_OPTIMIZER) == _before_regular_cycle_ev_ports(parent, BATTERY_OPTIMIZER)
+    assert actual.count(guard) == 1
+    changed = actual.replace(guard, 'unreviewed', 1)
+    assert _before_regular_cycle_ev_ports(changed, BATTERY_OPTIMIZER) == changed
 
 
 @pytest.mark.parametrize('guard', [
