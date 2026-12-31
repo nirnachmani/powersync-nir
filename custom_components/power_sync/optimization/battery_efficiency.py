@@ -520,6 +520,47 @@ class IdleLossLearner:
         return cls(nights=list(nights.values()))
 
 
+def idle_loss_export_floors(
+    home_kw: list[float], solar_kw: list[float], charge_w: list[float],
+    loss_kw: float, *, hardware_reserve: float, capacity_kwh: float,
+    discharge_efficiency: float, round_trip_efficiency: float, interval_minutes: int,
+) -> list[float] | None:
+    """Reserve stored energy, not synthetic AC power, for low-load battery loss.
+
+    The reference plan's actual battery charge can fund a later deficit. Gross
+    PV, or EV demand, cannot. Use the maximum shortfall over at most one long
+    discharge rather than counting the full multi-day horizon as one night.
+    """
+    if loss_kw <= 0 or capacity_kwh <= 0 or interval_minutes <= 0 or discharge_efficiency <= 0:
+        return None
+    count = min(len(home_kw), len(solar_kw), len(charge_w))
+    dt = interval_minutes / 60.0
+    horizon = math.floor(IDLE_LOSS_MAX_HOURS / dt)
+    deliverable_kwh = capacity_kwh * discharge_efficiency
+    load_limit_kw = capacity_kwh * IDLE_LOSS_MAX_LOAD_C_RATE
+    ordinary = []
+    overhead = []
+    for home, pv, charge in zip(home_kw[:count], solar_kw[:count], charge_w[:count], strict=True):
+        net = max(0.0, home - pv)
+        charging = max(0.0, charge) / 1000.0
+        house_discharge = net if charging <= 0.1 else 0.0
+        ordinary.append((house_discharge - charging * round_trip_efficiency) * dt)
+        overhead.append(loss_kw * dt if 0 < net <= load_limit_kw and charging <= 0.1 else 0.0)
+    if not any(overhead):
+        return None
+    floors = [0.0] * count
+    for i in range(count):
+        total = bare = peak = bare_peak = 0.0
+        for j in range(i + 1, min(i + 1 + horizon, count)):
+            bare += ordinary[j]
+            total += ordinary[j] + overhead[j]
+            bare_peak = max(bare_peak, bare)
+            peak = max(peak, total)
+        if peak > bare_peak + 1e-9:
+            floors[i] = min(1.0, hardware_reserve + peak / deliverable_kwh)
+    return floors if any(floors) else None
+
+
 @dataclass(frozen=True)
 class ObservationResult:
     changed: bool

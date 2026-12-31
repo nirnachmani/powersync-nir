@@ -341,6 +341,14 @@ canonical identity and ownership checks; they are not API payload bypasses.
 - Battery efficiency learning uses paired fresh Sigenergy readings, full-depth
   cycles and non-overlapping integration. Profit Max deadline ties, rolling EV
   windows, and Cost Neutral EV source verification and rounding are updated.
+- Upstream `e4ac28d9`: **Learn battery efficiency** also learns battery overhead
+  from at least five recent low-discharge sessions. A qualifying adopted plan
+  can retain enough charge after selling to cover the extra overnight draw;
+  the Battery Power Forecast sensor reports measured and applied loss under
+  `efficiency_learning.overnight_loss`. Keep the allowance in the export-only
+  reserve, not the home or EV forecast, grid power, or tariff accounting. Use
+  the existing live reserve check; don't replan a partial battery-only window
+  or trade away the active EV allocation or its modeled deadline energy.
 - Sigenergy export-limit ownership and fork-only HACS targeting remain unchanged.
   Unsupported vendors, Localvolts, remote support and licensing are excluded.
   Targeted Android contracts and private architecture/optimizer gates passed.

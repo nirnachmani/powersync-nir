@@ -33,6 +33,7 @@ from ..demand_charge_config import configured_demand_window, demand_import_objec
 from .battery_efficiency import (
     BatteryEfficiencyLearner,
     ResolvedOptimizerParameters,
+    idle_loss_export_floors,
 )
 from .battery_optimizer import (
     ACTION_THRESHOLD_W,
@@ -2516,7 +2517,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         profile = getattr(result, "modeled_export_reserve_floor_slots", None)
         # Only the committed plan can supersede the opening reserve. Its
         # public recommendation rounds up; the interval profile does not.
-        if (bridge is not None and profile and result is not None
+        if (bridge is not None and self.auto_apply_reserve_enabled and profile and result is not None
                 and result.schedule is self._current_schedule and math.isfinite(profile[0])):
             opening_percent = math.ceil(profile[0] * 100 - 1e-9)
             recommendation = getattr(result, "reserve_recommendation", None) or {}
@@ -2530,12 +2531,19 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return max(floor, bridge or 0.)
 
     def _committed_export_bridge_floor(self, action: Any | None) -> float | None:
-        bridge = getattr(self, "_committed_export_bridge", None)
-        if (not bridge or bridge[0] is not self._current_schedule
-                or not self.auto_apply_reserve_enabled):
-            return None
         timestamp = getattr(action, "timestamp", None)
-        return bridge[1].get(timestamp.timestamp()) if isinstance(timestamp, datetime) else None
+        if not isinstance(timestamp, datetime):
+            return None
+        slot = timestamp.timestamp()
+        bridge = getattr(self, "_committed_export_bridge", None)
+        floor = (bridge[1].get(slot) if bridge and bridge[0] is self._current_schedule
+                 and self.auto_apply_reserve_enabled else None)
+        learned = getattr(self, "_committed_idle_loss", None)
+        if learned and learned[0] is self._current_schedule and self.battery_efficiency_learning_enabled:
+            loss_floor = learned[1].get(slot)
+            if loss_floor is not None:
+                return max(floor or 0.0, loss_floor)
+        return floor
 
     def _check_committed_export_bridge(
         self, result: OptimizerResult, solar_kw: list[float], load_kw: list[float],
@@ -2579,6 +2587,76 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 tail_kwh += max(0.0, net_kw) * interval_hours
         result.lp_stats["export_bridge_planned_slots_below_floor"] = below_floor
         return floors
+
+    async def _plan_idle_loss_export_reserve(
+        self, result, solve, prepare, parameters, loss_kw, *,
+        home_w, solar_kw, export_allowed,
+    ):
+        """Budget internal battery draw without billing it or offering it to the EV."""
+        if not result.feasible or result.degraded or not home_w or not any(result.battery_to_grid_w):
+            return result, {}
+        curtailed_w = result.solar_curtailment_w or ()
+        reference_solar_kw = [
+            max(0.0, kw - (curtailed_w[i] / 1000.0 if i < len(curtailed_w) else 0.0))
+            for i, kw in enumerate(solar_kw)
+        ]
+        floors = idle_loss_export_floors(
+            [watts / 1000.0 for watts in home_w], reference_solar_kw, result.schedule.charge_w, loss_kw,
+            hardware_reserve=self._hardware_reserve_ratio(),
+            capacity_kwh=self._config.battery_capacity_wh / 1000.0,
+            discharge_efficiency=parameters.discharge_efficiency,
+            round_trip_efficiency=parameters.physical_round_trip_efficiency,
+            interval_minutes=self._config.interval_minutes,
+        )
+        if not floors:
+            return result, {}
+        reserve = result.modeled_backup_reserve
+        if reserve is None:
+            reserve = self._config.backup_reserve
+        base = result.modeled_export_reserve_floor_slots or max(
+            reserve, result.modeled_export_reserve_floor or 0.0,
+        )
+        if isinstance(base, list):
+            base = [max(reserve, floor) for floor in base]
+        base_floors = self._merge_export_protection_floors(base, [0.0], len(floors))
+        merged = self._merge_export_protection_floors(base, floors, len(floors))
+        assert isinstance(base_floors, list) and isinstance(merged, list)
+        guarded = {
+            action.timestamp.timestamp(): floor
+            for action, allowed, before, floor in zip(result.schedule.actions, export_allowed, base_floors, merged)
+            if allowed and floor > before + 1e-6
+        }
+        if not guarded:
+            return result, {}
+        if all(
+            row.soc is not None and row.soc + 0.00005 >= guarded.get(row.timestamp.timestamp(), 0.0)
+            for row in result.schedule.actions if row.action in EXPORT_ACTIONS
+        ):
+            return result, guarded
+
+        revised = await solve(reserve, export_reserve_floor=merged)
+        if not revised.feasible or revised.degraded:
+            return result, {}
+        revised, _ = prepare(revised, reserve)
+        if not revised.feasible or revised.degraded:
+            return result, {}
+        for vehicle in result.ev_charge_by_vehicle_w.keys() | revised.ev_charge_by_vehicle_w.keys():
+            before = result.ev_charge_by_vehicle_w.get(vehicle, [])
+            after = revised.ev_charge_by_vehicle_w.get(vehicle, [])
+            # Retain current allocations and delivery at every modeled deadline.
+            if abs(sum(after[:1]) - sum(before[:1])) > 0.2:
+                return result, {}
+            old_sources = result.ev_source_by_vehicle_w.get(vehicle, {})
+            new_sources = revised.ev_source_by_vehicle_w.get(vehicle, {})
+            if any(abs(sum(old_sources.get(source, [])[:1]) - sum(new_sources.get(source, [])[:1])) > 0.2
+                   for source in old_sources.keys() | new_sources.keys()):
+                return result, {}
+            boundaries = {len(before)}
+            boundaries.update(deadline + 1 for deadline, *_ in result.ev_solver_deadlines.get(vehicle, ()))
+            if any(sum(after[:end]) + 0.2 < sum(before[:end]) for end in boundaries):
+                return result, {}
+        revised.reserve_recommendation = result.reserve_recommendation
+        return revised, guarded
 
     def _auto_export_reserve_floor(
         self,
@@ -8492,6 +8570,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             self._last_resolved_optimizer_parameters = resolved_parameters
             self._optimizer.apply_resolved_parameters(resolved_parameters)
+            overnight_loss_kw = self._battery_efficiency_learner.planned_idle_loss_kw(
+                resolved_parameters, application_enabled=self.battery_efficiency_learning_enabled,
+                now=solve_timestamp,
+            )
 
             if self._ev_integration_enabled:
                 await self._refresh_ev_forecast_inputs()
@@ -9866,6 +9948,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if parallel_reserve is not None:
                 await parallel_reserve.drain(discard=True)
                 parallel_reserve = None
+            idle_loss_floors = {}
+            if overnight_loss_kw and not manual_control_payload and rollover_prepared is None:
+                result, idle_loss_floors = await self._plan_idle_loss_export_reserve(
+                    result, _run_optimizer_once, _prepare_schedule, resolved_parameters, overnight_loss_kw,
+                    home_w=native_home_load_w, solar_kw=solar_forecast, export_allowed=battery_export_allowed,
+                )
             result, external_allocation, external_ledger = await self._prepare_external_energy_plan(
                 result,
                 timestamps=schedule_timestamps,
@@ -10073,6 +10161,9 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             planning_run.committed = True
             self._committed_idle_import = (result.schedule, idle_import)
             self._committed_export_bridge = (result.schedule, committed_export_bridge)
+            self._committed_idle_loss = (
+                result.schedule, idle_loss_floors, overnight_loss_kw,
+            ) if idle_loss_floors else None
             self._amber_trade_witness = None
             self._committed_dispatch_revision = getattr(self, "_economic_mode_revision", 0)
             self._last_diagnostic_plan_trace_id = getattr(self, '_decision_diagnostic_trace_id', None)
@@ -25906,6 +25997,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             now=dt_util.now(),
             planning_parameters=planning_parameters,
         )
+        if "overnight_loss" in diagnostics:
+            committed = getattr(self, "_committed_idle_loss", None)
+            diagnostics["overnight_loss"]["applied_kw"] = (
+                committed[2] if committed and committed[0] is self._current_schedule
+                and self.battery_efficiency_learning_enabled else 0.0
+            )
         diagnostics["planning_source"] = (
             planning_parameters.battery_efficiency_source
             if planning_parameters is not None

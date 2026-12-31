@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -4635,6 +4636,7 @@ def _charging_solve_coordinator(opt_module, monkeypatch, clock):
     coordinator._battery_efficiency_learner = SimpleNamespace(
         ensure_topology=lambda _: False,
         resolved_parameters=lambda **_: None,
+        planned_idle_loss_kw=lambda *_args, **_kwargs: 0.0,
     )
     coordinator._battery_efficiency_topology_fingerprint = lambda _: "two-pw2"
     coordinator._observe_battery_efficiency = lambda **_: None
@@ -8953,6 +8955,104 @@ def test_committed_overnight_bridge_blocks_only_unsafe_export(opt_module, soc, p
     # An unrelated plan cannot inherit the old bridge even at the same time.
     coordinator._current_schedule = SimpleNamespace(actions=actions)
     assert coordinator._force_discharge_reserve_floor(actions[0]) == .25
+
+
+@pytest.mark.parametrize("shared_ev", [False, True])
+def test_overnight_loss_protects_house_without_new_ac_or_ev_load(
+    opt_module, battery_optimizer_module, monkeypatch, shared_ev,
+):
+    class SigenergyBattery(_FakeBattery):
+        async def force_discharge(self, *args, battery_discharge_w=None, **kwargs):
+            assert battery_discharge_w is not None and battery_discharge_w > 0
+            return await super().force_discharge(*args, **kwargs)
+
+    async def run():
+        battery = SigenergyBattery()
+        c = _execution_coordinator(opt_module, battery, soc=0.90)
+        c.battery_system = "sigenergy"
+        c._config.battery_capacity_wh = 14_500
+        c._config.backup_reserve = 0.10
+        c._config.interval_minutes = 5
+        c._startup_backup_reserve = 10
+        c._auto_apply_reserve_enabled = False
+        parameters = opt_module.ResolvedOptimizerParameters.legacy(0.92)
+        c._optimizer = battery_optimizer_module.BatteryOptimizer(
+            capacity_wh=14_500, max_grid_import_w=2300, max_grid_export_w=5000,
+            backup_reserve=0.10, hardware_reserve=0.10, efficiency=0.92,
+            horizon_hours=14, terminal_weight=0.0,
+        )
+        start = datetime(2026, 12, 1, 18, tzinfo=timezone.utc)
+        n, evening, dawn = 168, 24, 144
+        stamps = [start + timedelta(minutes=5 * i) for i in range(n)]
+        load = [0.25] * n
+        solar = [0.0] * dawn + [4.0] * (n - dawn)
+        exports = [0.35] * evening + [0.02] * (n - evening)
+        imports = [0.45] * dawn + [0.05] * (n - dawn)
+        allowed = [i < evening for i in range(n)]
+        car = None
+        profile = "shared_ev_profile_a"
+        if shared_ev:
+            car = battery_optimizer_module.EVChargePlan(
+                vehicle_id=profile, energy_needed_kwh=2.0,
+                max_power_kw=tuple(2.0 if i >= dawn else 0.0 for i in range(n)),
+                charge_efficiency=1.0, min_power_kw=1.0,
+                allow_grid=(True,) * n, allow_solar=(True,) * n, allow_battery=(False,) * n,
+            )
+
+        async def solve(_reserve, *, export_reserve_floor=None):
+            result = c._optimizer.optimize(
+                import_prices=imports, export_prices=exports, solar_forecast=solar,
+                load_forecast=load, current_soc=0.90, allow_battery_export=allowed,
+                allow_grid_charge=False, schedule_timestamps=stamps,
+                export_reserve_floor=export_reserve_floor, ev_plan=car,
+            )
+            assert result.feasible and result.solver_used == "highs", result.lp_stats
+            return result
+
+        def render(result, reserve):
+            return c._optimizer.reconcile_result_with_schedule(
+                result, result.schedule, load=load, solar=solar, import_prices=imports,
+                export_prices=exports, optimizer_reserve=reserve, initial_soc=0.90,
+            ), []
+
+        reference = await solve(0.10)
+        revised, floors = await c._plan_idle_loss_export_reserve(
+            reference, solve, render, parameters, 0.12,
+            home_w=[250.0] * n, solar_kw=solar, export_allowed=allowed,
+        )
+        loss_to_dawn = (dawn - evening) / 12 * 0.37 / (0.92 * 14.5)
+        assert reference.schedule.actions[evening - 1].soc - loss_to_dawn < 0.07
+        assert revised.schedule.actions[evening - 1].soc - loss_to_dawn >= 0.099
+        assert 0 < sum(revised.battery_to_grid_w) < sum(reference.battery_to_grid_w)
+        print("Evening export kWh:", *(round(sum(result.battery_to_grid_w) / 12000, 3)
+              for result in (reference, revised)))
+        if shared_ev:
+            assert set(revised.ev_charge_by_vehicle_w) == {profile}
+            assert sum(revised.ev_charge_by_vehicle_w[profile]) / 12000 == pytest.approx(2.0)
+        for i, row in enumerate(revised.schedule.actions):
+            assert revised.grid_import_w[i] <= 2300.1
+            assert sum((revised.grid_import_w[i], -revised.grid_export_w[i], solar[i] * 1000,
+                        -row.ev_charge_w, row.battery_discharge_w, -row.battery_charge_w,
+                        -load[i] * 1000, -revised.solar_curtailment_w[i])) == pytest.approx(0, abs=2)
+
+        now = next(row.timestamp for row in revised.schedule.actions if row.action == "export")
+        action = next(row for row in revised.schedule.actions if row.timestamp == now)
+        monkeypatch.setattr(opt_module.dt_util, "utcnow", lambda: now)
+        monkeypatch.setattr(opt_module.dt_util, "now", lambda: now)
+        c._current_schedule = revised.schedule
+        c._last_optimizer_result = revised
+        c._committed_idle_loss = (revised.schedule, floors, 0.12)
+        assert floors[now.timestamp()] > c._config.backup_reserve
+        c._get_battery_state = AsyncMock(return_value=(floors[now.timestamp()] - 0.01, 14_500))
+        await c._execute_optimizer_action(action)
+        assert not battery.force_discharge_calls
+        c._get_battery_state = AsyncMock(return_value=(0.90, 14_500))
+        await c._execute_optimizer_action(action)
+        assert battery.force_discharge_calls
+        c._current_schedule = SimpleNamespace(actions=[action])
+        assert c._force_discharge_reserve_floor(action) == c._config.backup_reserve
+
+    asyncio.run(run())
 
 
 def test_stale_per_slot_export_floor_does_not_override_active_reserve(opt_module):

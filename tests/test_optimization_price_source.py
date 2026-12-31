@@ -2714,6 +2714,7 @@ def test_dynamic_to_static_failed_replan_keeps_dynamic_price_timestamp_pair(
     coordinator._battery_efficiency_topology_fingerprint = lambda _: "test"
     coordinator._battery_efficiency_learner = SimpleNamespace(
         ensure_topology=lambda _: False, resolved_parameters=lambda **_: None,
+        planned_idle_loss_kw=lambda *_args, **_kwargs: 0.0,
     )
     coordinator._enabled = True
     coordinator._optimization_lock = asyncio.Lock()

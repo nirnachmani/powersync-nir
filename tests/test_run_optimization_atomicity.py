@@ -251,7 +251,7 @@ def _publication_pipeline(*, rerun=True, rollover_prepared=None, rollover_result
         "priority_export_slots", "profit_max_solar_export_slots",
     ), [])
     namespace.update(solve_reserve_override=0.0 if rerun else None, soc=0.8, reference_reserve_floor=0.0,
-                     idle_import=None,
+                     idle_import=None, overnight_loss_kw=0.0,
                      __package__=package, DOMAIN="power_sync",
                      manual_control_projection=None, octopus_revision=None,
                      cost_neutral_cap=None, cost_neutral_forecast_import_cost=None,
@@ -332,6 +332,8 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
         old_result = SimpleNamespace(schedule=old_schedule)
         old_parameters = object()
         resolved_parameters = object()
+        learned_loss = 0.12 if failure_stage in (None, "smart_change") else 0.0
+        old_idle_loss = (old_schedule, {0.0: 0.25}, 0.10)
         reference = SimpleNamespace(schedule=SimpleNamespace(actions=["export"]),
                                     future_export_protection_floor_slots=[], lp_stats={},
                                     modeled_backup_reserve=0.18 if failure_stage == 'failed_optional_reserve_unproven' else 0.2,
@@ -351,6 +353,7 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
             _current_schedule=old_schedule, _last_optimizer_result=old_result,
             _committed_export_bridge=(old_schedule, {0.: .25}),
             _committed_idle_import=(old_schedule, (old_time, 31.0)),
+            _committed_idle_loss=old_idle_loss,
             _last_published_optimizer_parameters=old_parameters,
             _last_battery_export_allowed_slots=[False, True],
             _last_priority_export_slots=[False, True],
@@ -544,10 +547,11 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
             if superseded:
                 raise RuntimeError("economic mode superseded")
 
-        async def external(result, **kwargs):
+        async def external(result, **_):
             nonlocal now, superseded
             await asyncio.sleep(0)
             assert_previous_plan()
+            assert subject._committed_idle_loss is old_idle_loss
             if failure_stage == 'economic_mode_superseded':
                 superseded = True
             if failure_stage == "external":
@@ -630,6 +634,12 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
             resource_commits.append((allocation, ledger))
         subject._prepare_external_energy_plan = external
         subject._commit_external_energy_plan = commit_external
+        async def plan_idle_loss(result, solve, prepare, parameters, loss_kw, **_):
+            assert parameters is resolved_parameters and loss_kw == learned_loss
+            assert_previous_plan()
+            assert subject._committed_idle_loss is old_idle_loss
+            return result, {1.0: 0.39}
+        subject._plan_idle_loss_export_reserve = plan_idle_loss
         subject._schedule_settings_reoptimization = lambda: committed_prices.append('retry')
         rollover = ({}, {}) if (failure_stage or '').startswith('rollover_') else None
         private_comparison_rejected = failure_stage in ('rollover_discovery_cloud', 'rollover_paid_hold_unverified')
@@ -657,6 +667,7 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
             joint_selector=joint_selector,
             solve_inputs={'schedule_timestamps': [slot_start, slot_end],
                           'idle_import': (slot_end, 32.0),
+                          'overnight_loss_kw': learned_loss,
                           'amber_trade_rates': {amber_side: (slot_start, 12.)} if amber_side else {},
                           'planning_run': SimpleNamespace(check_current=check_current),
                           **({'solve_reserve_override': None, 'reference_reserve_floor': 0.2}
@@ -708,6 +719,7 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
             assert await publish(subject, reference, solve_again, resolved_parameters) is False
             assert committed_prices.pop() == 'retry'
             assert_previous_plan()
+            assert subject._committed_idle_loss is old_idle_loss
         elif failure_stage and failure_stage not in ('scoped_reserve', 'rollover_price', 'economic_pair_fresh', 'joint_forecast_fresh',
                                                        'single_price_fresh', 'single_solar_fresh',
                                                        'degraded_reserve_rerun', 'joint_forecast_unrelated_setting',
@@ -722,6 +734,9 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
             assert subject._current_schedule is expected.schedule
             assert subject._committed_export_bridge == (expected.schedule, {1.: .35})
             assert subject._committed_idle_import == (expected.schedule, (slot_end, 32.0))
+            assert subject._committed_idle_loss == (
+                (expected.schedule, {1.0: 0.39}, learned_loss) if learned_loss else None
+            )
             assert subject._last_optimizer_result is expected
             assert subject._last_published_optimizer_parameters is resolved_parameters
             assert subject._last_update_time != old_time
