@@ -3198,3 +3198,43 @@ def test_cooling_incomplete_meter_never_invents_usage(monkeypatch):
     obs[0][start + hr] = 1200
     _run(est.get_forecast(14, start + 4 * hr))
     assert est._history_diagnostics["cooling"]["adaptive_hours"] == 4
+
+
+def test_cooling_daytime_skips_residual_fit(monkeypatch):
+    from unittest.mock import Mock
+
+    est, start, _, _ = _night_case(monkeypatch)
+    est._history_pattern = Mock(wraps=est._history_pattern)
+    result = _run(est.get_forecast(14, start - timedelta(hours=4)))
+    assert result == list(est._archive_load[2])
+    assert est._history_pattern.call_count == 1
+
+
+def test_cooling_remaining_budget_survives_uneven_embedded_floor(monkeypatch):
+    est, start, obs, _ = _night_case(monkeypatch)
+    hour = timedelta(hours=1)
+    _run(est.get_forecast(14, start - hour))
+    for i in range(3):
+        obs[0][start + i * hour] = 2000
+        obs[1][start + i * hour] = 30
+
+    def solve(t, native):
+        _, dg = _run(
+            est.cooling.apply(
+                t,
+                5,
+                [1000] * len(native),
+                native,
+                obs,
+                [],
+                None,
+                residual=[800] * len(native),
+            )
+        )
+        assert dg["adaptive_hours"] == 3
+        return dg["projected_kwh"]
+
+    native = [100] * 72 + [2200] * 12
+    at = start + 3 * hour
+    projected = solve(at, native)
+    assert solve(at + timedelta(minutes=5), native[1:]) == pytest.approx(projected)

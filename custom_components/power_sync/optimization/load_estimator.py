@@ -502,7 +502,8 @@ class LoadEstimator:
                 pair = None
                 if cooling and history_snapshot.cooling_data:
                     pair = (history_snapshot.cooling_data[0], embedded)
-                    if getattr(cooling, "mode", None) == "retained_heat":
+                    if (getattr(cooling, "mode", None) == "retained_heat"
+                            and cooling.window(dt_util.as_local(forecast_start), self.interval_minutes)):
                         residual = []
                 if history_snapshot.alpha is not None or pair:
                     forecast_temps, temperature_source = await self._fetch_forecast_temperatures(horizon_hours)

@@ -112,12 +112,18 @@ def checkpoint(start, slot, heat, observed, live_ac, previous):
             inputs.extend([bedroom[1], bedroom[1] - bedroom[0]])
         weights = (_BEDROOM if use_room else _OUTDOOR)[k]
         estimate = sum(x * w for x, w in zip(inputs, weights, strict=True))
-        return {
+        update = {
             "hours": k,
             "measured": measured,
             "source": "bedroom" if use_room else "outdoor",
             "remaining": max(0.0, min(estimate, 6.0 * (10 - k))),
         }
+        if previous and all(
+            previous.get(key) == value for key, value in update.items()
+        ):
+            return previous
+        update["issued_minutes"] = (slot - start) // timedelta(minutes=1)
+        return update
     return previous
 
 
@@ -158,12 +164,14 @@ def allocate(target, embedded_w, elapsed, minutes, *, update=None):
         # A late update covers only the unelapsed fraction of its profile.
         # On every subsequent roll also debit intervening planned slots.
         pos = update["hours"] * count
+        issued = update["issued_minutes"] // minutes
         ratio = update["remaining"] / sum(shape[pos:])
-        future = [value * ratio for value in future]
-        left = update["remaining"] - sum(elapsed[pos:])
+        left = sum(shape[issued:]) * ratio - sum(elapsed[issued:])
+        weight = sum(future)
+        future = [value * left / weight for value in future]
     else:
-        left = target - sum(elapsed)
-    budget = max(0, min(sum(future), left) - sum(native))
+        left = min(sum(future), target - sum(elapsed))
+    budget = max(0, left - sum(native))
     deficits = [max(0, goal - base) for goal, base in zip(future, native, strict=True)]
     total = sum(deficits)
     extra = [budget * d / total if total else 0.0 for d in deficits]
@@ -295,19 +303,9 @@ class Cooling:
             "meter": self.sensors[0],
         }
 
-    async def apply(
-        self,
-        local,
-        minutes,
-        load,
-        embedded,
-        observed,
-        forecast,
-        source,
-        *,
-        residual=None,
-        live_ac=None,
-    ):
+    @staticmethod
+    def window(local, minutes):
+        """Share the issue-time gate with the optional non-AC history fit."""
         slot = local.replace(
             minute=local.minute - local.minute % minutes, second=0, microsecond=0
         )
@@ -321,7 +319,26 @@ class Cooling:
             or start.utcoffset() != end.utcoffset()
             or 30 % minutes
         ):
+            return None
+        return slot, start
+
+    async def apply(
+        self,
+        local,
+        minutes,
+        load,
+        embedded,
+        observed,
+        forecast,
+        source,
+        *,
+        residual=None,
+        live_ac=None,
+    ):
+        window = self.window(local, minutes)
+        if not window:
             return load, self.status("outside_window")
+        slot, start = window
         if not observed:
             return load, self.status("missing_statistics")
         offset = int((start - slot).total_seconds() // (60 * minutes))
