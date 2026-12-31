@@ -22577,7 +22577,8 @@ async def _try_active_shared_opportunity_handover(
     from_smart = owner_family(outgoing_mode) == "smart_schedule" and incoming_mode == "solar_surplus"
     to_grid_smart = _is_shared_smart_grid_transfer(outgoing_mode, incoming)
     to_smart = to_grid_smart or (outgoing_mode == "solar_surplus" and incoming_mode == "smart_schedule_solar_surplus")
-    if not (from_smart or to_smart) and {owner_family(outgoing_mode), owner_family(incoming_mode)} != {"solar_surplus", "price_level"}:
+    solar_price = {owner_family(outgoing_mode), owner_family(incoming_mode)} == {"solar_surplus", "price_level"}
+    if not (from_smart or to_smart or solar_price):
         return False
     if from_smart and not _shared_smart_has_inactive_intent(hass, entry, physical, incoming):
         return None
@@ -22641,6 +22642,11 @@ async def _try_active_shared_opportunity_handover(
     if (prior.get("voltage", 240), prior.get("phases", 1)) != (incoming.get("voltage", 240), incoming.get("phases", 1)):
         return False
 
+    def unavailable():
+        # Lack of a fresh physical proof does not revoke the existing session.
+        # Its ordinary controller still enforces source, policy and stop limits.
+        return None if solar_price else False
+
     def still_authorized():
         return (vehicles.get(physical) is runtime and runtime.get("params") is prior
                 and runtime.get("session_id") == sid and runtime.get("current_amps") == recorded_amps
@@ -22668,8 +22674,10 @@ async def _try_active_shared_opportunity_handover(
             charge_kw, observed_at = observation.power_kw, observation.observed_at
         entity = incoming.get("charger_amps_entity")
         switch = incoming.get("charger_switch_entity")
-        if switch and getattr(hass.states.get(switch), "state", None) != "on":
-            return False
+        if switch:
+            switch_state = getattr(hass.states.get(switch), "state", None)
+            if switch_state != "on":
+                return False if switch_state == "off" else unavailable()
         if entity:
             limit = hass.states.get(entity)
             try:
@@ -22685,7 +22693,7 @@ async def _try_active_shared_opportunity_handover(
     elif physical == "sigenergy_charger" and incoming.get("sigenergy_charger_type") == "evac":
         config = _sigenergy_charger_config(entry, incoming)
         if not config.get("host"):
-            return False
+            return unavailable()
         controller = _new_sigenergy_charger(config)
         try:
             raw = await controller.read_state()
@@ -22740,14 +22748,14 @@ async def _try_active_shared_opportunity_handover(
                 start_amps=start_amps, _after_reduction=_after_reduction, _deadline=_deadline,
                 _awaiting_amps=_awaiting_amps,
             )
-        return False
+        return unavailable()
     if _awaiting_amps is not None:
         # The command result alone is not evidence of the running limit (Generic).
         runtime["current_amps"] = runtime["target_amps"] = recorded_amps = amps
     grid, battery = (live.get(key) for key in ("grid_power", "battery_power"))
     if (not isinstance(grid, (int, float)) or isinstance(grid, bool) or not math.isfinite(grid)
             or not isinstance(battery, (int, float)) or isinstance(battery, bool) or not math.isfinite(battery)):
-        return False
+        return unavailable()
     tolerance_w = 1000 * incoming.get("grid_import_tolerance_kw", 0.1)
     if to_grid_smart:
         sources = (getattr(coordinator, '_last_ev_source_by_vehicle_w', None) or {}).get(profile, {})
@@ -22841,7 +22849,9 @@ async def _try_active_shared_opportunity_handover(
         elif solar < charge_kw * 1000 - tolerance_w or grid > tolerance_w or battery > tolerance_w:
             return False
     else:
-        if live_import_limit_kw is None or grid > live_import_limit_kw * 1000:
+        if live_import_limit_kw is None:
+            return unavailable()
+        if grid > live_import_limit_kw * 1000:
             return False
         if (incoming.get("no_grid_import") or not request.get("allow_grid")) and grid > tolerance_w:
             return False

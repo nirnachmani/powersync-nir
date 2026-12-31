@@ -2749,6 +2749,14 @@ def test_shared_solar_to_price_uses_adopted_solve_and_confirmed_stop(
             result = solve(None, 0.)
             assert coordinator._adopted_shared_opportunity['request'] is requested
             assert result.ev_source_by_vehicle_w['shared_ev_profile_a']['grid'][0] > 1380
+            missing_site = AsyncMock(return_value=None)
+            monkeypatch.setattr(actions, '_get_tesla_live_status', missing_site)
+            begin(True)
+            await executor.evaluate_all_vehicles(import_price)
+            missing_site.assert_awaited()
+            assert command_count('stop') == command_count('start') == rate_writes() == 0
+            assert runtime['params']['owner_mode'] == 'solar_surplus' and not runtime.get('pending_stop')
+            monkeypatch.setattr(actions, '_get_tesla_live_status', AsyncMock(return_value=live))
             begin(True)
             await executor.evaluate_all_vehicles(import_price)
             assert runtime['params']['owner_mode'] == price_mode
