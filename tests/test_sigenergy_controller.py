@@ -682,6 +682,64 @@ def test_below_reserve_manual_projection_adoption_never_grants_sigenergy_dispatc
     asyncio.run(scenario())
 
 
+def test_solar_recovery_reaches_sigenergy_export_only_after_live_reserve(
+    opt_module, sigenergy_module, battery_optimizer_module, monkeypatch,
+):
+    from test_below_reserve_export_recovery import EVENING, START, recovery_plan
+
+    inverter = sigenergy_module.SigenergyController('sigenergy.invalid', max_export_limit_kw=5.0)
+    _stub_force_discharge_reads(inverter)
+    inverter.connect = AsyncMock(return_value=True)
+    inverter.get_status = AsyncMock(return_value=types.SimpleNamespace(attributes={'pv_power_kw': 0.0}))
+    inverter._write_holding_registers = AsyncMock(return_value=True)
+
+    class Battery(_FakeBattery):
+        async def force_discharge(self, *args, power_w=5000, battery_discharge_w=None, **kwargs):
+            assert battery_discharge_w is not None
+            return await inverter.force_discharge(
+                power_kw=power_w / 1000, battery_discharge_kw=battery_discharge_w / 1000,
+                optimizer_owned=True,
+            )
+
+    async def scenario():
+        now = START
+        monkeypatch.setattr(opt_module.dt_util, 'now', lambda: now)
+        monkeypatch.setattr(opt_module.dt_util, 'utcnow', lambda: now)
+        c = _execution_coordinator(opt_module, Battery(), soc=.10)
+        c.battery_system = 'sigenergy'
+        c._enabled = True
+        c._config.battery_capacity_wh = 50_000
+        c._config.backup_reserve = .15
+        c._config.max_grid_export_w = 5000
+        c._config.interval_minutes = 60
+        c._startup_backup_reserve = 5
+        c._execute_lock = asyncio.Lock()
+        c.get_api_data = lambda: c._current_schedule
+        c.async_set_updated_data = lambda _: None
+        c._get_battery_state = AsyncMock(return_value=(.10, 50_000))
+        result = recovery_plan(battery_optimizer_module)
+        c._current_schedule = result.schedule
+        c._last_optimizer_result = result
+        first = c._get_current_action()
+        assert first.action != 'export'
+        await c._execute_current_action_and_publish(first)
+        inverter._write_holding_registers.assert_not_awaited()
+
+        now += timedelta(hours=EVENING.start)
+        evening = c._get_current_action()
+        assert evening.action == 'export' and evening.power_w == pytest.approx(5000.)
+        await c._execute_current_action_and_publish(evening)
+        inverter._write_holding_registers.assert_not_awaited()  # Forecast refill did not arrive.
+
+        c._get_battery_state.return_value = (.90, 50_000)
+        await c._execute_current_action_and_publish(evening)
+        writes = [call.args[:2] for call in inverter._write_holding_registers.await_args_list]
+        assert (inverter.REG_GRID_EXPORT_LIMIT, inverter._from_unsigned32(5000)) in writes
+        assert (inverter.REG_REMOTE_EMS_CONTROL_MODE, [inverter.REMOTE_EMS_MODE_DISCHARGE_ESS]) in writes
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("manual_takeover", [False, True], ids=["optimizer-export", "manual-takeover"])
 def test_away_cost_neutral_replan_dispatches_only_the_replacement(
     opt_module, sigenergy_module, battery_optimizer_module, monkeypatch, manual_takeover,

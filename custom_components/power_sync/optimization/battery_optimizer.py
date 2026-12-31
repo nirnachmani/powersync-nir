@@ -4804,16 +4804,18 @@ class BatteryOptimizer:
             if idx >= len(solar) or idx >= len(load):
                 continue
             blocked = idx < len(block_battery_charge) and block_battery_charge[idx]
-            if not blocked:
-                # During a profitable-export slot the battery exports rather
-                # than charges, so it adds no recovery headroom.
-                blocked = export_profitable or priority_export
-            if blocked:
+            # A bid below this slot's reserve cannot export. Its solar may
+            # still recharge the battery even when every daytime tariff looks
+            # profitable. An admitted sale or hard charge block adds nothing.
+            if blocked or recovered[-1]:
                 continue
             solar_only_charge_kw = self._charge_limit_kw(load[idx], solar[idx], False)
             charge_kw = solar_only_charge_kw
+            # Keep the fork's grid recovery policy: do not assume a slot with
+            # a profitable export bid is also a grid refill opportunity.
             if (
                 allow_grid_charge
+                and not (export_profitable or priority_export)
                 and idx < len(grid_charge_allowed)
                 and grid_charge_allowed[idx]
             ):

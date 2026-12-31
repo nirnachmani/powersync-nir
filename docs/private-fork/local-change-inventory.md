@@ -1090,6 +1090,13 @@ caller and port only the missing outcome; don't copy a second planning path.
   projected manual action. Do not assume Powerwall-specific charging from
   solar above the export limit on Sigenergy.
 
+- Upstream `b67b7ebe`: below the optimizer reserve, daytime slots that look
+  profitable but cannot yet sell can contribute allowed solar recharge toward
+  a later sale. Admitted export slots still contribute no recharge; profitable
+  bids do not become assumed grid refills. Keep the per-slot reserve, hard
+  charge blocks, tariff and import-credit gates, and live export checks;
+  a forecast refill is not proof of delivered charge.
+
 - Upstream `cad7be4c`: estimate the acquisition cost of exportable stored
   energy without pricing the unknown-origin portion held below the minimum
   automatic sale floor. Auto-Apply's manual reference floor can be lower
