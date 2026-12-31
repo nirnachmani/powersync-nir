@@ -1,3 +1,14 @@
+<!-- release: v2.12.2237-nir.4 -->
+
+## Smoother EV handovers and negative-import PV control
+
+- Native Sigenergy EVAC Solar recovery uses the selected vehicle's effective electrical settings, matching the settings Price Level uses for a running handover.
+- A running Solar Surplus or Price Level session is not stopped just because the incoming controller lacks fresh physical readback. Existing mode and safety limits remain in effect.
+- When the optimizer declines a Price Level purchase, a verified solar-fed session can wait briefly for its own Solar Surplus allocation and transfer without Stop/Start. A lower authorized current is checked before transfer; a session without supported supply still stops.
+- An already verified native PV cap can stay in place for up to 90 seconds after a confirmed negative import quote expires. This does not delay a planned return to self-consumption. Under a confirmed negative price, verified PV First mode and fresh site measurements allow PV control without a new battery charge acknowledgment for that tariff slot. Export curtailment remains separate.
+
+No settings migration is required. Publishing does not install PowerSync or restart Home Assistant.
+
 <!-- release: v2.12.2237-nir.3 -->
 
 ## Solar Surplus handover at zero or negative import prices

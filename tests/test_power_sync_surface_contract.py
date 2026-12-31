@@ -1330,6 +1330,15 @@ _COORDINATED_EXTERNAL_YIELD_REVIEWED = '66b1239256f024519d363534df18b488aac959f9
 _NONPOSITIVE_SOLAR_HANDOVER_REVIEWED = '7a3919b63c9ef4944015aeec50ff563db0a08fd2'
 _SHARED_OPPORTUNITY_MODULE = OPTIMIZATION.parent / 'automations/shared_opportunity.py'
 _REGULAR_CYCLE_EV_PORTS = (
+    ('50429cbd19a08f28305e615674ad3798443c846e', {
+        _SOLAR_RETEST_ROLLBACK_ACTIONS, _EV_PLANNER, OPTIMIZATION.parent / 'decision_diagnostics.py',
+    }),  # Verified Solar continuation and handover after a declined Price purchase.
+    ('2c2ac9564428422b4e83e7cbecbfa13a6239e3bd', {OPTIMIZATION.parent / 'solar_production_runtime.py'}),
+    ('fd08410f1589a41ede08ac46114da38d92fc5947', {
+        OPTIMIZATION.parent / 'solar_production.py', OPTIMIZATION.parent / 'solar_production_runtime.py',
+    }),  # Retain only a verified native ceiling through an Amber gap.
+    ('ebc90df472fe572ccb0d56259940fae18f99b433', {_SOLAR_RETEST_ROLLBACK_ACTIONS}),
+    ('d90ac46095eb3e15d6a9fe06af0470397c203241', {_SOLAR_RETEST_ROLLBACK_ACTIONS}),
     (_NONPOSITIVE_SOLAR_HANDOVER_REVIEWED, {_SOLAR_RETEST_ROLLBACK_ACTIONS, _SHARED_OPPORTUNITY_MODULE}),
     ('d383c40a3fd47984e0c87581c123df10655ae049', {COORDINATOR}),  # A live import lane requires its Amber feed.
     ('d67b09a03e7e2ff6a8ec7d7da75b7a7e9e2da99a', {
