@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ast
 import functools
 import importlib.util
+import logging
 import sys
 import types
 
@@ -11,6 +13,7 @@ import pytest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from zoneinfo import ZoneInfo
 
 
@@ -3238,3 +3241,194 @@ def test_cooling_remaining_budget_survives_uneven_embedded_floor(monkeypatch):
     at = start + 3 * hour
     projected = solve(at, native)
     assert solve(at + timedelta(minutes=5), native[1:]) == pytest.approx(projected)
+
+
+class _OutdoorTemperatureStore:
+    def __init__(self, data: dict[str, Any] | None = None, *, fail_load=False):
+        self.data = data
+        self.fail_load = fail_load
+        self.saves = 0
+
+    async def async_load(self):
+        if self.fail_load:
+            raise OSError("unreadable archive")
+        return self.data
+
+    async def async_save(self, data):
+        self.data = data
+        self.saves += 1
+
+
+def _temperature_archive_fixture(monkeypatch):
+    import asyncio
+
+    module = _load_estimator_module(monkeypatch)
+    anchor = datetime(2026, 11, 30, 12, tzinfo=timezone.utc)
+    clock = [anchor]
+    monkeypatch.setattr(module.dt_util, "utcnow", lambda: clock[0])
+    weather = "weather.station"
+    states = {"unit": "°C"}
+    hass = SimpleNamespace(
+        states=SimpleNamespace(get=lambda _: SimpleNamespace(attributes={"temperature_unit": states["unit"]})),
+        async_add_executor_job=_fake_executor, async_create_background_task=asyncio.create_task,
+    )
+    history = [(anchor - timedelta(minutes=30 * offset), 1000.0) for offset in reversed(range(1, 1441))]
+
+    async def get_load_history(_):
+        return history
+
+    monkeypatch.setattr(module.LoadEstimator, "_get_load_history", get_load_history)
+
+    def estimator(store):
+        return module.LoadEstimator(hass, "sensor.load", weather_entity_id=weather, temperature_store=store)
+
+    return estimator, clock, states, weather
+
+
+def _weather_row(at, value, unit="°C"):
+    return SimpleNamespace(attributes={"temperature": value, "temperature_unit": unit}, last_updated=at)
+
+
+async def _finish_weather_refresh(estimator):
+    estimator.request_history_refresh()
+    assert estimator._history_refresh_task is not None
+    await estimator._history_refresh_task
+    return estimator._history_snapshot
+
+
+def test_temperature_archive_survives_recorder_purge_and_feeds_the_fit(monkeypatch):
+    estimator, clock, _, weather = _temperature_archive_fixture(monkeypatch)
+    now = clock[0]
+    old = now - timedelta(days=14)
+    recent = now - timedelta(days=7)
+    recorder = {weather: [_weather_row(old, 32.), _weather_row(recent, 10.)]}
+    _install_fake_recorder(monkeypatch, recorder, {})
+    store = _OutdoorTemperatureStore()
+    first = _run(_finish_weather_refresh(estimator(store)))
+    assert first.historical_temps == [(old, 32.), (recent, 10.)]
+    assert store.saves == 1
+    recorder[weather] = [_weather_row(recent, 18.), _weather_row(recent + timedelta(minutes=10), 22.)]
+
+    baseline = _run(_finish_weather_refresh(estimator(None)))
+    restarted = _run(_finish_weather_refresh(estimator(store)))
+    assert [timestamp for timestamp, _ in baseline.historical_temps] == [recent, recent + timedelta(minutes=10)]
+    assert restarted.historical_temps == [(old, 32.), (recent, 20.)]
+    assert 26. in restarted.bucket_temp_avgs.values()
+    assert 26. not in baseline.bucket_temp_avgs.values()
+    assert store.saves == 2
+    _run(_finish_weather_refresh(estimator(store)))
+    assert store.saves == 2
+
+
+@pytest.mark.parametrize("case", ["expired", "different_entity", "different_unit", "failed_read"])
+def test_temperature_archive_does_not_mix_sources_or_overwrite_failed_read(monkeypatch, case):
+    estimator, clock, _, weather = _temperature_archive_fixture(monkeypatch)
+    recent = clock[0] - timedelta(days=2)
+    saved_at = clock[0] - timedelta(days=31 if case == "expired" else 15)
+    initial = {
+        "entity_id": "weather.old" if case == "different_entity" else weather,
+        "unit": "°F" if case == "different_unit" else "°C",
+        "readings": [[int(saved_at.timestamp()), 99.]],
+    }
+    store = _OutdoorTemperatureStore(initial, fail_load=case == "failed_read")
+    _install_fake_recorder(monkeypatch, {
+        weather: [_weather_row(recent, 18.), _weather_row(recent, 95., "°F")],
+    }, {})
+    snapshot = _run(_finish_weather_refresh(estimator(store)))
+    assert snapshot.historical_temps == [(recent, 18.)]
+    if case == "failed_read":
+        assert store.saves == 0 and store.data is initial
+    else:
+        assert store.data == {"entity_id": weather, "unit": "°C", "readings": [[int(recent.timestamp()), 18.]]}
+
+
+def test_superseded_temperature_archive_refresh_cannot_write(monkeypatch):
+    import asyncio
+
+    estimator, clock, _, weather = _temperature_archive_fixture(monkeypatch)
+    recent = clock[0] - timedelta(days=2)
+    _install_fake_recorder(monkeypatch, {weather: [_weather_row(recent, 18.)]}, {})
+
+    async def scenario():
+        entering, release = asyncio.Event(), asyncio.Event()
+
+        class WaitingStore(_OutdoorTemperatureStore):
+            async def async_load(self):
+                entering.set()
+                await release.wait()
+                return await super().async_load()
+
+        store = WaitingStore()
+        c = estimator(store)
+        assert c.request_history_refresh() is None
+        await asyncio.wait_for(entering.wait(), timeout=1)
+        assert await asyncio.wait_for(c.get_forecast(1), timeout=1)
+        assert not release.is_set()
+        c.weather_entity_id = "weather.new"
+        assert c.request_history_refresh() is None
+        release.set()
+        await c._history_refresh_task
+        assert store.saves == 0
+        assert c._history_snapshot is None
+
+    _run(scenario())
+
+
+def test_temperature_unit_change_invalidates_cached_fit(monkeypatch):
+    estimator, clock, states, weather = _temperature_archive_fixture(monkeypatch)
+    recent = clock[0] - timedelta(days=2)
+    recorder = {weather: [_weather_row(recent, 20.)]}
+    _install_fake_recorder(monkeypatch, recorder, {})
+
+    async def scenario():
+        store = _OutdoorTemperatureStore()
+        c = estimator(store)
+        first = await _finish_weather_refresh(c)
+        assert first is not None and first.temperature_unit == "°C"
+        states["unit"] = "°F"
+        recorder[weather] = [_weather_row(recent, 68., "°F")]
+        assert c.request_history_refresh() is None  # Same time, new units.
+        await c._history_refresh_task
+        assert c._history_snapshot.historical_temps == [(recent, 68.)]
+        assert store.data is not None and store.data["unit"] == "°F"
+
+    _run(scenario())
+
+
+def test_remove_entry_clears_only_its_local_temperature_archive(monkeypatch):
+    module = _load_estimator_module(monkeypatch)
+    source = (COMPONENT_ROOT / "__init__.py").read_text()
+    handler = next(
+        node for node in ast.parse(source).body
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "async_remove_entry"
+    )
+    # Run the new Store cleanup without invoking the unrelated credential
+    # revocation path. The fake store tracks the exact entry-scoped key.
+    cleanup = handler.body[1]
+    assert isinstance(cleanup, ast.Try)
+    handler.body = [cleanup]
+    archives = {
+        module.outdoor_temperature_store_key(entry_id): object()
+        for entry_id in ("removed", "retained")
+    }
+
+    class Store:
+        def __init__(self, _hass, version, key, *, private, atomic_writes):
+            assert version == module.OUTDOOR_TEMPERATURE_STORE_VERSION
+            assert private and atomic_writes
+            self.key = key
+
+        async def async_remove(self):
+            archives.pop(self.key)
+
+    storage = types.ModuleType("homeassistant.helpers.storage")
+    storage.__dict__["Store"] = Store
+    monkeypatch.setitem(sys.modules, storage.__name__, storage)
+    package = module.__package__.rsplit(".", 1)[0]
+    namespace: dict[str, Any] = dict(
+        __package__=package, HomeAssistant=object, ConfigEntry=object,
+        _LOGGER=logging.getLogger(__name__),
+    )
+    exec(compile(ast.Module(body=[handler], type_ignores=[]), "<remove-entry>", "exec"), namespace)
+    _run(namespace["async_remove_entry"](object(), SimpleNamespace(entry_id="removed")))
+    assert set(archives) == {module.outdoor_temperature_store_key("retained")}

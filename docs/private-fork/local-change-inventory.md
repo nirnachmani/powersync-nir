@@ -21,6 +21,17 @@ current repository only; it is not a deployment or upstream-update procedure.
 - Preserve `history_diagnostics.cooling` on load forecast sensors. `target_kwh` is the evening estimate; `elapsed_kwh` is planned, `measured_kwh` covers `adaptive_hours` only, and `projected_kwh` includes measured hours, any intervening plan and `remaining_kwh`. `added_kwh` is AC-only, **not** `house_delta_kwh`. In archived plans compare adjusted vs original home watts for the net change. Tests: `test_load_estimator.py`, `test_config_flow_weather_options.py`, `test_power_sync_surface_contract.py`.
 - Upstream `3f50a4d1`: while Away Mode is active, estimate each local half-hour against pre-departure household history before smoothing. With a usable occupied baseline, require 12 hours of matched half-hour readings (not timestamp span) and leave unobserved hours at their occupied estimate. Exclude departure-straddling and unfinished buckets from the adjustment. Step the historical forecast on the optimizer's elapsed timeline: repeated local times share the clock profile but remain distinct plan slots, and nonexistent times get no slot. If fewer than seven occupied dates remain, use measured history without multiplying it again. Do not change the after-return filter, background history refresh, normal weather scaling, cooling gate or separate EV allocation.
 
+## Weather history for household load
+
+- Upstream `e3c32278`: the primary weather entity's observed temperatures
+  are kept in a private, per-entry Home Assistant store for up to 30 days.
+  Use half-hour means and prefer Recorder over the stored value for the same
+  slot. The isolated history worker stages the data; only the current refresh
+  may save it. Keep the existing nonblocking forecast fallback, primary and
+  secondary forecast selection, and separate cooling observations. Do not
+  mix weather entities or units, overwrite an unreadable archive, or retain
+  this store after deleting its integration entry.
+
 ## Optimizer battery permission edits
 
 - Upstream `58ce9910`: while the optimizer owns a force, enabling Block Battery

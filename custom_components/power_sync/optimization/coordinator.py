@@ -68,7 +68,12 @@ from .external_energy_resource import (
 )
 from .schedule_reader import OptimizationSchedule, ScheduleAction
 from .executor import ScheduleExecutor, ExecutionStatus, BatteryAction
-from .load_estimator import LoadEstimator, SolcastForecaster
+from .load_estimator import (
+    OUTDOOR_TEMPERATURE_STORE_VERSION,
+    LoadEstimator,
+    SolcastForecaster,
+    outdoor_temperature_store_key,
+)
 from .solar_site_model import adjust_site_forecast, load_site_model
 from .manual_control import (
     ManualControlProjection,
@@ -5718,6 +5723,10 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             interval_minutes=self._config.interval_minutes,
             weather_entity_id=weather_entity,
             hourly_weather_entity_id=hourly_weather_entity,
+            temperature_store=Store(
+                self.hass, OUTDOOR_TEMPERATURE_STORE_VERSION,
+                outdoor_temperature_store_key(self.entry_id), private=True, atomic_writes=True,
+            ) if weather_entity else None,
         )
         if self._entry:
             from ..const import CONF_COOLING_MODE, COOLING_SENSORS

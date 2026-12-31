@@ -48990,7 +48990,17 @@ async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Best-effort revoke ChatGPT access and erase the entry's private store."""
+    """Clean up private storage and revoke ChatGPT access on entry removal."""
+    try:
+        from homeassistant.helpers.storage import Store
+        from .optimization.load_estimator import OUTDOOR_TEMPERATURE_STORE_VERSION, outdoor_temperature_store_key
+
+        await Store(
+            hass, OUTDOOR_TEMPERATURE_STORE_VERSION,
+            outdoor_temperature_store_key(entry.entry_id), private=True, atomic_writes=True,
+        ).async_remove()
+    except Exception:
+        _LOGGER.warning("Local outdoor temperature history could not be removed", exc_info=True)
     warning = False
     try:
         from homeassistant.helpers.storage import Store
