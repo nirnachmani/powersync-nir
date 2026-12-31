@@ -8019,16 +8019,20 @@ class BatteryOptimizer:
                 )
             return threshold
 
+        def _export_below_acquisition_cost(t: int) -> bool:
+            # Share the price test between the diagnostic and the discharge
+            # bounds, without mixing it with either caller's permission checks.
+            return (
+                not _cost_neutral_export_slot(t)
+                and t not in solar_backed_priority_exports
+                and t not in refill_by_export
+                and acquisition_cost_kwh > 0
+                and (p_export[t] + p_export_bonus[t]) < _export_acquisition_threshold(t)
+            )
+
         acquisition_blocked_periods = sum(
-            1
-            for t in range(p_n)
-            if p_allow_export[t]
-            and not _cost_neutral_export_slot(t)
-            and t not in solar_backed_priority_exports
-            and t not in refill_by_export
-            and acquisition_cost_kwh > 0
-            and (p_export[t] + p_export_bonus[t])
-            < _export_acquisition_threshold(t)
+            1 for t in range(p_n)
+            if p_allow_export[t] and _export_below_acquisition_cost(t)
         )
         active_export_constraint_reasons = []
         if future_reservation_active:
@@ -8373,21 +8377,9 @@ class BatteryOptimizer:
                 fixed_discharge = min(upper, p_required_discharge[t])
                 bounds.append((fixed_discharge, fixed_discharge))
                 continue
-            restrict_to_self_consumption = (
-                not p_manual_control[t]
-                and (
-                    not p_allow_export[t]
-                    or (
-                        not _cost_neutral_export_slot(t)
-                        and t not in solar_backed_priority_exports
-                        and t not in refill_by_export
-                        and acquisition_cost_kwh > 0
-                        and (p_export[t] + p_export_bonus[t])
-                        < _export_acquisition_threshold(t)
-                    )
-                )
-            )
-            if restrict_to_self_consumption:
+            if not p_manual_control[t] and (
+                not p_allow_export[t] or _export_below_acquisition_cost(t)
+            ):
                 # Allow discharge only for self-consumption (serving home load)
                 net_load_kw = max(0.0, p_load[t] - p_solar[t])
                 ev_battery_capability = (
