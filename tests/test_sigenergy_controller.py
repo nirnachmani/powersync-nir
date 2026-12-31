@@ -10,6 +10,7 @@ import math
 import sys
 import types
 import typing
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -589,6 +590,7 @@ def test_below_reserve_manual_projection_adoption_never_grants_sigenergy_dispatc
     c._set_forecast_bridge_reserve_recommendation = lambda *_: None
     c._record_export_buyback = lambda *_: None
     c._last_display_import_prices = c._last_display_export_prices = None
+    c._plan_idle_loss_export_reserve = AsyncMock(side_effect=AssertionError("manual plan was replanned"))
     published = []
     c.get_api_data = lambda: c._current_schedule
     c.async_set_updated_data = published.append
@@ -597,6 +599,8 @@ def test_below_reserve_manual_projection_adoption_never_grants_sigenergy_dispatc
         plan = types.SimpleNamespace(check_current=lambda: None)
         publish = _publication_pipeline(rerun=False, solve_inputs={
             "soc": soc, "reference_reserve_floor": auto_floor, "manual_control_projection": manual_projection,
+            "overnight_loss_kw": .12 if manual_projection else 0.,
+            "manual_control_payload": manual_projection.optimizer_payload() if manual_projection else None,
             "import_prices": import_prices, "export_prices": export_prices,
             "schedule_timestamps": timestamps(at), "battery_export_allowed": [True] * n,
             "solar_forecast": solar, "load_forecast": load,
@@ -605,6 +609,7 @@ def test_below_reserve_manual_projection_adoption_never_grants_sigenergy_dispatc
         })
         await publish(c, solved, AsyncMock(side_effect=AssertionError("unexpected reserve rerun")), object())
         assert plan.committed and c._current_schedule is c._last_optimizer_result.schedule
+        assert c._committed_idle_loss is None
         return c._get_current_action()
 
     async def scenario():
@@ -626,6 +631,7 @@ def test_below_reserve_manual_projection_adoption_never_grants_sigenergy_dispatc
         else:
             await c._execute_current_action_and_publish(current)
         assert published[-1] is c._current_schedule
+        c._plan_idle_loss_export_reserve.assert_not_awaited()
         inverter._write_holding_registers.assert_not_awaited()
         assert not (battery.force_charge_calls or battery.restore_normal_calls
                     or battery.self_consumption_calls or battery.backup_reserve_calls)
@@ -655,6 +661,18 @@ def test_below_reserve_manual_projection_adoption_never_grants_sigenergy_dispatc
             "blocked", 30.0, 50.0,
         )
         c._get_battery_state = AsyncMock(return_value=(0.90, 13_500))
+        # Even a valid export cannot cross the hardware lock after adoption
+        # replaces its action object at the same timestamp and power.
+        prior_schedule = c._current_schedule
+        assert c._get_current_action() is current
+        async with c._execute_lock:
+            old_dispatch = asyncio.create_task(c._execute_current_action_and_publish(current))
+            await asyncio.sleep(0)
+            assert not old_dispatch.done()
+            c._current_schedule = replace(prior_schedule, actions=[replace(row) for row in prior_schedule.actions])
+        await old_dispatch
+        inverter._write_holding_registers.assert_not_awaited()
+        c._current_schedule = prior_schedule
         await c._execute_current_action_and_publish(current)
         assert [call.args[0] for call in inverter._write_holding_registers.await_args_list] == [
             inverter.REG_GRID_EXPORT_LIMIT, inverter.REG_ESS_MAX_DISCHARGE_LIMIT,

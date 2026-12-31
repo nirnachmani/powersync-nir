@@ -165,6 +165,57 @@ def _hass(currency: str):
     return SimpleNamespace(config=SimpleNamespace(currency=currency), data={})
 
 
+def test_battery_power_forecast_shows_only_the_adopted_overnight_allowance(monkeypatch):
+    from dataclasses import replace
+    from test_battery_efficiency_learning import _record_loss_night
+    from test_battery_export_allowed_slots import _coordinator, _isolated_optimizer_module
+
+    sensor_module = _sensor_module()
+    description = next(
+        row for row in sensor_module.LP_FORECAST_SENSORS
+        if row.key == sensor_module.SENSOR_TYPE_LP_BATTERY_POWER_FORECAST
+    )
+    with _isolated_optimizer_module() as opt_module:
+        coordinator = _coordinator(opt_module, 'amber')
+        coordinator._last_solar_nowcast_ratio = None
+        coordinator._solar_nowcast_derate = 1.0
+        coordinator._last_planned_ev_load_forecast_w = None
+        coordinator._last_display_import_prices = coordinator._last_display_export_prices = None
+        coordinator._last_import_prices = coordinator._last_export_prices = None
+        coordinator._current_schedule = None
+        learner = coordinator._battery_efficiency_learner = opt_module.BatteryEfficiencyLearner()
+        for day in range(7):
+            now, _ = _record_loss_night(learner, day, loss_kw=.19)
+        monkeypatch.setattr(opt_module.dt_util, 'now', lambda: now)
+        parameters = learner.resolved_parameters(now=now)
+        assert learner.planned_idle_loss_kw(parameters, now=now) == pytest.approx(.19)
+        plan = opt_module.OptimizationSchedule(
+            [opt_module.ScheduleAction(now, 'self_consumption', 250., battery_discharge_w=250.)],
+            predicted_cost=0., predicted_savings=0., last_updated=now,
+        )
+        entity = sensor_module.LPForecastSensor(coordinator, description, _entry('amber'))
+        assert 'efficiency_learning' not in entity.extra_state_attributes
+
+        coordinator._current_schedule = plan
+        coordinator._last_published_optimizer_parameters = parameters
+        def loss():
+            return entity.extra_state_attributes['efficiency_learning']['overnight_loss']
+        assert loss() == {'nights': 7, 'nights_needed': 5, 'measured_kw': .19, 'applied_kw': 0.}
+        coordinator._committed_idle_loss = (plan, {now.timestamp(): .4}, .12)
+        assert loss()['measured_kw'] == .19 and loss()['applied_kw'] == .12
+        assert entity.extra_state_attributes['discharge_values_kw'] == [.25]
+
+        # Structural equality and a current time do not authorize the old
+        # receipt once a different plan owns the forecast.
+        replacement = replace(plan)
+        coordinator._current_schedule = replacement
+        assert loss()['measured_kw'] == .19 and loss()['applied_kw'] == 0.
+        coordinator._committed_idle_loss = (replacement, {now.timestamp(): .5}, .19)
+        assert loss()['applied_kw'] == .19
+        coordinator._config.battery_efficiency_learning_enabled = False
+        assert loss()['measured_kw'] == .19 and loss()['applied_kw'] == 0.
+
+
 def test_gbp_price_sensor_uses_rate_unit_without_monetary_device_class():
     sensor = _sensor_module()
     desc = next(d for d in sensor.PRICE_SENSORS if d.key == "current_import_price")

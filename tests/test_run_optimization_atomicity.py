@@ -332,7 +332,8 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
         old_result = SimpleNamespace(schedule=old_schedule)
         old_parameters = object()
         resolved_parameters = object()
-        learned_loss = 0.12 if failure_stage in (None, "smart_change") else 0.0
+        rollover_case = (failure_stage or '').startswith('rollover_')
+        learned_loss = 0.12 if rollover_case or failure_stage in (None, "smart_change") else 0.0
         old_idle_loss = (old_schedule, {0.0: 0.25}, 0.10)
         reference = SimpleNamespace(schedule=SimpleNamespace(actions=["export"]),
                                     future_export_protection_floor_slots=[], lp_stats={},
@@ -635,13 +636,14 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
         subject._prepare_external_energy_plan = external
         subject._commit_external_energy_plan = commit_external
         async def plan_idle_loss(result, solve, prepare, parameters, loss_kw, **_):
+            assert not rollover_case, 'the rollover owns the candidate solve'
             assert parameters is resolved_parameters and loss_kw == learned_loss
             assert_previous_plan()
             assert subject._committed_idle_loss is old_idle_loss
             return result, {1.0: 0.39}
         subject._plan_idle_loss_export_reserve = plan_idle_loss
         subject._schedule_settings_reoptimization = lambda: committed_prices.append('retry')
-        rollover = ({}, {}) if (failure_stage or '').startswith('rollover_') else None
+        rollover = ({}, {}) if rollover_case else None
         private_comparison_rejected = failure_stage in ('rollover_discovery_cloud', 'rollover_paid_hold_unverified')
         if private_comparison_rejected:
             evidence_key = 'price_solar_discovery' if failure_stage == 'rollover_discovery_cloud' else 'running_solar_topup'
@@ -735,7 +737,7 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
             assert subject._committed_export_bridge == (expected.schedule, {1.: .35})
             assert subject._committed_idle_import == (expected.schedule, (slot_end, 32.0))
             assert subject._committed_idle_loss == (
-                (expected.schedule, {1.0: 0.39}, learned_loss) if learned_loss else None
+                (expected.schedule, {1.0: 0.39}, learned_loss) if learned_loss and not rollover_case else None
             )
             assert subject._last_optimizer_result is expected
             assert subject._last_published_optimizer_parameters is resolved_parameters

@@ -2,6 +2,7 @@
 import asyncio
 import importlib
 import sys
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -1360,9 +1361,16 @@ def test_timed_solar_uses_live_surplus_with_a_future_smart_allocation(
     assert '_shared_opportunity_request' not in data
 
 
-def test_solar_without_smart_adopts_real_solver_before_charger_start(rig, monkeypatch):
-    import importlib
+@pytest.fixture
+def joint_solar_solver_method():
+    # Import the optimizer harness before the charger rig loads its planner.
     from test_ev_load_profile_bucketing import _extract_coordinator_method
+    return _extract_coordinator_method
+
+
+@pytest.mark.parametrize('loss_kw', [0.0, 0.12])
+def test_solar_without_smart_adopts_real_solver_before_charger_start(joint_solar_solver_method, rig, monkeypatch, loss_kw):
+    from test_battery_export_allowed_slots import _isolated_optimizer_module
     switch = rig.hass.states.get('switch.shared_ev')
     switch.state = 'off'
 
@@ -1385,8 +1393,14 @@ def test_solar_without_smart_adopts_real_solver_before_charger_start(rig, monkey
     monkeypatch.setattr(actions, '_get_current_ev_export_price', lambda *_: 5)
     now = datetime.now(timezone.utc)
     coordinator = SimpleNamespace(hass=rig.hass, config_entry=rig.entry, _enabled=True,
-        _schedule_settings_reoptimization=Mock(), _config=SimpleNamespace(interval_minutes=60),
+        _schedule_settings_reoptimization=Mock(),
+        _config=SimpleNamespace(interval_minutes=60, battery_capacity_wh=14500, backup_reserve=.10),
         _last_planned_ev_load_forecast_w=None, _last_effective_ev_load_forecast_w=None)
+    with _isolated_optimizer_module() as opt_module:
+        owner = opt_module.OptimizationCoordinator
+        parameters = opt_module.ResolvedOptimizerParameters.legacy(.92)
+    coordinator._hardware_reserve_ratio = owner._hardware_reserve_ratio.__get__(coordinator)
+    coordinator._merge_export_protection_floors = owner._merge_export_protection_floors
     data['optimization_coordinator'] = coordinator
     monkeypatch.setattr(actions.dt_util, 'now', lambda: datetime.now(timezone.utc), raising=False)
     start = AsyncMock(wraps=actions._set_vehicle_amps)
@@ -1396,23 +1410,75 @@ def test_solar_without_smart_adopts_real_solver_before_charger_start(rig, monkey
         request = data['_shared_opportunity_request']
         assert request['mode'] == 'solar_surplus'
         start.assert_not_awaited()
-        timestamps = [now + timedelta(hours=i) for i in range(8)]
-        plans = _extract_coordinator_method('_merge_shared_opportunity')(coordinator, None, timestamps)
+        timestamps = [now + timedelta(hours=i) for i in range(14)]
+        plans = joint_solar_solver_method('_merge_shared_opportunity')(coordinator, None, timestamps)
         coordinator._pending_ev_charge_plan = plans
         optimizer = importlib.import_module('power_sync.optimization.battery_optimizer').BatteryOptimizer(
-            capacity_wh=40000, max_charge_w=14700, max_discharge_w=10000,
-            max_grid_import_w=5000, backup_reserve=.05, interval_minutes=60, horizon_hours=8)
-        result = optimizer.optimize(import_prices=[.08]*8, export_prices=[.05]*8,
-            solar_forecast=[6.]+[0.]*7, load_forecast=[.5]*8, current_soc=1.,
-            schedule_timestamps=timestamps, allow_grid_charge=False, ev_plan=plans)
-        _extract_coordinator_method('_adopt_solved_ev_series')(coordinator, result)
+            capacity_wh=14500, max_charge_w=14700, max_discharge_w=5000,
+            max_grid_import_w=5000, backup_reserve=.10, hardware_reserve=.10,
+            efficiency=.92, interval_minutes=60, horizon_hours=14, terminal_weight=0.)
+        coordinator._optimizer = optimizer
+        solar = [6.] + [0.] * 11 + [4.] * 2
+        load = [.5] + [.25] * 13
+        imports = [.08] + [.45] * 11 + [.08] * 2
+        exports = [.05, .35, .35] + [.02] * 11
+        allowed = [False, True, True] + [False] * 11
+        async def solve(_, *, export_reserve_floor=None):
+            result = optimizer.optimize(import_prices=imports, export_prices=exports,
+                solar_forecast=solar, load_forecast=load, current_soc=1.,
+                schedule_timestamps=timestamps, allow_grid_charge=False, ev_plan=plans,
+                allow_battery_export=allowed, export_reserve_floor=export_reserve_floor)
+            assert result.feasible and result.solver_used == 'highs', result.lp_stats
+            return result
+        def render(result, reserve):
+            return optimizer.reconcile_result_with_schedule(
+                result, result.schedule, load=load, solar=solar, import_prices=imports,
+                export_prices=exports, optimizer_reserve=reserve, initial_soc=1.,
+            ), []
+        reference = await solve(.10)
+        result = reference
+        profile = 'shared_ev_profile_a'
+        if loss_kw:
+            def changed_source(candidate, reserve):
+                candidate, windows = render(candidate, reserve)
+                source = candidate.ev_source_by_vehicle_w[profile]
+                source['solar'][0] -= 1000.0
+                source['grid'][0] += 1000.0
+                return candidate, windows
+            inputs = dict(home_w=[500.] + [250.] * 13, solar_kw=solar, export_allowed=allowed)
+            rejected, guard = await owner._plan_idle_loss_export_reserve(
+                coordinator, reference, solve, changed_source, parameters, loss_kw, **inputs,
+            )
+            assert rejected is reference and not guard
+            result, floors = await owner._plan_idle_loss_export_reserve(
+                coordinator, reference, solve, render, parameters, loss_kw, **inputs,
+            )
+            assert floors and 0 < sum(result.battery_to_grid_w) < sum(reference.battery_to_grid_w)
+        joint_solar_solver_method('_adopt_solved_ev_series')(coordinator, result)
         coordinator._current_schedule = result.schedule
         coordinator._get_current_action = lambda: result.schedule.actions[0]
+        slot = actions._optimizer_ev_slot(rig.hass, rig.entry, 'generic_ev', rig.runtime['params'])
+        assert slot is not None and slot[1:3] == (profile, 0)
+        sources = coordinator._last_ev_source_by_vehicle_w[profile]
+        assert tuple(sources[key][0] for key in ('grid', 'solar', 'battery')) == pytest.approx(
+            (0., reference.ev_charge_by_vehicle_w[profile][0], 0.), abs=.2,
+        )
+        assert slot[3] == pytest.approx(5.0) and sources['solar'][0] == pytest.approx(5000.0)
+        # A new schedule stamp cannot borrow an older positive EV allocation.
+        coordinator._current_schedule = replace(result.schedule, last_updated=result.schedule.last_updated + timedelta(seconds=1))
+        assert actions._optimizer_ev_slot(rig.hass, rig.entry, 'generic_ev', rig.runtime['params']) is None
+        await rig.tick()
+        start.assert_not_awaited()
+        assert not rig.hass.services.async_call.await_args_list
+        coordinator._current_schedule = result.schedule
         await rig.tick()
         await rig.tick()  # First eligible tick initializes the Solar sustain timer.
         start.assert_awaited_once()
-        calls = [call.args[:2] for call in rig.hass.services.async_call.await_args_list]
-        assert calls[:2] == [('number', 'set_value'), ('switch', 'turn_on')]
+        command = start.await_args
+        assert command is not None and command.args[2:4] == ('generic_ev', 19)
+        calls = [call.args for call in rig.hass.services.async_call.await_args_list]
+        assert [call[:2] for call in calls[:2]] == [('number', 'set_value'), ('switch', 'turn_on')]
+        assert calls[0][2]['value'] == 19
     asyncio.run(scenario())
 
 

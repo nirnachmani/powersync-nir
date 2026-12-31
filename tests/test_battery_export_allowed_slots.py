@@ -9047,7 +9047,21 @@ def test_overnight_loss_protects_house_without_new_ac_or_ev_load(
         await c._execute_optimizer_action(action)
         assert not battery.force_discharge_calls
         c._get_battery_state = AsyncMock(return_value=(0.90, 14_500))
-        await c._execute_optimizer_action(action)
+        c._enabled = True
+        c._execute_lock = asyncio.Lock()
+        c.get_api_data = lambda: c._current_schedule
+        c.async_set_updated_data = lambda _: None
+        async with c._execute_lock:
+            old_dispatch = asyncio.create_task(c._execute_current_action_and_publish(action))
+            await asyncio.sleep(0)
+            assert not old_dispatch.done()
+            replacement = opt_module.ScheduleAction(now, 'self_consumption', 0.)
+            c._current_schedule = SimpleNamespace(actions=[replacement])
+        await old_dispatch
+        assert not battery.force_discharge_calls
+        assert c._force_discharge_reserve_floor(action) == c._config.backup_reserve
+        c._current_schedule = revised.schedule
+        await c._execute_current_action_and_publish(action)
         assert battery.force_discharge_calls
         c._current_schedule = SimpleNamespace(actions=[action])
         assert c._force_discharge_reserve_floor(action) == c._config.backup_reserve
