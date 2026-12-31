@@ -30,7 +30,9 @@ current repository only; it is not a deployment or upstream-update procedure.
   may save it. Keep the existing nonblocking forecast fallback, primary and
   secondary forecast selection, and separate cooling observations. Do not
   mix weather entities or units, overwrite an unreadable archive, or retain
-  this store after deleting its integration entry.
+  this store after deleting its integration entry. Retire the old worker and
+  let any started save finish before removing its archive, even if unload
+  was deferred.
 
 ## Optimizer battery permission edits
 

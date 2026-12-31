@@ -2559,6 +2559,10 @@ def test_optimizer_stop_cancels_inflight_history_refresh(monkeypatch):
         assert cancelled.is_set() and old.cancelled()
         assert estimator._history_snapshot is None
         assert estimator._history_refresh_task is None
+        assert estimator.request_history_refresh() is None
+        estimator.start_history_refresh()
+        assert estimator._history_refresh_task is not None
+        await estimator.async_stop_history_refresh()
 
     _run(run())
 
@@ -3395,8 +3399,7 @@ def test_temperature_unit_change_invalidates_cached_fit(monkeypatch):
     _run(scenario())
 
 
-def test_remove_entry_clears_only_its_local_temperature_archive(monkeypatch):
-    module = _load_estimator_module(monkeypatch)
+def _temperature_archive_removal(monkeypatch, module, store_type):
     source = (COMPONENT_ROOT / "__init__.py").read_text()
     handler = next(
         node for node in ast.parse(source).body
@@ -3407,6 +3410,20 @@ def test_remove_entry_clears_only_its_local_temperature_archive(monkeypatch):
     cleanup = handler.body[1]
     assert isinstance(cleanup, ast.Try)
     handler.body = [cleanup]
+    storage = types.ModuleType("homeassistant.helpers.storage")
+    storage.__dict__["Store"] = store_type
+    monkeypatch.setitem(sys.modules, storage.__name__, storage)
+    package = module.__package__.rsplit(".", 1)[0]
+    namespace: dict[str, Any] = dict(
+        __package__=package, HomeAssistant=object, ConfigEntry=object, DOMAIN="power_sync",
+        _LOGGER=logging.getLogger(__name__),
+    )
+    exec(compile(ast.Module(body=[handler], type_ignores=[]), "<remove-entry>", "exec"), namespace)
+    return namespace["async_remove_entry"]
+
+
+def test_remove_entry_clears_only_its_local_temperature_archive(monkeypatch):
+    module = _load_estimator_module(monkeypatch)
     archives = {
         module.outdoor_temperature_store_key(entry_id): object()
         for entry_id in ("removed", "retained")
@@ -3421,14 +3438,114 @@ def test_remove_entry_clears_only_its_local_temperature_archive(monkeypatch):
         async def async_remove(self):
             archives.pop(self.key)
 
-    storage = types.ModuleType("homeassistant.helpers.storage")
-    storage.__dict__["Store"] = Store
-    monkeypatch.setitem(sys.modules, storage.__name__, storage)
-    package = module.__package__.rsplit(".", 1)[0]
-    namespace: dict[str, Any] = dict(
-        __package__=package, HomeAssistant=object, ConfigEntry=object,
-        _LOGGER=logging.getLogger(__name__),
-    )
-    exec(compile(ast.Module(body=[handler], type_ignores=[]), "<remove-entry>", "exec"), namespace)
-    _run(namespace["async_remove_entry"](object(), SimpleNamespace(entry_id="removed")))
+    remove = _temperature_archive_removal(monkeypatch, module, Store)
+    _run(remove(SimpleNamespace(data={}), SimpleNamespace(entry_id="removed")))
     assert set(archives) == {module.outdoor_temperature_store_key("retained")}
+
+
+@pytest.mark.parametrize("route", ["unload_first", "deferred_unload", "cancelled_stop"])
+def test_remove_entry_drains_a_started_temperature_save(monkeypatch, route):
+    import asyncio
+    import threading
+
+    from test_battery_export_allowed_slots import _isolated_optimizer_module
+
+    estimator, clock, _, weather = _temperature_archive_fixture(monkeypatch)
+    _install_fake_recorder(monkeypatch, {weather: [_weather_row(clock[0] - timedelta(days=2), 18.)]}, {})
+    module = sys.modules["power_sync.optimization.load_estimator"]
+    entry = SimpleNamespace(entry_id="removing")
+    file_key = module.outdoor_temperature_store_key(entry.entry_id)
+    disk = {file_key: "previous archive"}
+    events = []
+    init = ast.parse((COMPONENT_ROOT / "__init__.py").read_text())
+    unload_handler = next(
+        node for node in init.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "async_unload_entry"
+    )
+    stop_block = next(
+        node for node in unload_handler.body if isinstance(node, ast.If)
+        and isinstance(node.test, ast.NamedExpr) and ast.unparse(node.test.target) == "opt_coordinator"
+    )
+    assert stop_block.lineno < next(node.lineno for node in unload_handler.body if isinstance(node, ast.If)
+                                    and ast.unparse(node.test) == "unload_ok")
+    unload_handler.body = [stop_block]
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        writing = asyncio.Event()
+        release = threading.Event()
+
+        def save_on_disk(data):
+            loop.call_soon_threadsafe(writing.set)
+            assert release.wait(timeout=5)
+            disk[file_key] = data
+            events.append("write completed")
+
+        class WritingStore(_OutdoorTemperatureStore):
+            async def async_save(self, data):
+                # Cancelling the await cannot undo the already-started thread.
+                await loop.run_in_executor(None, save_on_disk, data)
+
+        class RemovingStore:
+            def __init__(self, _hass, _version, key, **_kwargs):
+                self.key = key
+
+            async def async_remove(self):
+                disk.pop(self.key)
+                events.append("archive removed")
+
+        c = estimator(WritingStore())
+        with _isolated_optimizer_module() as optimizer_module:
+            retire = optimizer_module.OptimizationCoordinator.async_retire_load_history
+        coordinator = SimpleNamespace(_load_estimator=c, disable=c.async_stop_history_refresh)
+        coordinator.async_retire_load_history = lambda: retire(coordinator)
+        entry_data = {"optimization_coordinator": coordinator}
+        hass = SimpleNamespace(data={"power_sync": {entry.entry_id: entry_data}})
+        remove = _temperature_archive_removal(monkeypatch, module, RemovingStore)
+        namespace: dict[str, Any] = dict(
+            HomeAssistant=object, ConfigEntry=object, entry_data=entry_data, _LOGGER=logging.getLogger(__name__),
+        )
+        exec(compile(ast.Module(body=[unload_handler], type_ignores=[]), "<unload-entry>", "exec"), namespace)
+
+        async def unload_then_remove():
+            await namespace["async_unload_entry"](hass, entry)
+            hass.data["power_sync"].pop(entry.entry_id)
+            await remove(hass, entry)
+
+        try:
+            c.request_history_refresh()
+            old = c._history_refresh_task
+            await asyncio.wait_for(writing.wait(), timeout=1)
+            if route == "cancelled_stop":
+                stop = asyncio.create_task(c.async_stop_history_refresh())
+                await asyncio.sleep(0)
+                stop.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await stop
+                assert c._history_refresh_task is old and not old.done()
+            removal = asyncio.create_task(unload_then_remove() if route == "unload_first" else remove(hass, entry))
+            await asyncio.sleep(0)
+            assert not removal.done()
+            assert disk[file_key] == "previous archive" and not events
+            assert c.request_history_refresh() is None
+            assert c._history_refresh_task is old and not old.done()
+        finally:
+            release.set()
+        await asyncio.wait_for(removal, timeout=2)
+        c.start_history_refresh()  # Stale owner callbacks cannot reopen it.
+        assert c._history_refresh_task is None
+        assert events == ["write completed", "archive removed"]
+        assert file_key not in disk
+
+    _run(scenario())
+
+
+def test_temperature_archive_does_not_schedule_a_final_write_while_ha_stops(monkeypatch):
+    estimator, clock, _, weather = _temperature_archive_fixture(monkeypatch)
+    recent = clock[0] - timedelta(days=2)
+    _install_fake_recorder(monkeypatch, {weather: [_weather_row(recent, 18.)]}, {})
+    store = _OutdoorTemperatureStore()
+    c = estimator(store)
+    c.hass.is_stopping = True
+    snapshot = _run(_finish_weather_refresh(c))
+    assert snapshot.historical_temps == [(recent, 18.)]
+    assert store.saves == 0

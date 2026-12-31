@@ -68,12 +68,7 @@ from .external_energy_resource import (
 )
 from .schedule_reader import OptimizationSchedule, ScheduleAction
 from .executor import ScheduleExecutor, ExecutionStatus, BatteryAction
-from .load_estimator import (
-    OUTDOOR_TEMPERATURE_STORE_VERSION,
-    LoadEstimator,
-    SolcastForecaster,
-    outdoor_temperature_store_key,
-)
+from .load_estimator import LoadEstimator, SolcastForecaster
 from .solar_site_model import adjust_site_forecast, load_site_model
 from .manual_control import (
     ManualControlProjection,
@@ -5717,16 +5712,21 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 CONF_HOURLY_WEATHER_ENTITY,
                 self._entry.data.get(CONF_HOURLY_WEATHER_ENTITY),
             ) or None
+        temperature_store = None
+        if weather_entity:
+            from .load_estimator import OUTDOOR_TEMPERATURE_STORE_VERSION, outdoor_temperature_store_key
+
+            temperature_store = Store(
+                self.hass, OUTDOOR_TEMPERATURE_STORE_VERSION,
+                outdoor_temperature_store_key(self.entry_id), private=True, atomic_writes=True,
+            )
         self._load_estimator = LoadEstimator(
             self.hass,
             load_entity_id=load_entity,
             interval_minutes=self._config.interval_minutes,
             weather_entity_id=weather_entity,
             hourly_weather_entity_id=hourly_weather_entity,
-            temperature_store=Store(
-                self.hass, OUTDOOR_TEMPERATURE_STORE_VERSION,
-                outdoor_temperature_store_key(self.entry_id), private=True, atomic_writes=True,
-            ) if weather_entity else None,
+            temperature_store=temperature_store,
         )
         if self._entry:
             from ..const import CONF_COOLING_MODE, COOLING_SENSORS
@@ -6698,7 +6698,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._request_solar_site_model_preload()
         if estimator := getattr(self, "_load_estimator", None):
             estimator.ev_power_entity_ids = self._ev_load_subtraction_entities()
-            estimator.request_history_refresh()
+            estimator.start_history_refresh()
 
         # Restore dynamic price listener (may have been lost on disable/enable cycle)
         await self._setup_price_listener()
@@ -7054,6 +7054,11 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             return False
         return self._enabled
+
+    async def async_retire_load_history(self) -> None:
+        """Stop the outgoing entry's history worker before deleting its store."""
+        if estimator := getattr(self, "_load_estimator", None):
+            await estimator.async_stop_history_refresh(retire=True)
 
     async def disable(self) -> None:
         """Disable optimization."""

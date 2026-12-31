@@ -164,6 +164,7 @@ class LoadEstimator:
         self.hourly_weather_entity_id = hourly_weather_entity_id
         self._temperature_store = temperature_store
         self._pending_temperature_archive: dict[str, Any] | None = None
+        self._temperature_archive_saving = False
         self._history_temperature_unit: str | None = None
         self.cooling = None
         # Optional EV charger power sensor entity ids. When set (by the
@@ -184,6 +185,7 @@ class LoadEstimator:
         self._history_requested_source: _LoadHistorySource | None = None
         self._history_generation = 0
         self._history_refresh_task: asyncio.Task[None] | None = None
+        self._history_refresh_state: Literal["active", "stopped", "retired"] = "active"
         self._history_retry_at: datetime | None = None
         self._history_retry_key: tuple[int, _LoadHistorySource] | None = None
         self._temp_alpha: float | None = None
@@ -604,6 +606,8 @@ class LoadEstimator:
 
     def request_history_refresh(self) -> _LoadHistorySnapshot | None:
         """Return a usable snapshot immediately; never wait for Recorder here."""
+        if self._history_refresh_state != "active":
+            return None
         now = dt_util.utcnow()
         self._expire_away_history_window(now)
         source = self._history_source()
@@ -775,22 +779,39 @@ class LoadEstimator:
             historical_temps, bucket_temp_avgs, alpha, cooling_data, temperature_unit=fit_unit,
         )
         archive = worker._pending_temperature_archive
-        if archive is not None and self._temperature_store is not None:
+        if (archive is not None and self._temperature_store is not None
+                and not getattr(self.hass, "is_stopping", False)):
             # The isolated worker only stages data. Persist after the existing
-            # generation fence, never from a discarded refresh.
+            # generation fence. During HA shutdown Store can defer async_save
+            # to a final-write listener instead of awaiting the write.
+            self._temperature_archive_saving = True
             try:
                 await self._temperature_store.async_save(archive)
             except Exception:
                 _LOGGER.warning("Could not save local outdoor temperature history", exc_info=True)
+            finally:
+                self._temperature_archive_saving = False
 
-    async def async_stop_history_refresh(self) -> None:
-        """Cancel transient work so it cannot publish after optimizer shutdown."""
+    def start_history_refresh(self) -> None:
+        """Resume history after disabling and re-enabling the optimizer."""
+        if self._history_refresh_state != "retired":
+            self._history_refresh_state = "active"
+            self.request_history_refresh()
+
+    async def async_stop_history_refresh(self, *, retire: bool = False) -> None:
+        """Fence new refreshes and drain any save that has reached storage."""
+        if self._history_refresh_state != "retired":
+            self._history_refresh_state = "retired" if retire else "stopped"
         self.invalidate_cache()
         task = self._history_refresh_task
-        self._history_refresh_task = None
         if task is not None and not task.done():
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+            # Store writes may have already started in the executor. Keep the
+            # task reachable for a later drain if this caller is cancelled.
+            if not self._temperature_archive_saving:
+                task.cancel()
+            await asyncio.shield(asyncio.gather(task, return_exceptions=True))
+        if self._history_refresh_task is task:
+            self._history_refresh_task = None
 
     def _expire_away_history_window(self, now: datetime) -> None:
         if self.away_disabled_at and now - self.away_disabled_at >= timedelta(days=HISTORY_LOOKBACK_DAYS):

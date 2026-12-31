@@ -48834,6 +48834,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             _LOGGER.info("Optimization coordinator stopped")
         except Exception as e:
             _LOGGER.error(f"Error stopping optimization coordinator: {e}")
+        await opt_coordinator.async_retire_load_history()
 
     # Stop WebSocket client if it exists
     if ws_client := entry_data.get("ws_client"):
@@ -48995,6 +48996,10 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
         from homeassistant.helpers.storage import Store
         from .optimization.load_estimator import OUTDOOR_TEMPERATURE_STORE_VERSION, outdoor_temperature_store_key
 
+        # HA can remove an entry even when its unload was deferred or failed.
+        runtime = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+        if coordinator := runtime.get("optimization_coordinator"):
+            await coordinator.async_retire_load_history()
         await Store(
             hass, OUTDOOR_TEMPERATURE_STORE_VERSION,
             outdoor_temperature_store_key(entry.entry_id), private=True, atomic_writes=True,
