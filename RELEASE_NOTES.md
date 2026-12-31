@@ -1,3 +1,18 @@
+<!-- release: v2.12.2261-nir.1 -->
+
+## Battery planning, shared EV charging and dashboard history
+
+- With **Learn battery efficiency** enabled, the optimiser can learn low-load overnight battery losses. After enough qualifying observations, it can reserve extra stored energy before selling so the battery can still serve the house until refill. The Battery Power Forecast shows the measured and applied loss; the allowance does not create fictitious house or EV demand or authorize grid charging on its own.
+- When the battery starts below the export reserve, the optimiser can count forecast solar in daytime slots that are not yet allowed to export. That can recover a later sale if the battery recharges. Profitable export bids do not become assumed grid refills, and live export and reserve checks still apply.
+- A custom import allowance can survive a confirmed daily meter reset outside the eligible window while preserving settled usage. PowerSync rechecks the current allowance, tariff and plan before sending or refreshing a battery charge that depends on the allowance. Ambiguous resets remain blocked; manual control and other tariff paths are unchanged.
+- With the home battery just above the selected car's battery-use floor, the joint optimiser no longer falls back merely because of that narrow margin. It can keep the car idle at the floor and still allocate later solar if available. The car's allowed sources, minimum current and shared-charger safeguards are unchanged.
+- PowerSync keeps up to 30 days of observed temperatures from the primary weather entity locally for household load forecasting. Home Assistant Recorder wins where they overlap. Changing source or units does not mix histories, and removing the integration entry removes its archive.
+- The Cost Neutral daily target accepts four decimal places, matching the existing API precision. Hardware backup reserve help now explains that the value should match the battery's own setting: saving it does not immediately write to the battery, but a later restore can use it.
+- In the Optimiser plan, each past 15-minute battery block shows its dominant recorded activity, so a brief pause does not blank the entire block. Missing data stays blank. Time labels spread out on narrow charts, and the separate, exact recorded and planned EV spans are unchanged.
+- Open the existing local history chart by tapping a Home, Battery, Grid or Solar label in **Energy since midnight**, or its matching daily total in **Today so far**, when the corresponding power sensor is available.
+
+No settings migration is required. Verified offline; publication does not install PowerSync, restart Home Assistant or operate any devices.
+
 <!-- release: v2.12.2237-nir.6 -->
 
 ## Keep hidden-solar tests out of EV charging history
