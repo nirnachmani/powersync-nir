@@ -1986,6 +1986,148 @@ def test_strict_site_import_rechecks_live_headroom_for_shared_start(monkeypatch,
 
 
 @pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
+@pytest.mark.parametrize('change', [
+    'none', 'plan', 'selector', 'owner', 'no_surplus', 'plan_during_rate', 'selector_during_rate',
+])
+def test_recovered_ev_floor_solar_slot_reaches_only_current_charger(monkeypatch, backend, change):
+    from dataclasses import replace
+    from importlib import import_module
+    from test_ev_load_profile_bucketing import _extract_coordinator_method
+
+    hass, entry, controller, incoming = _idle_shared_smart_site(monkeypatch, backend)
+    profile = 'shared_ev_profile_a'
+    physical = 'generic_ev' if backend == 'generic' else 'sigenergy_charger'
+    slot = datetime(2026, 12, 19, 12, 5, tzinfo=timezone.utc)
+    interval = timedelta(minutes=5)
+    begin = slot - interval
+    stamps = [begin, slot, slot + interval]
+    now = slot + timedelta(seconds=1)
+    selector = hass.states.get('sensor.connected_vehicle')
+    selector.last_changed = begin - interval
+    for name in ('now', 'utcnow'):
+        monkeypatch.setattr(actions.dt_util, name, lambda: now, raising=False)
+    monkeypatch.setattr(actions.dt_util, 'UTC', timezone.utc, raising=False)
+    monkeypatch.setattr(actions.dt_util, 'DEFAULT_TIME_ZONE', timezone.utc, raising=False)
+    monkeypatch.setattr(actions.dt_util, 'parse_datetime', datetime.fromisoformat, raising=False)
+    battery = import_module('power_sync.optimization.battery_optimizer')
+    intent = battery.EVChargePlan(
+        profile, (6., 6., 0.), .25, charge_efficiency=1., min_power_kw=1.38,
+        allow_grid=(False,) * 3, allow_battery=(True,) * 3,
+        limit_grid_import=(True,) * 3, stop_at_battery_floor=(True,) * 3,
+        battery_floor_soc=(.35,) * 3, window_source=('solar_surplus', 'solar_surplus', ''),
+    )
+    optimizer = battery.BatteryOptimizer(
+        capacity_wh=40_000, max_charge_w=10_000, max_discharge_w=10_000,
+        backup_reserve=.20, hardware_reserve=.05, interval_minutes=5, horizon_hours=1,
+        efficiency=1., terminal_weight=0., max_grid_import_w=0,
+    )
+    imports = [.30] * 3
+    solved = optimizer.optimize(import_prices=imports, export_prices=[.02] * 3,
+        solar_forecast=[3., 3., 0.], load_forecast=[0.] * 3,
+        current_soc=.35 + 5 / 40_000, schedule_timestamps=stamps,
+        allow_grid_charge=False, allow_battery_export=False, ev_plan=intent)
+    assert solved.feasible and not solved.degraded and solved.solver_used == 'highs'
+    assert solved.ev_charge_by_vehicle_w[profile] == pytest.approx([0., 3000., 0.])
+    sources = solved.ev_source_by_vehicle_w[profile]
+    assert sources['solar'] == pytest.approx([0., 3000., 0.])
+    assert sources['battery'] == sources['grid'] == solved.grid_import_w == [0.] * 3
+
+    draft = ev_planner.ChargingPlan(profile, 45, 80, stamps[2].isoformat(), .25)
+    solved.schedule.last_updated = begin
+    coordinator = SimpleNamespace(hass=hass, config_entry=entry, _enabled=True,
+        _config=SimpleNamespace(interval_minutes=5, max_grid_import_w=0),
+        _current_schedule=solved.schedule, _get_current_action=lambda: solved.schedule.actions[1],
+        _pending_ev_charge_plan=[intent], _pending_smart_plan_refs={profile: draft},
+        _pending_smart_selector=(profile, 'sensor.connected_vehicle', selector.last_changed),
+        _last_display_import_prices=imports, _last_planned_ev_load_forecast_w=None,
+        _last_effective_ev_load_forecast_w=None)
+    _extract_coordinator_method('_adopt_solved_ev_series')(
+        coordinator, solved, inputs_at=begin, settlement_import_prices=imports,
+    )
+    adopted = coordinator._adopted_smart_handover[profile]
+    assert adopted['sources_by_slot'] == (None, 'solar_surplus', None)
+    site = hass.data['power_sync'][entry.entry_id]
+    site['optimization_coordinator'] = coordinator
+    executor = ev_planner.AutoScheduleExecutor(hass, entry, ev_planner.ChargingPlanner(hass, entry))
+    settings = executor.get_settings(profile)
+    settings.enabled = True
+    settings.consume_battery_level = 35
+    settings.limit_grid_import = settings.stop_at_battery_floor = True
+    executor.get_state(profile).current_plan = draft
+    monkeypatch.setattr(ev_planner, '_auto_schedule_executor', executor)
+    assert executor.get_execution_plan(profile, executor.get_state(profile)) is adopted['plan']
+    site['amber_prices'] = {'import_cents': 30.}
+    site['sigenergy_coordinator'] = SimpleNamespace(last_update_success=True, data={
+        'grid_power': -3., 'solar_power': 3., 'battery_power': 0., 'last_update': now,
+    })
+    live = {
+        'grid_power': -3000., 'solar_power': 3000., 'load_power': 0.,
+        'battery_power': 0., 'battery_soc': 35.6,
+    }
+    monkeypatch.setattr(actions, '_get_initial_smart_schedule_live_status', AsyncMock(return_value=live))
+    incoming.update(_smart_handover_plan_id=id(adopted['plan']), _optimizer_smart_start=True,
+                    _smart_handover_source='solar_surplus', no_grid_import=True)
+
+    def supersede():
+        if change.startswith('plan'):
+            coordinator._adopted_smart_handover[profile] = {**adopted, 'plan': replace(adopted['plan'])}
+        elif change.startswith('selector'):
+            selector.state = 'tesla'
+            selector.last_changed = now
+        elif change == 'owner':
+            lease = ownership.claim_ev_ownership(hass, entry, physical, owner_mode='manual_solar_surplus',
+                session_id='replacement', extra={'active_profile_id': profile})
+            assert lease and lease['session_id'] == 'replacement'
+        elif change == 'no_surplus':
+            site['sigenergy_coordinator'].data.update(grid_power=0., solar_power=0.)
+            live.update(grid_power=0., solar_power=0.)
+
+    if change.endswith('_during_rate'):
+        async def set_rate(amps):
+            assert await controller.set_amps(amps)
+            supersede()
+            return True
+
+        async def write_service(domain, service, *_args, **_kwargs):
+            if (domain, service) == ('number', 'set_value'):
+                supersede()
+
+        controller.set_charging_amps.side_effect = set_rate
+        hass.services.async_call.side_effect = write_service
+    else:
+        supersede()
+
+    try:
+        starts = change == 'none'
+        assert asyncio.run(actions._action_start_ev_charging_dynamic(hass, entry, incoming)) is starts
+        services = hass.services.async_call.await_args_list
+        pilots = [c.args[2]['value'] for c in services if c.args[:2] == ('number', 'set_value')]
+        switches = [c.args[2]['entity_id'] for c in services if c.args[:2] == ('switch', 'turn_on')]
+        rates = [c.args[0] for c in controller.set_charging_amps.await_args_list]
+        writes_pilot = starts or change.endswith('_during_rate')
+        assert pilots == ([13] if backend == 'generic' and writes_pilot else [])
+        assert switches == (['switch.shared_ev'] if backend == 'generic' and starts else [])
+        assert rates == ([13] if backend == 'sigenergy' and writes_pilot else [])
+        assert controller.start_charging.await_count == int(backend == 'sigenergy' and starts)
+        if backend == 'sigenergy' and starts:
+            controller.start_charging.assert_awaited_once_with(amps=None)
+        if starts:
+            _, lease = ownership.get_ev_ownership(hass, entry, physical)
+            assert lease['active_profile_id'] == profile
+            assert lease['owner_mode'] == 'smart_schedule'
+        if change == 'owner':
+            _, lease = ownership.get_ev_ownership(hass, entry, physical)
+            assert lease['session_id'] == 'replacement'
+        permitted = {('number', 'set_value'), ('switch', 'turn_on')}
+        if change.endswith('_during_rate'):
+            permitted.add(('switch', 'turn_off'))  # An aborted Generic start can request idle cleanup.
+        assert all(c.args[:2] in permitted for c in services), services
+    finally:
+        actions._dynamic_ev_state.clear()
+        actions._smart_schedule_effective_authorizations.clear()
+
+
+@pytest.mark.parametrize('backend', ['generic', 'sigenergy'])
 @pytest.mark.parametrize('live_cents,estimate,late,starts', [
     (16., False, False, True), (34.41, False, False, False),
     (16., False, True, False), (16.5, True, False, True),

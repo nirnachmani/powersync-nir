@@ -3791,8 +3791,12 @@ def test_near_ev_floor_recovers_a_later_solar_allocation_for_adoption(
     coordinator._adopt_solved_ev_series(result, settlement_import_prices=prices)
 
     async def dispatch():
+        nonlocal now
         coordinator._execute_lock = asyncio.Lock()
-        await coordinator._execute_current_action_and_publish(result.schedule.actions[2])
+        for index in (2, 4):
+            action = result.schedule.actions[index]
+            now = action.timestamp
+            await coordinator._execute_current_action_and_publish(action)
 
     asyncio.run(dispatch())
     assert list(coordinator._last_ev_charge_by_vehicle_w) == [profile]

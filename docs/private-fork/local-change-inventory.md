@@ -547,8 +547,11 @@ canonical identity and ownership checks; they are not API payload bypasses.
   floor in an offline 40 kWh case, the old solve fell back to self-consumption;
   the new solve keeps the EV off at the floor and can allocate 0.25 kWh of
   later solar after the home battery recovers. The EV minimum, source budget,
-  stop-at-floor policy and inactive shared-lane guards remain in place. This
-  does not change charger dispatch authority or Powerwall tariff sessions.
+  stop-at-floor policy and inactive shared-lane guards remain in place. An
+  offline replay sent a 13 A pilot and Start to the selected Generic or EVAC
+  charger with fresh surplus. A replaced plan or changed selection blocked
+  Start even after the pilot write; an existing different owner also blocked
+  the pilot. No live delivery was measured.
 
 - Upstream `15e42444`: an alternate-target Smart Schedule preview for Generic
   or Sigenergy EVAC now accounts for existing plan windows of separate EV
