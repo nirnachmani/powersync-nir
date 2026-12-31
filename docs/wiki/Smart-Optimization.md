@@ -180,8 +180,11 @@ protection still apply; missing or stale SoC does not release the EV guard.
 
 ### Hardware backup reserve
 
-The battery's own backup reserve. PowerSync restores this value after temporary
-hold or force-control modes.
+Set this to match the backup reserve in your battery manufacturer's app. To
+change the battery's normal backup reserve, change it in the manufacturer's app
+first, then enter the same value here. Saving in PowerSync does not directly
+change the battery's setting: it updates the reserve used for planning and for
+restoring the battery after temporary hold or force-control modes.
 
 ### Refused battery commands
 

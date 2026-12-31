@@ -4019,6 +4019,19 @@ def test_config_and_options_flow_shared_text_matches():
                     )
 
 
+def test_hardware_backup_reserve_help_distinguishes_saving_from_restoring():
+    for path in (STRINGS_PATH, TRANSLATIONS_PATH):
+        data = json.loads(path.read_text())
+        for step in (data["config"]["step"]["ml_options"],
+                     data["options"]["step"]["optimization"]):
+            for descriptions in (step["data_description"],
+                                 step["sections"]["reserve_controls"]["data_description"]):
+                help_text = descriptions["hardware_backup_reserve"]
+                assert "match the backup reserve in your battery manufacturer's app" in help_text
+                assert "does not directly change" in help_text
+                assert "temporary hold or force-control modes" in help_text
+
+
 def test_optimization_enabled_toggle_is_translated_in_config_and_options():
     for path in (STRINGS_PATH, TRANSLATIONS_PATH):
         data = json.loads(path.read_text())
