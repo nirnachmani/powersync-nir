@@ -1327,7 +1327,10 @@ _MIXED_PRIORITY_REFILL_REVIEWED = 'bfcb37d4f442352d5294c691b0599a4ef39b7df0'
 _ACKNOWLEDGED_BATTERY_CLAMP_BASE = '1e231c6dc642e0319cd96b1e40d8ae2214149407'
 _ACKNOWLEDGED_BATTERY_CLAMP_REVIEWED = '151d295f7ed36c98dff6d85aaf46b713d5516346'
 _COORDINATED_EXTERNAL_YIELD_REVIEWED = '66b1239256f024519d363534df18b488aac959f9'
+_NONPOSITIVE_SOLAR_HANDOVER_REVIEWED = '7a3919b63c9ef4944015aeec50ff563db0a08fd2'
+_SHARED_OPPORTUNITY_MODULE = OPTIMIZATION.parent / 'automations/shared_opportunity.py'
 _REGULAR_CYCLE_EV_PORTS = (
+    (_NONPOSITIVE_SOLAR_HANDOVER_REVIEWED, {_SOLAR_RETEST_ROLLBACK_ACTIONS, _SHARED_OPPORTUNITY_MODULE}),
     ('d383c40a3fd47984e0c87581c123df10655ae049', {COORDINATOR}),  # A live import lane requires its Amber feed.
     ('d67b09a03e7e2ff6a8ec7d7da75b7a7e9e2da99a', {
         _SOLAR_RETEST_ROLLBACK_ACTIONS, _EV_PLANNER, COORDINATOR,
@@ -1388,6 +1391,21 @@ def _before_regular_cycle_ev_ports(actual: str, path: Path) -> str:
         if path in paths and actual == _git_show(reviewed, path):
             actual = _git_show(reviewed + '^', path)
     return actual
+
+
+@pytest.mark.parametrize('path,guard', [
+    (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'nonpositive_price_timing=config_entry.options.get('),
+    (_SHARED_OPPORTUNITY_MODULE, "and request.get('allow_grid') is True"),
+    (_SHARED_OPPORTUNITY_MODULE, "and request.get('price_level_timing') == nonpositive_price_timing"),
+])
+def test_nonpositive_solar_handover_lineage_rejects_unreviewed_guards(path, guard):
+    actual = (ROOT / path).read_text(encoding='utf-8')
+    assert _before_regular_cycle_ev_ports(actual, path) == _before_regular_cycle_ev_ports(
+        _git_show(_NONPOSITIVE_SOLAR_HANDOVER_REVIEWED + '^', path), path,
+    )
+    assert actual.count(guard) == 1
+    changed = actual.replace(guard, 'unreviewed', 1)
+    assert _before_regular_cycle_ev_ports(changed, path) == changed
 
 
 @pytest.mark.parametrize('guard', [

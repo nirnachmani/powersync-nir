@@ -1,3 +1,12 @@
+<!-- release: v2.12.2237-nir.3 -->
+
+## Solar Surplus handover at zero or negative import prices
+
+- A running Solar Surplus controller no longer replaces a fresh, eligible grid-backed Price Level request while the optimizer is evaluating it. The EV can continue at its supported solar rate until Price Level has a usable allocation. When the existing charge meets the incoming mode's checks, Price Level can take over without stopping and restarting the charger.
+- Positive-price arbitration, battery and grid limits, and hidden-solar discovery are unchanged. This release includes the import-price transition fixes from `v2.12.2237-nir.2`.
+
+No settings migration is required. Publishing does not install PowerSync or restart Home Assistant.
+
 <!-- release: v2.12.2237-nir.2 -->
 
 ## EV charging and solar through import-price changes
