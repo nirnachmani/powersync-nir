@@ -722,7 +722,12 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
                                'joint_forecast_solar_changed', 'joint_forecast_vehicle_value_changed',
                                'joint_forecast_timing_changed'):
             assert await publish(subject, reference, solve_again, resolved_parameters) is False
-            assert committed_prices.pop() == 'retry'
+            if failure_stage in ('single_price_repriced', 'single_price_unknown'):
+                assert not committed_prices  # Retrying before EV policy refresh repeats the same veto.
+                live = subject.hass.data['power_sync'][subject.config_entry.entry_id]
+                assert live['_shared_opportunity_price_recheck'] is subject._pending_shared_opportunity
+            else:
+                assert committed_prices.pop() == 'retry'
             assert_previous_plan()
             assert subject._committed_idle_loss is old_idle_loss
         elif failure_stage and failure_stage not in ('scoped_reserve', 'rollover_price', 'economic_pair_fresh', 'joint_forecast_fresh',
@@ -760,6 +765,8 @@ def test_slow_reserve_rerun_never_exposes_an_uncommitted_export(rerun, failure_s
             'smart_change': 'smart_availability_changed',
             'smart_selector_changed': 'selector_episode_changed',
             'single_price_slot_expired': 'opportunity_slot_expired',
+            'single_price_repriced': 'opportunity_price_changed',
+            'single_price_unknown': 'opportunity_price_changed',
             'joint_forecast_price_disabled': 'joint_forecast_settings_changed',
             'amber_charge_repriced': 'amber_trade_price_changed_during_solve',
             'amber_discharge_repriced': 'amber_trade_price_changed_during_solve',

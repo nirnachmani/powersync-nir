@@ -1,3 +1,10 @@
+<!-- release: v2.12.2261-nir.3 -->
+
+## Keep the planned battery priority when solar drops
+
+- When the EV and Sigenergy home battery are charging together on free or negative import, PowerSync can reduce the battery's extra, solar-backed charging within the same slot before throttling the EV. It still protects the planned battery charge and applies the existing grid and charger limits.
+- At a tariff rollover, PowerSync still rejects a joint plan made with an outdated Price-Level EV request, but waits for a fresh EV policy decision instead of immediately solving the same request again.
+
 <!-- release: v2.12.2261-nir.2 -->
 
 ## Use solar to supplement negative-price grid charging

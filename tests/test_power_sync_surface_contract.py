@@ -1335,7 +1335,10 @@ _QUIET_SOLAR_DISCOVERY_REVIEWED = '49d4af6dbf53758f3a5d0639a2c35f0d15721444'
 _EV_SESSION_REPORTING = OPTIMIZATION.parent / 'automations/ev_charging_session.py'
 _NATIVE_NEGATIVE_IMPORT_JOINT_BUDGET = '3203d812ca4d1ea2e32323e7055960835c5119b8'
 _NATIVE_PV_RUNTIME = OPTIMIZATION.parent / 'solar_production_runtime.py'
+_LIVE_JOINT_CHARGE_TRIM_AND_PRICE_RETRY = 'e7dadc0d6e951556d9fd8b07e6531ff4b98279f3'
 _REGULAR_CYCLE_EV_PORTS = (
+    (_LIVE_JOINT_CHARGE_TRIM_AND_PRICE_RETRY, {COORDINATOR, _SIGENERGY_INVERTER,
+                                             _SHARED_OPPORTUNITY_MODULE, _SOLAR_RETEST_ROLLBACK_ACTIONS}),
     (_NATIVE_NEGATIVE_IMPORT_JOINT_BUDGET, {COORDINATOR, _NATIVE_PV_RUNTIME}),
     ('552e1c12de6daddf4b61ebb361a0a0cab6989b56', {BATTERY_OPTIMIZER}),  # Close the EV floor gap without dropping lane guards.
     ('e7367998f9b940df5f0c1555791b2c5a694af449', {
@@ -1433,7 +1436,7 @@ def _before_regular_cycle_ev_ports(actual: str, path: Path) -> str:
 
 @pytest.mark.parametrize('path,guard', [
     (COORDINATOR, 'ac_load_w = max(site_w, home_w + ev_w)'),
-    (COORDINATOR, 'return min(live_limit_w, max(0., grid_w + pv_w))'),
+    (COORDINATOR, 'return max(0., grid_w + pv_w)'),
     (_NATIVE_PV_RUNTIME, 'useful_charge = max_charge'),
 ])
 def test_negative_import_joint_budget_rejects_unreviewed_controls(path, guard):
@@ -1442,6 +1445,23 @@ def test_negative_import_joint_budget_rejects_unreviewed_controls(path, guard):
     assert _before_regular_cycle_ev_ports(current, path) == _before_regular_cycle_ev_ports(prior, path)
     assert current.count(guard) == 1
     mutated = current.replace(guard, 'unreviewed charge rule', 1)
+    assert _before_regular_cycle_ev_ports(mutated, path) == mutated
+
+
+@pytest.mark.parametrize('path,guard', [
+    (COORDINATOR, 'return max(planned_w, budget)'),
+    (COORDINATOR, 'grid_w >= min(site_limit_w, grid_limit_kw * 1000)'),
+    (COORDINATOR, "live['_shared_opportunity_price_recheck'] = request"),
+    (_SIGENERGY_INVERTER, 'if rate != self._from_unsigned32(previous):'),
+    (_SHARED_OPPORTUNITY_MODULE, 'old is not price_recheck'),
+    (_SOLAR_RETEST_ROLLBACK_ACTIONS, 'await trim(grid_limit_kw=max_grid_import_kw, authorized=can_trim)'),
+])
+def test_live_joint_charge_trim_and_price_retry_reject_unreviewed_changes(path, guard):
+    current = (ROOT / path).read_text(encoding='utf-8')
+    prior = _git_show(_LIVE_JOINT_CHARGE_TRIM_AND_PRICE_RETRY + '^', path)
+    assert _before_regular_cycle_ev_ports(current, path) == _before_regular_cycle_ev_ports(prior, path)
+    assert current.count(guard) == 1
+    mutated = current.replace(guard, 'unreviewed change', 1)
     assert _before_regular_cycle_ev_ports(mutated, path) == mutated
 
 
