@@ -129,6 +129,36 @@ def test_price_charge_release_never_writes_pcc(sigenergy_module, case):
     assert writes == {'owned': [mode, rate], 'external_cap': [mode]}.get(case, [])
 
 
+@pytest.mark.parametrize('case', ['owned', 'revoked', 'changed_mode', 'external_cap', 'already_trimmed', 'no_readback'])
+def test_reduce_owned_battery_charge_only_writes_and_verifies_its_charge_cap(sigenergy_module, case):
+    c = sigenergy_module.SigenergyController(host='127.0.0.1')
+    mode, rate = c.REG_REMOTE_EMS_CONTROL_MODE, c.REG_ESS_MAX_CHARGE_LIMIT
+    regs = {c.REG_REMOTE_EMS_ENABLE: [1], mode: [c.REMOTE_EMS_MODE_CHARGE_PV],
+            rate: c._from_unsigned32({'external_cap': 8000, 'already_trimmed': 10000}.get(case, 15000))}
+    if case == 'changed_mode':
+        regs[mode] = [c.REMOTE_EMS_MODE_SELF_CONSUMPTION]
+    allowed, writes = True, []
+
+    async def read(address, count):
+        nonlocal allowed
+        if case == 'revoked' and address == rate:
+            allowed = False
+        return regs[address]
+
+    async def write(address, values, *, authorized):
+        assert authorized()
+        writes.append((address, values))
+        if case != 'no_readback':
+            regs[address] = values
+        return True
+
+    c.connect = AsyncMock(return_value=True)
+    c._read_holding_registers, c._write_holding_registers = read, write
+    assert asyncio.run(c.reduce_owned_charge_rate(previous_w=15000, target_w=10000,
+                                                 authorized=lambda: allowed)) is (case in {'owned', 'already_trimmed'})
+    assert writes == ([(rate, c._from_unsigned32(10000))] if case in {'owned', 'no_readback'} else [])
+
+
 @pytest.mark.parametrize("inverter_fallback", [False, True])
 @pytest.mark.parametrize("code,expected", [(0, "Active"), (1, "Inactive"), (2, "Inactive"), (65535, None), (None, None)])
 def test_sigenergy_grid_status_uses_plant_slave_and_preserves_unknown(

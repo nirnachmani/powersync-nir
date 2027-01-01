@@ -43,6 +43,7 @@ def update_opportunity_request(entry: dict, facts: dict, now):
     already adopted solver result belongs to the old decision episode.
     """
     old = entry.get('_shared_opportunity_request')
+    price_recheck = entry.pop('_shared_opportunity_price_recheck', None)
     try:
         fresh = isinstance(old, dict) and opportunity_is_recent(now, old.get('decided_at'))
         interval = getattr(getattr(entry.get('optimization_coordinator'), '_config', None),
@@ -55,7 +56,7 @@ def update_opportunity_request(entry: dict, facts: dict, now):
         fresh = False
     previous = {key: value for key, value in old.items()
                 if key not in {'generation', 'decided_at'}} if isinstance(old, dict) else None
-    if isinstance(old, dict) and fresh and previous == facts:
+    if isinstance(old, dict) and fresh and old is not price_recheck and previous == facts:
         old['decided_at'] = now
         return old, False
     request = {**facts, 'generation': uuid4().hex, 'decided_at': now}
@@ -75,6 +76,7 @@ def update_opportunity_request(entry: dict, facts: dict, now):
 
 def withdraw_opportunity_request(entry: dict) -> bool:
     """Invalidate the exact request and any result previously bound to it."""
+    entry.pop('_shared_opportunity_price_recheck', None)
     return entry.pop('_shared_opportunity_request', None) is not None
 
 

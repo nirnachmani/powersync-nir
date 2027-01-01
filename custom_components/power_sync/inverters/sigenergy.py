@@ -1322,6 +1322,38 @@ class SigenergyController(InverterController):
             self._optimizer_owned_discharge_mode = None
             return True
 
+    async def reduce_owned_charge_rate(
+        self, *, previous_w: float, target_w: float, authorized: Callable[[], bool],
+    ) -> bool:
+        """Lower the owned PV-first charge cap without changing EMS mode or ownership."""
+        configured = self._configured_charge_rate_limit_kw
+        previous_kw, target_kw = previous_w / 1000, target_w / 1000
+        if configured is not None:
+            previous_kw, target_kw = min(configured, previous_kw), min(configured, target_kw)
+        previous, target = (int(kw * self.GAIN_POWER) for kw in (previous_kw, target_kw))
+        if not 0 < target < previous < 0xFFFFFFFF:
+            return False
+        async with self._modbus_transaction():
+            if not authorized() or not await self.connect():
+                return False
+            enabled = await self._read_holding_registers(self.REG_REMOTE_EMS_ENABLE, 1)
+            mode = await self._read_holding_registers(self.REG_REMOTE_EMS_CONTROL_MODE, 1)
+            if enabled != [1] or mode != [self.REMOTE_EMS_MODE_CHARGE_PV] or not authorized():
+                return False
+            rate = await self._read_holding_registers(self.REG_ESS_MAX_CHARGE_LIMIT, 2)
+            target_registers = self._from_unsigned32(target)
+            if not authorized():
+                return False
+            if rate == target_registers:
+                return True  # Reconcile a prior unconfirmed write, without writing again.
+            if rate != self._from_unsigned32(previous):
+                return False  # Never raise or overwrite a limit changed by another owner.
+            if not await self._write_holding_registers(
+                self.REG_ESS_MAX_CHARGE_LIMIT, target_registers, authorized=authorized,
+            ):
+                return False
+            return await self._read_holding_registers(self.REG_ESS_MAX_CHARGE_LIMIT, 2) == target_registers
+
     async def release_owned_charge_for_tariff(
         self, *, previous_w: float, authorized: Callable[[], bool],
     ) -> bool:

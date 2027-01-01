@@ -10112,7 +10112,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if rejection is not None:
                     # Reject the battery schedule too; it assumes this exact
                     # current-slot EV load, not just a forecast for the car.
-                    self._schedule_settings_reoptimization()
+                    if rejection == 'opportunity_price_changed':
+                        # A retry cannot update the EV policy's price. Let its
+                        # next evaluation publish or withdraw the request.
+                        live['_shared_opportunity_price_recheck'] = request
+                    else:
+                        self._schedule_settings_reoptimization()
                     return _discard_plan(rejection)
             if (rollover_prepared is None and not manual_control_payload and not any(external_ev_load_w or ())
                     and getattr(self, '_adopted_shared_price_continuation', None)
@@ -15048,18 +15053,25 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ev_w = _positive_finite_number(getattr(action, 'ev_charge_w', None))
         if getattr(self, 'battery_system', None) != 'sigenergy' or ev_w is None:
             return live_limit_w
+        if not self._native_joint_charge_slot(action):
+            return live_limit_w
+        budget = self._live_joint_charge_budget_w(ev_w, self._get_energy_data() or {})
+        return min(live_limit_w, scheduled_w if budget is None else budget)
+
+    def _native_joint_charge_slot(self, action):
         runtime = self.hass.data.get('power_sync', {}).get(self.entry_id, {}).get('solar_production_runtime')
         start = self._as_utc_datetime(getattr(action, 'timestamp', None))
         now = dt_util.utcnow()
         interval = timedelta(minutes=max(1, getattr(self._config, 'interval_minutes', 5) or 5))
-        if (runtime is None or not runtime._uses_native_pv_control() or not runtime.can_stop()
-                or self._get_current_action() is not action or start is None or not start <= now < start + interval):
-            return live_limit_w
+        return (runtime is not None and runtime._uses_native_pv_control() and runtime.can_stop()
+                and self._get_current_action() is action and start is not None and start <= now < start + interval)
+
+    def _live_joint_charge_budget_w(self, ev_w, data):
         from ..native_ac_input import grid_charge_headroom_w, native_ac_input_limit
 
         site_limit = self._normalize_optional_power_w(self._config.max_grid_import_w)
         ac_limit = native_ac_input_limit(self.hass, self._entry)
-        data = self._get_energy_data() or {}
+        now = dt_util.utcnow()
         sampled_at = self._as_utc_datetime(data.get('site_measured_at') or data.get('last_update'))
         site_w = self._kw_to_w(data.get('site_load_power'))
         home_w = self._kw_to_w(data.get('load_power'))
@@ -15069,12 +15081,80 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 or sampled_at is None or not timedelta(0) <= now - sampled_at <= timedelta(seconds=45)
                 or site_w is None or home_w is None or pv_w is None
                 or not all(w is not None and math.isfinite(w) and w >= 0 for w in (site_w, home_w, pv_w))):
-            return min(scheduled_w, live_limit_w)
+            return None
         # The site meter already includes real EV draw. Reserve only any
         # difference from its current allocation, never add the EV twice.
         ac_load_w = max(site_w, home_w + ev_w)
         grid_w = grid_charge_headroom_w(site_limit, ac_limit, ac_load_w)
-        return min(live_limit_w, max(0., grid_w + pv_w))
+        return max(0., grid_w + pv_w)
+
+    async def async_trim_joint_charge_boost(self, *, grid_limit_kw, authorized):
+        """Before an EV downrate, shed only the extra ESS target above the adopted plan."""
+        if getattr(self, 'battery_system', None) != 'sigenergy' or not getattr(self, '_enabled', False):
+            return
+        lock = self._execute_lock
+        if lock.locked():
+            return  # Never hold the EV rate loop behind an unrelated dispatch.
+        async with lock:
+            action = self._get_current_action()
+            planned_w = _positive_finite_number(getattr(action, 'power_w', None))
+            ev_w = _positive_finite_number(getattr(action, 'ev_charge_w', None))
+            if getattr(action, 'action', None) != 'charge' or planned_w is None or ev_w is None:
+                return
+            force = self._optimizer_force_state
+            previous_w = _positive_finite_number(force.get('power_w'))
+            if previous_w is None or previous_w <= planned_w + 250:
+                return
+            revision = getattr(self, '_economic_mode_revision', 0)
+            action_slot = self._as_utc_datetime(getattr(action, 'timestamp', None))
+            entry = self.hass.data.get(DOMAIN, {}).get(self.entry_id, {})
+
+            def live_target():
+                active = self._get_active_force_state()
+                expiry = self._as_utc_datetime(force.get('expires_at'))
+                if (not authorized() or not self._enabled or self._optimizer_force_state is not force
+                        or force.get('power_w') != previous_w or not active.get('active')
+                        or active.get('scope') != 'optimizer' or active.get('source') != 'optimizer'
+                        or active.get('type') != 'charge' or expiry is None or expiry <= dt_util.utcnow()
+                        or force.get('charge_command_plan') != (action_slot, planned_w)
+                        or getattr(self, '_economic_mode_revision', 0) != revision
+                        or getattr(self, '_committed_dispatch_revision', 0) != revision
+                        or not self._config.allow_grid_charge or self._strict_zero_grid_import()
+                        or self._should_spread_import_schedule() or self._demand_protection_active()
+                        or self._battery_restore_blocked() or self._monitoring_mode_active()
+                        or entry.get('calibration_suspected') or entry.get('optimizer_force_restart_restore_pending')
+                        or entry.get('sigenergy_export_limit_owner') == 'manual_force'
+                        or not self._native_joint_charge_slot(action)
+                        or not self._current_import_price_is_free(action) or self._amber_trade_denied(action, 'charge')):
+                    return None
+                if self._uses_amber_battery_export_repricing():
+                    price = self._settled_force_slot_price_cents(action, 'general')
+                    if price is None or price > 0:
+                        return None
+                data = self._get_energy_data() or {}
+                grid_w = self._kw_to_w(data.get('grid_power'))
+                site_limit_w = self._normalize_optional_power_w(self._config.max_grid_import_w)
+                if (grid_w is None or not math.isfinite(grid_w) or site_limit_w is None
+                        or grid_w >= min(site_limit_w, grid_limit_kw * 1000)):
+                    return None  # Independent grid protection must not await a battery write.
+                budget = self._live_joint_charge_budget_w(ev_w, data)
+                if budget is None:
+                    return None
+                return max(planned_w, budget)
+
+            target_w = live_target()
+            trim = getattr(getattr(self.energy_coordinator, '_controller', None), 'reduce_owned_charge_rate', None)
+            if trim is None or target_w is None or previous_w - target_w < 250:
+                return
+
+            def still_authorized():
+                current_w = live_target()
+                return current_w is not None and abs(current_w - target_w) < 50
+
+            if await trim(previous_w=previous_w, target_w=target_w, authorized=still_authorized):
+                if self._optimizer_force_state is force and force.get('power_w') == previous_w:
+                    force['power_w'] = target_w
+                    force['charge_target_changed_at'] = dt_util.utcnow()
 
     def _tesla_force_charge_should_yield_to_live_solar(
         self,

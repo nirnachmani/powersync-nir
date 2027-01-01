@@ -787,7 +787,13 @@ def test_nonpositive_price_requires_usable_site_grant(request, monkeypatch, tmp_
             live['evac_plant_observed_at'] = live['evac_site_observed_at']
         else:
             assert any(item.args[:2] == ('switch', 'turn_on') for item in hass.services.async_call.await_args_list)
+        async def trim(*, grid_limit_kw, authorized):
+            assert authorized()
+            assert grid_limit_kw > 3.95
+
+        coordinator.async_trim_joint_charge_boost = AsyncMock(side_effect=trim)
         await actions._dynamic_ev_update(hass, entry, entry.entry_id, physical)
+        coordinator.async_trim_joint_charge_boost.assert_awaited_once()
         assert runtime['current_amps'] == 15 and not runtime.get('pending_stop')
         before = (hass.services.async_call.await_count, controller.set_charging_amps.await_count)
         assert not await actions._set_vehicle_amps(hass, entry, physical, 16, runtime['params'])

@@ -8453,6 +8453,122 @@ def test_native_negative_import_charge_leaves_headroom_for_the_joint_ev_award(
         assert c._optimizer_force_state['power_w'] == pytest.approx(5865.3)
 
 
+@pytest.mark.parametrize('solar,grid,age,accepted,expected', [
+    (6.7, 13.94, 0, True, 10590.),  # Some of the solar-backed boost remains.
+    (5.4, 13.94, 0, True, 10000.),  # Keep the battery's plan, not the full EV award.
+    (5.4, 14.21, 0, True, None),    # Don't wait for ESS I/O to enforce the hard EV limit.
+    (5.4, 13.94, 46, True, None),   # Stale measurements cannot authorize a write.
+    (5.4, 13.94, 0, False, 10000.), # An unconfirmed write doesn't free EV capacity.
+    (15., 9.0, 0, True, None),     # Never increase the target on this path.
+])
+def test_joint_charge_trim_preserves_planned_battery_priority(opt_module, solar, grid, age, accepted, expected):
+    battery = _FakeBattery()
+    c = _execution_coordinator(opt_module, battery, soc=.76)
+    c.battery_system = 'sigenergy'
+    c._enabled = True
+    c._config.allow_grid_charge = True
+    c._execute_lock = asyncio.Lock()
+    c._entry.entry_id = c.entry_id
+    c._entry.options.update(battery_system='sigenergy', optimization_native_ac_output_single_hybrid_attested=True,
+                            optimization_native_ac_input_limit_w=10000)
+    c._config.max_grid_import_w = 14200
+    c._config.max_charge_w = 20000
+    c._last_import_prices = [-.03]
+    now = opt_module.dt_util.utcnow()
+    action = SimpleNamespace(action='charge', timestamp=now-timedelta(seconds=60), power_w=10000., ev_charge_w=7360.)
+    c._get_current_action = lambda: action
+    c.hass.data['power_sync'] = {c.entry_id: {'solar_production_runtime': SimpleNamespace(
+        can_stop=lambda: True, _uses_native_pv_control=lambda: True,
+    )}}
+    writes = []
+
+    async def trim(*, previous_w, target_w, authorized):
+        assert authorized()
+        writes.append((previous_w, target_w))
+        return accepted
+
+    c.energy_coordinator = SimpleNamespace(data={}, _controller=SimpleNamespace(reduce_owned_charge_rate=trim))
+    c._get_energy_data = lambda: {
+        'site_load_power': 2.95 + 7.36, 'load_power': 2.95,
+        'home_load_normalization_quality': 'complete', 'solar_power': solar,
+        'site_measured_at': now - timedelta(seconds=age), 'battery_power': -10.82, 'grid_power': grid,
+    }
+    c._set_optimizer_force_state('charge', 4, 15297., charge_action=action)
+    force = c._optimizer_force_state
+    expiry = force['expires_at']
+    asyncio.run(c.async_trim_joint_charge_boost(grid_limit_kw=14.2, authorized=lambda: True))
+    assert writes == ([] if expected is None else [(15297., pytest.approx(expected))])
+    assert force['power_w'] == pytest.approx(expected if expected is not None and accepted else 15297.)
+    assert force['expires_at'] == expiry
+
+
+@pytest.mark.parametrize('fresh_price', [-11., -1.])
+def test_price_rollover_waits_for_refreshed_opportunity_before_resolving(opt_module, monkeypatch, fresh_price):
+    # Run the actual first-slot publication fence in the real replan worker,
+    # avoiding irrelevant forecast and LP setup in this scheduling regression.
+    update_opportunity_request = importlib.import_module('power_sync.automations.shared_opportunity').update_opportunity_request
+
+    tree = ast.parse(Path(opt_module.__file__).read_text())
+    fence = next(node for node in ast.walk(tree) if isinstance(node, ast.If)
+                 and ast.unparse(node.test) == 'rollover_prepared is None and isinstance(request, dict)'
+                 and 'opportunity_price_changed' in ast.unparse(node))
+    namespace = dict(vars(opt_module))
+    exec('async def publish(self, request, schedule_timestamps, _discard_plan, rollover_prepared=None, measured_pv=None):\n'
+         + '\n'.join('    ' + line for line in ast.unparse(fence).splitlines())
+         + '\n    return True\n', namespace)
+
+    c = _execution_coordinator(opt_module, _FakeBattery(), soc=.76)
+    c._enabled = True
+    now = opt_module.dt_util.now().replace(second=0, microsecond=0)
+    now = now.replace(minute=now.minute // 5 * 5) + timedelta(seconds=40)
+    monkeypatch.setattr(opt_module.dt_util, 'now', lambda: now)
+    selector = SimpleNamespace(last_changed=now-timedelta(minutes=1))
+    entry = c.config_entry = SimpleNamespace(entry_id=c.entry_id, data={}, options={})
+    live = {'optimization_coordinator': c}
+    c.hass.data['power_sync'] = {entry.entry_id: live}
+    c.hass.states = SimpleNamespace(get=lambda _: selector)
+    monkeypatch.setitem(sys.modules, 'power_sync.automations.shared_loadpoint', SimpleNamespace(
+        binding_for_entry=lambda _: SimpleNamespace(connected_vehicle_entity='selector'),
+        resolve_active_shared_profile=lambda *_: 'selected',
+    ))
+    price = -11.
+    monkeypatch.setitem(sys.modules, 'power_sync.automations.ev_pricing', SimpleNamespace(
+        get_automation_import_price=lambda _: price,
+    ))
+    slot = now.replace(second=0)
+    timestamps = (slot, slot+timedelta(minutes=5))
+    decisions = []
+    facts = dict(profile='selected', selection_changed=selector.last_changed, mode='price_level_opportunity',
+                 price_cents=-1., price_config={}, solar_config={})
+    incumbent, _ = update_opportunity_request(live, facts, now)
+
+    async def solve(**_):
+        request = live['_shared_opportunity_request']
+        # Bound the old spin so the regression fails promptly instead of hanging.
+        assert len(decisions) < 3, 'same stale-price request retried without a new EV policy decision'
+        result = await namespace['publish'](c, request, timestamps, decisions.append)
+        if result is True:
+            decisions.append('published')
+
+    c._run_optimization = solve
+    c.hass.async_create_background_task = lambda coro, name: asyncio.create_task(coro, name=name)
+
+    async def run():
+        nonlocal price
+        c._schedule_settings_reoptimization()
+        await c._settings_reoptimize_task
+        assert decisions == ['opportunity_price_changed']
+        assert live['_shared_opportunity_request'] is incumbent
+        price = fresh_price
+        fresh, changed = update_opportunity_request(live, {**facts, 'price_cents': price}, now)
+        assert changed and fresh is not incumbent
+        c._schedule_settings_reoptimization()
+        await c._settings_reoptimize_task
+        assert decisions == ['opportunity_price_changed', 'published']
+
+    asyncio.run(run())
+
+
 def test_sigenergy_spread_import_keeps_scheduled_free_charge_target(opt_module):
     """Spread Import must not be widened back to free-window headroom."""
     battery = _FakeBattery()

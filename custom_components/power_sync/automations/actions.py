@@ -21096,15 +21096,6 @@ async def _dynamic_ev_update(
         )
 
     home_battery_window = battery_window_is_current()
-    reservation_plan_kw = _ev_battery_charge_reservation_plan_kw(hass, config_entry, params, planned_battery_charge_kw)
-    target_battery_charge_kw = _resolve_battery_reservation_kw(
-        session_target_kw=params.get("target_battery_charge_kw", 5.0),
-        reserve_battery_charge=(
-            not prioritise_ev and not home_battery_window and params.get("reserve_battery_charge", True)
-        ),
-        planned_charge_kw=reservation_plan_kw,
-        max_battery_charge_rate_kw=params.get("max_battery_charge_rate_kw"),
-    )
     import_limit = await _resolve_max_grid_import_kw(hass, config_entry, params)
     max_grid_import_kw = 12.5 if import_limit is None else import_limit
     if not _session_is_current():
@@ -21448,6 +21439,29 @@ async def _dynamic_ev_update(
     solar_power_kw = _live_status_power_kw(live_status, "solar_power")
     home_load_kw = _non_ev_home_load_kw(live_status, site_ev_power_kw)
     battery_soc = live_status.get("battery_soc", 0) or 0
+
+    coordinator = entry_data.get('optimization_coordinator')
+    trim = getattr(coordinator, 'async_trim_joint_charge_boost', None)
+    reserve_battery = not prioritise_ev and not home_battery_window and params.get('reserve_battery_charge', True)
+    if (trim is not None and reserve_battery and not no_grid_import and params.get('shared_loadpoint_binding')
+            and observed_ev_power_kw > .05 and state.get('charging_started') and current_amps > 0
+            and isinstance(live_status.get('grid_power'), (int, float)) and grid_power_kw < max_grid_import_kw
+            and _session_still_owns_vehicle()):
+        def can_trim():
+            return _session_still_owns_vehicle() and state.get('params') is params
+
+        await trim(grid_limit_kw=max_grid_import_kw, authorized=can_trim)
+        if not can_trim():
+            return
+        planned_battery_charge_kw = _optimizer_planned_battery_charge_kw(hass, config_entry)
+
+    reservation_plan_kw = _ev_battery_charge_reservation_plan_kw(hass, config_entry, params, planned_battery_charge_kw)
+    target_battery_charge_kw = _resolve_battery_reservation_kw(
+        session_target_kw=params.get('target_battery_charge_kw', 5.0),
+        reserve_battery_charge=reserve_battery,
+        planned_charge_kw=reservation_plan_kw,
+        max_battery_charge_rate_kw=params.get('max_battery_charge_rate_kw'),
+    )
 
     # Target battery power in same convention (negative = charging)
     # If target_battery_charge_kw = 5, we want battery_power = -5 kW
