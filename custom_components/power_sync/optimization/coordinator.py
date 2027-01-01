@@ -15033,6 +15033,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
             return command_w
 
+        live_limit_w = self._negative_import_joint_charge_limit_w(action, scheduled_w, live_limit_w)
         if abs(live_limit_w - scheduled_w) >= 250.0:
             _LOGGER.info(
                 "Optimizer: Adjusting free-import charge target from %.0fW to %.0fW "
@@ -15041,6 +15042,39 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 live_limit_w,
             )
         return live_limit_w
+
+    def _negative_import_joint_charge_limit_w(self, action, scheduled_w, live_limit_w):
+        """Do not buy grid power for ESS that the adopted joint row gave to EV."""
+        ev_w = _positive_finite_number(getattr(action, 'ev_charge_w', None))
+        if getattr(self, 'battery_system', None) != 'sigenergy' or ev_w is None:
+            return live_limit_w
+        runtime = self.hass.data.get('power_sync', {}).get(self.entry_id, {}).get('solar_production_runtime')
+        start = self._as_utc_datetime(getattr(action, 'timestamp', None))
+        now = dt_util.utcnow()
+        interval = timedelta(minutes=max(1, getattr(self._config, 'interval_minutes', 5) or 5))
+        if (runtime is None or not runtime._uses_native_pv_control() or not runtime.can_stop()
+                or self._get_current_action() is not action or start is None or not start <= now < start + interval):
+            return live_limit_w
+        from ..native_ac_input import grid_charge_headroom_w, native_ac_input_limit
+
+        site_limit = self._normalize_optional_power_w(self._config.max_grid_import_w)
+        ac_limit = native_ac_input_limit(self.hass, self._entry)
+        data = self._get_energy_data() or {}
+        sampled_at = self._as_utc_datetime(data.get('site_measured_at') or data.get('last_update'))
+        site_w = self._kw_to_w(data.get('site_load_power'))
+        home_w = self._kw_to_w(data.get('load_power'))
+        pv_w = self._kw_to_w(data.get('solar_power'))
+        if (site_limit is None or ac_limit is None or data.get('telemetry_ready') is False
+                or data.get('solar_power_valid') is False or data.get('home_load_normalization_quality') != 'complete'
+                or sampled_at is None or not timedelta(0) <= now - sampled_at <= timedelta(seconds=45)
+                or site_w is None or home_w is None or pv_w is None
+                or not all(w is not None and math.isfinite(w) and w >= 0 for w in (site_w, home_w, pv_w))):
+            return min(scheduled_w, live_limit_w)
+        # The site meter already includes real EV draw. Reserve only any
+        # difference from its current allocation, never add the EV twice.
+        ac_load_w = max(site_w, home_w + ev_w)
+        grid_w = grid_charge_headroom_w(site_limit, ac_limit, ac_load_w)
+        return min(live_limit_w, max(0., grid_w + pv_w))
 
     def _tesla_force_charge_should_yield_to_live_solar(
         self,

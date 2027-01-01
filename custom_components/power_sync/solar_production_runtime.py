@@ -139,7 +139,7 @@ class SolarProductionRuntime:
         return self.option("battery_system") == "sigenergy" and not self.option(ENTITIES, [])
 
     def useful_pv_limit_w(self, *, use_live_acceptance=False):
-        """Size top-up from the accepted charge target or fresh metered uptake."""
+        """Size PV beyond grid-only input without authorizing a battery write."""
         from .solar_production import potential_pv_limits
         from .native_ac_input import native_ac_input_limit
 
@@ -182,15 +182,23 @@ class SolarProductionRuntime:
                 or not sampled_at or not timedelta(0) <= now - sampled_at <= timedelta(seconds=45)
                 or battery_kw is None or battery_kw > .1):
             return None
-        # Keep room to discover PV when the earlier dispatch was AC-clamped
-        # before PV returned. A fresh full and idle ESS is a different case.
+        full_idle = soc is not None and 99.5 <= soc <= 100 and abs(battery_kw) <= .1
+        spread_import = getattr(optimizer, '_should_spread_import_schedule', lambda: False)()
         if not exact_dispatch:
             # The writer independently verifies PV First under the inverter
             # lock. Metered uptake does not authorize a new ESS purchase.
             useful_charge = min(max_charge, max(0., -battery_kw * 1000))
+        elif full_idle:
+            useful_charge = 0.0
+        elif spread_import:
+            useful_charge = min(max_charge, planned_w, accepted_w)
+        elif ac_input is not None and soc is not None and 0 <= soc < 99.5:
+            # The accepted setpoint may only reflect what AC could deliver
+            # before this PV limit opened (and can already leave room for EV).
+            # Size the *production ceiling* with combined capability instead.
+            useful_charge = max_charge
         else:
-            useful_charge = 0.0 if soc is not None and 99.5 <= soc <= 100 and abs(battery_kw) <= .1 else (
-                min(max_charge, max(planned_w, accepted_w)))
+            useful_charge = min(max_charge, max(planned_w, accepted_w))
         return potential_pv_limits([load_kw], max_charge_w=useful_charge, max_grid_import_w=grid_limit,
                                    native_ac_input_limit_w=ac_input)[0]
 

@@ -677,7 +677,7 @@ def test_native_runtime_projects_pv_control_when_negative_import_active(runtime_
     assert runtime.can_project()
 
 
-@pytest.mark.parametrize('acceptance,load,expected', [(16.0, 8., 9800.), (0., 8.07, 0.), (0., 15., 800.)])
+@pytest.mark.parametrize('acceptance,load,expected', [(16.0, 8., 13800.), (0., 8.07, 0.), (0., 15., 800.)])
 def test_native_negative_price_pv_uses_usable_demand_after_confirmed_charge(runtime_rig, acceptance, load, expected):
     runtime, store, states, _, _, data = runtime_rig
     runtime.entry.options.update(battery_system='sigenergy', optimization_native_ac_output_single_hybrid_attested=True,
@@ -804,7 +804,8 @@ def test_runtime_sizes_native_pv_using_charging_capacity_and_site_load(runtime_r
         energy["site_load_power"] = 2
         force['power_w'] = 12200
         await runtime.tick()
-        assert target.value == (2200 if inverter_limit else 0)
+        # An attested AC-to-DC clamp is not the battery's combined ceiling.
+        assert target.value == (10000 if inverter_limit else 0)
         force['power_w'] = 20000
         # The new negative tariff can arrive before a charge instruction.
         # Do not leave a previous negative-price PV limit in self-consumption.
@@ -822,6 +823,30 @@ def test_runtime_sizes_native_pv_using_charging_capacity_and_site_load(runtime_r
         assert target.value == 20000
 
     run(scenario())
+
+
+@pytest.mark.parametrize('spread,expected', [(False, 10000), (True, 0)])
+def test_pv_topup_does_not_use_the_grid_only_charge_as_combined_capacity(runtime_rig, spread, expected):
+    runtime, store, _, _, _, data = runtime_rig
+    runtime.entry.options.update(battery_system='sigenergy', optimization_native_ac_output_single_hybrid_attested=True,
+                                 optimization_native_ac_input_limit_w=10000)
+    runtime.entry.options[pv.ENTITIES] = []
+    target = Target(store, value=20000)
+    target.limit = lambda original, watts: {'value': min(original['value'], watts)}
+    runtime.identities = lambda: [{'brand': 'sigenergy'}]
+    runtime.manager.target_factory = lambda identity: target
+    now = datetime.now(timezone.utc)
+    action = SimpleNamespace(action='charge', power_w=5865.3, ev_charge_w=7360, timestamp=now-timedelta(minutes=1))
+    force = dict(active=True, type='charge', source='optimizer', scope='optimizer', power_w=5865.3,
+                 charge_command_plan=(action.timestamp, action.power_w), expires_at=now+timedelta(minutes=3))
+    energy = dict(site_load_power=3.8, last_update=now, battery_level=76.0, battery_power=-5.7)
+    data['optimization_coordinator'] = SimpleNamespace(
+        _enabled=True, _config=SimpleNamespace(max_charge_w=20000, max_grid_import_w=14200),
+        _get_current_action=lambda: action, _get_energy_data=lambda: energy, _get_active_force_state=lambda: force,
+        _should_spread_import_schedule=lambda: spread,
+    )
+    run(runtime.tick())
+    assert target.value == expected
 
 
 def test_pv_stop_reports_separate_confirmed_and_observed_state(runtime_rig, tmp_path):

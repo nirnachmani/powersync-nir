@@ -8406,6 +8406,53 @@ def test_sigenergy_zero_grid_limit_never_starts_or_refreshes_a_grid_force(opt_mo
     assert coordinator._last_executed_action == "self_consumption"
 
 
+@pytest.mark.parametrize('solar,draw,quality,admitted,age,target', [
+    (0., 0., 'complete', True, 0, 5865.3),
+    (4., 0., 'complete', True, 0, 9865.3),
+    (4., 3., 'complete', True, 0, 9865.3),
+    (4., 7.5, 'complete', True, 0, 9725.3),
+    (4., 3., 'incomplete', True, 0, 5865.3),
+    (4., 3., 'complete', True, 46, 5865.3),
+    (0., 0., 'complete', False, 0, 10000.),
+])
+def test_native_negative_import_charge_leaves_headroom_for_the_joint_ev_award(
+    opt_module, solar, draw, quality, admitted, age, target,
+):
+    battery = _FakeBattery()
+    c = _execution_coordinator(opt_module, battery, soc=.76)
+    c.battery_system = 'sigenergy'
+    c._entry.entry_id = c.entry_id
+    c._entry.options.update(battery_system='sigenergy', optimization_native_ac_output_single_hybrid_attested=True,
+                            optimization_native_ac_input_limit_w=10000)
+    c._config.max_grid_import_w = 14200
+    c._config.max_charge_w = 20000
+    c._last_import_prices = [-.0135474]
+    now = opt_module.dt_util.utcnow()
+    action = SimpleNamespace(action='charge', timestamp=now-timedelta(seconds=60), power_w=5865.3, ev_charge_w=7360)
+    c._get_current_action = lambda: action
+    c.hass.data['power_sync'] = {c.entry_id: {'solar_production_runtime': SimpleNamespace(
+        can_stop=lambda: admitted, _uses_native_pv_control=lambda: True,
+    )}}
+    c.energy_coordinator = SimpleNamespace(data={})
+    c._get_energy_data = lambda: {
+        'site_load_power': .9747 + draw, 'load_power': .9747, 'observed_ev_power': draw,
+        'home_load_normalization_quality': quality, 'solar_power': solar,
+        'site_measured_at': now - timedelta(seconds=age), 'battery_power': -5.7, 'grid_power': 6.8 + draw - solar,
+    }
+    asyncio.run(c._execute_optimizer_action(action))
+    assert battery.force_charge_calls[0][1] == pytest.approx(target, abs=1)
+    assert c._optimizer_force_state['power_w'] == pytest.approx(target, abs=1)
+    if (solar, draw, quality, admitted, age) == (4., 3., 'complete', True, 0):
+        # A subsequent valid sample loses all PV with the same slot/EV award.
+        # The ordinary force refresh must remove the solar-backed uplift.
+        prior_read = c._get_energy_data
+        c._get_energy_data = lambda: dict(prior_read(), solar_power=0., grid_power=9.8)
+        asyncio.run(c._execute_optimizer_action(action))
+        assert len(battery.force_charge_calls) == 2
+        assert battery.force_charge_calls[-1][1] == pytest.approx(5865.3)
+        assert c._optimizer_force_state['power_w'] == pytest.approx(5865.3)
+
+
 def test_sigenergy_spread_import_keeps_scheduled_free_charge_target(opt_module):
     """Spread Import must not be widened back to free-window headroom."""
     battery = _FakeBattery()
