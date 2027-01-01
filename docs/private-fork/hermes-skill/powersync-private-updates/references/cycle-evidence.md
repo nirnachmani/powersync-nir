@@ -25,6 +25,14 @@ Lowering the reserve ahead of cheap charging
 The proposed rule could let a successful afternoon refill justify an earlier sale even if the morning refill fell short. We kept the existing calculation, which checks how much energy the house needs before the next refill.
 ```
 
+### Reader check: an EV charging preview
+
+Avoid: “Alternate targets now account for overlapping loadpoints, current steps and covered reserves.” That leaves the reader guessing which target, what overlaps, what the reserve is for, and whether a charger will actually run.
+
+Write: “If your Smart Schedule target is 80% and you preview charging to 90%, PowerSync estimates when and how fast the car could charge without saving 90%. Before, that estimate could ignore power already set aside for a second physical charger in the same hour, or count a rate below your charger's minimum. Now it accounts for the other charger's scheduled power and uses rates your charger can actually deliver. Two car profiles sharing one physical charger do not count as two chargers. The preview does not change your active schedule or start charging.”
+
+Explain the home battery separately when it has a different condition: “When you preview charging from solar with parallel battery and EV charging enabled, the estimate leaves some solar for the home battery. Before, even a small planned battery charge could make the preview hold back the full configured allowance. Now, if a current battery plan covers the whole hour and keeps the battery at or above its minimum, the estimate leaves only what that plan calls for, up to the configured allowance. If the plan is old, has gaps, or puts the battery below its minimum, the preview keeps the usual allowance.”
+
 ## Decision evidence and review
 
 Use the launcher checkout’s `scripts/private-fork/maintainer_ledger.py --repo <launcher-checkout> record` with `--state`, `--target` (pinned SHA), `--sha`, `--upstream-version`, `--outcome`, `--reason` and each required `--private-commit`. Use its current HEAD for review, not an old checkout or another worktree. Confirm the private commits are ancestors of both HEAD and the permitted private ref. Keep the exact arguments for review. Never edit the ledger, active cycle, verdict or supervisor records by hand.

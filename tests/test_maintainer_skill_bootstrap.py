@@ -111,6 +111,22 @@ def test_completion_email_models_each_specific_fork_delta():
         assert before.startswith("Before: ") and now.startswith("Now: ")
 
 
+def test_completion_email_requires_context_for_a_reader_without_release_notes():
+    skill = SOURCE_SKILL.read_text(encoding="utf-8")
+    report = skill.split("## Report\n")[1].split("## Skill synchronisation")[0]
+    assert "have not read the release notes or previous emails" in report
+    assert "name the screen, mode or automatic trigger" in report
+    assert "Separate what is shown on screen, what is saved, and what actually controls a device" in report
+    assert "read each entry on its own" in report
+
+    reference = (SOURCE_SKILL.parent / "references/cycle-evidence.md").read_text(encoding="utf-8")
+    preview = reference.split("### Reader check: an EV charging preview\n", 1)[1].split("\n## ", 1)[0]
+    assert "preview charging to 90%" in preview and "without saving 90%" in preview
+    assert "Two car profiles sharing one physical charger do not count as two chargers" in preview
+    assert "does not change your active schedule or start charging" in preview
+    assert "covers the whole hour" in preview and "keeps the usual allowance" in preview
+
+
 def test_skill_requires_separate_authorisation_before_deployment():
     skill = SOURCE_SKILL.read_text(encoding="utf-8").lower()
 
