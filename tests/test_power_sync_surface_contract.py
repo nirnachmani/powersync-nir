@@ -1333,7 +1333,10 @@ _NONPOSITIVE_SOLAR_HANDOVER_REVIEWED = '7a3919b63c9ef4944015aeec50ff563db0a08fd2
 _SHARED_OPPORTUNITY_MODULE = OPTIMIZATION.parent / 'automations/shared_opportunity.py'
 _QUIET_SOLAR_DISCOVERY_REVIEWED = '49d4af6dbf53758f3a5d0639a2c35f0d15721444'
 _EV_SESSION_REPORTING = OPTIMIZATION.parent / 'automations/ev_charging_session.py'
+_NATIVE_NEGATIVE_IMPORT_JOINT_BUDGET = '3203d812ca4d1ea2e32323e7055960835c5119b8'
+_NATIVE_PV_RUNTIME = OPTIMIZATION.parent / 'solar_production_runtime.py'
 _REGULAR_CYCLE_EV_PORTS = (
+    (_NATIVE_NEGATIVE_IMPORT_JOINT_BUDGET, {COORDINATOR, _NATIVE_PV_RUNTIME}),
     ('552e1c12de6daddf4b61ebb361a0a0cab6989b56', {BATTERY_OPTIMIZER}),  # Close the EV floor gap without dropping lane guards.
     ('e7367998f9b940df5f0c1555791b2c5a694af449', {
         COORDINATOR, LOAD_ESTIMATOR, OPTIMIZATION.parent / '__init__.py',
@@ -1426,6 +1429,20 @@ def _before_regular_cycle_ev_ports(actual: str, path: Path) -> str:
         if path in paths and actual == _git_show(reviewed, path):
             actual = _git_show(reviewed + '^', path)
     return actual
+
+
+@pytest.mark.parametrize('path,guard', [
+    (COORDINATOR, 'ac_load_w = max(site_w, home_w + ev_w)'),
+    (COORDINATOR, 'return min(live_limit_w, max(0., grid_w + pv_w))'),
+    (_NATIVE_PV_RUNTIME, 'useful_charge = max_charge'),
+])
+def test_negative_import_joint_budget_rejects_unreviewed_controls(path, guard):
+    current = (ROOT / path).read_text(encoding='utf-8')
+    prior = _git_show(_NATIVE_NEGATIVE_IMPORT_JOINT_BUDGET + '^', path)
+    assert _before_regular_cycle_ev_ports(current, path) == _before_regular_cycle_ev_ports(prior, path)
+    assert current.count(guard) == 1
+    mutated = current.replace(guard, 'unreviewed charge rule', 1)
+    assert _before_regular_cycle_ev_ports(mutated, path) == mutated
 
 
 @pytest.mark.parametrize('guard', [

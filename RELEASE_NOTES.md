@@ -1,3 +1,10 @@
+<!-- release: v2.12.2261-nir.2 -->
+
+## Use solar to supplement negative-price grid charging
+
+- With native Sigenergy PV production control enabled, PowerSync no longer uses the inverter's grid-only battery charge limit as the total the battery can accept. An acknowledged charge on an attested hybrid can leave room for solar above the available grid input without opening export.
+- When the joint plan allocates power to the EV, the live battery command now leaves room for that allocation instead of claiming it for the home battery. Only measured solar can support an increase beyond the remaining grid headroom, and the command falls back when that solar disappears. The existing site limit, charger controls and Spread Import limits are unchanged.
+
 <!-- release: v2.12.2261-nir.1 -->
 
 ## Battery planning, shared EV charging and dashboard history
